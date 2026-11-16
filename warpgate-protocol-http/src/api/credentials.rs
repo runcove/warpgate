@@ -22,8 +22,7 @@ use warpgate_db_entities::{
     self as entities, CertificateCredential, PasswordCredential, PublicKeyCredential,
 };
 
-use super::common::get_user;
-use crate::api::auth_scheme::AuthedSession;
+use crate::api::auth_scheme::{FullUser, WebSessionUser};
 use crate::common::endpoint_auth;
 
 pub struct Api;
@@ -61,8 +60,6 @@ struct ChangePasswordRequest {
 enum ChangePasswordResponse {
     #[oai(status = 201)]
     Done(Json<PasswordState>),
-    #[oai(status = 401)]
-    Unauthorized,
     #[oai(status = 422)]
     PolicyViolation(Json<Vec<PasswordPolicyViolation>>),
 }
@@ -84,8 +81,6 @@ pub struct CredentialsState {
 enum CredentialsStateResponse {
     #[oai(status = 200)]
     Ok(Json<CredentialsState>),
-    #[oai(status = 401)]
-    Unauthorized,
 }
 
 #[derive(Object)]
@@ -131,16 +126,12 @@ impl From<entities::PublicKeyCredential::Model> for ExistingPublicKeyCredential 
 enum CreatePublicKeyCredentialResponse {
     #[oai(status = 201)]
     Created(Json<ExistingPublicKeyCredential>),
-    #[oai(status = 401)]
-    Unauthorized,
 }
 
 #[derive(ApiResponse)]
 enum DeleteCredentialResponse {
     #[oai(status = 204)]
     Deleted,
-    #[oai(status = 401)]
-    Unauthorized,
     #[oai(status = 403)]
     Forbidden,
     #[oai(status = 404)]
@@ -167,8 +158,6 @@ impl From<entities::OtpCredential::Model> for ExistingOtpCredential {
 enum CreateOtpCredentialResponse {
     #[oai(status = 201)]
     Created(Json<ExistingOtpCredential>),
-    #[oai(status = 401)]
-    Unauthorized,
     #[oai(status = 403)]
     Forbidden,
 }
@@ -217,16 +206,12 @@ struct IssueCertificateCredentialRequest {
 enum IssueCertificateCredentialResponse {
     #[oai(status = 201)]
     Issued(Json<IssuedCertificateCredential>),
-    #[oai(status = 401)]
-    Unauthorized,
 }
 
 #[derive(ApiResponse)]
 enum DeleteCertificateCredentialResponse {
     #[oai(status = 200)]
     Ok,
-    #[oai(status = 401)]
-    Unauthorized,
     #[oai(status = 404)]
     NotFound,
 }
@@ -306,17 +291,10 @@ impl Api {
     )]
     async fn api_get_credentials_state(
         &self,
-        ctx: AuthedSession,
+        ctx: FullUser,
     ) -> Result<CredentialsStateResponse, WarpgateError> {
-        let auth = &ctx.auth;
         let db = &ctx.services().db;
-
-        let Some(full) = auth.as_full_user() else {
-            return Ok(CredentialsStateResponse::Unauthorized);
-        };
-        let Some(user) = get_user(&full, db).await? else {
-            return Ok(CredentialsStateResponse::Unauthorized);
-        };
+        let user = &ctx.user;
 
         let user_cfg = User::try_from(user.clone())?;
 
@@ -369,18 +347,11 @@ impl Api {
     )]
     async fn api_change_password(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         body: Json<ChangePasswordRequest>,
     ) -> Result<ChangePasswordResponse, WarpgateError> {
-        let auth = &ctx.auth;
         let db = &ctx.services().db;
-
-        let Some(full) = auth.as_full_user() else {
-            return Ok(ChangePasswordResponse::Unauthorized);
-        };
-        let Some(user) = get_user(&full, db).await? else {
-            return Ok(ChangePasswordResponse::Unauthorized);
-        };
+        let user = &ctx.user;
 
         let parameters = ctx.parameters().await?;
         let policy = parameters.password_policy();
@@ -436,18 +407,11 @@ impl Api {
     )]
     async fn api_create_pk(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         body: Json<NewPublicKeyCredential>,
     ) -> Result<CreatePublicKeyCredentialResponse, WarpgateError> {
-        let auth = &ctx.auth;
         let db = &ctx.services().db;
-
-        let Some(full) = auth.as_full_user() else {
-            return Ok(CreatePublicKeyCredentialResponse::Unauthorized);
-        };
-        let Some(user) = get_user(&full, db).await? else {
-            return Ok(CreatePublicKeyCredentialResponse::Unauthorized);
-        };
+        let user = &ctx.user;
 
         let mut key = russh::keys::PublicKey::from_openssh(&body.openssh_public_key)
             .map_err(russh::keys::Error::from)?;
@@ -491,18 +455,11 @@ impl Api {
     )]
     async fn api_delete_pk(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         id: Path<Uuid>,
     ) -> Result<DeleteCredentialResponse, WarpgateError> {
-        let auth = &ctx.auth;
         let db = &ctx.services().db;
-
-        let Some(full) = auth.as_full_user() else {
-            return Ok(DeleteCredentialResponse::Unauthorized);
-        };
-        let Some(user) = get_user(&full, db).await? else {
-            return Ok(DeleteCredentialResponse::Unauthorized);
-        };
+        let user = &ctx.user;
 
         let Some(model) = user
             .find_related(entities::PublicKeyCredential::Entity)
@@ -537,18 +494,11 @@ impl Api {
     )]
     async fn api_create_otp(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         body: Json<NewOtpCredential>,
     ) -> Result<CreateOtpCredentialResponse, WarpgateError> {
-        let auth = &ctx.auth;
         let db = &ctx.services().db;
-
-        let Some(full) = auth.as_full_user() else {
-            return Ok(CreateOtpCredentialResponse::Unauthorized);
-        };
-        let Some(user) = get_user(&full, db).await? else {
-            return Ok(CreateOtpCredentialResponse::Unauthorized);
-        };
+        let user = &ctx.user;
 
         // OTP enrollment overrides self-service cred mgmt restriction for this API
         let parameters = ctx.parameters().await?;
@@ -573,7 +523,7 @@ impl Api {
         .await
         .map_err(WarpgateError::from)?;
 
-        user.require_otp_in_policy(db).await?;
+        user.clone().require_otp_in_policy(db).await?;
 
         AuditEvent::CredentialCreated {
             credential_type: "otp".to_string(),
@@ -596,18 +546,11 @@ impl Api {
     )]
     async fn api_delete_otp(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         id: Path<Uuid>,
     ) -> Result<DeleteCredentialResponse, WarpgateError> {
-        let auth = &ctx.auth;
         let db = &ctx.services().db;
-
-        let Some(full) = auth.as_full_user() else {
-            return Ok(DeleteCredentialResponse::Unauthorized);
-        };
-        let Some(user) = get_user(&full, db).await? else {
-            return Ok(DeleteCredentialResponse::Unauthorized);
-        };
+        let user = &ctx.user;
 
         let enforced = ctx
             .services()
@@ -642,18 +585,11 @@ impl Api {
     )]
     async fn api_issue_certificate(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         body: Json<IssueCertificateCredentialRequest>,
     ) -> Result<IssueCertificateCredentialResponse, WarpgateError> {
-        let auth = &ctx.auth;
         let db = &ctx.services().db;
-
-        let Some(full) = auth.as_full_user() else {
-            return Ok(IssueCertificateCredentialResponse::Unauthorized);
-        };
-        let Some(user) = get_user(&full, db).await? else {
-            return Ok(IssueCertificateCredentialResponse::Unauthorized);
-        };
+        let user = &ctx.user;
 
         // Fetch CA params
         let params = ctx.parameters().await?;
@@ -703,18 +639,11 @@ impl Api {
     )]
     async fn api_revoke_certificate(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         id: Path<Uuid>,
     ) -> Result<DeleteCertificateCredentialResponse, WarpgateError> {
-        let auth = &ctx.auth;
         let db = &ctx.services().db;
-
-        let Some(full) = auth.as_full_user() else {
-            return Ok(DeleteCertificateCredentialResponse::Unauthorized);
-        };
-        let Some(user) = get_user(&full, db).await? else {
-            return Ok(DeleteCertificateCredentialResponse::Unauthorized);
-        };
+        let user = &ctx.user;
 
         let Some(model) = user
             .find_related(entities::CertificateCredential::Entity)
