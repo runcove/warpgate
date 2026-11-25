@@ -181,6 +181,17 @@ pub enum DesktopConnectionError {
         "target reported a {width}x{height} desktop, above the {MAX_DESKTOP_DIM} per-edge limit"
     )]
     OversizedDesktop { width: u16, height: u16 },
+    #[error(
+        "target sent a {width}x{height} rectangle at ({x}, {y}) that does not fit its {desktop_width}x{desktop_height} desktop"
+    )]
+    RectOutsideDesktop {
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        desktop_width: u16,
+        desktop_height: u16,
+    },
 }
 
 impl UserFacingReason for DesktopConnectionError {
@@ -193,6 +204,7 @@ impl UserFacingReason for DesktopConnectionError {
             Self::Handshake(_) => "Protocol negotiation with the target failed".into(),
             Self::Session(_) => "The target session failed".into(),
             Self::OversizedDesktop { .. } => "Target reported an unsupported desktop size".into(),
+            Self::RectOutsideDesktop { .. } => "Target sent an image outside its desktop".into(),
         }
     }
 }
