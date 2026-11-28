@@ -195,17 +195,7 @@
         },
         "listen": {
           "description": "One address, or a list of addresses (e.g. `127.0.0.1:8888` and\n`[::1]:8888`), all served by the same HTTP server. A list is never\nempty and has no repeated address. Without `external_port` they must\nshare one port; with it, URLs are built from that port.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ListenEndpoint"
-            },
-            {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/ListenEndpoint"
-              }
-            }
-          ],
+          "$ref": "#/$defs/ListenEndpointOrList",
           "default": "[::]:8888"
         },
         "plain_http_on_loopback": {
@@ -298,6 +288,20 @@
     },
     "ListenEndpoint": {
       "type": "string"
+    },
+    "ListenEndpointOrList": {
+      "description": "The schema of a field read with [`ListenEndpoint::deserialize_one_or_many`].",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ListenEndpoint"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ListenEndpoint"
+          }
+        }
+      ]
     },
     "LogConfig": {
       "type": "object",
