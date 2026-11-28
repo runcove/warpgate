@@ -32,7 +32,7 @@ use crate::auth::CredentialKind;
 use crate::helpers::hash::hash_password;
 use crate::helpers::ipnet::WarpgateIpNet;
 use crate::helpers::otp::OtpSecretKey;
-use crate::{GlobalParams, ListenEndpoint, Secret};
+use crate::{GlobalParams, ListenEndpoint, ListenEndpointOrList, Secret};
 
 #[derive(Debug, Clone, PartialEq, Eq, Union)]
 #[oai(discriminator_name = "kind", one_of)]
@@ -567,7 +567,15 @@ pub struct SniCertificateConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, JsonSchema)]
 pub struct HttpConfig {
-    #[serde(default = "_default_http_listen")]
+    /// One address, or a list of addresses (e.g. `127.0.0.1:8888` and
+    /// `[::1]:8888`), all served by the same HTTP server. A list is never
+    /// empty and has no repeated address. Without `external_port` they must
+    /// share one port; with it, URLs are built from that port.
+    #[serde(
+        default = "_default_http_listen",
+        deserialize_with = "ListenEndpoint::deserialize_one_or_many"
+    )]
+    #[schemars(with = "ListenEndpointOrList")]
     pub listen: ListenEndpoint,
 
     /// Accept HAProxy PROXY protocol v1/v2 headers from the listener's peer.
@@ -610,7 +618,7 @@ pub struct HttpConfig {
     pub sni_certificates: Vec<SniCertificateConfig>,
 
     /// Serve HTTP without TLS. Only allowed when `listen` is a loopback address
-    /// (127.0.0.0/8 or `::1`): Warpgate refuses to start otherwise. The session
+    /// (127.0.0.0/8 or `::1`), or a list of them: Warpgate refuses to start otherwise. The session
     /// cookie is then `warpgate-loopback-session`: host-only, `HttpOnly`,
     /// `SameSite=Strict`, not `Secure`, kept for `cookie_max_age` up to 12 hours.
     /// Cookies are not scoped by port, so other services on localhost share the
@@ -647,7 +655,8 @@ pub struct HttpConfig {
     /// macOS) and each bounded at 2 seconds including its wait for a turn; a
     /// lookup that fails or runs over refuses the connection: another local
     /// account can slow the listener down but not get through. Only this HTTP
-    /// listener is checked: the SSH listener, even on a loopback address,
+    /// listener is checked, on each of its addresses (`127.0.0.1` and `::1`
+    /// alike): the SSH listener, even on a loopback address,
     /// accepts any local account and relies on SSH authentication alone.
     /// A state-changing request or websocket upgrade, to Warpgate or to a
     /// target, that carries Warpgate's session cookie must carry an `Origin`
@@ -698,12 +707,28 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
+    /// `external_port`, else the listen port. With several listen addresses
+    /// that is the first one's port, which `check_listen_ports` makes the
+    /// only one unless `external_port` is set.
     pub fn external_port(&self) -> u16 {
         self.external_port.unwrap_or_else(|| self.listen.port())
     }
 
     pub fn external_host(&self) -> Option<String> {
         self.external_host.clone()
+    }
+
+    /// Refuses several listen addresses on different ports while
+    /// `external_port` is unset: the URLs Warpgate builds carry one port, and
+    /// guessing which listener it is would send some browsers elsewhere.
+    pub fn check_listen_ports(&self) -> anyhow::Result<()> {
+        if self.external_port.is_none() && !self.listen.has_one_port() {
+            anyhow::bail!(
+                "`http.listen` ({:?}) has addresses on different ports; set `http.external_port` or use one port",
+                self.listen
+            );
+        }
+        Ok(())
     }
 
     /// The start-up warning for `serve_unbound_http_targets`, when it is on.
@@ -718,16 +743,17 @@ impl HttpConfig {
     /// loopback interface. Also refused on platforms where Warpgate cannot
     /// tell which OS account opened a loopback connection.
     ///
-    /// `http.listen` is the only listener that serves the web session: the
-    /// other protocols' listeners never read the session cookie, so there is
-    /// no second listener to check here.
+    /// With several addresses, every one must be loopback: one that is not
+    /// refuses the whole config. `http.listen` is the only listener that
+    /// serves the web session: the other protocols' listeners never read the
+    /// session cookie, so there is no other listener to check here.
     pub fn check_plain_http_on_loopback(&self) -> anyhow::Result<()> {
         if !self.plain_http_on_loopback {
             return Ok(());
         }
         if !self.listen.is_loopback() {
             anyhow::bail!(
-                "`http.plain_http_on_loopback` is set, but `http.listen` ({:?}) is not a loopback address (127.0.0.0/8 or ::1); refusing to serve plain HTTP",
+                "`http.plain_http_on_loopback` is set, but `http.listen` ({:?}) is not all loopback addresses (127.0.0.0/8 or ::1); refusing to serve plain HTTP",
                 self.listen
             );
         }
@@ -1868,9 +1894,11 @@ step_up_interval: {}
 
         let warnings = super::warnings();
         assert!(
-            warnings.iter().any(|w| w.contains(&format!("`{apple}` (Apple)"))
-                && w.contains("response_mode=form_post")
-                && w.contains("`query` response mode")),
+            warnings
+                .iter()
+                .any(|w| w.contains(&format!("`{apple}` (Apple)"))
+                    && w.contains("response_mode=form_post")
+                    && w.contains("`query` response mode")),
             "{warnings:?}"
         );
         assert!(
@@ -2059,8 +2087,9 @@ ssh:
         }
     }
 
-    /// Loopback mode checks each connection on `http.listen`; that holds only
-    /// while it is the one HTTP listener. A second listen address added to
+    /// Loopback mode checks each connection on `http.listen`, on every
+    /// address in it (`loopback_listener_checks_every_address`); that holds
+    /// only while it is the one HTTP listener. A second listen field added to
     /// `HttpConfig` must get the same check before this test is updated.
     #[test]
     fn unit_http_config_has_a_single_listener() {
@@ -2074,6 +2103,81 @@ ssh:
             .collect();
         listeners.sort_unstable();
         assert_eq!(listeners, ["external_port", "listen"]);
+    }
+
+    #[test]
+    fn unit_http_listen_accepts_one_address_or_a_list() {
+        let one = http_config("listen: \"127.0.0.1:8888\"");
+        assert_eq!(one.listen.addresses().count(), 1);
+        assert_eq!(one.listen.address(), "127.0.0.1:8888".parse().unwrap());
+        // The default is unchanged.
+        assert_eq!(
+            HttpConfig::default().listen.address(),
+            "[::]:8888".parse().unwrap()
+        );
+        assert_eq!(http_config("{}").listen, HttpConfig::default().listen);
+
+        let many = http_config("listen: [\"127.0.0.1:8888\", \"[::1]:8888\"]");
+        assert_eq!(
+            many.listen.addresses().collect::<Vec<_>>(),
+            [
+                "127.0.0.1:8888".parse().unwrap(),
+                "[::1]:8888".parse().unwrap()
+            ]
+        );
+        // A list round-trips as a list, one address as a string.
+        let again: HttpConfig =
+            serde_yaml::from_str(&serde_yaml::to_string(&many).unwrap()).unwrap();
+        assert_eq!(again.listen, many.listen);
+        assert!(
+            serde_yaml::to_string(&one)
+                .unwrap()
+                .contains("listen: 127.0.0.1:8888")
+        );
+    }
+
+    #[test]
+    fn unit_http_listen_refuses_an_empty_or_repeating_list() {
+        for listen in ["[]", "[\"127.0.0.1:8888\", \"127.0.0.1:8888\"]"] {
+            assert!(
+                serde_yaml::from_str::<HttpConfig>(&format!("listen: {listen}")).is_err(),
+                "{listen}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_plain_http_on_loopback_needs_every_listen_address_loopback() {
+        for (listen, ok) in [
+            ("[\"127.0.0.1:8888\", \"[::1]:8888\"]", true),
+            ("[\"127.0.0.1:8888\", \"203.0.113.10:8888\"]", false),
+            ("[\"[::1]:8888\", \"203.0.113.10:8888\"]", false),
+            ("[\"127.0.0.1:8888\", \"0.0.0.0:8888\"]", false),
+            ("[\"127.0.0.1:8888\", \"[::]:8888\"]", false),
+        ] {
+            let config = http_config(&format!("listen: {listen}\nplain_http_on_loopback: true"));
+            assert_eq!(
+                config.check_plain_http_on_loopback().is_ok(),
+                ok,
+                "{listen}"
+            );
+        }
+    }
+
+    /// With several listen addresses the external port is the shared listen
+    /// port, or `external_port` when the ports differ.
+    #[test]
+    fn unit_http_external_port_with_several_listen_addresses() {
+        let same = http_config("listen: [\"127.0.0.1:9000\", \"[::1]:9000\"]");
+        assert!(same.check_listen_ports().is_ok());
+        assert_eq!(same.external_port(), 9000);
+
+        let differ = http_config("listen: [\"127.0.0.1:9000\", \"[::1]:9001\"]");
+        assert!(differ.check_listen_ports().is_err());
+
+        let set = http_config("listen: [\"127.0.0.1:9000\", \"[::1]:9001\"]\nexternal_port: 9443");
+        assert!(set.check_listen_ports().is_ok());
+        assert_eq!(set.external_port(), 9443);
     }
 
     #[test]
