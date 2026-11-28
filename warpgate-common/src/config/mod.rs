@@ -618,7 +618,8 @@ pub struct HttpConfig {
     pub sni_certificates: Vec<SniCertificateConfig>,
 
     /// Serve HTTP without TLS. Only allowed when `listen` is a loopback address
-    /// (127.0.0.0/8 or `::1`), or a list of them: Warpgate refuses to start otherwise. The session
+    /// (127.0.0.0/8 or `::1`), or a list of them that share one port: Warpgate
+    /// refuses to start otherwise. The session
     /// cookie is then `warpgate-loopback-session`: host-only, `HttpOnly`,
     /// `SameSite=Strict`, not `Secure`, kept for `cookie_max_age` up to 12 hours.
     /// Cookies are not scoped by port, so other services on localhost share the
@@ -744,7 +745,10 @@ impl HttpConfig {
     /// tell which OS account opened a loopback connection.
     ///
     /// With several addresses, every one must be loopback: one that is not
-    /// refuses the whole config. `http.listen` is the only listener that
+    /// refuses the whole config. They must also share one port, even with
+    /// `external_port` set: the `Host` check of a plain-HTTP loopback
+    /// listener compares against a single port, so a listener on another one
+    /// would answer 421 to every valid request. `http.listen` is the only listener that
     /// serves the web session: the other protocols' listeners never read the
     /// session cookie, so there is no other listener to check here.
     pub fn check_plain_http_on_loopback(&self) -> anyhow::Result<()> {
@@ -754,6 +758,12 @@ impl HttpConfig {
         if !self.listen.is_loopback() {
             anyhow::bail!(
                 "`http.plain_http_on_loopback` is set, but `http.listen` ({:?}) is not all loopback addresses (127.0.0.0/8 or ::1); refusing to serve plain HTTP",
+                self.listen
+            );
+        }
+        if !self.listen.has_one_port() {
+            anyhow::bail!(
+                "`http.plain_http_on_loopback` is set, but `http.listen` ({:?}) has addresses on different ports; every address must use the same port",
                 self.listen
             );
         }
@@ -2162,6 +2172,33 @@ ssh:
                 "{listen}"
             );
         }
+    }
+
+    #[test]
+    fn unit_plain_http_on_loopback_needs_one_listen_port() {
+        for (listen, extra, ok) in [
+            ("[\"127.0.0.1:8888\", \"[::1]:8889\"]", "", false),
+            (
+                "[\"127.0.0.1:8888\", \"[::1]:8889\"]",
+                "\nexternal_port: 9443",
+                false,
+            ),
+            ("[\"127.0.0.1:8888\", \"[::1]:8888\"]", "", true),
+            ("\"127.0.0.1:8888\"", "", true),
+        ] {
+            let config = http_config(&format!(
+                "listen: {listen}\nplain_http_on_loopback: true{extra}"
+            ));
+            assert_eq!(
+                config.check_plain_http_on_loopback().is_ok(),
+                ok,
+                "{listen}{extra}"
+            );
+        }
+        // Without loopback mode, several ports are the business of
+        // `check_listen_ports` alone.
+        let config = http_config("listen: [\"127.0.0.1:8888\", \"[::1]:8889\"]");
+        assert!(config.check_plain_http_on_loopback().is_ok());
     }
 
     /// With several listen addresses the external port is the shared listen
