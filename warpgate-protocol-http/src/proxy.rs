@@ -288,6 +288,17 @@ fn apply_url_credentials<B: SomeRequestBuilder>(
     }
 }
 
+/// The authorization a request runs as: the session's own, or, on a
+/// target-host session reached through the cross-host handoff, the one its
+/// bound authorization converts to (as `inject_own_headers` uses).
+fn session_request_auth(session: &Session) -> Option<SessionAuthorization> {
+    session.get_auth().or_else(|| {
+        session
+            .get_bound_auth()
+            .map(|bound| bound.as_session_authorization())
+    })
+}
+
 /// What the signed session statement says for this request, or `None` when it
 /// says nothing: no signed-in session, the public-target bypass's throwaway
 /// session, which names no one, or a ticket session (a ticket is a credential
@@ -300,7 +311,7 @@ fn statement_claims(
     path_and_query: &str,
     now: i64,
 ) -> Option<StatementClaims> {
-    let auth = session.get_auth()?;
+    let auth = session_request_auth(session)?;
     if is_public_session_authorization(&auth) {
         return None;
     }
@@ -457,7 +468,7 @@ async fn session_statement(
         return Ok(None);
     }
     let session = <&Session>::from_request_without_body(req).await?;
-    if session.get_auth().is_none() {
+    if session_request_auth(session).is_none() {
         return Ok(None);
     }
     let key = match active_statement_key(&ctx.services().db).await {
@@ -798,11 +809,7 @@ async fn inject_own_headers<B: SomeRequestBuilder>(req: &Request, mut target: B)
     // anonymous request goes upstream with no identity headers at all. A
     // target-host session names its user through the same authorization it
     // is admitted as (`inject_request_authorization`).
-    let auth = session.get_auth().or_else(|| {
-        session
-            .get_bound_auth()
-            .map(|bound| bound.as_session_authorization())
-    });
+    let auth = session_request_auth(session);
     if let Some(auth) = auth
         && !is_public_session_authorization(&auth)
     {
@@ -1658,6 +1665,27 @@ mod tests {
         // The same session as a user session does get one.
         session.set_auth(user_auth("alice"));
         assert!(statement_for(&session, "GET", "/").is_some());
+    }
+
+    /// A target-host session reached through the cross-host handoff holds only
+    /// the bound authorization (no `auth` key) and the `last_sso_at` the
+    /// redeem stored; it still gets a statement naming the bound user, with
+    /// that `last_sso_at`.
+    #[test]
+    fn a_bound_host_session_gets_a_statement_with_the_bound_user_and_last_sso_at() {
+        let session = Session::default();
+        session.set_last_sso_at(time::OffsetDateTime::from_unix_timestamp(950).unwrap());
+        session.set_bound_auth(crate::common::BoundSessionAuthorization {
+            user_id: uuid::Uuid::from_u128(0xA11CE),
+            username: "alice".into(),
+            target_id: STATEMENT_TARGET,
+            hostname: "vm.example.com".into(),
+        });
+        assert!(session.get_auth().is_none());
+        let claims = statement_for(&session, "GET", "/").expect("a statement");
+        assert_eq!(claims.name, "alice");
+        assert_eq!(claims.sub, uuid::Uuid::from_u128(0xA11CE).to_string());
+        assert_eq!(claims.last_sso_at, Some(950));
     }
 
     /// A request carrying a ticket for the same user as its signed-in session
