@@ -1,3 +1,10 @@
+#[cfg(not(curve25519_dalek_backend = "serial"))]
+compile_error!(
+    "this build must set --cfg curve25519_dalek_backend=\"serial\" (RUSTSEC-2026-0620: \
+     curve25519-dalek's AVX-512 backend gives wrong results on nightly). .cargo/config.toml \
+     sets it; a RUSTFLAGS environment variable replaces that file's flags, so include it there."
+);
+
 mod commands;
 mod config;
 mod listener_supervisor;
