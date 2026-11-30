@@ -34,7 +34,8 @@ const CLEANUP_BATCH_PAUSE: Duration = Duration::from_millis(100);
 /// separate statement, pausing between them. Each batch reads up to
 /// `CLEANUP_DELETE_BATCH` ids as its own query and deletes them by id: MySQL
 /// and MariaDB reject `LIMIT` inside an `IN` subquery, so the limit cannot
-/// live in the DELETE.
+/// live in the DELETE. The DELETE repeats `condition`, so a row that stopped
+/// matching between the two statements is left alone.
 async fn delete_in_batches<E, V>(
     db: &DatabaseConnection,
     id: E::Column,
@@ -57,12 +58,33 @@ where
         if read == 0 {
             return Ok(());
         }
-        E::delete_many().filter(id.is_in(ids)).exec(db).await?;
+        delete_selected::<E, V>(db, id, ids, condition.clone()).await?;
         if read < CLEANUP_DELETE_BATCH {
             return Ok(());
         }
         tokio::time::sleep(CLEANUP_BATCH_PAUSE).await;
     }
+}
+
+/// Delete the rows of `E` whose `id` is in `ids` and which still match
+/// `condition`: the select that produced `ids` ran in another statement, so a
+/// row may have changed since.
+async fn delete_selected<E, V>(
+    db: &DatabaseConnection,
+    id: E::Column,
+    ids: Vec<V>,
+    condition: sea_orm::Condition,
+) -> Result<()>
+where
+    E: EntityTrait,
+    V: Into<sea_orm::Value>,
+{
+    E::delete_many()
+        .filter(id.is_in(ids))
+        .filter(condition)
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 pub fn is_unique_violation(err: &DbErr) -> bool {
@@ -802,6 +824,80 @@ mod tests {
             );
         }
         assert_eq!(HttpSession::Entity::find().count(&db).await.unwrap(), 0);
+    }
+
+    /// `delete_in_batches` selects ids, then deletes them in a second statement.
+    /// A row that stopped matching the condition in between must stay.
+    #[tokio::test]
+    async fn batch_delete_spares_a_row_that_stopped_matching_after_the_select() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel};
+        use warpgate_common::{TargetSessionId, UserSessionId};
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let old = OffsetDateTime::now_utc() - time::Duration::days(100);
+        let mut ids = vec![];
+        for _ in 0..3 {
+            let id = TargetSessionId(Uuid::new_v4());
+            TargetSession::ActiveModel {
+                id: Set(id),
+                user_session_id: Set(UserSessionId(Uuid::new_v4())),
+                target_snapshot: Set("{}".into()),
+                target_id: Set(Uuid::new_v4()),
+                started: Set(old),
+                ended: Set(Some(old)),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let cutoff = OffsetDateTime::now_utc() - time::Duration::days(30);
+        let condition = || {
+            Condition::all()
+                .add(Expr::col(TargetSession::Column::Ended).is_not_null())
+                .add(Expr::col(TargetSession::Column::Ended).lt(cutoff))
+        };
+
+        // The select takes all three; then one session is un-ended.
+        let selected = TargetSession::Entity::find()
+            .select_only()
+            .column(TargetSession::Column::Id)
+            .filter(condition())
+            .into_tuple::<TargetSessionId>()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(selected.len(), 3);
+        let mut live = TargetSession::Entity::find_by_id(ids[0])
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        live.ended = Set(None);
+        live.update(&db).await.unwrap();
+
+        delete_selected::<TargetSession::Entity, TargetSessionId>(
+            &db,
+            TargetSession::Column::Id,
+            selected,
+            condition(),
+        )
+        .await
+        .unwrap();
+
+        let left = TargetSession::Entity::find()
+            .select_only()
+            .column(TargetSession::Column::Id)
+            .into_tuple::<TargetSessionId>()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(left, vec![ids[0]]);
     }
 
     /// The sweep deletes in short batches, so writers running alongside it (a
