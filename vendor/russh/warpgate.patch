@@ -1,56 +1,140 @@
-diff -ruN orig/src/client/encrypted.rs base/src/client/encrypted.rs
---- orig/src/client/encrypted.rs
-+++ base/src/client/encrypted.rs
-@@ -532,7 +532,7 @@
-                 if let Some(ref mut enc) = self.common.encrypted {
-                     // The CHANNEL_CLOSE message must be sent to the server at this point or the session
-                     // will not be released.
--                    enc.close(channel_num)?;
-+                    enc.close_by_peer(channel_num)?;
-                 }
-                 // Forward the close to the channel before removing it, so that
-                 // consumers waiting on `Channel::wait()` receive an explicit
+diff -ruN orig/src/keys/format/mod.rs base/src/keys/format/mod.rs
+--- orig/src/keys/format/mod.rs	2026-11-29 17:16:26.315581126 +0000
++++ base/src/keys/format/mod.rs	2026-11-29 17:16:26.330886378 +0000
+@@ -134,5 +134,5 @@
+ 
+     use pkcs1::DecodeRsaPrivateKey;
+ 
+-    Ok(rsa::PrivateKey::from_pkcs1_der(secret)?.try_into()?)
++    Ok(rsa::RsaPrivateKey::from_pkcs1_der(secret)?.try_into()?)
+ }
+diff -ruN orig/src/keys/format/pkcs8.rs base/src/keys/format/pkcs8.rs
+--- orig/src/keys/format/pkcs8.rs	2026-11-29 17:16:26.315581126 +0000
++++ base/src/keys/format/pkcs8.rs	2026-11-29 17:16:26.330886378 +0000
+@@ -46,8 +46,8 @@
+     // Temporary if {} due to multiple const_oid crate versions
+     #[cfg(feature = "rsa")]
+     if pki.algorithm.oid.as_bytes() == pkcs1::ALGORITHM_OID.as_bytes() {
+-        let sk = &pkcs1::RsaPrivateKeyRef::try_from(pki.private_key)?;
+-        let pk = rsa::PrivateKey::from_components(
++        let sk = &pkcs1::RsaPrivateKey::try_from(pki.private_key)?;
++        let pk = rsa::RsaPrivateKey::from_components(
+             rsa::BoxedUint::from_be_slice_vartime(sk.modulus.as_bytes()),
+             rsa::BoxedUint::from_be_slice_vartime(sk.public_exponent.as_bytes()),
+             rsa::BoxedUint::from_be_slice_vartime(sk.private_exponent.as_bytes()),
+@@ -244,7 +244,7 @@
+         #[cfg(feature = "rsa")]
+         ssh_key::private::KeypairData::Rsa(pair) => {
+             use rsa::pkcs8::EncodePrivateKey;
+-            let sk: rsa::PrivateKey = pair.try_into()?;
++            let sk: rsa::RsaPrivateKey = pair.try_into()?;
+             sk.to_pkcs8_der()?.as_bytes().to_vec()
+         }
+         ssh_key::private::KeypairData::Ecdsa(pair) => match pair {
 diff -ruN orig/src/server/encrypted.rs base/src/server/encrypted.rs
---- orig/src/server/encrypted.rs
-+++ base/src/server/encrypted.rs
-@@ -1449,7 +1449,7 @@
-                 }
-                 if let Some(ref mut enc) = self.common.encrypted {
-                     // Reply with CHANNEL_CLOSE per RFC 4254 Section 5.3.
--                    enc.close(channel_num)?;
-+                    enc.close_by_peer(channel_num)?;
-                 }
-                 // Forward the close to the channel before removing it, so that
-                 // consumers waiting on `Channel::wait()` receive an explicit
-diff -ruN orig/src/session.rs base/src/session.rs
---- orig/src/session.rs
-+++ base/src/session.rs
-@@ -294,6 +294,20 @@
-         Ok(())
+--- orig/src/server/encrypted.rs	2026-11-29 17:16:26.318423238 +0000
++++ base/src/server/encrypted.rs	2026-11-29 17:16:26.332884510 +0000
+@@ -776,6 +776,92 @@
+         assert!(!handler.exec_called, "exec_request fired after channel_close");
      }
  
-+    /// The peer has closed `channel` (RFC 4254 §5.3): it takes no more data
-+    /// on it and grants no more window, so data still waiting for window can
-+    /// never be sent. Drop it and answer the close now. Keeping it would hold
-+    /// the channel, and with it every channel's outbound queue (gated on
-+    /// `has_any_pending_data`), for good. russh#789.
-+    pub(crate) fn close_by_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-+        if let Some(params) = self.channels.get_mut(&channel) {
-+            params.pending_data.clear();
-+            params.pending_eof = false;
-+            params.pending_close = false;
++    /// The peer closes a channel that still has output queued behind a zero
++    /// window. Nothing the peer sends for that channel afterwards may reach
++    /// the handler: no data, no EOF, no window adjust.
++    #[tokio::test]
++    async fn no_handler_callback_fires_for_a_channel_after_peer_close_with_queued_output() {
++        let mut session = test_authenticated_session();
++        let channel = insert_unconfirmed_server_open(&mut session);
++        let mut handler = ClosedChannelProbe::default();
++
++        let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
++        for x in [channel.0, 100, 0, 32768] {
++            x.encode(&mut confirmation).unwrap();
 +        }
-+        self.close(channel)
++        session
++            .process_packet(&mut handler, &confirmation)
++            .await
++            .unwrap();
++        session.data(channel, Bytes::from_static(b"queued")).unwrap();
++        assert!(session.common.has_any_pending_data());
++
++        let mut close = vec![msg::CHANNEL_CLOSE];
++        channel.encode(&mut close).unwrap();
++        session.process_packet(&mut handler, &close).await.unwrap();
++        assert!(!session.common.is_established_channel(channel));
++        assert!(!session.common.has_any_pending_data());
++
++        let mut data = vec![msg::CHANNEL_DATA];
++        channel.encode(&mut data).unwrap();
++        "late".encode(&mut data).unwrap();
++        let mut eof = vec![msg::CHANNEL_EOF];
++        channel.encode(&mut eof).unwrap();
++        let mut adjust = vec![msg::CHANNEL_WINDOW_ADJUST];
++        channel.encode(&mut adjust).unwrap();
++        4096u32.encode(&mut adjust).unwrap();
++        // The packets may be rejected or ignored; either way no callback may run.
++        for packet in [&data, &eof, &adjust] {
++            let _ = session.process_packet(&mut handler, packet).await;
++        }
++        assert!(!handler.data_called, "data fired after channel_close");
++        assert!(!handler.eof_called, "channel_eof fired after channel_close");
++        assert!(
++            !handler.window_adjusted_called,
++            "window_adjusted fired after channel_close"
++        );
 +    }
 +
-     pub fn sender_window_size(&self, channel: ChannelId) -> usize {
-         if let Some(channel) = self.channels.get(&channel) {
-             channel.sender_window_size as usize
-@@ -969,6 +983,46 @@
++    #[derive(Default)]
++    struct ClosedChannelProbe {
++        data_called: bool,
++        eof_called: bool,
++        window_adjusted_called: bool,
++    }
++
++    impl Handler for ClosedChannelProbe {
++        type Error = Error;
++
++        async fn data(
++            &mut self,
++            _channel: ChannelId,
++            _data: &[u8],
++            _session: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.data_called = true;
++            Ok(())
++        }
++
++        async fn channel_eof(
++            &mut self,
++            _channel: ChannelId,
++            _session: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.eof_called = true;
++            Ok(())
++        }
++
++        async fn window_adjusted(
++            &mut self,
++            _channel: ChannelId,
++            _new_size: u32,
++            _session: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.window_adjusted_called = true;
++            Ok(())
++        }
++    }
++
+     #[derive(Default)]
+     struct ChannelCallbackProbe {
+         exec_called: bool,
+diff -ruN orig/src/session.rs base/src/session.rs
+--- orig/src/session.rs	2026-11-29 17:16:26.318474482 +0000
++++ base/src/session.rs	2026-11-29 17:16:26.333474482 +0000
+@@ -985,6 +985,46 @@
          }
      }
  
-+    // close_by_peer (the peer's CHANNEL_CLOSE)
++    // close_from_peer (the peer's CHANNEL_CLOSE)
 +
 +    /// russh#789: a channel whose data is waiting for window, which the peer
 +    /// then closes, must not stay pending (it would gate every channel's
@@ -66,7 +150,7 @@ diff -ruN orig/src/session.rs base/src/session.rs
 +        );
 +        assert!(encrypted.has_any_pending_data());
 +
-+        encrypted.close_by_peer(channel_id).unwrap();
++        encrypted.close_from_peer(channel_id).unwrap();
 +
 +        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
 +        assert!(!encrypted.channels.contains_key(&channel_id));
@@ -84,7 +168,7 @@ diff -ruN orig/src/session.rs base/src/session.rs
 +            test_channel_windowed(channel_id, 45, 0, true, true),
 +        );
 +
-+        encrypted.close_by_peer(channel_id).unwrap();
++        encrypted.close_from_peer(channel_id).unwrap();
 +
 +        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
 +        assert!(!encrypted.channels.contains_key(&channel_id));
