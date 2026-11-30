@@ -805,11 +805,13 @@ a host under `external_host` that is none of
 to a target. That covers the admin API with a token, the statement keys, the
 shell and the login. Management routes are served only on the external host,
 the control-plane host and bound hosts (which serve the narrower set above).
-Hosts outside `external_host` (an IP address, `localhost`, a bare name, another
-domain) are not affected, and nothing is refused when no `external_host` is
-set. A cluster peer's forwarded request and a request with no usable Host
-under `external_host` are the exceptions: the first is not refused, the
-second is.
+A well-formed host outside `external_host` (an IP address, `localhost`, a bare
+name, another domain) is not affected, and nothing is refused when no
+`external_host` is set. With `external_host` set, a request with no usable
+Host, or with a Host that is not a plain `host[:port]` (an empty label, for
+example), is refused with 404 wherever it claims to be, since it cannot be
+placed outside `external_host`. A cluster peer's forwarded request is not
+refused.
 
 With `http.serve_unbound_http_targets: true`, an unbound target on such a
 subdomain can no longer be signed into there.
