@@ -299,6 +299,85 @@ async fn pruning_leaves_anything_still_being_waited_on() {
     assert!(!survives(gave_up).await, "an abandoned request is history");
 }
 
+/// The sweep selects a batch and then deletes it in a second statement. A
+/// request that stops matching in between must survive: one reopened (and
+/// reopening spends a ticket use, which a delete would not refund) is live
+/// again, and one whose start moved past the cutoff is no longer expired.
+#[tokio::test]
+async fn batch_delete_spares_a_row_that_stopped_matching_after_the_select() {
+    use sea_orm::sea_query::Expr;
+
+    let db = migrated_db().await;
+    let reopened = UserSessionId(Uuid::new_v4());
+    let restarted = UserSessionId(Uuid::new_v4());
+    let expired = [UserSessionId(Uuid::new_v4()), UserSessionId(Uuid::new_v4())];
+    let all = [reopened, restarted, expired[0], expired[1]];
+    for session in all {
+        pending_row(&db, session, "a-target").await;
+        close_request(
+            &db,
+            session,
+            ApprovalKind::Admin,
+            "a-target",
+            SessionApprovalRequest::UndecidedApprovalRequestStatus::Abandoned,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Every row is inactive and older than the cutoff: the select takes all four.
+    let cutoff = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let batch = SessionApprovalRequest::Entity::find()
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), all.len());
+
+    // Between the select and the delete: one request is reopened through the
+    // real path, and another's start moves past the cutoff.
+    pending_row(&db, reopened, "a-target").await;
+    assert_eq!(
+        status_of(&db, reopened, "a-target").await,
+        SessionApprovalRequest::ApprovalRequestStatus::Pending,
+        "the setup must have reopened the request",
+    );
+    SessionApprovalRequest::Entity::update_many()
+        .col_expr(
+            SessionApprovalRequest::Column::Started,
+            Expr::value(cutoff + time::Duration::hours(1)),
+        )
+        .filter(one_request(restarted, ApprovalKind::Admin))
+        .exec(&db)
+        .await
+        .unwrap();
+
+    let deleted = SessionApprovalRequest::delete_selected_before(&db, &batch, cutoff)
+        .await
+        .unwrap();
+
+    assert_eq!(deleted, 2);
+    let survives = async |session| {
+        find_question(
+            &db,
+            SessionApprovalRequest::Key::new(session, ApprovalKind::Admin, "a-target"),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    };
+    assert!(
+        survives(reopened).await,
+        "a request reopened since the select"
+    );
+    assert!(
+        survives(restarted).await,
+        "a request no longer before the cutoff"
+    );
+    for session in expired {
+        assert!(!survives(session).await, "an expired request is deleted");
+    }
+}
+
 /// The reaper runs on a timer against every row in the table, so it meets
 /// answered ones too. An answer outranks the reaper: the owning node may
 /// not have picked it up yet, and overwriting it would deny a session an
