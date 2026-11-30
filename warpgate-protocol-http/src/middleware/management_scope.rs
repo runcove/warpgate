@@ -5,10 +5,12 @@ use poem::{Endpoint, FromRequest, IntoResponse, Middleware, Request, Response};
 use tracing::warn;
 use warpgate_common::{Target, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
-use warpgate_common_http::is_cluster_peer_request;
+use warpgate_common_http::{PlainHttpListener, is_cluster_peer_request};
 
 use super::mfa_enforcement::warpgate_surface_path;
 use crate::catchall::{bound_to_host, get_target_by_request_host};
+use crate::common::session_cookie_base_host;
+use crate::proxy::host_is_within;
 
 /// Whether `method` and `path` are part of signing in or out: the gateway
 /// shell and its assets (the login page is a route inside the shell), the
@@ -131,6 +133,119 @@ async fn target_binding(
     Ok(target.is_some_and(|target| bound_to_host(&target, &host)))
 }
 
+/// The hostname of a Host header value (a bracketed IPv6 literal keeps its
+/// brackets), or `None` when the value is not a plain `host[:port]`
+/// authority: userinfo, an empty value or a port that is not all digits.
+fn request_hostname(host: &str) -> Option<&str> {
+    if host.contains('@') {
+        return None;
+    }
+    let authority = host.parse::<poem::http::uri::Authority>().ok()?;
+    let name = host.get(..authority.host().len())?;
+    let port = host.strip_prefix(name)?;
+    let port_ok = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|port| port.bytes().all(|byte| byte.is_ascii_digit()));
+    // An empty label ("a..b", two trailing dots) is not a hostname; one
+    // trailing dot is accepted. A bracketed IPv6 literal has no labels.
+    let labels_ok = name.starts_with('[')
+        || name
+            .strip_suffix('.')
+            .unwrap_or(name)
+            .split('.')
+            .all(|label| !label.is_empty());
+    (port_ok && labels_ok && !name.is_empty()).then_some(name)
+}
+
+/// Whether `host` (a Host header value) names `name`, a configured
+/// hostname: ASCII case ignored, one trailing dot ignored, any port accepted
+/// (the host is what identifies the control plane; a proxy may change the
+/// port). A value that is not a plain `host[:port]` ([`request_hostname`])
+/// never matches.
+fn host_names(host: &str, name: &str) -> bool {
+    let Some(hostname) = request_hostname(host) else {
+        return false;
+    };
+    let strip = |value: &str| value.strip_suffix('.').unwrap_or(value).to_owned();
+    strip(hostname).eq_ignore_ascii_case(&strip(name))
+}
+
+/// Whether Warpgate's own routes are served on this request's host at all.
+/// Only a host under the session cookie's base host
+/// ([`session_cookie_base_host`]: the host itself or a subdomain, whole DNS
+/// labels, case and port ignored) that is neither the configured external
+/// host (`external_host`, or the HTTP listener's own `http.external_host`) nor
+/// bound to an HTTP target (which then serves only
+/// [`is_served_on_bound_host`]) is not served, nor is a Host that is not a
+/// plain `host[:port]` ([`request_hostname`]); a request with no usable
+/// Host at all, under a base host, is not served either (fail closed). Any other host (an IP literal,
+/// loopback, a bare name such as a readiness probe's, a name outside the base
+/// host) is as it was before this check.
+///
+/// Not applied to a cluster peer's forwarded request (scoped on the node the
+/// client reached), to a plain-HTTP loopback listener (its own host check,
+/// `LoopbackHostMiddleware`, runs before this), to the status-only liveness
+/// route, or when no external host is configured (there is no base host).
+async fn host_is_served(
+    ctx: &UnauthenticatedRequestContext,
+    req: &Request,
+) -> Result<bool, WarpgateError> {
+    let path = req.original_uri().path();
+    if is_cluster_peer_request(req)
+        || warpgate_surface_path(path).is_none()
+        || req.data::<PlainHttpListener>().is_some_and(|l| l.0)
+        || warpgate_surface_path(path) == Some("/api/health")
+    {
+        return Ok(true);
+    }
+    let (base_host, control_plane_hosts) = {
+        let config = ctx.services().config.lock().await;
+        (
+            session_cookie_base_host(&config).await,
+            [config.external_host_name(), config.control_plane_host()],
+        )
+    };
+    let Some(base_host) = base_host else {
+        return Ok(true);
+    };
+    // With a base host but no usable host, nothing can place the request
+    // outside the base host: not served.
+    let Some(host) = ctx.trusted_host_header(req) else {
+        return Ok(false);
+    };
+    // A Host that is not a plain `host[:port]` cannot be placed outside the
+    // base host, so it is not served.
+    let Some(hostname) = request_hostname(&host) else {
+        return Ok(false);
+    };
+    if is_ip_literal(hostname) || !host_is_within(hostname, &base_host) {
+        return Ok(true);
+    }
+    if control_plane_hosts
+        .iter()
+        .flatten()
+        .any(|name| host_names(&host, name))
+    {
+        return Ok(true);
+    }
+    target_binding(ctx, req).await
+}
+
+/// Whether a Host header value is an IP address (bracketed IPv6 included),
+/// with or without a port.
+fn is_ip_literal(host: &str) -> bool {
+    host.parse::<poem::http::uri::Authority>()
+        .is_ok_and(|authority| {
+            authority
+                .host()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        })
+}
+
 /// Whether a route of Warpgate's own on this request's host is out of scope:
 /// the host is bound to an HTTP target and the route is not one it serves
 /// ([`is_served_on_bound_host`]). A cluster peer's forwarded request was
@@ -170,8 +285,13 @@ pub async fn credentials_refused_on_bound_host(
     })
 }
 
-/// Hides Warpgate's own management surface on hosts bound to an HTTP target:
-/// every route under `/@warpgate` and `/_warpgate` that such a host does not
+/// Hides Warpgate's own management surface on hosts under the session cookie
+/// base host that are neither the external host nor bound to an HTTP target
+/// ([`host_is_served`]): every route under `/@warpgate` and `/_warpgate`
+/// answers 404 there.
+///
+/// On hosts bound to an HTTP target it hides every route under `/@warpgate`
+/// and `/_warpgate` that such a host does not
 /// serve ([`is_served_on_bound_host`]) answers 404 there, whatever the
 /// request's credentials, as if it were not mounted. If the host cannot be
 /// resolved, those routes answer 503 rather than being served.
@@ -200,6 +320,14 @@ impl<E: Endpoint> Endpoint for ManagementScopeEndpoint<E> {
 
     async fn call(&self, req: Request) -> poem::Result<Self::Output> {
         let ctx = Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req).await?;
+        match host_is_served(&ctx, &req).await {
+            Ok(true) => {}
+            Ok(false) => return Err(NotFoundError.into()),
+            Err(error) => {
+                warn!(%error, "Could not resolve the request host to a target; refusing a management route");
+                return Err(poem::Error::from_status(StatusCode::SERVICE_UNAVAILABLE));
+            }
+        }
         match out_of_scope(&ctx, &req).await {
             Ok(false) => {}
             Ok(true) => return Err(NotFoundError.into()),
@@ -220,7 +348,7 @@ mod tests {
     use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
     use uuid::Uuid;
     use warpgate_common::NodeId;
-    use warpgate_common_http::ClusterPeer;
+    use warpgate_common_http::{ClusterPeer, PlainHttpListener};
     use warpgate_db_entities::Target;
 
     use super::*;
@@ -1163,5 +1291,368 @@ mod tests {
             status(Method::GET, "/@warpgate/assets/index.js", TARGET_HOST).await,
             StatusCode::OK
         );
+    }
+
+    /// [`context`] with the control-plane host set to [`MAIN_HOST`].
+    async fn context_with_external_host() -> (UnauthenticatedRequestContext, DatabaseConnection) {
+        let (ctx, db) = context(false).await;
+        ctx.services().config.lock().await.store.external_host = Some(MAIN_HOST.to_owned());
+        (ctx, db)
+    }
+
+    /// The scope over both mounts, with the external host configured: the
+    /// status of each request.
+    async fn scoped_status(
+        ctx: UnauthenticatedRequestContext,
+        method: &Method,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> StatusCode {
+        let mount = || make_sync(|_| "served").with(ManagementScopeMiddleware);
+        let app = Route::new()
+            .nest("/@warpgate", mount())
+            .nest("/_warpgate", mount())
+            .data(ctx);
+        app.get_response(scoped_request(method, path, headers))
+            .await
+            .status()
+    }
+
+    const UNDER_BASE_BOUND_HOST: &str = "app.warpgate.example.test:8443";
+
+    const UNBOUND_HOST_REFUSED: [(Method, &str); 6] = [
+        (Method::GET, "/@warpgate"),
+        (Method::GET, "/@warpgate/api/info"),
+        (Method::GET, "/@warpgate/api/sso/providers"),
+        (Method::GET, "/@warpgate/api/sso/auto-start"),
+        (Method::GET, "/_warpgate/api/info"),
+        (Method::GET, "/_warpgate"),
+    ];
+
+    fn every_route() -> impl Iterator<Item = (Method, &'static str)> {
+        UNBOUND_HOST_REFUSED
+            .into_iter()
+            .chain(ADMIN_API)
+            .chain(USER_API)
+            .chain(BOUND_HOST_SERVED)
+            .chain(SIGN_IN)
+    }
+
+    /// An unbound host under the base host, in any case and with any port, gets
+    /// 404 on both mounts, the UI, assets and handoff included.
+    #[tokio::test]
+    async fn unbound_host_under_the_base_gets_404_on_the_whole_surface() {
+        let (ctx, _db) = context_with_external_host().await;
+        for host in [
+            "foo.warpgate.example.test",
+            "foo.warpgate.example.test:8888",
+            "FOO.Warpgate.Example.TEST",
+            "Foo.warpgate.example.test:443",
+            "a.b.warpgate.example.test",
+            "foo.warpgate.example.test.",
+            "foo.warpgate.example.test:notaport",
+            "x@foo.warpgate.example.test",
+            "x@warpgate.example.test",
+            "warpgate.example.test:notaport",
+        ] {
+            for (method, path) in every_route() {
+                assert_eq!(
+                    scoped_status(ctx.clone(), &method, path, &[("host", host)]).await,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path} on {host}"
+                );
+            }
+        }
+    }
+
+    /// The probe case, and any host outside the base: unchanged, served.
+    #[tokio::test]
+    async fn hosts_outside_the_base_behave_as_before() {
+        let (ctx, _db) = context_with_external_host().await;
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8888",
+            "[::1]:8888",
+            "10.1.2.3",
+            "localhost:8888",
+            "wg",
+            "wg:8888",
+            "other.example.test",
+            "evilwarpgate.example.test",
+            "warpgate.example.test.evil.test",
+            "example.test",
+        ] {
+            for (method, path) in UNBOUND_HOST_REFUSED {
+                assert_eq!(
+                    scoped_status(ctx.clone(), &method, path, &[("host", host)]).await,
+                    StatusCode::OK,
+                    "{method} {path} on {host}"
+                );
+            }
+        }
+        // The target binding outside the base is narrowed as before.
+        for (method, path) in ADMIN_API {
+            assert_eq!(
+                scoped_status(ctx.clone(), &method, path, &[("host", TARGET_HOST)]).await,
+                StatusCode::NOT_FOUND,
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// With no external host there is no base host: nothing is gated.
+    #[tokio::test]
+    async fn no_external_host_gates_nothing() {
+        let (ctx, _db) = context(false).await;
+        for (method, path) in UNBOUND_HOST_REFUSED {
+            assert_eq!(
+                scoped_status(
+                    ctx.clone(),
+                    &method,
+                    path,
+                    &[("host", "foo.warpgate.example.test")]
+                )
+                .await,
+                StatusCode::OK,
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// The external host keeps every route; its case, a trailing dot and
+    /// any port do not matter.
+    #[tokio::test]
+    async fn external_host_serves_everything() {
+        let (ctx, _db) = context_with_external_host().await;
+        for host in [
+            MAIN_HOST,
+            "WARPGATE.example.test",
+            "warpgate.example.test:8888",
+            "Warpgate.Example.Test:443",
+            "warpgate.example.test.",
+        ] {
+            for (method, path) in every_route() {
+                assert_eq!(
+                    scoped_status(ctx.clone(), &method, path, &[("host", host)]).await,
+                    StatusCode::OK,
+                    "{method} {path} on {host}"
+                );
+            }
+        }
+    }
+
+    /// A host bound to a target keeps the narrowed set, under the base host or
+    /// not; another case of the name is not that binding, so under the base it
+    /// is unbound and gets 404 throughout.
+    #[tokio::test]
+    async fn bound_host_keeps_its_narrowed_behaviour() {
+        let (ctx, db) = context_with_external_host().await;
+        bind_target(&db, UNDER_BASE_BOUND_HOST).await;
+        for host in [TARGET_HOST, UNDER_BASE_BOUND_HOST] {
+            for (method, path) in BOUND_HOST_SERVED {
+                assert_eq!(
+                    scoped_status(ctx.clone(), &method, path, &[("host", host)]).await,
+                    StatusCode::OK,
+                    "{method} {path} on {host}"
+                );
+            }
+            for (method, path) in ADMIN_API.into_iter().chain(USER_API).chain(SIGN_IN) {
+                assert_eq!(
+                    scoped_status(ctx.clone(), &method, path, &[("host", host)]).await,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path} on {host}"
+                );
+            }
+        }
+        for (method, path) in BOUND_HOST_SERVED {
+            assert_eq!(
+                scoped_status(
+                    ctx.clone(),
+                    &method,
+                    path,
+                    &[("host", "APP.warpgate.example.test:8443")]
+                )
+                .await,
+                StatusCode::NOT_FOUND,
+                "{method} {path} in another case"
+            );
+        }
+    }
+
+    /// The forwarded host decides, as for bindings, only when trusted.
+    #[tokio::test]
+    async fn forwarded_host_is_used_only_when_trusted() {
+        let headers = [
+            ("host", "foo.warpgate.example.test"),
+            ("x-forwarded-host", MAIN_HOST),
+        ];
+        let (ctx, _db) = context_with_external_host().await;
+        assert_eq!(
+            scoped_status(ctx, &Method::GET, "/@warpgate/api/info", &headers).await,
+            StatusCode::NOT_FOUND
+        );
+        let (ctx, _db) = context_with_external_host().await;
+        ctx.services()
+            .config
+            .lock()
+            .await
+            .store
+            .http
+            .trust_x_forwarded_headers = true;
+        let ctx = UnauthenticatedRequestContext::new(ctx.services().clone()).await;
+        assert_eq!(
+            scoped_status(ctx, &Method::GET, "/@warpgate/api/info", &headers).await,
+            StatusCode::OK
+        );
+    }
+
+    /// Not gated: a cluster peer's forwarded request, a plain-HTTP loopback
+    /// listener (it has its own host check), the liveness route, and any
+    /// path that is not Warpgate's own.
+    #[tokio::test]
+    async fn host_gate_exemptions() {
+        let (ctx, _db) = context_with_external_host().await;
+        let host = [("host", "foo.warpgate.example.test")];
+        let run = |path: &'static str, peer: bool, plain: bool| {
+            let ctx = ctx.clone();
+            async move {
+                let mut req = scoped_request(&Method::GET, path, &host);
+                if peer {
+                    req.extensions_mut().insert(ClusterPeer {
+                        node_id: NodeId(Uuid::new_v4()),
+                    });
+                }
+                if plain {
+                    req.extensions_mut().insert(PlainHttpListener(true));
+                }
+                host_is_served(&ctx, &req).await.unwrap()
+            }
+        };
+        assert!(!run("/@warpgate/api/info", false, false).await);
+        assert!(run("/@warpgate/api/info", true, false).await);
+        assert!(run("/@warpgate/api/info", false, true).await);
+        assert!(run("/@warpgate/api/health", false, false).await);
+        assert!(run("/_warpgate/api/health", false, false).await);
+        assert!(run("/app", false, false).await);
+    }
+
+    /// With a base host and no usable host header, the gate refuses.
+    #[tokio::test]
+    async fn missing_host_under_a_base_is_not_served() {
+        let (ctx, _db) = context_with_external_host().await;
+        let req = scoped_request(&Method::GET, "/@warpgate/api/info", &[]);
+        assert!(!host_is_served(&ctx, &req).await.unwrap());
+        // No base host: nothing is gated, as before.
+        let (ctx, _db) = context(false).await;
+        assert!(host_is_served(&ctx, &req).await.unwrap());
+    }
+
+    /// The control-plane host (`http.external_host`) is served like the
+    /// external host; a sibling of it is not.
+    #[tokio::test]
+    async fn control_plane_host_is_served_and_its_sibling_is_not() {
+        let (ctx, _db) = context_with_external_host().await;
+        ctx.services().config.lock().await.store.http.external_host =
+            Some("admin.warpgate.example.test".to_owned());
+        for host in [
+            "admin.warpgate.example.test",
+            "ADMIN.warpgate.example.test:8888",
+            "admin.warpgate.example.test.",
+        ] {
+            for (method, path) in every_route() {
+                assert_eq!(
+                    scoped_status(ctx.clone(), &method, path, &[("host", host)]).await,
+                    StatusCode::OK,
+                    "{method} {path} on {host}"
+                );
+            }
+        }
+        for host in [
+            "foo.warpgate.example.test",
+            "admin.foo.warpgate.example.test",
+        ] {
+            for (method, path) in every_route() {
+                assert_eq!(
+                    scoped_status(ctx.clone(), &method, path, &[("host", host)]).await,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path} on {host}"
+                );
+            }
+        }
+    }
+
+    /// A target lookup error on an unbound-looking host under the base is 503.
+    #[tokio::test]
+    async fn target_lookup_error_under_the_base_is_503() {
+        let (ctx, db) = context_with_external_host().await;
+        db.execute_unprepared("DROP TABLE targets").await.unwrap();
+        for (method, path) in UNBOUND_HOST_REFUSED {
+            assert_eq!(
+                scoped_status(
+                    ctx.clone(),
+                    &method,
+                    path,
+                    &[("host", "foo.warpgate.example.test")]
+                )
+                .await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_literals_are_recognised() {
+        for (host, expected) in [
+            ("127.0.0.1", true),
+            ("127.0.0.1:8888", true),
+            ("[::1]", true),
+            ("[::1]:8888", true),
+            ("wg", false),
+            ("foo.warpgate.example.test", false),
+            ("1.2.3.4.example.test", false),
+        ] {
+            assert_eq!(is_ip_literal(host), expected, "{host}");
+        }
+    }
+
+    #[test]
+    fn request_hostname_accepts_only_plain_host_and_port() {
+        for (host, expected) in [
+            ("wg", Some("wg")),
+            ("Foo.Example.test:8888", Some("Foo.Example.test")),
+            ("foo.example.test.", Some("foo.example.test.")),
+            ("[::1]:8888", Some("[::1]")),
+            ("127.0.0.1", Some("127.0.0.1")),
+            ("foo.example.test:", Some("foo.example.test")),
+            ("foo.example.test:notaport", None),
+            ("x@foo.example.test", None),
+            ("foo.example.test/path", None),
+            ("foo.example.test..", None),
+            ("a..b", None),
+            ("a..b:8888", None),
+            (".a.b", None),
+            (".", None),
+            ("", None),
+        ] {
+            assert_eq!(request_hostname(host), expected, "{host:?}");
+        }
+    }
+
+    #[test]
+    fn host_names_matches_the_hostname_only() {
+        for (host, expected) in [
+            ("warpgate.example.test", true),
+            ("WarpGate.Example.test:8888", true),
+            ("warpgate.example.test.", true),
+            ("warpgate.example.test.:8888", true),
+            ("sub.warpgate.example.test", false),
+            ("warpgate.example.test.evil.test", false),
+            ("x@warpgate.example.test", false),
+            ("", false),
+            ("warpgate.example.test:notaport", false),
+        ] {
+            assert_eq!(host_names(host, MAIN_HOST), expected, "{host}");
+        }
     }
 }
