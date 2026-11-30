@@ -57,6 +57,7 @@ use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
 use super::channel_registry::{Channel, ChannelRegistry};
 use super::channel_writer::ChannelWriter;
 use super::event_intake::EventIntake;
+use super::exec_recording::is_scp_transfer;
 use super::russh_handler::{ChannelInputs, ServerHandlerEvent};
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
@@ -6502,8 +6503,7 @@ impl ServerSession {
         })?;
         info!(channel=%channel_id, command=%command, "Exec command");
 
-        let is_scp = command == "scp" || command.starts_with("scp ");
-        let should_record = if is_scp {
+        let should_record = if is_scp_transfer(command) {
             let db = &self.services.db;
             let should_record = Parameters::Entity::get(db)
                 .await
@@ -7230,13 +7230,24 @@ impl ServerSession {
             return russh::server::Auth::reject();
         }
 
+        let AuthSelector::User { username, .. } = &selector else {
+            return russh::server::Auth::reject();
+        };
+
+        // Blocked IPs, locked users and IPs outside the user's ranges are
+        // rejected here, before the key lookup can tell them anything
+        let auth_result = match self.try_auth_lazy(&selector, None).await {
+            Ok(AuthResult::Rejected) | Err(_) => return russh::server::Auth::reject(),
+            Ok(auth_result) => auth_result,
+        };
+
         if matches!(
             self.try_validate_public_key_offer(
-                &selector,
-                Some(AuthCredential::PublicKey {
+                username,
+                &AuthCredential::PublicKey {
                     kind: key.algorithm(),
                     public_key_bytes: Bytes::from(key.public_key_bytes()),
-                }),
+                },
             )
             .await,
             Ok(true)
@@ -7244,8 +7255,8 @@ impl ServerSession {
             return russh::server::Auth::Accept;
         }
 
-        match self.try_auth_lazy(&selector, None).await {
-            Ok(AuthResult::Need(kinds)) => russh::server::Auth::Reject {
+        match auth_result {
+            AuthResult::Need(kinds) => russh::server::Auth::Reject {
                 proceed_with_methods: Some(self.get_remaining_auth_methods(kinds)),
                 partial_success: false,
             },
@@ -7812,28 +7823,19 @@ impl ServerSession {
         m
     }
 
+    /// Adds nothing to the auth state, and a miss is not a failed login.
+    /// Does no login protection checks
     async fn try_validate_public_key_offer(
         &self,
-        selector: &AuthSelector,
-        credential: Option<AuthCredential>,
+        username: &str,
+        credential: &AuthCredential,
     ) -> Result<bool> {
-        match selector {
-            AuthSelector::User { username, .. } => {
-                let cp = self.services.config_provider.clone();
-
-                if let Some(credential) = credential {
-                    // The offer phase only asks whether the key would work;
-                    // nothing is added to the auth state here.
-                    return Ok(cp
-                        .validate_credential(username, &credential)
-                        .await?
-                        .is_some());
-                }
-
-                Ok(false)
-            }
-            AuthSelector::Ticket { .. } => Ok(false),
-        }
+        Ok(self
+            .services
+            .config_provider
+            .validate_credential(username, credential)
+            .await?
+            .is_some())
     }
 
     /// As try_auth_lazy is called multiple times, this memoization prevents
