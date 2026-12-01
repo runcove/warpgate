@@ -1805,6 +1805,50 @@ mod tests {
                     .unwrap_or_default()
             }
 
+            /// What `inject_request_authorization` accepted for the request:
+            /// `anon`, `ticket`, `user` (a full user: what the user and admin
+            /// API need) or `other`.
+            #[handler]
+            fn probe(req: &Request) -> &'static str {
+                match req
+                    .data::<warpgate_common_http::auth::AuthenticatedRequestContext>()
+                    .map(|actx| &actx.auth)
+                {
+                    None => "anon",
+                    Some(auth) if auth.as_full_user().is_some() => "user",
+                    Some(RequestAuthorization::Session(SessionAuthorization::Ticket {
+                        ..
+                    })) => "ticket",
+                    Some(_) => "other",
+                }
+            }
+
+            /// Gives the request a temporary session of its own, as the ticket
+            /// middleware does for a ticket (the target id in `x-test-ticket`),
+            /// or holding a user sign-in (the user in `x-test-held-user`).
+            async fn hold_session<E: poem::Endpoint>(
+                ep: Arc<E>,
+                mut req: Request,
+            ) -> poem::Result<Response> {
+                let session = Session::default();
+                if let Some(target) = req.header("x-test-ticket").map(str::to_owned) {
+                    session.set_auth(SessionAuthorization::Ticket {
+                        user_id: TICKET_USER,
+                        username: "ticket-user".into(),
+                        target_id: target.parse().unwrap(),
+                        ticket_id: Some(Uuid::new_v4()),
+                    });
+                    req.set_data(crate::middleware::ticket::TemporaryTicketSession);
+                } else if let Some(user) = req.header("x-test-held-user").map(str::to_owned) {
+                    session.set_auth(SessionAuthorization::User {
+                        user_id: user.parse().unwrap(),
+                        username: "held-user".into(),
+                    });
+                }
+                req.extensions_mut().insert(session);
+                ep.call(req).await.map(IntoResponse::into_response)
+            }
+
             async fn app(db: DatabaseConnection) -> impl poem::Endpoint {
                 app_with(db, |_| {}).await
             }
@@ -1896,6 +1940,32 @@ mod tests {
                                 req.set_data(crate::middleware::ticket::TemporaryTicketSession);
                                 ep.call(req).await.map(IntoResponse::into_response)
                             }),
+                    )
+                    // What a held session is accepted as, on a route outside
+                    // Warpgate's own and on the user and admin API.
+                    .at(
+                        "/held/probe",
+                        get(probe)
+                            .around(crate::common::inject_request_authorization)
+                            .around(hold_session),
+                    )
+                    .at(
+                        "/@warpgate/api/targets",
+                        get(probe)
+                            .around(crate::common::inject_request_authorization)
+                            .around(hold_session),
+                    )
+                    .at(
+                        "/@warpgate/api/info",
+                        get(probe)
+                            .around(crate::common::inject_request_authorization)
+                            .around(hold_session),
+                    )
+                    .at(
+                        "/@warpgate/admin/api/users",
+                        get(probe)
+                            .around(crate::common::inject_request_authorization)
+                            .around(hold_session),
                     )
                     .at(format!("/@warpgate{BEGIN_PATH}"), get(begin_endpoint))
                     .at(format!("/@warpgate{START_PATH}"), start)
@@ -2542,6 +2612,159 @@ mod tests {
                         .await;
                     resp.assert_status_is_ok();
                     resp.assert_text(expected).await;
+                }
+            }
+
+            /// An HTTP target bound to `host` (as `external_host`).
+            async fn target_bound_on(db: &DatabaseConnection, host: &str) -> Uuid {
+                let id = Uuid::new_v4();
+                Target::ActiveModel {
+                    id: Set(id),
+                    name: Set(format!("target-{id}")),
+                    description: Set(String::new()),
+                    kind: Set(TargetKind::Http),
+                    options: Set(serde_json::json!({
+                        "http": {"url": "http://h", "external_host": host}
+                    })),
+                    rate_limit_bytes_per_second: Set(None),
+                    group_id: Set(None),
+                    ticket_max_duration_seconds: Set(None),
+                    ticket_requests_disabled: Set(false),
+                    ticket_require_approval: Set(false),
+                    ticket_max_uses: Set(None),
+                    require_approval: Set(false),
+                }
+                .insert(db)
+                .await
+                .unwrap();
+                id
+            }
+
+            /// Warpgate on the loopback address, as on a Mac: base host
+            /// `127.0.0.1`, web targets on `localhost:<port>`.
+            async fn loopback_app(
+                db: DatabaseConnection,
+                base: &'static str,
+            ) -> impl poem::Endpoint {
+                app_with(db, move |store| store.external_host = Some(base.into())).await
+            }
+
+            /// What `path` on `host` is accepted as for a browser holding
+            /// the header `held` (`x-test-ticket` or `x-test-held-user`).
+            async fn accepted_as(
+                cli: &TestClient<impl poem::Endpoint>,
+                host: &str,
+                path: &str,
+                held: (&str, Uuid),
+            ) -> String {
+                let resp = cli
+                    .get(path)
+                    .header("host", host)
+                    .header(held.0, held.1.to_string())
+                    .send()
+                    .await;
+                resp.assert_status_is_ok();
+                resp.0.into_body().into_string().await.unwrap()
+            }
+
+            const LOOPBACK_BOUND: &str = "localhost:3000";
+            const ADMIN_AND_USER_API: [&str; 3] = [
+                "/@warpgate/admin/api/users",
+                "/@warpgate/api/targets",
+                "/@warpgate/api/info",
+            ];
+
+            /// Rows 1 and 2: a ticket is held on the host bound to its own
+            /// target, as the catchall resolves it (the port counts), and on
+            /// no other host the base-host rules do not admit.
+            #[tokio::test]
+            async fn a_ticket_is_held_on_its_own_targets_bound_host_only() {
+                let db = memory_db().await;
+                let a = target_bound_on(&db, LOOPBACK_BOUND).await;
+                let b = target_bound_on(&db, "vm.example.com:3000").await;
+                let cli = TestClient::new(loopback_app(db, "127.0.0.1").await);
+                let on = async |host: &str, target: Uuid| {
+                    accepted_as(&cli, host, "/held/probe", ("x-test-ticket", target)).await
+                };
+
+                assert_eq!(on(LOOPBACK_BOUND, a).await, "ticket");
+                assert_eq!(on("vm.example.com:3000", b).await, "ticket");
+                // Row 2: a ticket for A on B's host, and for B on A's.
+                assert_eq!(on("vm.example.com:3000", a).await, "anon");
+                assert_eq!(on(LOOPBACK_BOUND, b).await, "anon");
+                // A's hostname at another port is not A's host.
+                assert_eq!(on("localhost:3001", a).await, "anon");
+                // The base host is admitted as before.
+                assert_eq!(on("127.0.0.1:8888", a).await, "ticket");
+            }
+
+            /// Row 3: a ticket for A presented on the base host `127.0.0.1`
+            /// is accepted as a ticket and as nothing a user or admin API
+            /// route needs, on every such route.
+            #[tokio::test]
+            async fn a_ticket_on_the_base_host_reaches_no_admin_or_user_route() {
+                let db = memory_db().await;
+                let a = target_bound_on(&db, LOOPBACK_BOUND).await;
+                let cli = TestClient::new(loopback_app(db, "127.0.0.1").await);
+                for path in ADMIN_AND_USER_API {
+                    let accepted =
+                        accepted_as(&cli, "127.0.0.1:8888", path, ("x-test-ticket", a)).await;
+                    assert_eq!(accepted, "ticket", "{path}");
+                }
+            }
+
+            /// Row 4: a user's sign-in is still ignored on a bound host, where
+            /// the base-host rules would otherwise admit it (`localhost`).
+            #[tokio::test]
+            async fn a_user_session_on_a_bound_host_is_still_ignored() {
+                let db = memory_db().await;
+                target_bound_on(&db, LOOPBACK_BOUND).await;
+                let cli = TestClient::new(loopback_app(db, "localhost").await);
+                let user = Uuid::new_v4();
+                for path in ["/held/probe", "/@warpgate/api/targets"] {
+                    let accepted =
+                        accepted_as(&cli, LOOPBACK_BOUND, path, ("x-test-held-user", user)).await;
+                    assert_eq!(accepted, "anon", "{path}");
+                }
+            }
+
+            /// Row 5: a ticket whose target cannot be loaded, or whose host is
+            /// bound by two targets (one hostname, two ports), is cleared.
+            #[tokio::test]
+            async fn a_failed_lookup_or_a_shared_binding_clears_the_ticket() {
+                let db = memory_db().await;
+                let a = target_bound_on(&db, LOOPBACK_BOUND).await;
+                let cli = TestClient::new(loopback_app(db.clone(), "127.0.0.1").await);
+                let on = async |host: &str, target: Uuid| {
+                    accepted_as(&cli, host, "/held/probe", ("x-test-ticket", target)).await
+                };
+                assert_eq!(on(LOOPBACK_BOUND, a).await, "ticket");
+                // The ticket's target is gone.
+                assert_eq!(on(LOOPBACK_BOUND, Uuid::new_v4()).await, "anon");
+                // A second target on the same hostname at another port.
+                let b = target_bound_on(&db, "localhost:3001").await;
+                assert_eq!(on(LOOPBACK_BOUND, a).await, "anon");
+                assert_eq!(on("localhost:3001", b).await, "anon");
+            }
+
+            /// Row 6: a ticket admitted on its bound host is still ignored on
+            /// every route the management scope does not serve there.
+            #[tokio::test]
+            async fn an_admitted_ticket_is_ignored_on_routes_a_bound_host_does_not_serve() {
+                let db = memory_db().await;
+                let a = target_bound_on(&db, LOOPBACK_BOUND).await;
+                let cli = TestClient::new(loopback_app(db, "127.0.0.1").await);
+                let held = ("x-test-ticket", a);
+                assert_eq!(
+                    accepted_as(&cli, LOOPBACK_BOUND, "/held/probe", held).await,
+                    "ticket"
+                );
+                for path in ADMIN_AND_USER_API {
+                    assert_eq!(
+                        accepted_as(&cli, LOOPBACK_BOUND, path, held).await,
+                        "anon",
+                        "{path}"
+                    );
                 }
             }
 

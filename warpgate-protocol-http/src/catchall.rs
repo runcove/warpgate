@@ -478,6 +478,23 @@ pub(crate) async fn ticket_target_served_on_host(
     Ok(found.is_some_and(|found| found.id == target.id))
 }
 
+/// The host binding of a ticket session's `target` when the request's host
+/// (`request_host`, the Host header with its port) is that very target's host,
+/// resolved as [`ticket_target_served_on_host`] does; `None` when the target
+/// has no binding, when the host is another's, absent or refused, or on any
+/// error. The session cookie check admits a ticket session on this host only.
+pub(crate) async fn ticket_session_bound_host(
+    services: &Services,
+    target: &Target,
+    request_host: Option<&str>,
+) -> Option<String> {
+    let binding = host_binding(&target.options)?;
+    match ticket_target_served_on_host(services, target, request_host).await {
+        Ok(true) => Some(binding),
+        _ => None,
+    }
+}
+
 /// Whether `target` is bound to `request_host`: it has a binding, and
 /// [`served_on_host`] serves it there. With `get_target_by_request_host` this is
 /// how the management scope tells a bound host, so it and the catchall agree
@@ -795,13 +812,14 @@ mod live_stream_tests {
     use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection};
     use uuid::Uuid;
     use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_core::ConfigProvider;
     use warpgate_core::live_streams::LiveStreamKind;
     use warpgate_db_entities::Target::TargetKind;
     use warpgate_db_entities::{Role, Target, TargetRoleAssignment, User, UserRoleAssignment};
 
     use super::{
-        ticket_target_served_on_host, unbound_targets_served_on_host, watch_admitted_live_stream,
-        watch_live_stream, watch_public_live_stream,
+        ticket_session_bound_host, ticket_target_served_on_host, unbound_targets_served_on_host,
+        watch_admitted_live_stream, watch_live_stream, watch_public_live_stream,
     };
     use crate::test_db::{memory_db, services};
 
@@ -977,6 +995,63 @@ mod live_stream_tests {
             ticket_target_served_on_host(&services, &shared, Some("shared.example.com:3000"))
                 .await
                 .is_err()
+        );
+    }
+
+    /// The session cookie check admits a ticket session on the host bound to
+    /// its own target and nowhere else.
+    #[tokio::test]
+    async fn a_ticket_session_is_admitted_only_on_its_own_targets_host() {
+        let db = memory_db().await;
+        let services = services(db.clone()).await;
+        services.config.lock().await.store.external_host = Some("127.0.0.1".into());
+
+        let a = bound_target(&services, &db, "a", "localhost:3000").await;
+        let b = bound_target(&services, &db, "b", "vm.example.com:3000").await;
+        let unbound = services
+            .config_provider
+            .get_target_by_id(public_target(&db).await)
+            .await
+            .unwrap()
+            .unwrap();
+        let on = async |target: &warpgate_common::Target, host: Option<&str>| {
+            ticket_session_bound_host(&services, target, host).await
+        };
+
+        // A ticket for A on A's host.
+        assert_eq!(
+            on(&a, Some("localhost:3000")).await.as_deref(),
+            Some("localhost:3000")
+        );
+        // A ticket for A on B's host, on the base host, on A's host at
+        // another port, and with no host.
+        assert_eq!(on(&a, Some("vm.example.com:3000")).await, None);
+        assert_eq!(on(&a, Some("127.0.0.1:8888")).await, None);
+        assert_eq!(on(&a, Some("localhost:3001")).await, None);
+        assert_eq!(on(&a, None).await, None);
+        // And the other way round.
+        assert_eq!(on(&b, Some("localhost:3000")).await, None);
+        // A ticket for a target with no binding has no host of its own.
+        assert_eq!(on(&unbound, Some("localhost:3000")).await, None);
+    }
+
+    /// A second binding on the same hostname at another port makes the host
+    /// refused for every ticket session on it, the first binding's too.
+    #[tokio::test]
+    async fn a_shared_hostname_admits_no_ticket_session() {
+        let db = memory_db().await;
+        let services = services(db.clone()).await;
+        services.config.lock().await.store.external_host = Some("127.0.0.1".into());
+        let a = bound_target(&services, &db, "a", "localhost:3000").await;
+        let b = bound_target(&services, &db, "b", "localhost:3001").await;
+
+        assert_eq!(
+            ticket_session_bound_host(&services, &a, Some("localhost:3000")).await,
+            None
+        );
+        assert_eq!(
+            ticket_session_bound_host(&services, &b, Some("localhost:3001")).await,
+            None
         );
     }
 
