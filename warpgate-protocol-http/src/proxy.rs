@@ -288,6 +288,17 @@ fn apply_url_credentials<B: SomeRequestBuilder>(
     }
 }
 
+/// The authorization a request runs as: the session's own, or, on a
+/// target-host session reached through the cross-host handoff, the one its
+/// bound authorization converts to (as `inject_own_headers` uses).
+fn session_request_auth(session: &Session) -> Option<SessionAuthorization> {
+    session.get_auth().or_else(|| {
+        session
+            .get_bound_auth()
+            .map(|bound| bound.as_session_authorization())
+    })
+}
+
 /// What the signed session statement says for this request, or `None` when it
 /// says nothing: no signed-in session, the public-target bypass's throwaway
 /// session, which names no one, or a ticket session (a ticket is a credential
@@ -300,7 +311,19 @@ fn statement_claims(
     path_and_query: &str,
     now: i64,
 ) -> Option<StatementClaims> {
-    let auth = session.get_auth()?;
+    // A target-host session reached through the cross-host handoff holds only
+    // the authorization bound to its host; that host belongs to one target,
+    // and it vouches for the user on that target alone.
+    let auth = match session.get_auth() {
+        Some(auth) => auth,
+        None => {
+            let bound = session.get_bound_auth()?;
+            if bound.target_id != target_id {
+                return None;
+            }
+            bound.as_session_authorization()
+        }
+    };
     if is_public_session_authorization(&auth) {
         return None;
     }
@@ -453,14 +476,37 @@ async fn session_statement(
     } else {
         session_cookie_base_host(&*ctx.services().config.lock().await).await
     };
-    if !signs_statement(options, base_host.as_deref()) {
+    session_statement_with_key(
+        req,
+        base_host.as_deref(),
+        target_id,
+        options,
+        uri,
+        url_normalised,
+        async || active_statement_key(&ctx.services().db).await,
+    )
+    .await
+}
+
+/// [`session_statement`] with Warpgate's own `base_host` and the way to read
+/// the active key given, so the decision can run without a database.
+async fn session_statement_with_key<K: std::ops::Deref<Target = ActiveStatementKey>>(
+    req: &Request,
+    base_host: Option<&str>,
+    target_id: uuid::Uuid,
+    options: &TargetHTTPOptions,
+    uri: &Uri,
+    url_normalised: bool,
+    read_key: impl AsyncFnOnce() -> Result<Option<K>, warpgate_common::WarpgateError>,
+) -> Result<Option<HeaderValue>> {
+    if !signs_statement(options, base_host) {
         return Ok(None);
     }
     let session = <&Session>::from_request_without_body(req).await?;
-    if session.get_auth().is_none() {
+    if session_request_auth(session).is_none() {
         return Ok(None);
     }
-    let key = match active_statement_key(&ctx.services().db).await {
+    let key = match read_key().await {
         Ok(Some(key)) => key,
         Ok(None) => return Ok(None),
         Err(error) => {
@@ -472,7 +518,7 @@ async fn session_statement(
     Ok(gated_statement_header_value(
         session,
         options,
-        base_host.as_deref(),
+        base_host,
         &key,
         target_id,
         req.method().as_str(),
@@ -798,11 +844,7 @@ async fn inject_own_headers<B: SomeRequestBuilder>(req: &Request, mut target: B)
     // anonymous request goes upstream with no identity headers at all. A
     // target-host session names its user through the same authorization it
     // is admitted as (`inject_request_authorization`).
-    let auth = session.get_auth().or_else(|| {
-        session
-            .get_bound_auth()
-            .map(|bound| bound.as_session_authorization())
-    });
+    let auth = session_request_auth(session);
     if let Some(auth) = auth
         && !is_public_session_authorization(&auth)
     {
@@ -1658,6 +1700,106 @@ mod tests {
         // The same session as a user session does get one.
         session.set_auth(user_auth("alice"));
         assert!(statement_for(&session, "GET", "/").is_some());
+    }
+
+    /// A target-host session reached through the cross-host handoff holds only
+    /// the bound authorization (no `auth` key) and the `last_sso_at` the
+    /// redeem stored; it still gets a statement naming the bound user, with
+    /// that `last_sso_at`.
+    #[test]
+    fn a_bound_host_session_gets_a_statement_with_the_bound_user_and_last_sso_at() {
+        let session = Session::default();
+        session.set_last_sso_at(time::OffsetDateTime::from_unix_timestamp(950).unwrap());
+        session.set_bound_auth(crate::common::BoundSessionAuthorization {
+            user_id: uuid::Uuid::from_u128(0xA11CE),
+            username: "alice".into(),
+            target_id: STATEMENT_TARGET,
+            hostname: "vm.example.com".into(),
+        });
+        assert!(session.get_auth().is_none());
+        let claims = statement_for(&session, "GET", "/").expect("a statement");
+        assert_eq!(claims.name, "alice");
+        assert_eq!(claims.sub, uuid::Uuid::from_u128(0xA11CE).to_string());
+        assert_eq!(claims.last_sso_at, Some(950));
+    }
+
+    /// The bound authorization of a target-host session: alice, on `target`,
+    /// reached at `vm.example.com`.
+    fn bound_host_session(target: uuid::Uuid) -> Session {
+        let session = Session::default();
+        session.set_bound_auth(crate::common::BoundSessionAuthorization {
+            user_id: uuid::Uuid::from_u128(0xA11CE),
+            username: "alice".into(),
+            target_id: target,
+            hostname: "vm.example.com".into(),
+        });
+        session
+    }
+
+    /// What `session_statement` makes for `session` on a target bound to
+    /// `bound_host`, under the base host `example.com`, with a key in hand.
+    async fn session_statement_claims(
+        session: &Session,
+        bound_host: &str,
+    ) -> Option<StatementClaims> {
+        let mut options = keyed_options(None);
+        options.external_host = Some(bound_host.into());
+        let req = Request::builder()
+            .uri(Uri::from_static("/page"))
+            .extension(session.clone())
+            .finish();
+        let value = session_statement_with_key(
+            &req,
+            Some("example.com"),
+            STATEMENT_TARGET,
+            &options,
+            &Uri::from_static("http://upstream.example/page"),
+            true,
+            async || Ok(Some(Box::new(statement_key()))),
+        )
+        .await
+        .unwrap()?;
+        let value = value.to_str().unwrap().to_owned();
+        let payload = value.split('.').nth(2).expect("v1.kid.payload.sig");
+        let json = data_encoding::BASE64URL_NOPAD
+            .decode(payload.as_bytes())
+            .unwrap();
+        Some(serde_json::from_slice(&json).unwrap())
+    }
+
+    /// `session_statement`, the function the proxy calls, on a target bound
+    /// to a host inside the base host and a session that holds only the
+    /// bound authorization (the cross-host handoff): a statement naming the
+    /// bound user, for that target.
+    #[tokio::test]
+    async fn session_statement_covers_a_target_reached_through_the_handoff() {
+        let session = bound_host_session(STATEMENT_TARGET);
+        assert!(session.get_auth().is_none());
+        let claims = session_statement_claims(&session, "vm.example.com")
+            .await
+            .expect("a statement");
+        assert_eq!(claims.name, "alice");
+        assert_eq!(claims.aud, STATEMENT_TARGET.to_string());
+        // A host outside the base host never gets one.
+        assert!(
+            session_statement_claims(&session, "vm.other.test")
+                .await
+                .is_none()
+        );
+    }
+
+    /// A bound host belongs to one target: its bound authorization makes no
+    /// statement for any other target.
+    #[test]
+    fn a_bound_host_session_gets_no_statement_for_another_target() {
+        let other = uuid::Uuid::from_u128(0x78);
+        let session = bound_host_session(other);
+        assert!(session.get_auth().is_none());
+        assert!(statement_for(&session, "GET", "/").is_none());
+        assert!(
+            statement_claims(&session, other, "GET", "/", 1000).is_some(),
+            "control: the bound target itself gets one"
+        );
     }
 
     /// A request carrying a ticket for the same user as its signed-in session

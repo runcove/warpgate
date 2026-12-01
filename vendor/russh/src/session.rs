@@ -149,6 +149,16 @@ impl<C> CommonSession<C> {
             .is_some_and(|channel| channel.confirmed)
     }
 
+    /// `CHANNEL_OPEN_CONFIRMATION` and `CHANNEL_OPEN_FAILURE` are only valid
+    /// as the reply to a local open that is still waiting for one. Channels
+    /// opened by the peer are inserted already confirmed, so they never match.
+    pub(crate) fn is_pending_channel_open(&self, channel: ChannelId) -> bool {
+        self.encrypted
+            .as_ref()
+            .and_then(|enc| enc.channels.get(&channel))
+            .is_some_and(|channel| !channel.confirmed)
+    }
+
     pub fn newkeys(&mut self, newkeys: NewKeys) {
         if let Some(ref mut enc) = self.encrypted {
             enc.exchange = Some(newkeys.exchange);
@@ -294,18 +304,10 @@ impl Encrypted {
         Ok(())
     }
 
-    /// The peer has closed `channel` (RFC 4254 §5.3): it takes no more data
-    /// on it and grants no more window, so data still waiting for window can
-    /// never be sent. Drop it and answer the close now. Keeping it would hold
-    /// the channel, and with it every channel's outbound queue (gated on
-    /// `has_any_pending_data`), for good. russh#789.
-    pub(crate) fn close_by_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        if let Some(params) = self.channels.get_mut(&channel) {
-            params.pending_data.clear();
-            params.pending_eof = false;
-            params.pending_close = false;
-        }
-        self.close(channel)
+    pub(crate) fn close_from_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
+        self.byte(channel, msg::CHANNEL_CLOSE)?;
+        self.channels.remove(&channel);
+        Ok(())
     }
 
     pub fn sender_window_size(&self, channel: ChannelId) -> usize {
@@ -983,7 +985,7 @@ mod tests {
         }
     }
 
-    // close_by_peer (the peer's CHANNEL_CLOSE)
+    // close_from_peer (the peer's CHANNEL_CLOSE)
 
     /// russh#789: a channel whose data is waiting for window, which the peer
     /// then closes, must not stay pending (it would gate every channel's
@@ -999,7 +1001,7 @@ mod tests {
         );
         assert!(encrypted.has_any_pending_data());
 
-        encrypted.close_by_peer(channel_id).unwrap();
+        encrypted.close_from_peer(channel_id).unwrap();
 
         assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
         assert!(!encrypted.channels.contains_key(&channel_id));
@@ -1017,7 +1019,7 @@ mod tests {
             test_channel_windowed(channel_id, 45, 0, true, true),
         );
 
-        encrypted.close_by_peer(channel_id).unwrap();
+        encrypted.close_from_peer(channel_id).unwrap();
 
         assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
         assert!(!encrypted.channels.contains_key(&channel_id));
