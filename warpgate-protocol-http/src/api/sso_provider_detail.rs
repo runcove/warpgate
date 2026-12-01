@@ -110,7 +110,7 @@ pub(crate) async fn start_sso_and_get_auth_url(
     ctx: &UnauthenticatedRequestContext,
     provider_name: &str,
     next: Option<String>,
-    // Demand a fresh login at the provider (`prompt=login`, `max_age=0`).
+    // Demand a fresh login at the provider (`prompt=login`, no `max_age`).
     force: bool,
 ) -> Result<StartSsoOutcome, WarpgateError> {
     // A ticket session never becomes a user session, so it never starts one.
@@ -561,6 +561,7 @@ mod ticket_session_tests {
     use warpgate_common::auth::AuthStateUserInfo;
     use warpgate_common_http::SessionAuthorization;
     use warpgate_common_http::auth::UnauthenticatedRequestContext;
+    use warpgate_core::auth::step_up::FORCED_SSO_SKEW_SECS;
     use warpgate_sso::SsoProviderConfig;
 
     use crate::common::{SessionExt, session_cookie_config};
@@ -1226,12 +1227,47 @@ mod ticket_session_tests {
     const PLAIN_START: &str = "/api/sso/providers/idp/start";
 
     #[tokio::test]
-    async fn force_sends_prompt_login_and_max_age_zero_even_with_step_up_set() {
+    async fn force_sends_prompt_login_and_no_max_age_even_with_step_up_set() {
         for interval in [None, Some(Duration::from_secs(3600))] {
             let mut b = browser(interval).await;
             let started = b.start(FORCE_START).await;
             assert_eq!(started.query["prompt"], "login");
-            assert_eq!(started.query["max_age"], "0");
+            assert!(
+                !started.query.contains_key("max_age"),
+                "{:?}",
+                started.query
+            );
+            assert_eq!(
+                started.query["claims"],
+                r#"{"id_token":{"auth_time":{"essential":true}}}"#
+            );
+        }
+    }
+
+    /// The forced return's four rows, each on a browser with no earlier stamp:
+    /// no `auth_time` and one older than the allowance before the flow began
+    /// are refused (no session, no stamp); one inside the allowance and a
+    /// fresh one are accepted and stamped with the `auth_time` itself.
+    #[tokio::test]
+    async fn a_forced_return_needs_an_auth_time_from_after_the_flow_began() {
+        let allowance = FORCED_SSO_SKEW_SECS;
+        for (row, offset, accepted) in [
+            ("missing", None, false),
+            ("older than the allowance", Some(-(allowance + 10)), false),
+            ("inside the allowance", Some(-(allowance - 10)), true),
+            ("fresh", Some(0), true),
+        ] {
+            let mut b = browser(None).await;
+            let started = b.start(FORCE_START).await;
+            let auth_time = offset.map(|offset| unix_now() + offset);
+            b.finish(&started, &started.nonce, auth_time).await;
+            if accepted {
+                assert_eq!(b.kind().await, "user", "{row}");
+                assert_eq!(b.stamp().await, auth_time.unwrap().to_string(), "{row}");
+            } else {
+                assert_eq!(b.kind().await, "none", "{row}");
+                assert_eq!(b.stamp().await, "none", "{row}");
+            }
         }
     }
 

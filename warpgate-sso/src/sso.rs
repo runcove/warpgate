@@ -142,7 +142,9 @@ pub enum Reauth {
     /// `max_age=<secs>`: the provider re-authenticates a user whose last login
     /// there is older than this.
     MaxAge(Duration),
-    /// `prompt=login` and `max_age=0`: always a fresh login.
+    /// `prompt=login`, with no `max_age` (`max_age=0` is "login required"
+    /// forever on Authelia 4.39): always a fresh login, which the return
+    /// accepts only on an `auth_time` from after the request was issued.
     Force,
 }
 
@@ -313,7 +315,6 @@ impl SsoClient {
                 if self.config.supports_prompt_login() {
                     auth_req = auth_req.add_prompt(CoreAuthPrompt::Login);
                 }
-                auth_req = auth_req.set_max_age(Duration::ZERO);
             }
         }
 
@@ -968,7 +969,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn force_puts_prompt_login_and_max_age_zero_in_the_authorize_url() {
+    async fn force_puts_prompt_login_and_no_max_age_in_the_authorize_url() {
         let (config, _, _) = stand_in_idp().await;
         let client = SsoClient::new(config).unwrap();
         let before = unix_now();
@@ -978,7 +979,7 @@ mod tests {
             .unwrap();
         let query = query(&request);
         assert!(has(&query, "prompt", "login"), "{query:?}");
-        assert!(has(&query, "max_age", "0"), "{query:?}");
+        assert!(!query.iter().any(|(k, _)| k == "max_age"), "{query:?}");
         assert!(request.forced());
         assert!((before..=unix_now()).contains(&request.started_at()));
     }

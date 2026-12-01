@@ -39,6 +39,7 @@ use warpgate_sso::WarpgateIdToken;
 
 use crate::catchall::{
     PublicTargetDecision, is_warpgate_management_path, resolve_public_target_decision,
+    ticket_session_bound_host,
 };
 use crate::middleware::ticket::TemporaryTicketSession;
 use crate::middleware::{
@@ -174,14 +175,28 @@ pub fn host_is_subdomain_of_or_equal(host: &str, base_domain: &str) -> bool {
 
 /// Whether a request may present a session cookie, given the configured base
 /// host: the base host itself, its subdomains, or localhost (for development
-/// against a non-localhost deployment). A request whose host cannot be
-/// determined proves nothing and is refused — this check must not fail open.
-fn session_host_is_authorized(request_host: Option<&str>, base_host: &str) -> bool {
+/// against a non-localhost deployment), or the host a ticket's own target is
+/// bound to. `bound_host` is the binding of the target of the ticket session
+/// presenting the cookie, given only when the request's host is served as that
+/// target's host (`ticket_session_bound_host`); `None` for every other session
+/// and host. The request's host must equal that hostname, ignoring only case
+/// and the binding's port. Nothing wider: a binding does not authorize its
+/// siblings, subdomains or loopback, and no other target's host counts.
+/// A request whose host cannot be determined proves nothing and is refused —
+/// this check must not fail open.
+fn session_host_is_authorized(
+    request_host: Option<&str>,
+    base_host: &str,
+    bound_host: Option<&str>,
+) -> bool {
     let Some(host) = request_host else {
         return false;
     };
     host_is_subdomain_of_or_equal(host, base_host)
         || (is_localhost_host(host) && !is_localhost_host(base_host))
+        || bound_host.is_some_and(|bound| {
+            !host.is_empty() && warpgate_common::binding_hostname(bound).eq_ignore_ascii_case(host)
+        })
 }
 
 /// Whether a state-changing (or WebSocket) request to Warpgate's own endpoints
@@ -1495,8 +1510,35 @@ pub async fn inject_request_authorization<E: Endpoint + 'static>(
             (base_host, config.control_plane_host(), accepted)
         };
         let request_host = ctx.trusted_hostname(&req);
+        // Only a ticket session can be admitted by a binding, and only on the
+        // host bound to the ticket's own target. Looked up only when the
+        // base-host rules do not already admit the session; any failure
+        // leaves it refused.
+        let ticket_bound_host = match (&session_auth, &base_host) {
+            (Some(SessionAuthorization::Ticket { target_id, .. }), Some(base_host))
+                if !session_host_is_authorized(request_host.as_deref(), base_host, None) =>
+            {
+                let services = ctx.services();
+                match services.config_provider.get_target_by_id(*target_id).await {
+                    Ok(Some(target)) => {
+                        let host_header = ctx.trusted_host_header(&req);
+                        ticket_session_bound_host(services, &target, host_header.as_deref()).await
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not load the ticket's target");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         if let Some(base_host) = &base_host
-            && !session_host_is_authorized(request_host.as_deref(), base_host)
+            && !session_host_is_authorized(
+                request_host.as_deref(),
+                base_host,
+                ticket_bound_host.as_deref(),
+            )
         {
             tracing::warn!(
                 "Session cookie rejected: request host {:?} is not authorized (base host: '{}'). Clearing session.",
@@ -1905,23 +1947,103 @@ mod tests {
 
         assert!(session_host_is_authorized(
             Some("example.com"),
-            "example.com"
+            "example.com",
+            None
         ));
         assert!(session_host_is_authorized(
             Some("app.example.com"),
-            "example.com"
+            "example.com",
+            None
         ));
-        assert!(session_host_is_authorized(Some("localhost"), "example.com"));
+        assert!(session_host_is_authorized(
+            Some("localhost"),
+            "example.com",
+            None
+        ));
         assert!(!session_host_is_authorized(
             Some("evil-example.com"),
-            "example.com"
+            "example.com",
+            None
         ));
-        assert!(session_host_is_authorized(Some("localhost"), "localhost"));
+        assert!(session_host_is_authorized(
+            Some("localhost"),
+            "localhost",
+            None
+        ));
         // The localhost exception is for developing against a real deployment,
         // not a blanket pass when the deployment itself is localhost.
-        assert!(!session_host_is_authorized(Some("127.0.0.5"), "localhost"));
+        assert!(!session_host_is_authorized(
+            Some("127.0.0.5"),
+            "localhost",
+            None
+        ));
         // A host that cannot be determined proves nothing.
-        assert!(!session_host_is_authorized(None, "example.com"));
+        assert!(!session_host_is_authorized(None, "example.com", None));
+    }
+
+    #[test]
+    fn session_host_check_admits_only_the_exact_bound_host() {
+        use super::session_host_is_authorized as authorized;
+
+        // The Mac set-up: the base host is loopback and a web target is
+        // bound to `localhost`.
+        assert!(authorized(
+            Some("localhost"),
+            "127.0.0.1",
+            Some("localhost:3000")
+        ));
+        assert!(authorized(
+            Some("LocalHost"),
+            "127.0.0.1",
+            Some("localhost")
+        ));
+        assert!(authorized(Some("[::1]"), "127.0.0.1", Some("[::1]:8080")));
+        // The same hosts when no target is bound there.
+        assert!(!authorized(Some("localhost"), "127.0.0.1", None));
+        assert!(!authorized(Some("[::1]"), "127.0.0.1", None));
+        // A binding authorizes its own hostname and nothing near it.
+        assert!(!authorized(Some("[::1]"), "127.0.0.1", Some("localhost")));
+        assert!(!authorized(
+            Some("127.0.0.2"),
+            "127.0.0.1",
+            Some("localhost")
+        ));
+        assert!(!authorized(
+            Some("sub.localhost"),
+            "127.0.0.1",
+            Some("localhost")
+        ));
+        assert!(!authorized(
+            Some("localhost"),
+            "127.0.0.1",
+            Some("sub.localhost")
+        ));
+        assert!(!authorized(Some("localhost"), "127.0.0.1", Some("")));
+        assert!(!authorized(Some(""), "127.0.0.1", Some("")));
+        // No host is refused whatever is bound.
+        assert!(!authorized(None, "127.0.0.1", Some("localhost")));
+        // Base-host and subdomain behaviour is unchanged by a binding.
+        assert!(authorized(
+            Some("example.com"),
+            "example.com",
+            Some("other.test")
+        ));
+        assert!(authorized(
+            Some("a.example.com"),
+            "example.com",
+            Some("other.test")
+        ));
+        assert!(!authorized(
+            Some("evil-example.com"),
+            "example.com",
+            Some("other.test")
+        ));
+        assert!(!authorized(Some("other.test"), "example.com", None));
+        assert!(authorized(
+            Some("other.test"),
+            "example.com",
+            Some("other.test")
+        ));
     }
 
     #[test]
