@@ -114,6 +114,21 @@ mod tests {
     }
 
     #[test]
+    fn a_second_binding_on_one_hostname_is_refused_at_any_port() {
+        assert_eq!(
+            host_binding_conflict("localhost:3001", None, [("a", "localhost:3000")]),
+            Some(HostBindingConflict::Shared {
+                hostname: "localhost".into(),
+                other: "a".into(),
+            })
+        );
+        assert_eq!(
+            host_binding_conflict("localhost:3001", None, [("a", "127.0.0.1:3000")]),
+            None
+        );
+    }
+
+    #[test]
     fn one_trailing_dot_names_the_same_hostname() {
         for (a, b) in [
             ("warp.example.com.", "warp.example.com"),

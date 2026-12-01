@@ -575,6 +575,57 @@ mod tests {
         assert!(accepted);
     }
 
+    /// Connects once to each address of a two-address loopback listener built
+    /// as `bind` builds it (`127.0.0.1` and `[::1]`), for a client socket
+    /// owned by `owner`: per address, whether the connection came out of the
+    /// acceptor.
+    async fn connect_to_each_loopback_address(owner: u32) -> Vec<(SocketAddr, bool)> {
+        let address = ListenEndpoint::from_addresses([
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            "[::1]:0".parse::<SocketAddr>().unwrap(),
+        ])
+        .unwrap();
+        let mut acceptor = loopback_acceptor(&address, false, Arc::new(OwnedBy(owner)), 501)
+            .await
+            .unwrap();
+        let bound: Vec<SocketAddr> = acceptor
+            .local_addr()
+            .iter()
+            .map(|a| *a.as_socket_addr().unwrap())
+            .collect();
+        assert_eq!(bound.len(), 2);
+        let mut results = Vec::new();
+        for addr in bound {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let accepted =
+                tokio::time::timeout(Duration::from_millis(500), acceptor.accept()).await;
+            if accepted.is_err() {
+                // Refused: the connection is closed without a byte.
+                let mut received = Vec::new();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received))
+                        .await
+                        .unwrap();
+                assert!(received.is_empty(), "{addr}");
+            }
+            results.push((addr, accepted.is_ok_and(|accepted| accepted.is_ok())));
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_checks_every_address() {
+        for (addr, accepted) in connect_to_each_loopback_address(501).await {
+            assert!(accepted, "{addr}: own account refused");
+        }
+        let foreign = connect_to_each_loopback_address(502).await;
+        assert!(foreign.iter().any(|(addr, _)| addr.is_ipv4()));
+        assert!(foreign.iter().any(|(addr, _)| addr.is_ipv6()));
+        for (addr, accepted) in foreign {
+            assert!(!accepted, "{addr}: another account served");
+        }
+    }
+
     #[tokio::test]
     async fn loopback_listener_closes_another_accounts_connections() {
         let (accepted, received) = connect_to_loopback_listener(502).await;

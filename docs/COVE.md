@@ -798,6 +798,36 @@ ticket, gets no page from the target.
   meant to be turned off again once every web target has a hostname.
 - The default is `false`. Bound targets behave the same either way.
 
+## A ticket session on a bound host
+
+A ticket opened on a web target's own hostname (`?warpgate-ticket=`) holds a
+session there, as long as the hostname is the one bound to that ticket's own
+target. Before, the session cookie check refused it on a bound host that was
+not Warpgate's base host or a subdomain of it, so a deployment whose base host
+is `127.0.0.1` and whose target is bound to `localhost:<port>` accepted the
+ticket and then rejected the cookie.
+
+- **What changed:** the check admits a ticket session on a host that is neither
+  the base host nor a subdomain of it, only when the request's host, with its
+  port, is the host bound to that ticket's target, resolved as the catchall
+  resolves it. No other session is admitted by this: a control-plane sign-in is
+  still ignored on a bound host, a target-host session is checked as before,
+  and nothing about the base host, its subdomains or `localhost` changes.
+- **Production change (TLS deployments too):** a ticket opened on a web
+  target's own hostname that is not a subdomain of the base host now holds a
+  session there; before, the session cookie check cleared it on the request
+  that opened it. A hostname under the base host behaves as before.
+- **Refused as before:** a ticket for one target on another target's host, on
+  the base host's other names, or on a hostname that two targets are bound to
+  at any ports; a target that cannot be looked up; a request with no host.
+  The session is cleared in each case.
+- **Known limit, local set-up:** cookies ignore ports. With the base host
+  `127.0.0.1` and a target bound to `localhost:<p>`, another local listener on
+  `localhost:<q>` is sent the same ticket session cookie by the browser. A
+  hostname can be bound to one target only, so two targets cannot share it, but
+  nothing separates Warpgate's listener from another program on the same
+  hostname at a different port.
+
 ## A step-up ends older target-host sessions
 
 A browser gets a session on a target's own hostname through a one-time

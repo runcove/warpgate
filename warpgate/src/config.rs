@@ -57,6 +57,7 @@ pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig
     // An error, not a warning: refused at start-up, and a reload that sets it
     // keeps the running config.
     config.store.http.check_plain_http_on_loopback()?;
+    config.store.http.check_listen_ports()?;
     if let Some(warning) = config.store.http.serve_unbound_http_targets_warning() {
         emit_config_warning(warning);
     }
