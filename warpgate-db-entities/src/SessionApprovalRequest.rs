@@ -3,7 +3,7 @@ use std::ops::Deref;
 use poem_openapi::Enum;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{IntoCondition, SimpleExpr};
-use sea_orm::{Condition, NotSet, QueryFilter, Set, SqlErr};
+use sea_orm::{Condition, NotSet, QueryFilter, QuerySelect, Set, SqlErr};
 use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -528,14 +528,63 @@ pub async fn delete_all_before(
     db: &DatabaseConnection,
     cutoff: OffsetDateTime,
 ) -> Result<(), WarpgateError> {
-    let inactive = Column::Status
-        .is_in(ApprovalRequestStatus::UNANSWERED)
-        .or(Column::ConsumedAt.is_not_null());
-
-    Entity::delete_many()
-        .filter(Column::Started.lt(cutoff))
-        .filter(inactive)
-        .exec(db)
-        .await?;
+    while delete_batch_before(db, cutoff, 500).await? > 0 {}
     Ok(())
+}
+
+/// Requests started before `cutoff` that nothing is waiting on any more. The
+/// one definition of "expired": the batch is selected with it and deleted with
+/// it, so the two cannot drift.
+fn inactive_started_before(cutoff: OffsetDateTime) -> Condition {
+    Condition::all().add(Column::Started.lt(cutoff)).add(
+        Column::Status
+            .is_in(ApprovalRequestStatus::UNANSWERED)
+            .or(Column::ConsumedAt.is_not_null()),
+    )
+}
+
+/// Delete at most `limit` inactive requests started before `cutoff`, as one
+/// short statement; returns how many went. The primary key is composite, so
+/// the batch is read first and removed by key.
+pub async fn delete_batch_before(
+    db: &DatabaseConnection,
+    cutoff: OffsetDateTime,
+    limit: u64,
+) -> Result<u64, WarpgateError> {
+    let batch = Entity::find()
+        .filter(inactive_started_before(cutoff))
+        .limit(limit)
+        .all(db)
+        .await?;
+    delete_selected_before(db, &batch, cutoff).await
+}
+
+/// Delete the already-selected `batch` of requests, by key, but only those that
+/// still match [`inactive_started_before`]: a request reopened since the
+/// select is live again and must stay. Returns how many went.
+pub async fn delete_selected_before(
+    db: &DatabaseConnection,
+    batch: &[Model],
+    cutoff: OffsetDateTime,
+) -> Result<u64, WarpgateError> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    // One OR of key triples per row. SQLite's expression-depth limit is 1000,
+    // so the batch size (500 at the callers) must not be raised without checking.
+    let mut keys = sea_orm::Condition::any();
+    for row in batch {
+        keys = keys.add(
+            Column::SessionId
+                .eq(row.session_id)
+                .and(Column::Kind.eq(row.kind))
+                .and(Column::Target.eq(row.target.clone())),
+        );
+    }
+    Ok(Entity::delete_many()
+        .filter(keys)
+        .filter(inactive_started_before(cutoff))
+        .exec(db)
+        .await?
+        .rows_affected)
 }

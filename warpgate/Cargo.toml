@@ -88,3 +88,8 @@ tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_support
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sd-notify = { version = "0.5", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(curve25519_dalek_backend, values("serial", "simd", "fiat", "unstable_avx512", "avx512"))',
+] }

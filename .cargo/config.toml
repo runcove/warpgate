@@ -2,6 +2,8 @@
 [target.'cfg(all())']
 rustflags = [
     "--cfg", "tokio_unstable",
+    # RUSTSEC-2026-0620: the serial backend is the advisory's workaround for curve25519-dalek 4.x on nightly (the AVX-512 path gives wrong results).
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
     "-Zthreads=8",
     "-Zremap-cwd-prefix=/reproducible-cwd",
     "--remap-path-prefix=$HOME=/reproducible-home",

@@ -3,14 +3,14 @@ use std::time::Duration;
 use anyhow::Result;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, ConnectOptions, Database, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, SqlErr,
+    ColumnTrait, Condition, ConnectOptions, Database, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, SqlErr,
 };
 use time::OffsetDateTime;
 use tracing::error;
 use uuid::Uuid;
 use warpgate_common::helpers::fs::secure_file;
-use warpgate_common::{GlobalParams, WarpgateConfig};
+use warpgate_common::{GlobalParams, TargetSessionId, UserSessionId, WarpgateConfig};
 use warpgate_db_entities::Parameters::ConfigMigrationValues;
 use warpgate_db_entities::{TargetSession, UserSession};
 use warpgate_db_migrations::{migrate_database, migrate_database_down, migrate_database_up};
@@ -19,6 +19,73 @@ use crate::recordings::SessionRecordings;
 
 /// Recordings whose files are removed per query in `cleanup_db`.
 const RECORDING_CLEANUP_BATCH: u64 = 500;
+
+/// Rows removed per statement by the expired-data sweep. Each batch is its own
+/// short write transaction, so other writers (session registration) get the
+/// SQLite write lock between batches.
+const CLEANUP_DELETE_BATCH: u64 = 500;
+
+/// Pause between sweep batches, so a waiting writer wins the lock. SQLite's
+/// busy handler polls a held lock at intervals of up to 100 ms, so a shorter
+/// pause lets the sweep retake the lock before a waiter polls.
+const CLEANUP_BATCH_PAUSE: Duration = Duration::from_millis(100);
+
+/// Delete the rows of `E` matching `condition` in bounded batches, each a
+/// separate statement, pausing between them. Each batch reads up to
+/// `CLEANUP_DELETE_BATCH` ids as its own query and deletes them by id: MySQL
+/// and MariaDB reject `LIMIT` inside an `IN` subquery, so the limit cannot
+/// live in the DELETE. The DELETE repeats `condition`, so a row that stopped
+/// matching between the two statements is left alone.
+async fn delete_in_batches<E, V>(
+    db: &DatabaseConnection,
+    id: E::Column,
+    condition: sea_orm::Condition,
+) -> Result<()>
+where
+    E: EntityTrait,
+    V: sea_orm::TryGetable + Into<sea_orm::Value>,
+{
+    loop {
+        let ids = E::find()
+            .select_only()
+            .column(id)
+            .filter(condition.clone())
+            .limit(CLEANUP_DELETE_BATCH)
+            .into_tuple::<V>()
+            .all(db)
+            .await?;
+        let read = ids.len() as u64;
+        if read == 0 {
+            return Ok(());
+        }
+        delete_selected::<E, V>(db, id, ids, condition.clone()).await?;
+        if read < CLEANUP_DELETE_BATCH {
+            return Ok(());
+        }
+        tokio::time::sleep(CLEANUP_BATCH_PAUSE).await;
+    }
+}
+
+/// Delete the rows of `E` whose `id` is in `ids` and which still match
+/// `condition`: the select that produced `ids` ran in another statement, so a
+/// row may have changed since.
+async fn delete_selected<E, V>(
+    db: &DatabaseConnection,
+    id: E::Column,
+    ids: Vec<V>,
+    condition: sea_orm::Condition,
+) -> Result<()>
+where
+    E: EntityTrait,
+    V: Into<sea_orm::Value>,
+{
+    E::delete_many()
+        .filter(id.is_in(ids))
+        .filter(condition)
+        .exec(db)
+        .await?;
+    Ok(())
+}
 
 pub fn is_unique_violation(err: &DbErr) -> bool {
     matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
@@ -269,19 +336,30 @@ pub async fn cleanup_db(
     let audit_cutoff = OffsetDateTime::now_utc() - time::Duration::try_from(*audit_retention)?;
     let recording_cutoff = OffsetDateTime::now_utc() - time::Duration::try_from(*retention)?;
 
-    SessionApprovalRequest::delete_all_before(db, audit_cutoff).await?;
+    while SessionApprovalRequest::delete_batch_before(db, audit_cutoff, CLEANUP_DELETE_BATCH)
+        .await?
+        >= CLEANUP_DELETE_BATCH
+    {
+        tokio::time::sleep(CLEANUP_BATCH_PAUSE).await;
+    }
 
-    LogEntry::Entity::delete_many()
-        .filter(Expr::col(LogEntry::Column::Target).eq("audit"))
-        .filter(Expr::col(LogEntry::Column::Timestamp).lt(audit_cutoff))
-        .exec(db)
-        .await?;
+    delete_in_batches::<LogEntry::Entity, Uuid>(
+        db,
+        LogEntry::Column::Id,
+        Condition::all()
+            .add(Expr::col(LogEntry::Column::Target).eq("audit"))
+            .add(Expr::col(LogEntry::Column::Timestamp).lt(audit_cutoff)),
+    )
+    .await?;
 
-    LogEntry::Entity::delete_many()
-        .filter(Expr::col(LogEntry::Column::Target).ne("audit"))
-        .filter(Expr::col(LogEntry::Column::Timestamp).lt(recording_cutoff))
-        .exec(db)
-        .await?;
+    delete_in_batches::<LogEntry::Entity, Uuid>(
+        db,
+        LogEntry::Column::Id,
+        Condition::all()
+            .add(Expr::col(LogEntry::Column::Target).ne("audit"))
+            .add(Expr::col(LogEntry::Column::Timestamp).lt(recording_cutoff)),
+    )
+    .await?;
 
     {
         // A subquery, not a materialised id list: SQLite caps bind variables.
@@ -295,15 +373,18 @@ pub async fn cleanup_db(
             )
             .to_owned();
 
-        TicketRequest::Entity::delete_many()
-            .filter(Expr::col(TicketRequest::Column::Created).lt(audit_cutoff))
-            .filter(
-                Expr::col(TicketRequest::Column::TicketId)
-                    .is_null()
-                    .or(TicketRequest::Column::TicketId.not_in_subquery(active_tickets)),
-            )
-            .exec(db)
-            .await?;
+        delete_in_batches::<TicketRequest::Entity, Uuid>(
+            db,
+            TicketRequest::Column::Id,
+            Condition::all()
+                .add(Expr::col(TicketRequest::Column::Created).lt(audit_cutoff))
+                .add(
+                    Expr::col(TicketRequest::Column::TicketId)
+                        .is_null()
+                        .or(TicketRequest::Column::TicketId.not_in_subquery(active_tickets)),
+                ),
+        )
+        .await?;
     }
 
     // Recordings are cleaned up by their parent session's `ended`, not their
@@ -357,32 +438,40 @@ pub async fn cleanup_db(
     // Recording rows are deleted explicitly rather than left to the FK
     // cascade so that the file removal above and the row removal form one
     // visible, ordered sequence.
-    Recording::Entity::delete_many()
-        .filter(Recording::Column::SessionId.in_subquery(expired_sessions()))
-        .exec(db)
-        .await?;
+    delete_in_batches::<Recording::Entity, Uuid>(
+        db,
+        Recording::Column::Id,
+        Condition::all().add(Recording::Column::SessionId.in_subquery(expired_sessions())),
+    )
+    .await?;
 
-    TargetSession::Entity::delete_many()
-        .filter(Expr::col(TargetSession::Column::Ended).is_not_null())
-        .filter(Expr::col(TargetSession::Column::Ended).lt(recording_cutoff))
-        .exec(db)
-        .await?;
+    delete_in_batches::<TargetSession::Entity, TargetSessionId>(
+        db,
+        TargetSession::Column::Id,
+        Condition::all()
+            .add(Expr::col(TargetSession::Column::Ended).is_not_null())
+            .add(Expr::col(TargetSession::Column::Ended).lt(recording_cutoff)),
+    )
+    .await?;
 
     // Keep user sessions who still have target sessions referencing them
-    UserSession::Entity::delete_many()
-        .filter(UserSession::Column::Ended.is_not_null())
-        .filter(UserSession::Column::Ended.lt(recording_cutoff))
-        .filter(
-            UserSession::Column::Id.not_in_subquery(
-                sea_orm::sea_query::Query::select()
-                    .column(TargetSession::Column::UserSessionId)
-                    .from(TargetSession::Entity)
-                    .and_where(Expr::col(TargetSession::Column::UserSessionId).is_not_null())
-                    .to_owned(),
+    delete_in_batches::<UserSession::Entity, UserSessionId>(
+        db,
+        UserSession::Column::Id,
+        Condition::all()
+            .add(UserSession::Column::Ended.is_not_null())
+            .add(UserSession::Column::Ended.lt(recording_cutoff))
+            .add(
+                UserSession::Column::Id.not_in_subquery(
+                    sea_orm::sea_query::Query::select()
+                        .column(TargetSession::Column::UserSessionId)
+                        .from(TargetSession::Entity)
+                        .and_where(Expr::col(TargetSession::Column::UserSessionId).is_not_null())
+                        .to_owned(),
+                ),
             ),
-        )
-        .exec(db)
-        .await?;
+    )
+    .await?;
 
     Ok(())
 }
@@ -737,6 +826,237 @@ mod tests {
         assert_eq!(HttpSession::Entity::find().count(&db).await.unwrap(), 0);
     }
 
+    /// `delete_in_batches` selects ids, then deletes them in a second statement.
+    /// A row that stopped matching the condition in between must stay.
+    #[tokio::test]
+    async fn batch_delete_spares_a_row_that_stopped_matching_after_the_select() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel};
+        use warpgate_common::{TargetSessionId, UserSessionId};
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let old = OffsetDateTime::now_utc() - time::Duration::days(100);
+        let mut ids = vec![];
+        for _ in 0..3 {
+            let id = TargetSessionId(Uuid::new_v4());
+            TargetSession::ActiveModel {
+                id: Set(id),
+                user_session_id: Set(UserSessionId(Uuid::new_v4())),
+                target_snapshot: Set("{}".into()),
+                target_id: Set(Uuid::new_v4()),
+                started: Set(old),
+                ended: Set(Some(old)),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let cutoff = OffsetDateTime::now_utc() - time::Duration::days(30);
+        let condition = || {
+            Condition::all()
+                .add(Expr::col(TargetSession::Column::Ended).is_not_null())
+                .add(Expr::col(TargetSession::Column::Ended).lt(cutoff))
+        };
+
+        // The select takes all three; then one session is un-ended.
+        let selected = TargetSession::Entity::find()
+            .select_only()
+            .column(TargetSession::Column::Id)
+            .filter(condition())
+            .into_tuple::<TargetSessionId>()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(selected.len(), 3);
+        let mut live = TargetSession::Entity::find_by_id(ids[0])
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        live.ended = Set(None);
+        live.update(&db).await.unwrap();
+
+        delete_selected::<TargetSession::Entity, TargetSessionId>(
+            &db,
+            TargetSession::Column::Id,
+            selected,
+            condition(),
+        )
+        .await
+        .unwrap();
+
+        let left = TargetSession::Entity::find()
+            .select_only()
+            .column(TargetSession::Column::Id)
+            .into_tuple::<TargetSessionId>()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(left, vec![ids[0]]);
+    }
+
+    /// The sweep deletes in short batches, so writers running alongside it (a
+    /// login registering a session) get the lock and none fail as busy, while
+    /// every expired row goes and every live one stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cleanup_db_batches_let_concurrent_writers_through() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+        use sea_orm::{
+            ActiveModelTrait, ConnectionTrait, PaginatorTrait, SqlxSqliteConnector,
+            TransactionTrait,
+        };
+        use warpgate_common::{TargetSessionId, UserSessionId};
+        use warpgate_db_entities::LogEntry;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let root = std::env::temp_dir().join(format!("wg-cleanup-batch-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        // A short busy timeout: a writer starved by one long sweep transaction
+        // fails with "database is locked" instead of waiting it out.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(root.join("db.sqlite3"))
+                    .create_if_missing(true)
+                    .foreign_keys(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .busy_timeout(Duration::from_millis(1500)),
+            )
+            .await
+            .unwrap();
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+        migrate_database(&db).await.unwrap();
+        let params = GlobalParams::new(root.join("warpgate.yaml"), false).unwrap();
+        let recordings = SessionRecordings::new(db.clone(), &params);
+
+        let now = OffsetDateTime::now_utc();
+        let old = now - time::Duration::days(100);
+        let per_kind = CLEANUP_DELETE_BATCH as usize * 3 + 7;
+        let kept_each = 20usize;
+
+        let log = |target: &str, timestamp| LogEntry::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            text: Set("x".into()),
+            target: Set(target.into()),
+            values: Set(serde_json::json!({})),
+            timestamp: Set(timestamp),
+            session_id: Set(None),
+            username: Set(None),
+            related_users: Set(None),
+            related_access_roles: Set(None),
+            related_admin_roles: Set(None),
+        };
+        let session = move |ended: Option<OffsetDateTime>| TargetSession::ActiveModel {
+            id: Set(TargetSessionId(Uuid::new_v4())),
+            user_session_id: Set(UserSessionId(Uuid::new_v4())),
+            target_snapshot: Set("{}".into()),
+            target_id: Set(Uuid::new_v4()),
+            started: Set(old),
+            ended: Set(ended),
+            ..Default::default()
+        };
+
+        let tx = db.begin().await.unwrap();
+        for target in ["audit", "ssh"] {
+            for _ in 0..per_kind {
+                log(target, old).insert(&tx).await.unwrap();
+            }
+            for _ in 0..kept_each {
+                log(target, now).insert(&tx).await.unwrap();
+            }
+        }
+        for _ in 0..per_kind {
+            session(Some(old)).insert(&tx).await.unwrap();
+        }
+        for _ in 0..kept_each {
+            session(Some(now)).insert(&tx).await.unwrap();
+            session(None).insert(&tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        // While a statement holds the write lock no writer can commit, so every
+        // row it deletes sees the same newest session rowid. The probe records
+        // that rowid per deleted audit log row (one sweep step, so the
+        // other steps' pauses cannot count): a sweep in separate short batches
+        // shows the writer's commits landing between them, one long delete does
+        // not.
+        db.execute_unprepared(
+            "CREATE TABLE sweep_probe (newest_session INTEGER NOT NULL); \
+             CREATE TRIGGER sweep_probe_trigger AFTER DELETE ON log WHEN OLD.target = 'audit' BEGIN \
+               INSERT INTO sweep_probe \
+               SELECT COALESCE(MAX(rowid), 0) FROM target_sessions; \
+             END;",
+        )
+        .await
+        .unwrap();
+
+        let sweep_done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let db = db.clone();
+            let sweep_done = sweep_done.clone();
+            tokio::spawn(async move {
+                let mut written = 0usize;
+                while !sweep_done.load(Ordering::Acquire) {
+                    // What a login does: register a session, and log it.
+                    session(None).insert(&db).await?;
+                    log("ssh", OffsetDateTime::now_utc()).insert(&db).await?;
+                    written += 1;
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, DbErr>(written)
+            })
+        };
+
+        let retention = Duration::from_secs(30 * 24 * 3600);
+        let sweep = cleanup_db(&db, &recordings, &retention, &retention).await;
+        sweep_done.store(true, Ordering::Release);
+        sweep.unwrap();
+        let written = writer.await.unwrap().expect("a concurrent write failed");
+        assert!(written > 0, "the writer never ran alongside the sweep");
+
+        let live_logs = LogEntry::Entity::find().count(&db).await.unwrap() as usize;
+        assert_eq!(live_logs, 2 * kept_each + written);
+        let old_logs = LogEntry::Entity::find()
+            .filter(LogEntry::Column::Timestamp.lt(now - time::Duration::days(1)))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(old_logs, 0);
+        let sessions = TargetSession::Entity::find().count(&db).await.unwrap() as usize;
+        assert_eq!(sessions, 2 * kept_each + written);
+        let seen = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "SELECT COUNT(DISTINCT newest_session) AS c FROM sweep_probe",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let distinct: i64 = seen.try_get("", "c").unwrap();
+        assert!(
+            distinct >= 2,
+            "no concurrent write committed between the sweep's delete batches"
+        );
+        let expired_sessions = TargetSession::Entity::find()
+            .filter(TargetSession::Column::Ended.lt(now - time::Duration::days(1)))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(expired_sessions, 0);
+
+        db.close().await.unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// More expired sessions than SQLite has bind variables (32,766): cleanup
     /// must still remove them all, their recordings and files, and keep the rest.
     #[tokio::test]
@@ -893,6 +1213,100 @@ mod tests {
             .all(|r| kept.contains(&r.session_id)));
         assert!(expired_recordings.iter().all(|f| !f.exists()));
         assert!(kept_recordings.iter().all(|f| f.exists()));
+
+        db.close().await.unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The approval-request sweep deletes by composite key in batches of
+    /// `CLEANUP_DELETE_BATCH`: with more than two batches of expired rows,
+    /// every one of them must go and the recent ones must stay.
+    #[tokio::test]
+    async fn cleanup_db_deletes_approval_requests_across_batches() {
+        use sea_orm::{ActiveModelTrait, PaginatorTrait, TransactionTrait};
+        use warpgate_common::NodeId;
+        use warpgate_common::auth::ApprovalKind;
+        use warpgate_db_entities::SessionApprovalRequest::{self, ApprovalRequestStatus};
+
+        const EXPIRED: usize = CLEANUP_DELETE_BATCH as usize * 2 + 1;
+        const KEPT: usize = 3;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let root = std::env::temp_dir().join(format!("wg-cleanup-approvals-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let params = GlobalParams::new(root.join("warpgate.yaml"), false).unwrap();
+        let recordings = SessionRecordings::new(db.clone(), &params);
+
+        let now = OffsetDateTime::now_utc();
+        let old = now - time::Duration::days(100);
+        let request =
+            |n: usize, started, status, consumed_at| SessionApprovalRequest::ActiveModel {
+                session_id: Set(UserSessionId(Uuid::new_v4())),
+                kind: Set(if n % 2 == 0 {
+                    ApprovalKind::User
+                } else {
+                    ApprovalKind::Admin
+                }),
+                node_id: Set(NodeId(Uuid::new_v4())),
+                protocol: Set("SSH".into()),
+                username: Set("alice".into()),
+                user_id: Set(Uuid::new_v4()),
+                target: Set(format!("target-{n}")),
+                started: Set(started),
+                status: Set(status),
+                consumed_at: Set(consumed_at),
+                ..Default::default()
+            };
+
+        let tx = db.begin().await.unwrap();
+        for n in 0..EXPIRED {
+            // Both ways a request counts as inactive: unanswered, or consumed.
+            if n % 2 == 0 {
+                request(n, old, ApprovalRequestStatus::TimedOut, None)
+            } else {
+                request(n, old, ApprovalRequestStatus::Approved, Some(old))
+            }
+            .insert(&tx)
+            .await
+            .unwrap();
+        }
+        for n in 0..KEPT {
+            request(n, now, ApprovalRequestStatus::TimedOut, None)
+                .insert(&tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert_eq!(
+            SessionApprovalRequest::Entity::find()
+                .count(&db)
+                .await
+                .unwrap() as usize,
+            EXPIRED + KEPT
+        );
+
+        cleanup_db(
+            &db,
+            &recordings,
+            &Duration::from_secs(30 * 24 * 3600),
+            &Duration::from_secs(30 * 24 * 3600),
+        )
+        .await
+        .unwrap();
+
+        let remaining = SessionApprovalRequest::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), KEPT);
+        assert!(
+            remaining
+                .iter()
+                .all(|r| r.started > old + time::Duration::days(1))
+        );
 
         db.close().await.unwrap();
         std::fs::remove_dir_all(&root).unwrap();
