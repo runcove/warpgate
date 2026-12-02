@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
 use poem::Request;
+use poem::http::HeaderName;
 use poem::http::header::HOST;
 use poem::http::uri::Scheme;
 use warpgate_common::http_headers::{X_FORWARDED_HOST, X_FORWARDED_PROTO};
@@ -18,6 +19,18 @@ pub fn last_forwarded_header_value(value: &str) -> Option<&str> {
         .find(|value| !value.is_empty())
 }
 
+/// The value the nearest proxy put in a forwarding header. A proxy may add
+/// its own header line instead of extending the client's, so only the last
+/// line counts - the earlier ones are whatever the client sent.
+fn last_forwarded_value<'a>(req: &'a Request, name: &HeaderName) -> Option<&'a str> {
+    req.headers()
+        .get_all(name)
+        .iter()
+        .next_back()
+        .and_then(|value| value.to_str().ok())
+        .and_then(last_forwarded_header_value)
+}
+
 /// The host the client asked for: an authenticated cluster peer's word, else
 /// `X-Forwarded-Host` when trusted, else the `Host` header.
 pub fn trusted_host_header(should_trust_x_forwarded: bool, req: &Request) -> Option<String> {
@@ -30,11 +43,7 @@ pub fn trusted_host_header(should_trust_x_forwarded: bool, req: &Request) -> Opt
         return Some(host.to_string());
     }
 
-    if should_trust_x_forwarded
-        && let Some(host) = req
-            .header(&X_FORWARDED_HOST)
-            .and_then(last_forwarded_header_value)
-    {
+    if should_trust_x_forwarded && let Some(host) = last_forwarded_value(req, &X_FORWARDED_HOST) {
         return Some(host.to_string());
     }
 
@@ -59,9 +68,7 @@ pub fn trusted_proto(should_trust_x_forwarded: bool, req: &Request) -> Scheme {
     {
         proto
     } else if should_trust_x_forwarded
-        && let Some(proto) = req
-            .header(&X_FORWARDED_PROTO)
-            .and_then(last_forwarded_header_value)
+        && let Some(proto) = last_forwarded_value(req, &X_FORWARDED_PROTO)
         && let Ok(s) = Scheme::try_from(proto)
     {
         s
@@ -191,6 +198,23 @@ mod tests {
         let req = trusted_header_request(None, Some("http, https"));
 
         assert_eq!(trusted_proto(true, &req), Scheme::HTTPS);
+    }
+
+    #[test]
+    fn forwarded_values_come_from_the_last_header_line() {
+        let mut req = Request::builder()
+            .header(&X_FORWARDED_HOST, "client.example")
+            .header(&X_FORWARDED_PROTO, "https")
+            .finish();
+        let headers = req.headers_mut();
+        headers.append(&X_FORWARDED_HOST, "public.example".parse().unwrap());
+        headers.append(&X_FORWARDED_PROTO, "http".parse().unwrap());
+
+        assert_eq!(
+            trusted_host_header(true, &req),
+            Some("public.example".to_string())
+        );
+        assert_eq!(trusted_proto(true, &req), Scheme::HTTP);
     }
 
     #[test]
