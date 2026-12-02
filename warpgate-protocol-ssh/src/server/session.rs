@@ -2778,6 +2778,59 @@ mod tests {
                 assert_eq!(s.session.held_direct_opens.len(), MAX_HELD_DIRECT_OPENS);
             }
 
+            /// Session channels opened while the target is not connected are
+            /// capped with the held forwards: up to the cap are accepted, the
+            /// excess is rejected, and nothing past the cap is registered.
+            #[tokio::test]
+            async fn pending_session_channels_are_capped() {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(dir.path().join("recordings")).unwrap();
+                let params = GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap();
+                let mut s = sign_in_with(INSIDE, params).await;
+                let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+                s.session.rc_tx = tx;
+                // The not-yet-connected client queues the open and answers Ok
+                tokio::spawn(async move {
+                    while let Some((_, reply)) = sent.recv().await {
+                        let _ = reply.map(|r| r.send(Ok(())));
+                    }
+                });
+                assert_ne!(s.session.rc_state, RCState::Connected);
+                for i in 1..=MAX_HELD_DIRECT_OPENS as u32 {
+                    let open = FakeOpen::default();
+                    s.session
+                        ._channel_open_session(server_channel(i), open.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(open.accepted(), Some(true), "open {i} is accepted");
+                }
+                assert_eq!(s.session.channels.values().count(), MAX_HELD_DIRECT_OPENS);
+
+                let extra = FakeOpen::default();
+                s.session
+                    ._channel_open_session(
+                        server_channel(MAX_HELD_DIRECT_OPENS as u32 + 1),
+                        extra.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(extra.accepted(), Some(false), "rejected");
+                assert_eq!(s.session.channels.values().count(), MAX_HELD_DIRECT_OPENS);
+
+                // The cap is shared with held forwards
+                let fwd = FakeOpen::default();
+                s.session
+                    ._channel_open_direct_tcpip(
+                        server_channel(MAX_HELD_DIRECT_OPENS as u32 + 2),
+                        direct_tcpip(),
+                        fwd.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(fwd.accepted(), Some(false), "forward rejected too");
+                assert!(s.session.held_direct_opens.is_empty());
+            }
+
             /// A shell parked for an approval gate is recorded when the gate
             /// lets it through; if that start is refused, the connect that
             /// follows the stamp must not dial the target, and a forward held
@@ -5717,14 +5770,8 @@ impl ServerSession {
             }
 
             ServerHandlerEvent::ChannelOpenSession(server_channel_id, reply) => {
-                info!(channel=%server_channel_id.0, "Opening session channel");
-                self._channel_open(
-                    server_channel_id,
-                    ChannelOperation::OpenShell,
-                    None,
-                    reply.0,
-                )
-                .await?;
+                self._channel_open_session(server_channel_id, reply.0)
+                    .await?;
             }
 
             ServerHandlerEvent::SubsystemRequest(server_channel_id, name, reply) => {
@@ -6382,7 +6429,7 @@ impl ServerSession {
                     .await;
                 return Ok(());
             }
-            if self.held_direct_opens.len() >= MAX_HELD_DIRECT_OPENS {
+            if self.pending_client_opens() >= MAX_HELD_DIRECT_OPENS {
                 warn!(%channel, "Too many port forwards awaiting the target session, refusing");
                 open_handle
                     .reject(ChannelOpenFailure::ResourceShortage)
@@ -6445,6 +6492,36 @@ impl ServerSession {
             let _ = self.maybe_connect_remote().await;
         }
         self._channel_open(channel, operation, recorder, open_handle)
+            .await
+    }
+
+    /// Client opens held while the target connection is pending: the held
+    /// direct forwards plus the session channels already registered. Zero
+    /// once connected, where the target answers and bounds them.
+    fn pending_client_opens(&self) -> usize {
+        if self.rc_state == RCState::Connected {
+            return 0;
+        }
+        self.held_direct_opens.len() + self.channels.values().count()
+    }
+
+    /// A session channel open from the client. Before the target is connected
+    /// the open is queued and answered at once, so it is counted against the
+    /// same cap as the held forwards (see [`Self::pending_client_opens`]).
+    async fn _channel_open_session(
+        &mut self,
+        channel: ServerChannelId,
+        open_handle: impl OpenReply,
+    ) -> Result<()> {
+        if self.pending_client_opens() >= MAX_HELD_DIRECT_OPENS {
+            warn!(%channel, "Too many channel opens awaiting the target connection, refusing");
+            open_handle
+                .reject(ChannelOpenFailure::ResourceShortage)
+                .await;
+            return Ok(());
+        }
+        info!(channel=%channel.0, "Opening session channel");
+        self._channel_open(channel, ChannelOperation::OpenShell, None, open_handle)
             .await
     }
 
