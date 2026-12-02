@@ -57,6 +57,7 @@ use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
 use super::channel_registry::{Channel, ChannelRegistry};
 use super::channel_writer::ChannelWriter;
 use super::event_intake::EventIntake;
+use super::exec_recording::is_scp_transfer;
 use super::russh_handler::{ChannelInputs, ServerHandlerEvent};
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
@@ -86,6 +87,9 @@ const SERVER_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Target-requested channel opens that may await the client at once. More are
 /// refused
 const MAX_PENDING_SERVER_CHANNEL_OPENS: usize = 64;
+/// Direct forwards that may be held at once while the target session does not
+/// exist (menu or approval wait). More are rejected: nothing else bounds them
+const MAX_HELD_DIRECT_OPENS: usize = 64;
 
 /// The step-up window is re-read at least this often (live config, fresh SSO),
 /// and no sooner than the minimum, so a boundary never spins the loop.
@@ -2738,6 +2742,95 @@ mod tests {
                 );
             }
 
+            /// Forwards held for the target session are capped: past the cap
+            /// an open is rejected, not held.
+            #[tokio::test]
+            async fn held_direct_forwards_are_capped() {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(dir.path().join("recordings")).unwrap();
+                let params = GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap();
+                let mut s = sign_in_with(INSIDE, params).await;
+                enable_recordings(&s.db).await;
+                let (tx, _sent) = tokio::sync::mpsc::unbounded_channel();
+                s.session.rc_tx = tx;
+                for i in 1..=MAX_HELD_DIRECT_OPENS as u32 {
+                    s.session
+                        ._channel_open_direct_tcpip(
+                            server_channel(i),
+                            direct_tcpip(),
+                            FakeOpen::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(s.session.held_direct_opens.len(), MAX_HELD_DIRECT_OPENS);
+
+                let extra = FakeOpen::default();
+                s.session
+                    ._channel_open_direct_tcpip(
+                        server_channel(MAX_HELD_DIRECT_OPENS as u32 + 1),
+                        direct_tcpip(),
+                        extra.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(extra.accepted(), Some(false), "rejected");
+                assert_eq!(s.session.held_direct_opens.len(), MAX_HELD_DIRECT_OPENS);
+            }
+
+            /// Session channels opened while the target is not connected are
+            /// capped with the held forwards: up to the cap are accepted, the
+            /// excess is rejected, and nothing past the cap is registered.
+            #[tokio::test]
+            async fn pending_session_channels_are_capped() {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(dir.path().join("recordings")).unwrap();
+                let params = GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap();
+                let mut s = sign_in_with(INSIDE, params).await;
+                let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+                s.session.rc_tx = tx;
+                // The not-yet-connected client queues the open and answers Ok
+                tokio::spawn(async move {
+                    while let Some((_, reply)) = sent.recv().await {
+                        let _ = reply.map(|r| r.send(Ok(())));
+                    }
+                });
+                assert_ne!(s.session.rc_state, RCState::Connected);
+                for i in 1..=MAX_HELD_DIRECT_OPENS as u32 {
+                    let open = FakeOpen::default();
+                    s.session
+                        ._channel_open_session(server_channel(i), open.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(open.accepted(), Some(true), "open {i} is accepted");
+                }
+                assert_eq!(s.session.channels.values().count(), MAX_HELD_DIRECT_OPENS);
+
+                let extra = FakeOpen::default();
+                s.session
+                    ._channel_open_session(
+                        server_channel(MAX_HELD_DIRECT_OPENS as u32 + 1),
+                        extra.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(extra.accepted(), Some(false), "rejected");
+                assert_eq!(s.session.channels.values().count(), MAX_HELD_DIRECT_OPENS);
+
+                // The cap is shared with held forwards
+                let fwd = FakeOpen::default();
+                s.session
+                    ._channel_open_direct_tcpip(
+                        server_channel(MAX_HELD_DIRECT_OPENS as u32 + 2),
+                        direct_tcpip(),
+                        fwd.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(fwd.accepted(), Some(false), "forward rejected too");
+                assert!(s.session.held_direct_opens.is_empty());
+            }
+
             /// A shell parked for an approval gate is recorded when the gate
             /// lets it through; if that start is refused, the connect that
             /// follows the stamp must not dial the target, and a forward held
@@ -3653,7 +3746,7 @@ mod tests {
                 let mut r = connected_shell(true).await;
                 let (input, output, _) = exec_with_record_scp_off(
                     &mut r,
-                    b"scp -V; exec sftp-server",
+                    b"scp -t /tmp/upload",
                     b"client-bytes",
                     b"server-bytes",
                 )
@@ -3689,7 +3782,7 @@ mod tests {
                 let mut r = connected_shell(false).await;
                 let (input, output, error) = exec_with_record_scp_off(
                     &mut r,
-                    b"scp -V; exec sftp-server",
+                    b"scp -t /tmp/upload",
                     b"client-bytes",
                     b"server-bytes",
                 )
@@ -5677,14 +5770,8 @@ impl ServerSession {
             }
 
             ServerHandlerEvent::ChannelOpenSession(server_channel_id, reply) => {
-                info!(channel=%server_channel_id.0, "Opening session channel");
-                self._channel_open(
-                    server_channel_id,
-                    ChannelOperation::OpenShell,
-                    None,
-                    reply.0,
-                )
-                .await?;
+                self._channel_open_session(server_channel_id, reply.0)
+                    .await?;
             }
 
             ServerHandlerEvent::SubsystemRequest(server_channel_id, name, reply) => {
@@ -6342,6 +6429,13 @@ impl ServerSession {
                     .await;
                 return Ok(());
             }
+            if self.pending_client_opens() >= MAX_HELD_DIRECT_OPENS {
+                warn!(%channel, "Too many port forwards awaiting the target session, refusing");
+                open_handle
+                    .reject(ChannelOpenFailure::ResourceShortage)
+                    .await;
+                return Ok(());
+            }
             // Unlike a session channel, a direct channel is the whole
             // interaction, so the connection is initiated here: this starts
             // the approval gate if nothing else has yet.
@@ -6398,6 +6492,36 @@ impl ServerSession {
             let _ = self.maybe_connect_remote().await;
         }
         self._channel_open(channel, operation, recorder, open_handle)
+            .await
+    }
+
+    /// Client opens held while the target connection is pending: the held
+    /// direct forwards plus the session channels already registered. Zero
+    /// once connected, where the target answers and bounds them.
+    fn pending_client_opens(&self) -> usize {
+        if self.rc_state == RCState::Connected {
+            return 0;
+        }
+        self.held_direct_opens.len() + self.channels.values().count()
+    }
+
+    /// A session channel open from the client. Before the target is connected
+    /// the open is queued and answered at once, so it is counted against the
+    /// same cap as the held forwards (see [`Self::pending_client_opens`]).
+    async fn _channel_open_session(
+        &mut self,
+        channel: ServerChannelId,
+        open_handle: impl OpenReply,
+    ) -> Result<()> {
+        if self.pending_client_opens() >= MAX_HELD_DIRECT_OPENS {
+            warn!(%channel, "Too many channel opens awaiting the target connection, refusing");
+            open_handle
+                .reject(ChannelOpenFailure::ResourceShortage)
+                .await;
+            return Ok(());
+        }
+        info!(channel=%channel.0, "Opening session channel");
+        self._channel_open(channel, ChannelOperation::OpenShell, None, open_handle)
             .await
     }
 
@@ -6502,8 +6626,7 @@ impl ServerSession {
         })?;
         info!(channel=%channel_id, command=%command, "Exec command");
 
-        let is_scp = command == "scp" || command.starts_with("scp ");
-        let should_record = if is_scp {
+        let should_record = if is_scp_transfer(command) {
             let db = &self.services.db;
             let should_record = Parameters::Entity::get(db)
                 .await
@@ -7230,13 +7353,24 @@ impl ServerSession {
             return russh::server::Auth::reject();
         }
 
+        let AuthSelector::User { username, .. } = &selector else {
+            return russh::server::Auth::reject();
+        };
+
+        // Blocked IPs, locked users and IPs outside the user's ranges are
+        // rejected here, before the key lookup can tell them anything
+        let auth_result = match self.try_auth_lazy(&selector, None).await {
+            Ok(AuthResult::Rejected) | Err(_) => return russh::server::Auth::reject(),
+            Ok(auth_result) => auth_result,
+        };
+
         if matches!(
             self.try_validate_public_key_offer(
-                &selector,
-                Some(AuthCredential::PublicKey {
+                username,
+                &AuthCredential::PublicKey {
                     kind: key.algorithm(),
                     public_key_bytes: Bytes::from(key.public_key_bytes()),
-                }),
+                },
             )
             .await,
             Ok(true)
@@ -7244,8 +7378,8 @@ impl ServerSession {
             return russh::server::Auth::Accept;
         }
 
-        match self.try_auth_lazy(&selector, None).await {
-            Ok(AuthResult::Need(kinds)) => russh::server::Auth::Reject {
+        match auth_result {
+            AuthResult::Need(kinds) => russh::server::Auth::Reject {
                 proceed_with_methods: Some(self.get_remaining_auth_methods(kinds)),
                 partial_success: false,
             },
@@ -7812,28 +7946,19 @@ impl ServerSession {
         m
     }
 
+    /// Adds nothing to the auth state, and a miss is not a failed login.
+    /// Does no login protection checks
     async fn try_validate_public_key_offer(
         &self,
-        selector: &AuthSelector,
-        credential: Option<AuthCredential>,
+        username: &str,
+        credential: &AuthCredential,
     ) -> Result<bool> {
-        match selector {
-            AuthSelector::User { username, .. } => {
-                let cp = self.services.config_provider.clone();
-
-                if let Some(credential) = credential {
-                    // The offer phase only asks whether the key would work;
-                    // nothing is added to the auth state here.
-                    return Ok(cp
-                        .validate_credential(username, &credential)
-                        .await?
-                        .is_some());
-                }
-
-                Ok(false)
-            }
-            AuthSelector::Ticket { .. } => Ok(false),
-        }
+        Ok(self
+            .services
+            .config_provider
+            .validate_credential(username, credential)
+            .await?
+            .is_some())
     }
 
     /// As try_auth_lazy is called multiple times, this memoization prevents
