@@ -61,6 +61,14 @@ fn is_impersonation_header(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("impersonate-")
 }
 
+/// A request-header-auth header (`X-Remote-User`, `X-Remote-Group`,
+/// `X-Remote-Extra-*`). A cluster that trusts these from its front proxy
+/// would take a client-supplied one as an identity, so they are never
+/// forwarded.
+fn is_request_header_auth_header(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("x-remote-")
+}
+
 /// Request-header filter for the Kubernetes API: the shared forwarding rules
 /// (hop-by-hop, `Connection`-listed and framing headers are dropped), except
 /// that `Accept-Encoding` is kept.
@@ -394,7 +402,7 @@ async fn _handle_normal_request_inner(
     for (name, value) in req.headers() {
         // Client-supplied impersonation must never reach the cluster (nor be
         // recorded or logged), so drop it at the point of ingestion.
-        if is_impersonation_header(name.as_str()) {
+        if is_impersonation_header(name.as_str()) || is_request_header_auth_header(name.as_str()) {
             continue;
         }
         // Still forward Accept-Encoding to allow for chunked encoding
@@ -1297,8 +1305,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        ForwardFilter, copy_upstream_response_headers, is_impersonation_header, named_target_path,
-        redact_headers, should_forward_to_cluster,
+        ForwardFilter, copy_upstream_response_headers, is_impersonation_header,
+        is_request_header_auth_header, named_target_path, redact_headers,
+        should_forward_to_cluster,
     };
 
     #[test]
@@ -1397,6 +1406,36 @@ mod tests {
         assert!(is_impersonation_header("IMPERSONATE-Extra-scopes"));
         assert!(!is_impersonation_header("authorization"));
         assert!(!is_impersonation_header("accept"));
+    }
+
+    #[test]
+    fn request_header_auth_headers_are_not_forwarded() {
+        for name in [
+            "X-Remote-User",
+            "x-remote-group",
+            "X-REMOTE-EXTRA-scopes",
+            "x-remote-uid",
+        ] {
+            assert!(is_request_header_auth_header(name), "{name}");
+        }
+        for name in ["accept", "authorization", "x-custom", "x-forwarded-for"] {
+            assert!(!is_request_header_auth_header(name), "{name}");
+        }
+
+        // The same filter the request loop applies, over a real header map.
+        let mut client = http::HeaderMap::new();
+        client.insert("X-Remote-User", "system:admin".parse().unwrap());
+        client.insert("x-remote-group", "system:masters".parse().unwrap());
+        client.insert("x-remote-extra-scopes", "all".parse().unwrap());
+        client.insert("accept", "application/json".parse().unwrap());
+        let forwarded: Vec<_> = client
+            .keys()
+            .filter(|k| {
+                !is_impersonation_header(k.as_str()) && !is_request_header_auth_header(k.as_str())
+            })
+            .map(http::HeaderName::as_str)
+            .collect();
+        assert_eq!(forwarded, ["accept"]);
     }
 
     #[test]
