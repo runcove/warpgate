@@ -106,7 +106,7 @@ impl<C: Send + 'static> ListenerSupervisor<C> {
             ListenerStatus {
                 name: self.name.to_string(),
                 state,
-                address: endpoint.address().to_string(),
+                address: address_text(endpoint),
                 error,
                 certificates,
             },
@@ -378,6 +378,15 @@ pub async fn validate_tls(
     Ok(loaded)
 }
 
+/// Every address of `endpoint`, comma-separated, for the listener status.
+fn address_text(endpoint: &ListenEndpoint) -> String {
+    endpoint
+        .addresses()
+        .map(|address| address.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -395,6 +404,17 @@ mod tests {
 
     fn endpoint(port: u16) -> ListenEndpoint {
         ListenEndpoint::from(SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    #[test]
+    fn status_address_shows_every_listen_address() {
+        assert_eq!(address_text(&endpoint(8888)), "127.0.0.1:8888");
+        let many = ListenEndpoint::from_addresses([
+            SocketAddr::from(([127, 0, 0, 1], 8888)),
+            "[::1]:8888".parse::<SocketAddr>().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(address_text(&many), "127.0.0.1:8888, [::1]:8888");
     }
 
     fn params(port: u16, enabled: bool) -> ListenerParams {

@@ -120,9 +120,11 @@ With `force=1`:
   `last_sso_at` means"), so a `force=1` that comes back succeeds only
   with a fresh stamp;
 - the authorize request carries `prompt=login` (except where the provider
-  type rejects it; see the per-provider paragraph below) and `max_age=0`, so
-  an identity provider that honours them asks the user to sign in again
-  rather than resume its own session. Every other SSO start (the login page's
+  type rejects it; see the per-provider paragraph below) and no `max_age`, so
+  an identity provider that honours it asks the user to sign in again rather
+  than resume its own session (`max_age=0` is not sent: some providers treat
+  it as "sign-in required" however recent the sign-in, and never complete the
+  flow). Every other SSO start (the login page's
   provider buttons, the auto-redirect) never sends `prompt`, and sends
   `max_age` in seconds when HTTP step-up is configured, nothing otherwise. That `max_age` is
   `step_up_interval.http` less a margin of a quarter of it (at most one hour),
@@ -147,12 +149,11 @@ Per provider type:
   (developers.google.com/identity/openid-connect/reference). Google returns
   `auth_time` only when the Google app is In production, Verified, and has
   "Session age claims" turned on (Settings > Advanced Settings), in addition
-  to the `claims` request. What users see: on Google, `force=1` essentially
-  never yields a fresh stamp (a `force=1` return stamps only from an
-  `auth_time` not older than the handshake, see below), so cove refuses a
-  request that needs a fresh sign-in unless the user actually signed in at
-  Google during that round (no Google session, for example after signing out
-  of Google) and the app reports `auth_time`. Under HTTP step-up, where Google
+  to the `claims` request. What users see: on Google, `force=1` always
+  fails. A `force=1` start sends Google neither `prompt` nor `max_age`, and a
+  `force=1` return is accepted only with an `auth_time` from after the flow
+  began (see below), which Google cannot be made to produce, so cove refuses a
+  request that needs a fresh sign-in through Google. Under HTTP step-up, where Google
   does report `auth_time`, a user whose Google session is older than the
   `max_age` and whose Warpgate session holds no recent stamp gets `sso_failed`
   on every plain start until they sign out of Google; retrying does not help.
@@ -166,10 +167,10 @@ Per provider type:
   rejects `prompt=login`, so it gets no `prompt`, and it does not document
   `max_age`, so it cannot be made to ask the user to sign in again.
 - **Apple** gets `max_age` and `claims` on every HTTP step-up start, and
-  `prompt=login` plus `max_age=0` on `force=1`. Whether Apple honours them is
+  `prompt=login` (no `max_age`) on `force=1`. Whether Apple honours them is
   unverified.
 - **Entra** (`azure`) and `custom` providers are treated the same way: `max_age`
-  and `claims` on every HTTP step-up start, and `prompt=login` plus `max_age=0`
+  and `claims` on every HTTP step-up start, and `prompt=login` (no `max_age`)
   on `force=1`. Whether they honour them, and whether they report `auth_time`,
   is the provider's behaviour.
 
@@ -222,8 +223,8 @@ treats a login exactly that old as still recent and resumes its session. The
 retry is older than `max_age`, so the provider asks for a new sign-in, which
 passes.
 
-Known limit: an identity provider that answers `prompt=login` / `max_age=0`
-from its own session, without asking the user to sign in again, returns the
+Known limit: an identity provider that answers `prompt=login` from its own
+session, without asking the user to sign in again, returns the
 same `auth_time` as before. That is not later than the session's stamp, so a
 `force=1` step-up fails with the no-recent-authentication refusal
 (`sso_failed`). The user must sign in again at the identity provider (sign out
@@ -823,6 +824,36 @@ or set `warpgate_public_url`.
 
 "Under" means `external_host` itself or a subdomain of it, on whole DNS
 labels (`session_cookie_base_host`); nothing is derived from a parent domain.
+
+## A ticket session on a bound host
+
+A ticket opened on a web target's own hostname (`?warpgate-ticket=`) holds a
+session there, as long as the hostname is the one bound to that ticket's own
+target. Before, the session cookie check refused it on a bound host that was
+not Warpgate's base host or a subdomain of it, so a deployment whose base host
+is `127.0.0.1` and whose target is bound to `localhost:<port>` accepted the
+ticket and then rejected the cookie.
+
+- **What changed:** the check admits a ticket session on a host that is neither
+  the base host nor a subdomain of it, only when the request's host, with its
+  port, is the host bound to that ticket's target, resolved as the catchall
+  resolves it. No other session is admitted by this: a control-plane sign-in is
+  still ignored on a bound host, a target-host session is checked as before,
+  and nothing about the base host, its subdomains or `localhost` changes.
+- **Production change (TLS deployments too):** a ticket opened on a web
+  target's own hostname that is not a subdomain of the base host now holds a
+  session there; before, the session cookie check cleared it on the request
+  that opened it. A hostname under the base host behaves as before.
+- **Refused as before:** a ticket for one target on another target's host, on
+  the base host's other names, or on a hostname that two targets are bound to
+  at any ports; a target that cannot be looked up; a request with no host.
+  The session is cleared in each case.
+- **Known limit, local set-up:** cookies ignore ports. With the base host
+  `127.0.0.1` and a target bound to `localhost:<p>`, another local listener on
+  `localhost:<q>` is sent the same ticket session cookie by the browser. A
+  hostname can be bound to one target only, so two targets cannot share it, but
+  nothing separates Warpgate's listener from another program on the same
+  hostname at a different port.
 
 ## A step-up ends older target-host sessions
 

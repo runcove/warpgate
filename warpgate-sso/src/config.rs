@@ -306,8 +306,8 @@ impl SsoInternalProviderConfig {
     }
 
     /// Whether the provider accepts `prompt=login` on an authorize request.
-    /// Google rejects it, so a forced login there relies on `max_age=0` and on
-    /// the `auth_time` check at the return.
+    /// Google rejects it, so a forced login there relies on the `auth_time`
+    /// check at the return alone.
     #[inline]
     pub const fn supports_prompt_login(&self) -> bool {
         !matches!(self, Self::Google { .. })
