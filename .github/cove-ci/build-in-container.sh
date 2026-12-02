@@ -94,9 +94,18 @@ SEL=$(node -e 'const c=JSON.parse(require("fs").readFileSync("warpgate-web/opena
   || fail "warpgate-web/openapitools.json sets storageDir, useDocker or repository, or cannot be read: the jar would not be found where it is put"
 [ "$SEL" = "$OPENAPI_GENERATOR_VERSION" ] || fail "openapitools.json selects generator $SEL, the pinned jar is $OPENAPI_GENERATOR_VERSION"
 OAG=warpgate-web/node_modules/@openapitools/openapi-generator-cli
-[ -d "$OAG" ] || fail "$OAG is not installed"
+[ -d "$OAG" ] && [ ! -L "$OAG" ] || fail "$OAG is not an installed plain directory"
+# The wrapper runs `java -jar` on THIS path, so this is the file that is checked:
+# its directory is created here (or must be a plain one), the target is removed
+# first, and after the install the installed file is hashed.
+[ ! -L "$OAG/versions" ] || fail "$OAG/versions is a symlink"
 mkdir -p "$OAG/versions"
-install -m 0644 "$JAR_IN" "$OAG/versions/$OPENAPI_GENERATOR_VERSION.jar"
+[ -d "$OAG/versions" ] && [ ! -L "$OAG/versions" ] || fail "$OAG/versions is not a plain directory"
+JAR_OUT="$OAG/versions/$OPENAPI_GENERATOR_VERSION.jar"
+rm -f "$JAR_OUT"
+install -m 0644 "$JAR_IN" "$JAR_OUT"
+[ -f "$JAR_OUT" ] && [ ! -L "$JAR_OUT" ] || fail "$JAR_OUT is not a plain file after the install"
+echo "${OPENAPI_GENERATOR_SHA256}  $JAR_OUT" | sha256sum -c - || fail "the installed OpenAPI generator jar does not match its pinned sha256"
 ( cd warpgate-web && npm run openapi:client:admin && npm run openapi:client:gateway )
 ( cd warpgate-web && npm run build )
 echo "---- the web build's licence evidence (data for the clean npm step, never trusted) ----"
