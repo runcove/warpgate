@@ -3693,7 +3693,7 @@ mod tests {
                 let mut r = connected_shell(true).await;
                 let (input, output, _) = exec_with_record_scp_off(
                     &mut r,
-                    b"scp -V; exec sftp-server",
+                    b"scp -t /tmp/upload",
                     b"client-bytes",
                     b"server-bytes",
                 )
@@ -3729,7 +3729,7 @@ mod tests {
                 let mut r = connected_shell(false).await;
                 let (input, output, error) = exec_with_record_scp_off(
                     &mut r,
-                    b"scp -V; exec sftp-server",
+                    b"scp -t /tmp/upload",
                     b"client-bytes",
                     b"server-bytes",
                 )
