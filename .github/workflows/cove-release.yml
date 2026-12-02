@@ -50,6 +50,15 @@ name: cove-release
 # docker socket or any DOCKER_* setting (the self-check refuses otherwise).
 # Containers are sized from the runner (nproc and MemTotal).
 #
+# THE OPENAPI GENERATOR JAR is not downloaded by the compile container. The web
+# build's npm wrapper would fetch it from Maven Central, which answers hosted
+# runners with HTTP 429. fetch-openapi-jar.sh (this repository's own) fetches it
+# on the runner with retries, checks the sha256 written in `env` above, and the
+# job docker-cps it into the created container at /openapi-generator-cli.jar;
+# build-in-container.sh checks the sha256 again and places it where the wrapper
+# looks, so the wrapper never downloads. A missing jar or a mismatch fails the
+# build; there is no fallback. The container still gets only what is copied in.
+#
 # THIRD-PARTY NOTICES, one file per target (the two link different crate
 # sets): THIRD-PARTY-NOTICES.txt for x86_64 and
 # THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt. Parts 1 to 6 come from the
@@ -64,8 +73,8 @@ name: cove-release
 # (the sandbox wrapper is installed into the compile container from the host
 # checkout, never from the tree copied into it). runcove keeps the canonical
 # copies, and while forge CI runs its warpgate-ci suite checks that the nine
-# runcove scripts here are byte-identical to its own. build-in-container.sh and
-# elf-check.py are this repository's own.
+# runcove scripts here are byte-identical to its own. build-in-container.sh,
+# fetch-openapi-jar.sh and elf-check.py are this repository's own.
 #
 # ASSETS of a Release (names unchanged from the forge's package):
 #   warpgate-<tag>-x86_64-unknown-linux-musl, BUILDINFO, THIRD-PARTY-NOTICES.txt, SHA256SUMS
@@ -151,6 +160,13 @@ env:
   NODE_VERSION: 24.22.2
   NODE_X64_SHA256: 48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
   NODE_ARM64_SHA256: eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
+  # The OpenAPI generator jar the web build runs (warpgate-web/openapitools.json pins
+  # 7.7.0). Fetched on the runner, outside the compile container, because Maven
+  # Central answers hosted runners with HTTP 429. Maven Central publishes a .sha1 and
+  # .md5 for it (no .sha256): the sha1 (41f26774ba0dbed788613a9c3062ddc6b9fcfdad)
+  # matches this jar, and so does a second download hashed with sha256sum (2 Dec 2026).
+  OPENAPI_GENERATOR_VERSION: 7.7.0
+  OPENAPI_GENERATOR_SHA256: 3a757276c31d249a4f06a14651b1ff1f1a5cf46e110a70adcc4a6a2834f85561
 
 jobs:
   which:
@@ -415,6 +431,12 @@ jobs:
       # OpenAPI generator), the musl compile and the in-container smoke. No
       # secret goes in: the source is copied in, never mounted, and the sandbox
       # wrapper checks from inside that no docker credential is visible.
+      # The OpenAPI generator's jar, fetched HERE on the runner (retries with
+      # backoff) and checked against the sha256 pin, so the compile container
+      # never has to reach Maven Central for it. No fallback: a failure stops the job.
+      - name: fetch the OpenAPI generator jar (sha256-pinned)
+        run: bash "$GITHUB_WORKSPACE/.github/cove-ci/fetch-openapi-jar.sh" "$RUNNER_TEMP/openapi-jar"
+
       - name: build warpgate for x86_64-unknown-linux-musl
         env:
           ZIG_SHA256: ${{ env.ZIG_X86_64_SHA256 }}
@@ -431,8 +453,10 @@ jobs:
             -e CARGO_BUILD_JOBS="$BUILD_CPUS" -e CARGO_INCREMENTAL=0 -e SOURCE_DATE_EPOCH=0 \
             -e FEATURES -e LTO -e TARGET -e ZIG_ARCH -e VERSION -e IS_RELEASE -e FORK_SHA -e REF -e RUN_ID -e BUILD_IMAGE \
             -e ZIG_VERSION -e ZIG_SHA256 -e NODE_VERSION -e NODE_SHA256 -e CARGO_ZIGBUILD_VERSION -e CARGO_ZIGBUILD_SHA256 \
+            -e OPENAPI_GENERATOR_VERSION -e OPENAPI_GENERATOR_SHA256 \
             -w /src "$BUILD_IMAGE" sh /sandbox-check/sandbox-exec.sh -- bash /build-in-container.sh
           docker cp "$WARPGATE_CI/build-in-container.sh" "$NAME":/build-in-container.sh
+          docker cp "$RUNNER_TEMP/openapi-jar/openapi-generator-cli.jar" "$NAME":/openapi-generator-cli.jar
           docker cp "$WARPGATE_SRC/." "$NAME":/src
           # The in-container sandbox self-check, from OUR checkout, delivered
           # after every other copy so nothing can land on it. Without it
@@ -771,6 +795,12 @@ jobs:
 
       # One container does all of it: the web assets, the aarch64 musl compile and
       # the smoke, which here RUNS the binary (this runner is aarch64).
+      # The OpenAPI generator's jar, fetched HERE on the runner (retries with
+      # backoff) and checked against the sha256 pin, so the compile container
+      # never has to reach Maven Central for it. No fallback: a failure stops the job.
+      - name: fetch the OpenAPI generator jar (sha256-pinned)
+        run: bash "$GITHUB_WORKSPACE/.github/cove-ci/fetch-openapi-jar.sh" "$RUNNER_TEMP/openapi-jar"
+
       - name: build warpgate for aarch64-unknown-linux-musl
         env:
           ZIG_SHA256: ${{ env.ZIG_AARCH64_SHA256 }}
@@ -788,8 +818,10 @@ jobs:
             -e CARGO_BUILD_JOBS="$BUILD_CPUS" -e CARGO_INCREMENTAL=0 -e SOURCE_DATE_EPOCH=0 \
             -e FEATURES -e LTO -e TARGET -e ZIG_ARCH -e VERSION -e IS_RELEASE -e FORK_SHA -e REF -e RUN_ID -e BUILD_IMAGE \
             -e ZIG_VERSION -e ZIG_SHA256 -e NODE_VERSION -e NODE_SHA256 -e CARGO_ZIGBUILD_VERSION -e CARGO_ZIGBUILD_SHA256 -e CARGO_ZIGBUILD_TRIPLE \
+            -e OPENAPI_GENERATOR_VERSION -e OPENAPI_GENERATOR_SHA256 \
             -w /src "$BUILD_IMAGE" sh /sandbox-check/sandbox-exec.sh -- bash /build-in-container.sh
           docker cp "$WARPGATE_CI/build-in-container.sh" "$NAME":/build-in-container.sh
+          docker cp "$RUNNER_TEMP/openapi-jar/openapi-generator-cli.jar" "$NAME":/openapi-generator-cli.jar
           docker cp "$WARPGATE_SRC/." "$NAME":/src
           # The in-container sandbox self-check, from OUR checkout, delivered
           # after every other copy so nothing can land on it.

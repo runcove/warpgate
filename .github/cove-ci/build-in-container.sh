@@ -13,6 +13,8 @@
 # Env (all required): TARGET ZIG_ARCH FEATURES LTO VERSION IS_RELEASE FORK_SHA
 #   REF RUN_ID BUILD_IMAGE ZIG_VERSION ZIG_SHA256 CARGO_ZIGBUILD_VERSION
 #   CARGO_ZIGBUILD_SHA256 NODE_VERSION NODE_SHA256
+#   OPENAPI_GENERATOR_VERSION OPENAPI_GENERATOR_SHA256 (and the jar itself at
+#   /openapi-generator-cli.jar, copied in from the runner: fetch-openapi-jar.sh)
 # Optional: CARGO_ZIGBUILD_TRIPLE (the release asset's triple; default <ZIG_ARCH>-unknown-linux-musl)
 # Out: /out (binary, BUILDINFO, SHA256SUMS; the aarch64 target's BUILDINFO and
 #   SHA256SUMS carry the target in their names) and /web-evidence (the web
@@ -25,12 +27,14 @@ trap 'echo "---- cgroup memory ----"; cat /sys/fs/cgroup/memory.peak /sys/fs/cgr
 fail() { echo "build-static: FAILED -- $*" >&2; exit 1; }
 T0=$(date +%s)
 
-for v in TARGET ZIG_ARCH FEATURES LTO VERSION IS_RELEASE FORK_SHA REF RUN_ID BUILD_IMAGE ZIG_VERSION ZIG_SHA256 CARGO_ZIGBUILD_VERSION CARGO_ZIGBUILD_SHA256 NODE_VERSION NODE_SHA256; do
+for v in TARGET ZIG_ARCH FEATURES LTO VERSION IS_RELEASE FORK_SHA REF RUN_ID BUILD_IMAGE ZIG_VERSION ZIG_SHA256 CARGO_ZIGBUILD_VERSION CARGO_ZIGBUILD_SHA256 NODE_VERSION NODE_SHA256 OPENAPI_GENERATOR_VERSION OPENAPI_GENERATOR_SHA256; do
   [ -n "${!v:-}" ] || fail "$v is not set"
 done
 [[ "$ZIG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "ZIG_SHA256 is not a 64-hex sha256 ('$ZIG_SHA256'): the pin for $ZIG_ARCH has not been filled in"
 [[ "$CARGO_ZIGBUILD_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "CARGO_ZIGBUILD_SHA256 is not a 64-hex sha256 ('$CARGO_ZIGBUILD_SHA256'): the pin for $ZIG_ARCH has not been filled in"
 [[ "$NODE_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "NODE_SHA256 is not a 64-hex sha256 ('$NODE_SHA256'): the pin for $ZIG_ARCH has not been filled in"
+
+[[ "$OPENAPI_GENERATOR_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "OPENAPI_GENERATOR_SHA256 is not a 64-hex sha256 ('$OPENAPI_GENERATOR_SHA256')"
 
 # Which target this is, and the machine it must be. The container is of the
 # runner's architecture, so the binary can be run below.
@@ -77,6 +81,22 @@ cargo --version   # installs the rust-toolchain.toml nightly, as Dockerfile.cove
 rustup target add "$TARGET"
 echo "---- web assets (the macOS build's sequence; RustEmbed puts them in the binary) ----"
 ( cd warpgate-web && npm ci --ignore-scripts )
+# The OpenAPI generator's jar comes from the runner (sha256-pinned there), never
+# from Maven Central: the npm wrapper downloads it only when
+# <storage>/<version>.jar is missing, so put it there, after checking it again
+# and that it is the version warpgate-web/openapitools.json selects. A missing
+# jar, a wrong hash or another selected version stops the build; the wrapper
+# is never left to download.
+JAR_IN=/openapi-generator-cli.jar
+[ -f "$JAR_IN" ] && [ ! -L "$JAR_IN" ] || fail "$JAR_IN is missing: the runner did not hand in the OpenAPI generator jar"
+echo "${OPENAPI_GENERATOR_SHA256}  $JAR_IN" | sha256sum -c - || fail "the OpenAPI generator jar does not match its pinned sha256"
+SEL=$(node -e 'const c=JSON.parse(require("fs").readFileSync("warpgate-web/openapitools.json","utf8"))["generator-cli"]; if(c.storageDir||c.useDocker||c.repository) process.exit(3); process.stdout.write(String(c.version))') \
+  || fail "warpgate-web/openapitools.json sets storageDir, useDocker or repository, or cannot be read: the jar would not be found where it is put"
+[ "$SEL" = "$OPENAPI_GENERATOR_VERSION" ] || fail "openapitools.json selects generator $SEL, the pinned jar is $OPENAPI_GENERATOR_VERSION"
+OAG=warpgate-web/node_modules/@openapitools/openapi-generator-cli
+[ -d "$OAG" ] || fail "$OAG is not installed"
+mkdir -p "$OAG/versions"
+install -m 0644 "$JAR_IN" "$OAG/versions/$OPENAPI_GENERATOR_VERSION.jar"
 ( cd warpgate-web && npm run openapi:client:admin && npm run openapi:client:gateway )
 ( cd warpgate-web && npm run build )
 echo "---- the web build's licence evidence (data for the clean npm step, never trusted) ----"
@@ -157,6 +177,7 @@ cp "$BIN" "/out/$OUTBIN"
   echo "build image: $BUILD_IMAGE"
   echo "zig: $(zig version) (sha256 $ZIG_SHA256)  cargo-zigbuild: $CARGO_ZIGBUILD_VERSION (sha256 $CARGO_ZIGBUILD_SHA256)"
   echo "node: $NODE_VERSION (sha256 $NODE_SHA256)"
+  echo "openapi-generator-cli jar: $OPENAPI_GENERATOR_VERSION (sha256 $OPENAPI_GENERATOR_SHA256)"
   echo "rustc: $(rustc -V)"
   echo "SOURCE_DATE_EPOCH: ${SOURCE_DATE_EPOCH:-unset}"
   echo "cargo zigbuild seconds: $took (cold, no compiler cache); whole script $(( $(date +%s) - T0 ))"
