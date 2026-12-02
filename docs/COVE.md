@@ -316,7 +316,7 @@ says the identity provider reported the user's last sign-in at that time (see
 ### Keys
 
 `GET /@warpgate/api/statement-keys` (no authentication; a host bound to a
-target answers 404) returns `[{kid, alg: "Ed25519", public_key, signing}]`;
+target, and an unbound host under `external_host`, answer 404) returns `[{kid, alg: "Ed25519", public_key, signing}]`;
 `signing` is true for the one key that signs. The list is empty, and nothing
 is signed, when `WARPGATE_ENCRYPTION_KEY` is not set. The private half is
 stored encrypted, never shown by any API, UI or log.
@@ -797,6 +797,33 @@ ticket, gets no page from the target.
   read from the config file only; the admin API and UI cannot change it. It is
   meant to be turned off again once every web target has a hostname.
 - The default is `false`. Bound targets behave the same either way.
+
+## Warpgate's own routes on hosts under `external_host`
+
+Every `/@warpgate` and `/_warpgate` route except `/api/health` answers 404 on
+a host under `external_host` that is none of
+`external_host`, `http.external_host` (the control-plane host) or a host bound
+to a target. That covers the admin API with a token, the statement keys, the
+shell and the login. Management routes are served only on the external host,
+the control-plane host and bound hosts (which serve the narrower set above).
+A well-formed host outside `external_host` (an IP address, `localhost`, a bare
+name, another domain) is not affected, and nothing is refused when no
+`external_host` is set. With `external_host` set, a request with no usable
+Host, or with a Host that is not a plain `host[:port]` (an empty label, for
+example), is refused with 404 wherever it claims to be, since it cannot be
+placed outside `external_host`. A cluster peer's forwarded request is not
+refused.
+
+With `http.serve_unbound_http_targets: true`, an unbound target on such a
+subdomain can no longer be signed into there.
+
+A deployment whose cove web UI is served on a host under `external_host` that
+is not cove's registered (bound) target, with `warpgate_public_url` unset,
+would start sign-in on a host that answers 404. Bind that host to the target
+or set `warpgate_public_url`.
+
+"Under" means `external_host` itself or a subdomain of it, on whole DNS
+labels (`session_cookie_base_host`); nothing is derived from a parent domain.
 
 ## A ticket session on a bound host
 

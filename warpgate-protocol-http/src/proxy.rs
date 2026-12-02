@@ -431,7 +431,7 @@ fn normalised_host(host: &str) -> Option<String> {
 /// Whether `host` is `base_host` or a subdomain of it, on whole DNS labels,
 /// case-insensitively, ignoring one trailing dot and any port. False when
 /// either is empty (an empty base matches nothing).
-fn host_is_within(host: &str, base_host: &str) -> bool {
+pub(crate) fn host_is_within(host: &str, base_host: &str) -> bool {
     let (Some(host), Some(base)) = (normalised_host(host), normalised_host(base_host)) else {
         return false;
     };
