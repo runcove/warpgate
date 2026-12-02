@@ -87,6 +87,9 @@ const SERVER_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Target-requested channel opens that may await the client at once. More are
 /// refused
 const MAX_PENDING_SERVER_CHANNEL_OPENS: usize = 64;
+/// Direct forwards that may be held at once while the target session does not
+/// exist (menu or approval wait). More are rejected: nothing else bounds them
+const MAX_HELD_DIRECT_OPENS: usize = 64;
 
 /// The step-up window is re-read at least this often (live config, fresh SSO),
 /// and no sooner than the minimum, so a boundary never spins the loop.
@@ -2737,6 +2740,42 @@ mod tests {
                     !sent.iter().any(|c| matches!(c, RCCommand::Connect(_))),
                     "dialled from the stamp: {sent:?}"
                 );
+            }
+
+            /// Forwards held for the target session are capped: past the cap
+            /// an open is rejected, not held.
+            #[tokio::test]
+            async fn held_direct_forwards_are_capped() {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(dir.path().join("recordings")).unwrap();
+                let params = GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap();
+                let mut s = sign_in_with(INSIDE, params).await;
+                enable_recordings(&s.db).await;
+                let (tx, _sent) = tokio::sync::mpsc::unbounded_channel();
+                s.session.rc_tx = tx;
+                for i in 1..=MAX_HELD_DIRECT_OPENS as u32 {
+                    s.session
+                        ._channel_open_direct_tcpip(
+                            server_channel(i),
+                            direct_tcpip(),
+                            FakeOpen::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(s.session.held_direct_opens.len(), MAX_HELD_DIRECT_OPENS);
+
+                let extra = FakeOpen::default();
+                s.session
+                    ._channel_open_direct_tcpip(
+                        server_channel(MAX_HELD_DIRECT_OPENS as u32 + 1),
+                        direct_tcpip(),
+                        extra.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(extra.accepted(), Some(false), "rejected");
+                assert_eq!(s.session.held_direct_opens.len(), MAX_HELD_DIRECT_OPENS);
             }
 
             /// A shell parked for an approval gate is recorded when the gate
@@ -6340,6 +6379,13 @@ impl ServerSession {
             {
                 open_handle
                     .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+            if self.held_direct_opens.len() >= MAX_HELD_DIRECT_OPENS {
+                warn!(%channel, "Too many port forwards awaiting the target session, refusing");
+                open_handle
+                    .reject(ChannelOpenFailure::ResourceShortage)
                     .await;
                 return Ok(());
             }
