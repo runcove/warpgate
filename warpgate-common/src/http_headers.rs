@@ -117,6 +117,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn underscore_spellings_of_unforwarded_headers_are_not_forwarded() {
+        for name in [
+            "proxy_authorization",
+            "x_forwarded_for",
+            "x_warpgate_ticket",
+        ] {
+            assert!(
+                !may_forward_header(&HeaderName::from_static(name)),
+                "{name}"
+            );
+        }
+        assert!(may_forward_header(&HeaderName::from_static(
+            "x_custom_thing"
+        )));
+    }
+
+    #[test]
     fn hop_by_hop_headers_are_not_forwarded() {
         for name in [
             "connection",
