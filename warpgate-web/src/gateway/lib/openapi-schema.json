@@ -2305,9 +2305,9 @@
           "control_plane_host": {
             "type": "string"
           },
-          "cookie_domain": {
+          "redirect_base_host": {
             "type": "string",
-            "description": "The domain the session cookie is shared across (this host and its\nsubdomains); unset when the cookie is host-only."
+            "description": "The base host a post-login redirect may target: this host and its\nsubdomains. Unset when only same-origin redirects are allowed."
           },
           "ports": {
             "$ref": "#/components/schemas/PortsInfo"

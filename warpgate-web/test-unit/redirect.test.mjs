@@ -28,7 +28,7 @@ test('a same-origin next is kept, relative or absolute', () => {
     )
 })
 
-test('an https next on the cookie domain or a subdomain is accepted', () => {
+test('an https next on the redirect base host or a subdomain is accepted', () => {
     assert.equal(
         check('https://app.warp.example.com/path?q=1#h'),
         'https://app.warp.example.com/path?q=1#h',
@@ -47,7 +47,7 @@ test('an https next on the cookie domain or a subdomain is accepted', () => {
     )
 })
 
-test('the cookie domain itself is accepted from a bound host', () => {
+test('the redirect base host itself is accepted from a bound host', () => {
     const boundPage = {
         origin: 'https://app.warp.example.com',
         protocol: 'https:',
@@ -112,7 +112,7 @@ test('plain http is accepted only from a plain-http page', () => {
     )
 })
 
-test('without a cookie domain no other origin is accepted', () => {
+test('without a redirect base host no other origin is accepted', () => {
     for (const domain of [undefined, null, '', '.', '  ']) {
         assert.equal(
             sanitizeRedirect(

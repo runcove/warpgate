@@ -191,7 +191,7 @@ impl ProtocolServer for HTTPProtocolServer {
         // The base host (e.g., ".warp.example.com") the session cookie used to be
         // shared across: the cookie is host-only now (`CookieGateMiddleware`),
         // and this is only where a browser's old cookie is expired. The info API
-        // reports the same host (`cookie_domain`), and the login page sends the
+        // reports the same host (`redirect_base_host`), and the login page sends the
         // browser on only to it and its subdomains.
         let base_cookie_domain: Option<String> = {
             let config = self.services.config.lock().await;
