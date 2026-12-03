@@ -1640,7 +1640,7 @@ mod tests {
 
     const BROWSER_ACCEPT: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
 
-    /// The host the info API reports as `cookie_domain`: the configured
+    /// The host the info API reports as `redirect_base_host`: the configured
     /// external host, without a port, and nothing when none is set.
     #[tokio::test]
     async fn session_cookie_base_host_is_the_external_host() {

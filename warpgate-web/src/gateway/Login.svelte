@@ -115,7 +115,11 @@
 
     function success() {
         const next = nextURL
-            ? sanitizeRedirect(nextURL, location, get(serverInfo)?.cookieDomain)
+            ? sanitizeRedirect(
+                  nextURL,
+                  location,
+                  get(serverInfo)?.redirectBaseHost,
+              )
             : undefined
         const target = onControlPlane(
             get(serverInfo),

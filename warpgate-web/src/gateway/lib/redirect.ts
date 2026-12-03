@@ -3,12 +3,13 @@
 // A `next` on this page's own origin is always accepted. A `next` on another
 // origin is accepted only when it is written as an absolute http(s) URL, its
 // scheme is https (or http when this page is itself http), it carries no
-// userinfo, and its host is the session cookie's domain or a subdomain of it:
-// the hosts the server shares the session with, such as a target bound to its
-// own subdomain. Anything else is dropped and the caller falls back to home.
+// userinfo, and its host is the redirect base host or a subdomain of it, such
+// as a target bound to its own subdomain. Anything else is dropped and the
+// caller falls back to home.
 //
-// `cookieDomain` is the domain the server scopes the session cookie to
-// (`cookieDomain` in the instance info); without it no other origin is accepted.
+// `redirectBaseHost` is the base host the server allows a redirect to
+// (`redirectBaseHost` in the instance info); without it no other origin is
+// accepted.
 
 const ABSOLUTE_HTTP_URL = /^https?:\/\//i
 
@@ -24,7 +25,7 @@ function hostIsUnder(hostname: string, domain: string): boolean {
 export function sanitizeRedirect(
     url: string,
     page: { origin: string; protocol: string },
-    cookieDomain?: string | null,
+    redirectBaseHost?: string | null,
 ): string | undefined {
     let resolved: URL
     try {
@@ -35,7 +36,7 @@ export function sanitizeRedirect(
     if (resolved.origin === page.origin) {
         return resolved.href
     }
-    if (!cookieDomain || !ABSOLUTE_HTTP_URL.test(url)) {
+    if (!redirectBaseHost || !ABSOLUTE_HTTP_URL.test(url)) {
         return undefined
     }
     const schemeAllowed =
@@ -45,7 +46,7 @@ export function sanitizeRedirect(
         !schemeAllowed ||
         resolved.username !== '' ||
         resolved.password !== '' ||
-        !hostIsUnder(resolved.hostname, cookieDomain)
+        !hostIsUnder(resolved.hostname, redirectBaseHost)
     ) {
         return undefined
     }
