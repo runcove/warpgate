@@ -1094,6 +1094,9 @@
           },
           "401": {
             "description": ""
+          },
+          "403": {
+            "description": "Issuing a token from a token would let a leaked token renew itself\nindefinitely, so a fresh token requires a web session."
           }
         },
         "security": [
