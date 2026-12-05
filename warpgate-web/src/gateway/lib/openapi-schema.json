@@ -702,9 +702,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
@@ -744,9 +741,6 @@
               }
             }
           },
-          "401": {
-            "description": ""
-          },
           "422": {
             "description": "",
             "content": {
@@ -762,9 +756,6 @@
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -797,15 +788,9 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -835,9 +820,6 @@
           "204": {
             "description": ""
           },
-          "401": {
-            "description": ""
-          },
           "403": {
             "description": ""
           },
@@ -846,9 +828,6 @@
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -882,17 +861,11 @@
               }
             }
           },
-          "401": {
-            "description": ""
-          },
           "403": {
             "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -922,9 +895,6 @@
           "204": {
             "description": ""
           },
-          "401": {
-            "description": ""
-          },
           "403": {
             "description": ""
           },
@@ -933,9 +903,6 @@
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -968,15 +935,9 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -1006,17 +967,11 @@
           "200": {
             "description": ""
           },
-          "401": {
-            "description": ""
-          },
           "404": {
             "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -1042,9 +997,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
@@ -1091,15 +1043,9 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -1127,9 +1073,6 @@
         ],
         "responses": {
           "204": {
-            "description": ""
-          },
-          "401": {
             "description": ""
           },
           "404": {
@@ -1224,9 +1167,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
@@ -1268,9 +1208,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           },
           "404": {
             "description": ""
@@ -1315,9 +1252,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           },
           "404": {
             "description": ""
@@ -1372,9 +1306,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
@@ -1408,9 +1339,6 @@
         ],
         "responses": {
           "204": {
-            "description": ""
-          },
-          "401": {
             "description": ""
           },
           "404": {

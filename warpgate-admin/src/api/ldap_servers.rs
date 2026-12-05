@@ -472,8 +472,37 @@ enum GetLdapServerResponse {
     NotFound,
 }
 
+/// Saving runs base DN discovery, which binds to the server with the stored
+/// password
+fn bind_destination_changed(server: &LdapServer::Model, body: &UpdateLdapServerRequest) -> bool {
+    // Every field is listed so that a new one does not compile until it is
+    // either compared or ignored here
+    let LdapServer::Model {
+        host,
+        port,
+        bind_dn,
+        tls_mode,
+        tls_verify,
+        id: _,
+        name: _,
+        bind_password: _,
+        user_filter: _,
+        base_dns: _,
+        enabled: _,
+        auto_link_sso_users: _,
+        description: _,
+        username_attribute: _,
+        ssh_key_attribute: _,
+        uuid_attribute: _,
+    } = server;
+    *host != body.host
+        || *port != body.port
+        || *bind_dn != body.bind_dn
+        || body.tls_mode < TlsMode::from(tls_mode.as_str())
+        || (*tls_verify && !body.tls_verify)
+}
+
 #[derive(ApiResponse)]
-#[allow(dead_code)]
 enum UpdateLdapServerResponse {
     #[oai(status = 200)]
     Ok(Json<LdapServerResponse>),
@@ -537,6 +566,12 @@ impl DetailApi {
         let Some(server) = LdapServer::Entity::find_by_id(id.0).one(db).await? else {
             return Ok(UpdateLdapServerResponse::NotFound);
         };
+
+        if body.bind_password.is_none() && bind_destination_changed(&server, &body) {
+            return Ok(UpdateLdapServerResponse::BadRequest(bad_request(
+                "The bind password is required when changing the host, port or bind DN, or weakening TLS",
+            )));
+        }
 
         let mut model: LdapServer::ActiveModel = server.into();
 
@@ -662,5 +697,132 @@ impl QueryApi {
         let mut users = users.into_iter().map(Into::into).collect::<Vec<_>>();
         users.sort_by_key(|u: &LdapUserResponse| u.username.clone());
         Ok(GetLdapUsersResponse::Ok(Json(users)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn stored(tls_mode: &str, tls_verify: bool) -> LdapServer::Model {
+        LdapServer::Model {
+            id: Uuid::nil(),
+            name: "ldap".into(),
+            host: "ldap.example.com".into(),
+            port: 636,
+            bind_dn: "cn=admin,dc=example,dc=com".into(),
+            bind_password: "stored-password".into(),
+            user_filter: "(objectClass=person)".into(),
+            base_dns: json!(["dc=example,dc=com"]),
+            tls_mode: tls_mode.into(),
+            tls_verify,
+            enabled: true,
+            auto_link_sso_users: false,
+            description: String::new(),
+            username_attribute: "cn".into(),
+            ssh_key_attribute: "sshPublicKey".into(),
+            uuid_attribute: String::new(),
+        }
+    }
+
+    fn unchanged_request(server: &LdapServer::Model) -> UpdateLdapServerRequest {
+        UpdateLdapServerRequest {
+            name: server.name.clone(),
+            host: server.host.clone(),
+            port: server.port,
+            bind_dn: server.bind_dn.clone(),
+            bind_password: None,
+            user_filter: server.user_filter.clone(),
+            tls_mode: TlsMode::from(server.tls_mode.as_str()),
+            tls_verify: server.tls_verify,
+            enabled: server.enabled,
+            auto_link_sso_users: server.auto_link_sso_users,
+            description: None,
+            username_attribute: LdapUsernameAttribute::Cn,
+            ssh_key_attribute: server.ssh_key_attribute.clone(),
+            uuid_attribute: server.uuid_attribute.clone(),
+        }
+    }
+
+    #[test]
+    fn bind_destination_unchanged() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        assert!(!bind_destination_changed(&server, &body));
+
+        // Fields that do not decide where the password goes
+        body.name = "renamed".into();
+        body.user_filter = "(uid=*)".into();
+        body.enabled = false;
+        body.auto_link_sso_users = true;
+        body.description = Some("changed".into());
+        body.ssh_key_attribute = "other".into();
+        body.uuid_attribute = "entryUUID".into();
+        assert!(!bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_host_change() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        body.host = "attacker.example.net".into();
+        assert!(bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_port_change() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        body.port = 389;
+        assert!(bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_bind_dn_change() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        body.bind_dn = "cn=other,dc=example,dc=com".into();
+        assert!(bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_tls_downgrade() {
+        let server = stored("Required", true);
+        for weaker in [TlsMode::Preferred, TlsMode::Disabled] {
+            let mut body = unchanged_request(&server);
+            body.tls_mode = weaker;
+            assert!(bind_destination_changed(&server, &body), "{weaker:?}");
+        }
+
+        let server = stored("Preferred", true);
+        let mut body = unchanged_request(&server);
+        body.tls_mode = TlsMode::Disabled;
+        assert!(bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_tls_upgrade_is_not_a_change() {
+        let server = stored("Disabled", true);
+        for stronger in [TlsMode::Preferred, TlsMode::Required] {
+            let mut body = unchanged_request(&server);
+            body.tls_mode = stronger;
+            assert!(!bind_destination_changed(&server, &body), "{stronger:?}");
+        }
+    }
+
+    #[test]
+    fn bind_destination_tls_verify_disabled() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        body.tls_verify = false;
+        assert!(bind_destination_changed(&server, &body));
+
+        // Turning verification on never sends the password anywhere new
+        let server = stored("Required", false);
+        let mut body = unchanged_request(&server);
+        body.tls_verify = true;
+        assert!(!bind_destination_changed(&server, &body));
     }
 }
