@@ -17,6 +17,7 @@
     "http": {
       "$ref": "#/$defs/HttpConfig",
       "default": {
+        "api_token_service_users": [],
         "certificate": "",
         "client_ip_header": null,
         "cookie_max_age": "1day",
@@ -156,6 +157,14 @@
     "HttpConfig": {
       "type": "object",
       "properties": {
+        "api_token_service_users": {
+          "description": "Usernames whose API tokens keep the user's full admin permissions.\nEmpty by default: the admin API treats every other user's API token as\nread-only (sessions and recordings views), whatever admin roles the\nuser holds, while the user's own web session keeps them. Names are\nmatched exactly, with case. The check is made on each request from the\ntoken's user, so renaming or deleting the user ends the exemption.\nA token, listed or not, never changes its own user's account (credentials,\nroles, the user record) and never uses the self-service ticket and login\napproval endpoints. A listed user should have no password, OTP or SSO\ncredential; start-up warns when it has one.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
         "certificate": {
           "type": "string",
           "default": ""

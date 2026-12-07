@@ -15,7 +15,7 @@ use warpgate_core::ticket_requests::{
 use warpgate_db_entities::{Target, Ticket, TicketRequest};
 
 use super::common::get_user;
-use crate::api::auth_scheme::{AuthedSession, FullUser};
+use crate::api::auth_scheme::{FullUser, WebSessionUser};
 
 const fn is_ticket_session(ctx: &AuthenticatedRequestContext) -> bool {
     matches!(
@@ -166,7 +166,7 @@ impl Api {
     )]
     async fn api_create_ticket_request(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         body: Json<CreateTicketRequestBody>,
     ) -> Result<CreateTicketRequestResponse, WarpgateError> {
         if is_ticket_session(&ctx) {
@@ -294,7 +294,7 @@ impl Api {
     )]
     async fn api_activate_ticket_request(
         &self,
-        ctx: FullUser,
+        ctx: WebSessionUser,
         id: Path<Uuid>,
     ) -> Result<ActivateTicketRequestResponse, WarpgateError> {
         match activate_ticket_request(&ctx.services().db, id.0, ctx.user.id).await {

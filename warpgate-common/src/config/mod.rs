@@ -328,6 +328,19 @@ impl AdminPermissionSet {
         other.0 & !self.0 == 0
     }
 
+    /// What a user API token may do in the admin API unless its user is listed in
+    /// `http.api_token_service_users`: the read-only views.
+    #[must_use]
+    pub const fn token_subset() -> Self {
+        Self(AdminPermission::SessionsView.bit() | AdminPermission::RecordingsView.bit())
+    }
+
+    /// The permissions in both `self` and `other`.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     /// Holding any permission at all makes the principal an administrator.
     #[must_use]
     pub const fn is_admin(self) -> bool {
@@ -367,6 +380,24 @@ mod admin_permission_set_tests {
             admin_roles_manage: false,
             ticket_requests_manage: false,
         }
+    }
+
+    #[test]
+    fn token_subset_is_read_only() {
+        let subset = AdminPermissionSet::token_subset();
+        for perm in AdminPermission::iter() {
+            let read_only = matches!(
+                perm,
+                AdminPermission::SessionsView | AdminPermission::RecordingsView
+            );
+            assert_eq!(subset.contains(perm), read_only, "{perm:?}");
+        }
+        assert!(AdminPermissionSet::all().is_superset_of(subset));
+        assert_eq!(AdminPermissionSet::all().intersection(subset), subset);
+        assert_eq!(
+            AdminPermissionSet::none().intersection(subset),
+            AdminPermissionSet::none()
+        );
     }
 
     #[test]
@@ -567,6 +598,19 @@ pub struct SniCertificateConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, JsonSchema)]
 pub struct HttpConfig {
+    /// Usernames whose API tokens keep the user's full admin permissions.
+    /// Empty by default: the admin API treats every other user's API token as
+    /// read-only (sessions and recordings views), whatever admin roles the
+    /// user holds, while the user's own web session keeps them. Names are
+    /// matched exactly, with case. The check is made on each request from the
+    /// token's user, so renaming or deleting the user ends the exemption.
+    /// A token, listed or not, never changes its own user's account (credentials,
+    /// roles, the user record) and never uses the self-service ticket and login
+    /// approval endpoints. A listed user should have no password, OTP or SSO
+    /// credential; start-up warns when it has one.
+    #[serde(default)]
+    pub api_token_service_users: Vec<String>,
+
     /// One address, or a list of addresses (e.g. `127.0.0.1:8888` and
     /// `[::1]:8888`), all served by the same HTTP server. A list is never
     /// empty and has no repeated address. Without `external_port` they must
@@ -689,6 +733,7 @@ pub struct HttpConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
+            api_token_service_users: vec![],
             listen: _default_http_listen(),
             proxy_protocol: false,
             external_port: None,
@@ -1457,6 +1502,14 @@ impl WarpgateConfig {
             }
         }
 
+        for name in &self.store.http.api_token_service_users {
+            if name.trim() != name || name.is_empty() {
+                emit_config_warning(format!(
+                    "`http.api_token_service_users` lists `{name}`, which is empty or has leading or trailing whitespace; names are matched exactly, so it matches no user."
+                ));
+            }
+        }
+
         if let Some(ref step_up) = self.store.step_up_interval {
             if step_up.kubernetes.is_some() {
                 emit_config_warning("`step_up_interval.kubernetes` is accepted but no-ops: the Kubernetes certificate step-up gate was removed.".to_owned());
@@ -2003,6 +2056,18 @@ ssh:
 
     fn http_config(yaml: &str) -> HttpConfig {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn unit_api_token_service_users_default_is_empty_and_parses() {
+        assert!(HttpConfig::default().api_token_service_users.is_empty());
+        assert!(
+            http_config("listen: \"0.0.0.0:8888\"")
+                .api_token_service_users
+                .is_empty()
+        );
+        let parsed = http_config("api_token_service_users: [svc-a, Svc-B]");
+        assert_eq!(parsed.api_token_service_users, vec!["svc-a", "Svc-B"]);
     }
 
     #[test]

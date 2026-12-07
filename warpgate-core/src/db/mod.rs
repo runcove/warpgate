@@ -7,12 +7,14 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, SqlErr,
 };
 use time::OffsetDateTime;
-use tracing::error;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 use warpgate_common::helpers::fs::secure_file;
 use warpgate_common::{GlobalParams, TargetSessionId, UserSessionId, WarpgateConfig};
 use warpgate_db_entities::Parameters::ConfigMigrationValues;
-use warpgate_db_entities::{TargetSession, UserSession};
+use warpgate_db_entities::{
+    OtpCredential, PasswordCredential, SsoCredential, TargetSession, User, UserSession,
+};
 use warpgate_db_migrations::{migrate_database, migrate_database_down, migrate_database_up};
 
 use crate::recordings::SessionRecordings;
@@ -1586,4 +1588,60 @@ mod sqlite_pool_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Start-up report on `http.api_token_service_users`: one info line naming the
+/// listed users, a warning for each name that matches no user, and a warning
+/// for each listed user that has a password, OTP or SSO credential (a service
+/// user needs only its token). Needs the database. Returns how many warnings
+/// were logged.
+pub async fn report_api_token_service_users(
+    db: &DatabaseConnection,
+    names: &[String],
+) -> Result<usize, DbErr> {
+    if names.is_empty() {
+        return Ok(0);
+    }
+    info!(users = ?names, "http.api_token_service_users: these users' API tokens keep their full admin permissions");
+    let mut warned = 0;
+    for name in names {
+        let Some(user) = User::Entity::find()
+            .filter(User::Column::Username.eq(name.as_str()))
+            .one(db)
+            .await?
+        else {
+            warn!(
+                username = %name,
+                "http.api_token_service_users lists a name that matches no user; the entry has no effect"
+            );
+            warned += 1;
+            continue;
+        };
+        let has_pw = PasswordCredential::Entity::find()
+            .filter(PasswordCredential::Column::UserId.eq(user.id))
+            .one(db)
+            .await?
+            .is_some();
+        let has_otp = OtpCredential::Entity::find()
+            .filter(OtpCredential::Column::UserId.eq(user.id))
+            .one(db)
+            .await?
+            .is_some();
+        let has_sso = SsoCredential::Entity::find()
+            .filter(SsoCredential::Column::UserId.eq(user.id))
+            .one(db)
+            .await?
+            .is_some();
+        if has_pw || has_otp || has_sso {
+            warn!(
+                username = %name,
+                has_pw,
+                has_otp,
+                has_sso,
+                "http.api_token_service_users lists a user with a password, OTP or SSO credential; a service user should have only its API token"
+            );
+            warned += 1;
+        }
+    }
+    Ok(warned)
 }
