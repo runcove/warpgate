@@ -17,6 +17,9 @@ from .test_api import _create_user_api_token, _create_user_with_role, _ssh_targe
 from .test_ticket_requests import _default_params
 from .util import wait_port
 
+PUBLIC_KEY = (
+    "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBKL5C+OCN2hAbPoR+mwG4M402Z0XVDOuV5k7n6zCRIMsgnYiyz6a61Zcw/RRHoQAb7ndqUyk8eAi9gjPEiGq2d0="
+)
 ALL_ADMIN_PERMISSIONS = {name: True for name in NO_ADMIN_PERMISSIONS}
 
 
@@ -119,7 +122,50 @@ def test_admin_user_token_cannot_write_admin_api(processes: ProcessManager):
         api_admin.create_user(sdk.CreateUserRequest(username=f"user-{uuid4()}"))
         api_admin.create_ticket(ticket_request())
 
-    # A listed service user's token keeps its admin rights.
+    # A listed service user's token keeps its admin rights...
     with admin_client(url, token=service_token) as by_service:
         by_service.create_ticket(ticket_request())
         by_service.create_target(_ssh_target_request(f"svc-target-{uuid4()}"))
+
+        # ...but not over its own account.
+        assert (
+            _status(
+                lambda: by_service.create_password_credential(
+                    service.id, sdk.NewPasswordCredential(password="456")
+                )
+            )
+            == 403
+        )
+        assert (
+            _status(
+                lambda: by_service.create_public_key_credential(
+                    service.id,
+                    sdk.NewPublicKeyCredential(
+                        label="own", openssh_public_key=PUBLIC_KEY
+                    ),
+                )
+            )
+            == 403
+        )
+        # Another user's account is still open to it.
+        by_service.create_password_credential(
+            admin.id, sdk.NewPasswordCredential(password="789")
+        )
+
+    # ...and not over the self-service ticket and login approval endpoints.
+    token_headers = {"X-Warpgate-Token": service_token}
+    base = f"{url}/@warpgate/api"
+    refused = requests.post(
+        f"{base}/ticket-requests",
+        json={"target_name": target.name},
+        headers=token_headers,
+        verify=False,
+    )
+    assert refused.status_code == 401, refused.text
+    refused = requests.post(
+        f"{base}/auth/state/{uuid4()}/approve",
+        json={"scope": "Once"},
+        headers=token_headers,
+        verify=False,
+    )
+    assert refused.status_code == 401, refused.text

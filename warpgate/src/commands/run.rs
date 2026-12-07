@@ -98,7 +98,7 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
         );
     }
 
-    if let Err(error) = warpgate_core::db::warn_unknown_api_token_service_users(
+    if let Err(error) = warpgate_core::db::report_api_token_service_users(
         &services.db,
         &config.store.http.api_token_service_users,
     )
@@ -106,7 +106,7 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
     {
         warn!(
             ?error,
-            "Could not check http.api_token_service_users against users"
+            "Could not check http.api_token_service_users against users and credentials"
         );
     }
 

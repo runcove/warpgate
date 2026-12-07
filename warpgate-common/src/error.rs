@@ -96,6 +96,8 @@ pub enum WarpgateError {
     NoAdminPermission(AdminPermission),
     #[error("cannot modify a user with admin permissions you do not hold")]
     TargetUserOutranksAdmin,
+    #[error("an API token cannot change its own user's account")]
+    TokenOwnAccount,
     #[error("AWS: {0}")]
     Aws(AwsError),
     #[error("IP address {0} is not in the allowed range for user {1}")]
@@ -152,6 +154,7 @@ impl UserFacingReason for WarpgateError {
             | Self::NoAdminAccess
             | Self::NoAdminPermission(_)
             | Self::TargetUserOutranksAdmin
+            | Self::TokenOwnAccount
             | Self::IpAddrNotAllowed(..)
             | Self::InvalidNetworkAddress(_)
             | Self::SessionLimitReached
@@ -248,9 +251,10 @@ impl ResponseError for WarpgateError {
             Self::InvalidRequest(_) => poem::http::StatusCode::BAD_REQUEST,
             Self::RequestBodyTooLarge => poem::http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::RequestBodyTimeout => poem::http::StatusCode::REQUEST_TIMEOUT,
-            Self::NoAdminAccess | Self::NoAdminPermission(_) | Self::TargetUserOutranksAdmin => {
-                poem::http::StatusCode::FORBIDDEN
-            }
+            Self::NoAdminAccess
+            | Self::NoAdminPermission(_)
+            | Self::TargetUserOutranksAdmin
+            | Self::TokenOwnAccount => poem::http::StatusCode::FORBIDDEN,
             Self::SessionLimitReached => poem::http::StatusCode::TOO_MANY_REQUESTS,
             Self::SessionNotApproved | Self::TicketSessionSignIn => {
                 poem::http::StatusCode::FORBIDDEN

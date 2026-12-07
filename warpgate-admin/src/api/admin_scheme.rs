@@ -8,7 +8,7 @@ use poem::{Endpoint, EndpointExt, Request};
 use poem_openapi::SecurityScheme;
 use poem_openapi::auth::ApiKey;
 use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
-use warpgate_common_http::AuthenticatedRequestContext;
+use warpgate_common_http::{AuthenticatedRequestContext, RequestAuthorization};
 
 use super::common::{admin_permission_set, user_admin_permission_set};
 
@@ -206,6 +206,12 @@ pub fn guard_user_mutation(ep: impl Endpoint) -> impl Endpoint {
             .raw_path_param("param0")
             .and_then(|id| id.parse().ok())
             .ok_or_else(|| WarpgateError::InvalidRequest("user id missing from path".into()))?;
+        // A user's API token never changes its own user's account, listed or not.
+        if matches!(ctx.auth, RequestAuthorization::UserToken { .. })
+            && ctx.auth.user_id() == user_id
+        {
+            return Err(WarpgateError::TokenOwnAccount.into());
+        }
         let caller = admin_permission_set(ctx).await?;
         let target = user_admin_permission_set(&ctx.services().db, user_id).await?;
         if !caller.is_superset_of(target) {

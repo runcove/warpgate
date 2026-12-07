@@ -604,6 +604,10 @@ pub struct HttpConfig {
     /// user holds, while the user's own web session keeps them. Names are
     /// matched exactly, with case. The check is made on each request from the
     /// token's user, so renaming or deleting the user ends the exemption.
+    /// A token, listed or not, never changes its own user's account (credentials,
+    /// roles, the user record) and never uses the self-service ticket and login
+    /// approval endpoints. A listed user should have no password, OTP or SSO
+    /// credential; start-up warns when it has one.
     #[serde(default)]
     pub api_token_service_users: Vec<String>,
 
