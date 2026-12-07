@@ -17,6 +17,7 @@
     "http": {
       "$ref": "#/$defs/HttpConfig",
       "default": {
+        "api_token_service_users": [],
         "certificate": "",
         "client_ip_header": null,
         "cookie_max_age": "1day",
@@ -156,6 +157,14 @@
     "HttpConfig": {
       "type": "object",
       "properties": {
+        "api_token_service_users": {
+          "description": "Usernames whose API tokens keep the user's full admin permissions. Empty by\ndefault: the admin API treats every other user's API token as read-only\n(sessions and recordings views), whatever admin roles the user holds, while\nthe user's own web session keeps them. Names are matched exactly, with case.\nThe check is made on each request from the token's user, so renaming or\ndeleting the user ends the exemption.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
         "certificate": {
           "type": "string",
           "default": ""

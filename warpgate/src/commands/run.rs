@@ -98,6 +98,18 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
         );
     }
 
+    if let Err(error) = warpgate_core::db::warn_unknown_api_token_service_users(
+        &services.db,
+        &config.store.http.api_token_service_users,
+    )
+    .await
+    {
+        warn!(
+            ?error,
+            "Could not check http.api_token_service_users against users"
+        );
+    }
+
     // Join the cluster before the credential backfill below
     services.cluster.start().await?;
 

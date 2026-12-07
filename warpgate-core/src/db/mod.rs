@@ -7,12 +7,12 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, SqlErr,
 };
 use time::OffsetDateTime;
-use tracing::error;
+use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::helpers::fs::secure_file;
 use warpgate_common::{GlobalParams, TargetSessionId, UserSessionId, WarpgateConfig};
 use warpgate_db_entities::Parameters::ConfigMigrationValues;
-use warpgate_db_entities::{TargetSession, UserSession};
+use warpgate_db_entities::{TargetSession, User, UserSession};
 use warpgate_db_migrations::{migrate_database, migrate_database_down, migrate_database_up};
 
 use crate::recordings::SessionRecordings;
@@ -1586,4 +1586,28 @@ mod sqlite_pool_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Log one warning for each `http.api_token_service_users` name that matches
+/// no user. Meant to run once at startup, when the database is available.
+/// Returns how many names were reported.
+pub async fn warn_unknown_api_token_service_users(
+    db: &DatabaseConnection,
+    names: &[String],
+) -> Result<usize, DbErr> {
+    let mut warned = 0;
+    for name in names {
+        let found = User::Entity::find()
+            .filter(User::Column::Username.eq(name.as_str()))
+            .one(db)
+            .await?;
+        if found.is_none() {
+            warn!(
+                username = %name,
+                "http.api_token_service_users lists a name that matches no user; the entry has no effect"
+            );
+            warned += 1;
+        }
+    }
+    Ok(warned)
 }

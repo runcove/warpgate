@@ -12,6 +12,8 @@ use warpgate_db_entities::{AdminRole, User};
 ///
 /// An admin token holds every permission; a ticket, a bare cluster peer, or an unauthenticated
 /// caller holds none (a ticket is scoped to one target and must never confer admin rights).
+/// A user's API token holds only the read-only views ([`AdminPermissionSet::token_subset`])
+/// unless its user is listed in `http.api_token_service_users`.
 pub async fn admin_permission_set(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
 ) -> Result<AdminPermissionSet, WarpgateError> {
@@ -22,7 +24,30 @@ pub async fn admin_permission_set(
         return Ok(AdminPermissionSet::none());
     };
 
-    user_admin_permission_set(&ctx.services().db, full.user_id()).await
+    let set = user_admin_permission_set(&ctx.services().db, full.user_id()).await?;
+    if let RequestAuthorization::UserToken { username, .. } = &ctx.auth {
+        let config = ctx.services().config.lock().await;
+        return Ok(mask_user_token_set(
+            set,
+            username,
+            &config.store.http.api_token_service_users,
+        ));
+    }
+    Ok(set)
+}
+
+/// Limits the admin permissions of a user's API token to the read-only views, unless the
+/// token's user is one of `service_users` (matched exactly, with case).
+fn mask_user_token_set(
+    set: AdminPermissionSet,
+    username: &str,
+    service_users: &[String],
+) -> AdminPermissionSet {
+    if service_users.iter().any(|name| name == username) {
+        set
+    } else {
+        set.intersection(AdminPermissionSet::token_subset())
+    }
 }
 
 pub async fn user_admin_permission_set(
@@ -110,4 +135,44 @@ pub fn json_as_text<C: ColumnTrait>(backend: DbBackend, column: C) -> SimpleExpr
         DbBackend::MySql => Alias::new("char"),
         DbBackend::Postgres | DbBackend::Sqlite => Alias::new("text"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use warpgate_common::{AdminPermission, AdminPermissionSet};
+
+    use super::mask_user_token_set;
+
+    #[test]
+    fn user_token_admin_set_is_masked() {
+        let masked = mask_user_token_set(AdminPermissionSet::all(), "alice", &[]);
+        assert_eq!(masked, AdminPermissionSet::token_subset());
+        assert!(masked.contains(AdminPermission::SessionsView));
+        assert!(!masked.contains(AdminPermission::UsersEdit));
+        assert!(!masked.contains(AdminPermission::ConfigEdit));
+
+        // a listed name that differs by case does not match
+        let listed = vec!["Alice".to_owned()];
+        assert_eq!(
+            mask_user_token_set(AdminPermissionSet::all(), "alice", &listed),
+            AdminPermissionSet::token_subset()
+        );
+
+        // a user with no admin role stays a non-admin
+        assert!(!mask_user_token_set(AdminPermissionSet::none(), "alice", &[]).is_admin());
+    }
+
+    #[test]
+    fn service_user_token_keeps_admin_set() {
+        let listed = vec!["other".to_owned(), "svc".to_owned()];
+        assert_eq!(
+            mask_user_token_set(AdminPermissionSet::all(), "svc", &listed),
+            AdminPermissionSet::all()
+        );
+        // other users in the same config stay masked
+        assert_eq!(
+            mask_user_token_set(AdminPermissionSet::all(), "alice", &listed),
+            AdminPermissionSet::token_subset()
+        );
+    }
 }
