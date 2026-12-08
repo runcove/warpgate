@@ -114,11 +114,15 @@ With `force=1`:
 - an unknown `provider`, or none named among several, gets the login page
   (302 to `/@warpgate#/login`, with `next`), never an error;
 - a ticket session gets 403 (above);
-- a return with no fresh stamp is refused: Warpgate refuses a forced return
-  that yields no new stamp, with `login_error=sso_failed` on a relative `next`
-  (an absolute `next` gets `/@warpgate?login_error=...` instead; see "What
-  `last_sso_at` means"), so a `force=1` that comes back succeeds only
-  with a fresh stamp;
+- a return with no fresh stamp is refused: it always ends on Warpgate's own
+  `/@warpgate` login page with a `login_error` text that names the cause, and
+  never on `next`, whatever kind `next` is (relative or absolute). The two
+  texts are "Forced sign-in refused: the SSO provider sent no sign-in time"
+  (no `auth_time`) and "Forced sign-in refused: the SSO provider did not sign
+  you in again" (an `auth_time` that gives no new stamp; see "What
+  `last_sso_at` means"). Warpgate logs the cause. These are Warpgate's own
+  outcomes, not codes: cove consumes none of them, so a `force=1` that comes
+  back succeeds only with a fresh stamp;
 - the authorize request carries `prompt=login` (except where the provider
   type rejects it; see the per-provider paragraph below) and no `max_age`, so
   an identity provider that honours it asks the user to sign in again rather
@@ -209,8 +213,10 @@ refused (the `sso_failed` return), before the credential is submitted. A
 `force=1` return is stricter, with or without step-up: if it yields no new
 stamp (`auth_time` absent, not a number, more than 30 s ahead, more than 30 s
 before the handshake began, or not later than the session's existing stamp) the
-sign-in is refused the same way and nothing is written. This holds with
-step-up off too, so any `force=1` return can fail with `sso_failed`. An
+sign-in is refused before the credential is submitted and nothing is written.
+It ends on `/@warpgate` with a `login_error` text naming the cause (no sign-in
+time, or not signed in again), never on `next`. This holds with step-up off
+too, so any `force=1` return can end that way. An
 identity provider whose clock is more than 30 s behind Warpgate's reports an
 `auth_time` more than 30 s before the handshake began, so every `force=1`
 against it fails until the clocks agree. A different user's return never
@@ -226,8 +232,8 @@ passes.
 Known limit: an identity provider that answers `prompt=login` from its own
 session, without asking the user to sign in again, returns the
 same `auth_time` as before. That is not later than the session's stamp, so a
-`force=1` step-up fails with the no-recent-authentication refusal
-(`sso_failed`). The user must sign in again at the identity provider (sign out
+`force=1` step-up is refused with the "did not sign you in again" text on
+`/@warpgate`. The user must sign in again at the identity provider (sign out
 there, or end its session) and retry.
 
 An identity provider that does not return `auth_time` never stamps; with HTTP
