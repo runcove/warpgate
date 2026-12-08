@@ -1377,8 +1377,8 @@ mod ticket_session_tests {
     /// A provider that answers the forced handshake from its own session
     /// reports the same `auth_time` as the sign-in it already stamped. That
     /// time can sit inside the forced window, so only "not newer than the
-    /// stamp" refuses it, and the user gets the same no-recent-authentication
-    /// refusal as every other return that yields no new stamp.
+    /// stamp" refuses it: the user ends on Warpgate's page with the "did not
+    /// sign you in again" cause, never on `next`.
     #[tokio::test]
     async fn a_forced_return_with_an_unchanged_auth_time_is_refused_as_no_new_stamp() {
         let mut b = browser(None).await;
@@ -1395,7 +1395,7 @@ mod ticket_session_tests {
         assert_eq!(resp.0.status(), StatusCode::TEMPORARY_REDIRECT);
         assert!(
             location(&resp).ends_with(
-                "/@warpgate?login_error=The+SSO+provider+did+not+report+a+recent+authentication"
+                "/@warpgate?login_error=Forced+sign-in+refused%3A+the+SSO+provider+did+not+sign+you+in+again"
             ),
             "{}",
             location(&resp)
@@ -1427,7 +1427,7 @@ mod ticket_session_tests {
         assert_eq!(resp.0.status(), StatusCode::TEMPORARY_REDIRECT);
         assert!(
             location(&resp).ends_with(
-                "/@warpgate?login_error=The+SSO+provider+did+not+report+a+recent+authentication"
+                "/@warpgate?login_error=Forced+sign-in+refused%3A+the+SSO+provider+did+not+sign+you+in+again"
             ),
             "{}",
             location(&resp)

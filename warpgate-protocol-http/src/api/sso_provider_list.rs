@@ -2064,7 +2064,7 @@ mod tests {
         let query = url
             .strip_prefix("https://control.example/@warpgate?")
             .unwrap_or_else(|| panic!("not on the gateway page: {url}"));
-        let mut pairs = form_urlencoded::parse(query.as_bytes());
+        let mut pairs = url::form_urlencoded::parse(query.as_bytes());
         let (key, value) = pairs.next().expect("a login_error pair");
         assert_eq!(key, "login_error");
         assert!(pairs.next().is_none(), "only login_error: {url}");
