@@ -366,7 +366,7 @@ async fn complete_sso_return(
         .step_up_interval
         .as_ref()
         .and_then(|s| s.http);
-    let Ok(resulting_stamp) = resulting_sso_stamp(
+    let resulting_stamp = match resulting_sso_stamp(
         session,
         &username,
         &response,
@@ -374,12 +374,9 @@ async fn complete_sso_return(
         sso.forced,
         OffsetDateTime::now_utc(),
         step_up_interval,
-    ) else {
-        return Ok(Err(SsoFailure::at(
-            return_to,
-            SsoLoginError::SsoFailed,
-            "The SSO provider did not report a recent authentication",
-        )));
+    ) {
+        Ok(stamp) => stamp,
+        Err(refused) => return Ok(Err(refused.into_failure(return_to))),
     };
 
     let state_arc = match get_or_create_auth_state_for_request(req, &username, ctx, None).await {
@@ -1084,12 +1081,54 @@ impl Api {
     }
 }
 
-/// The SSO return was refused: the session would be left without a recent
-/// stamp.
-struct StampRefused;
+/// Why the SSO return was refused: the session would be left without a
+/// recent stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StampRefused {
+    /// Forced, and the provider reported no `auth_time`.
+    NoSignInTime,
+    /// Forced, and the `auth_time` yields no new stamp: older than the
+    /// round's start beyond the tolerance, ahead of our clock beyond the
+    /// skew, or not newer than the previous stamp.
+    NotSignedInAgain,
+    /// Step-up is on and the stamp the session would hold is not recent
+    /// enough.
+    StepUpStale,
+}
+
+impl StampRefused {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSignInTime => "no_sign_in_time",
+            Self::NotSignedInAgain => "not_signed_in_again",
+            Self::StepUpStale => "step_up_stale",
+        }
+    }
+
+    /// A refused forced return ends on Warpgate's own page with a text that
+    /// names the cause, never on the caller's `next`, whatever kind `next`
+    /// is. A stale step-up return goes back to `next` as it always did.
+    fn into_failure(self, return_to: &Option<(String, String)>) -> SsoFailure {
+        match self {
+            Self::NoSignInTime => SsoFailure::new(
+                SsoLoginError::SsoFailed,
+                "Forced sign-in refused: the SSO provider sent no sign-in time",
+            ),
+            Self::NotSignedInAgain => SsoFailure::new(
+                SsoLoginError::SsoFailed,
+                "Forced sign-in refused: the SSO provider did not sign you in again",
+            ),
+            Self::StepUpStale => SsoFailure::at(
+                return_to,
+                SsoLoginError::SsoFailed,
+                "The SSO provider did not report a recent authentication",
+            ),
+        }
+    }
+}
 
 /// The stamp the session holds after an SSO return by `username`, in unix
-/// seconds, or `StampRefused`.
+/// seconds, or the [`StampRefused`] cause.
 ///
 /// It comes from the ID token's `auth_time` (bound to this handshake's state
 /// and nonce), never from our clock: see `sso_stamp`. The previous stamp counts
@@ -1097,7 +1136,8 @@ struct StampRefused;
 /// user's sign-in replaces the session and starts it with no stamp.
 ///
 /// A forced return (the handshake demanded a fresh login) whose `auth_time`
-/// yields no new stamp is always refused, with or without step-up: the
+/// yields no new stamp is always refused ([`StampRefused::NoSignInTime`] or
+/// [`StampRefused::NotSignedInAgain`]), with or without step-up: the
 /// provider did not show the user logging in again, and the session keeps no
 /// older stamp to stand in for it.
 ///
@@ -1131,12 +1171,18 @@ fn resulting_sso_stamp(
         previous,
     );
     if forced && new_stamp.is_none() {
+        let cause = if response.auth_time.is_some() {
+            StampRefused::NotSignedInAgain
+        } else {
+            StampRefused::NoSignInTime
+        };
         warn!(
             username = %username,
             has_auth_time = response.auth_time.is_some(),
+            cause = cause.as_str(),
             "SSO login refused: a forced sign-in carried no usable fresh auth_time"
         );
-        return Err(StampRefused);
+        return Err(cause);
     }
     let resulting = new_stamp.or(previous);
     if let Some(interval) = step_up_interval {
@@ -1146,9 +1192,10 @@ fn resulting_sso_stamp(
                 username = %username,
                 forced,
                 has_auth_time = response.auth_time.is_some(),
+                cause = StampRefused::StepUpStale.as_str(),
                 "SSO login refused: the provider did not report a recent enough authentication"
             );
-            return Err(StampRefused);
+            return Err(StampRefused::StepUpStale);
         }
     }
     Ok(resulting)
@@ -1158,13 +1205,15 @@ fn resulting_sso_stamp(
 mod tests {
     use sea_orm::{ActiveModelTrait, ColumnTrait, IntoActiveModel, QueryFilter, Set};
     use uuid::Uuid;
+    use warpgate_core::auth::step_up::FORCED_SSO_SKEW_SECS;
     use warpgate_db_entities::{Parameters, Role, SsoCredential, User, UserRoleAssignment};
     use warpgate_sso::{SsoLoginResponse, SsoProviderConfig};
 
     use super::{
-        NextOrigins, SsoFailure, SsoLoginError, blocked_address_failure, finish_sso_return,
-        is_allowed_next, is_safe_redirect_target, make_redirect_url, next_with_login_error,
-        post_login_redirect, rejected_credential_failure, resulting_sso_stamp,
+        NextOrigins, SsoFailure, SsoLoginError, StampRefused, blocked_address_failure,
+        finish_sso_return, is_allowed_next, is_safe_redirect_target, make_redirect_url,
+        next_with_login_error, post_login_redirect, rejected_credential_failure,
+        resulting_sso_stamp,
     };
     use crate::common::SessionExt;
     use crate::step_up::StepUpSessionExt;
@@ -1976,6 +2025,154 @@ mod tests {
                 .ok()
                 .flatten(),
             Some(t - 10 * 3600)
+        );
+    }
+
+    /// What a forced return (round started at `t - 5`) by alice, who holds
+    /// `previous` as her stamp, yields for `auth_time`.
+    fn forced_return(
+        auth_time: Option<i64>,
+        previous: Option<i64>,
+        step_up_interval: Option<std::time::Duration>,
+    ) -> Result<Option<i64>, StampRefused> {
+        let now = time::OffsetDateTime::now_utc();
+        let t = now.unix_timestamp();
+        let session = user_session("alice");
+        if let Some(previous) = previous {
+            session.set_last_sso_at(time::OffsetDateTime::from_unix_timestamp(previous).unwrap());
+        }
+        resulting_sso_stamp(
+            &session,
+            "alice",
+            &response_with(auth_time),
+            t - 5,
+            true,
+            now,
+            step_up_interval,
+        )
+    }
+
+    /// Where the browser lands for a refused return whose `next` is `next`,
+    /// with the gateway page under a control-plane origin.
+    fn refusal_url(cause: StampRefused, next: &str) -> String {
+        cause
+            .into_failure(&Some((ORIGIN.to_string(), next.to_string())))
+            .into_redirect_url_at("https://control.example")
+    }
+
+    fn login_error_text(url: &str) -> String {
+        let query = url
+            .strip_prefix("https://control.example/@warpgate?")
+            .unwrap_or_else(|| panic!("not on the gateway page: {url}"));
+        let mut pairs = url::form_urlencoded::parse(query.as_bytes());
+        let (key, value) = pairs.next().expect("a login_error pair");
+        assert_eq!(key, "login_error");
+        assert!(pairs.next().is_none(), "only login_error: {url}");
+        value.into_owned()
+    }
+
+    /// A refused forced return ends on Warpgate's own page naming the
+    /// cause, for a relative `next` and for an absolute one.
+    fn assert_ends_on_gateway(cause: StampRefused, naming: &str) {
+        for next in ["/cove/login", "https://app.example/cove/login"] {
+            let url = refusal_url(cause, next);
+            let text = login_error_text(&url);
+            assert!(
+                text.contains(naming),
+                "{cause:?} text {text:?} lacks {naming:?}"
+            );
+            assert!(!url.contains(next), "{cause:?} went back to {next}: {url}");
+            assert!(
+                !url.contains("login_error=sso_failed"),
+                "{cause:?} used the code: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forced_return_with_no_auth_time_is_refused_naming_the_missing_sign_in_time() {
+        for step_up in [None, Some(hours(12))] {
+            assert_eq!(
+                forced_return(None, None, step_up),
+                Err(StampRefused::NoSignInTime)
+            );
+        }
+        assert_ends_on_gateway(StampRefused::NoSignInTime, "no sign-in time");
+    }
+
+    #[test]
+    fn a_forced_return_older_than_its_start_is_refused_as_not_signed_in_again() {
+        let t = time::OffsetDateTime::now_utc().unix_timestamp();
+        // The round started at `t - 5`: just beyond the tolerance is stale.
+        let stale = t - 5 - FORCED_SSO_SKEW_SECS - 1;
+        assert_eq!(
+            forced_return(Some(stale), None, None),
+            Err(StampRefused::NotSignedInAgain)
+        );
+        assert_ends_on_gateway(StampRefused::NotSignedInAgain, "did not sign you in again");
+    }
+
+    #[test]
+    fn a_forced_return_not_newer_than_the_previous_stamp_is_refused_as_not_signed_in_again() {
+        let t = time::OffsetDateTime::now_utc().unix_timestamp();
+        for auth_time in [t, t - 3] {
+            assert_eq!(
+                forced_return(Some(auth_time), Some(t), None),
+                Err(StampRefused::NotSignedInAgain),
+                "auth_time {auth_time}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forced_return_from_the_future_is_refused_as_not_signed_in_again() {
+        let t = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(
+            forced_return(Some(t + FORCED_SSO_SKEW_SECS + 60), None, None),
+            Err(StampRefused::NotSignedInAgain)
+        );
+    }
+
+    #[test]
+    fn a_fresh_forced_return_is_accepted() {
+        let t = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(
+            forced_return(Some(t - 2), None, Some(hours(12)))
+                .ok()
+                .flatten(),
+            Some(t - 2)
+        );
+    }
+
+    /// A stale step-up return is not a forced refusal: it still goes back to
+    /// a safe relative `next` with the code, and to the gateway page for an
+    /// absolute one.
+    #[test]
+    fn a_stale_step_up_return_still_goes_back_to_a_relative_next() {
+        let now = time::OffsetDateTime::now_utc();
+        let t = now.unix_timestamp();
+        let session = user_session("alice");
+        let refused = resulting_sso_stamp(
+            &session,
+            "alice",
+            &response_with(Some(t - 20 * 3600)),
+            t,
+            false,
+            now,
+            Some(hours(12)),
+        );
+        assert_eq!(refused, Err(StampRefused::StepUpStale));
+        assert_eq!(
+            refusal_url(StampRefused::StepUpStale, "/cove/login"),
+            format!("{ORIGIN}/cove/login?login_error=sso_failed")
+        );
+        let text = login_error_text(&refusal_url(
+            StampRefused::StepUpStale,
+            "https://app.example/cove/login",
+        ));
+        assert_eq!(
+            text,
+            "The SSO provider did not report a recent authentication"
         );
     }
 

@@ -319,11 +319,10 @@ impl SsoClient {
         }
 
         // Providers that include `auth_time` only when asked (OpenID Connect
-        // Core 5.5) are asked for it. Sent whenever a re-authentication
-        // setting is in play; the plain login is left as it was.
-        if reauth != Reauth::None {
-            auth_req = auth_req.add_extra_param("claims", AUTH_TIME_CLAIMS_REQUEST);
-        }
+        // Core 5.5) are asked for it on every start, whatever the
+        // re-authentication setting. A forced round that comes back with no
+        // `auth_time` therefore means the provider ignored the request.
+        auth_req = auth_req.add_extra_param("claims", AUTH_TIME_CLAIMS_REQUEST);
 
         for (k, v) in self.config.extra_parameters() {
             auth_req = auth_req.add_extra_param(k, v);
@@ -985,10 +984,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reauth_request_asks_for_auth_time_in_the_id_token() {
+    async fn every_start_asks_for_auth_time_in_the_id_token() {
         let (config, _, _) = stand_in_idp().await;
         let client = SsoClient::new(config).unwrap();
-        for reauth in [Reauth::Force, Reauth::MaxAge(Duration::from_secs(3600))] {
+        for reauth in [
+            Reauth::None,
+            Reauth::Force,
+            Reauth::MaxAge(Duration::from_secs(3600)),
+        ] {
             let request = client.start_login(RETURN_URL.into(), reauth).await.unwrap();
             let query = query(&request);
             assert!(
@@ -1000,11 +1003,6 @@ mod tests {
                 "{query:?}"
             );
         }
-        let request = client
-            .start_login(RETURN_URL.into(), Reauth::None)
-            .await
-            .unwrap();
-        assert!(!query(&request).iter().any(|(k, _)| k == "claims"));
     }
 
     #[test]
@@ -1036,7 +1034,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_reauth_leaves_the_authorize_url_as_it_was() {
+    async fn no_reauth_sends_no_prompt_and_no_max_age_but_asks_for_auth_time() {
         let (config, _, _) = stand_in_idp().await;
         let client = SsoClient::new(config).unwrap();
         let request = client
@@ -1046,6 +1044,14 @@ mod tests {
         let query = query(&request);
         assert!(
             !query.iter().any(|(k, _)| k == "prompt" || k == "max_age"),
+            "{query:?}"
+        );
+        assert!(
+            has(
+                &query,
+                "claims",
+                r#"{"id_token":{"auth_time":{"essential":true}}}"#
+            ),
             "{query:?}"
         );
         assert!(!request.forced());

@@ -114,11 +114,15 @@ With `force=1`:
 - an unknown `provider`, or none named among several, gets the login page
   (302 to `/@warpgate#/login`, with `next`), never an error;
 - a ticket session gets 403 (above);
-- a return with no fresh stamp is refused: Warpgate refuses a forced return
-  that yields no new stamp, with `login_error=sso_failed` on a relative `next`
-  (an absolute `next` gets `/@warpgate?login_error=...` instead; see "What
-  `last_sso_at` means"), so a `force=1` that comes back succeeds only
-  with a fresh stamp;
+- a return with no fresh stamp is refused: it always ends on Warpgate's own
+  `/@warpgate` login page with a `login_error` text that names the cause, and
+  never on `next`, whatever kind `next` is (relative or absolute). The two
+  texts are "Forced sign-in refused: the SSO provider sent no sign-in time"
+  (no `auth_time`) and "Forced sign-in refused: the SSO provider did not sign
+  you in again" (an `auth_time` that gives no new stamp; see "What
+  `last_sso_at` means"). Warpgate logs the cause. These are Warpgate's own
+  outcomes, not codes: cove consumes none of them, so a `force=1` that comes
+  back succeeds only with a fresh stamp;
 - the authorize request carries `prompt=login` (except where the provider
   type rejects it; see the per-provider paragraph below) and no `max_age`, so
   an identity provider that honours it asks the user to sign in again rather
@@ -132,16 +136,16 @@ With `force=1`:
   for at least the margin after the return, and never outlasts the interval.
   The return applies the same value: a stamp not newer than now less that
   `max_age` does not count as recent;
-- every `force=1` start and every start while HTTP step-up is configured also
-  sends the OpenID Connect `claims` parameter
+- every SSO start, with or without `force=1` and with or without HTTP step-up,
+  also sends the OpenID Connect `claims` parameter
   `{"id_token":{"auth_time":{"essential":true}}}`, for providers that include
-  `auth_time` only when asked. SSH-only step-up sends neither `claims` nor
-  `max_age`.
+  `auth_time` only when asked, so a forced return with no `auth_time` means
+  the provider ignored the request. SSH-only step-up sends no `max_age`.
 
 Per provider type:
 
-- **Google** rejects `prompt=login`, so a `google` provider gets `max_age` and
-  the `claims` parameter without `prompt`. Google does not support Google
+- **Google** rejects `prompt=login`, so a `google` provider gets the `claims`
+  parameter on every start and `max_age` under HTTP step-up, never `prompt`. Google does not support Google
   Account reauth requests
   (developers.google.com/identity/siwg/security-bundle); `max_age` is not
   among Google's documented authorize parameters, and `prompt` allows only
@@ -166,19 +170,19 @@ Per provider type:
   Do not turn on HTTP step-up when Google is the only SSO provider: Google
   rejects `prompt=login`, so it gets no `prompt`, and it does not document
   `max_age`, so it cannot be made to ask the user to sign in again.
-- **Apple** gets `max_age` and `claims` on every HTTP step-up start, and
-  `prompt=login` (no `max_age`) on `force=1`. Whether Apple honours them is
+- **Apple** gets `claims` on every start, `max_age` on every HTTP step-up
+  start, and `prompt=login` (no `max_age`) on `force=1`. Whether Apple honours them is
   unverified.
 - **Entra** (`azure`) and `custom` providers are treated the same way: `max_age`
-  and `claims` on every HTTP step-up start, and `prompt=login` (no `max_age`)
-  on `force=1`. Whether they honour them, and whether they report `auth_time`,
-  is the provider's behaviour.
+  on every HTTP step-up start and `claims` on every start, and
+  `prompt=login` (no `max_age`) on `force=1`. Whether they honour them, and
+  whether they report `auth_time`, is the provider's behaviour.
 
 Confirm each provider (Google, Apple, Entra and every `custom` one) before
 turning HTTP step-up on. Check a plain step-up start as well as `force=1`:
-every start under HTTP step-up sends `claims` and `max_age`, so a provider that
-rejects `claims` would break every sign-in under step-up, not only the
-`force=1` ones.
+every start sends `claims`, and every start under HTTP step-up also sends
+`max_age`, so a provider that rejects `claims` would break every sign-in, not
+only the `force=1` ones.
 
 The return stamps the session's `last_sso_at`. A password, OTP or passkey
 sign-in never does, so `?login=password` never makes a session fresh.
@@ -209,8 +213,10 @@ refused (the `sso_failed` return), before the credential is submitted. A
 `force=1` return is stricter, with or without step-up: if it yields no new
 stamp (`auth_time` absent, not a number, more than 30 s ahead, more than 30 s
 before the handshake began, or not later than the session's existing stamp) the
-sign-in is refused the same way and nothing is written. This holds with
-step-up off too, so any `force=1` return can fail with `sso_failed`. An
+sign-in is refused before the credential is submitted and nothing is written.
+It ends on `/@warpgate` with a `login_error` text naming the cause (no sign-in
+time, or not signed in again), never on `next`. This holds with step-up off
+too, so any `force=1` return can end that way. An
 identity provider whose clock is more than 30 s behind Warpgate's reports an
 `auth_time` more than 30 s before the handshake began, so every `force=1`
 against it fails until the clocks agree. A different user's return never
@@ -226,8 +232,8 @@ passes.
 Known limit: an identity provider that answers `prompt=login` from its own
 session, without asking the user to sign in again, returns the
 same `auth_time` as before. That is not later than the session's stamp, so a
-`force=1` step-up fails with the no-recent-authentication refusal
-(`sso_failed`). The user must sign in again at the identity provider (sign out
+`force=1` step-up is refused with the "did not sign you in again" text on
+`/@warpgate`. The user must sign in again at the identity provider (sign out
 there, or end its session) and retry.
 
 An identity provider that does not return `auth_time` never stamps; with HTTP
