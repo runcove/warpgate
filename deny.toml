@@ -73,6 +73,8 @@ ignore = [
     "RUSTSEC-2026-0459", # SQLite page-cache disclosure needs a db opened with an attacker-written sibling -wal; Warpgate opens only its own database in a directory only it writes; drop when sqlx moves to libsqlite3-sys >=0.39
     "RUSTSEC-2026-0098", # rustls: Name constraints for URI names were incorrectly accepted
     "RUSTSEC-2026-0104", # an older pinned version of rustls-webpki used by AWS SDK
+    "RUSTSEC-2026-0543", # chrono is unmaintained (no fix): via oauth2/openidconnect (warpgate-sso), poem, pg_interval and x509-certificate (pgwire); unmaintained, not a vulnerability; drop when the deps move to jiff/time
+    "RUSTSEC-2026-0542", # humantime is unmaintained because it wraps chrono (no fix): via humantime-serde (warpgate-common), warpgate and warpgate-protocol-postgres; unmaintained, not a vulnerability; drop with 0543
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
