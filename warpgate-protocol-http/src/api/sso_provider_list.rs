@@ -598,49 +598,98 @@ const REDIRECT_TARGET_DECODE_LAYERS: usize = 4;
 /// target-host handoff's begin route (`crate::handoff::begin_endpoint`) uses
 /// this check alone.
 ///
-/// `next` and each layer it percent-decodes to must be site-relative
-/// ([`is_site_relative_layer`]), so an encoded `//`, `/\` or scheme cannot
-/// become one in a component that decodes it again.
+/// `next` is split once, as received, into its path, its query and its
+/// fragment (the fragment first, at the first `#`, then the query, at the
+/// first `?` before it, as `ticket_query` does), and never split again: an
+/// encoded `?` or `#` stays part of its path however often it is decoded.
+/// Each part and each layer it percent-decodes to must be safe
+/// ([`is_safe_part`]) until decoding changes nothing more, so an encoded
+/// `//`, `/\` or scheme cannot become one in a component that decodes it
+/// again. The path and the fragment keep every rule; the query alone may
+/// carry an encoded `/` (`%2f`), so an OAuth `redirect_uri` fits in it.
 pub(crate) fn is_safe_redirect_target(next: &str) -> bool {
-    let mut layer = std::borrow::Cow::Borrowed(next);
+    let (before_fragment, fragment) = match next.split_once('#') {
+        Some((head, fragment)) => (head, Some(fragment)),
+        None => (next, None),
+    };
+    let (path, query) = match before_fragment.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (before_fragment, None),
+    };
+    let mut parts = [
+        (RedirectPart::Path, Some(std::borrow::Cow::Borrowed(path))),
+        (RedirectPart::Query, query.map(std::borrow::Cow::Borrowed)),
+        (
+            RedirectPart::Fragment,
+            fragment.map(std::borrow::Cow::Borrowed),
+        ),
+    ];
     for _ in 0..=REDIRECT_TARGET_DECODE_LAYERS {
-        if !is_site_relative_layer(&layer) {
-            return false;
+        let mut changed = false;
+        for (kind, part) in &mut parts {
+            let Some(layer) = part else { continue };
+            if !is_safe_part(*kind, layer) {
+                return false;
+            }
+            let Ok(decoded) = percent_encoding::percent_decode_str(layer).decode_utf8() else {
+                return false;
+            };
+            if decoded != *layer {
+                *part = Some(std::borrow::Cow::Owned(decoded.into_owned()));
+                changed = true;
+            }
         }
-        let Ok(decoded) = percent_encoding::percent_decode_str(&layer).decode_utf8() else {
-            return false;
-        };
-        if decoded == layer {
+        if !changed {
             return true;
         }
-        layer = std::borrow::Cow::Owned(decoded.into_owned());
     }
     false
 }
 
-/// One layer of [`is_safe_redirect_target`]: a path starting with a single
-/// `/` (so no scheme and no authority), with no backslash, no encoded `/` or
-/// `\` (`%2f`, `%5c`), no control character, and no `@` other than the
-/// leading one of Warpgate's own `/@warpgate` pages. Browsers read both
-/// `//host` and `/\host` as protocol-relative authorities, so a leading slash
-/// alone doesn't make a path site-relative; an `@` is where an authority's
-/// user part ends.
-fn is_site_relative_layer(layer: &str) -> bool {
-    let Some(rest) = layer.strip_prefix('/') else {
-        return false;
-    };
-    if rest.starts_with('/') || layer.contains('\\') || layer.chars().any(char::is_control) {
+/// The part of a `next` a layer is checked as ([`is_safe_part`]).
+#[derive(Clone, Copy)]
+enum RedirectPart {
+    Path,
+    Query,
+    Fragment,
+}
+
+/// One layer of one part of a `next` ([`is_safe_redirect_target`]). Every
+/// part: no backslash, no encoded `\` (`%5c`, either case), no control
+/// character and no `@`. The path and the fragment also have no encoded `/`
+/// (`%2f`); only the query may hold one. The path also starts with a single
+/// `/` (so no scheme and no authority), and the one `@` it may hold is the
+/// leading one of Warpgate's own `/@warpgate` pages. The fragment stays as
+/// strict as the path because the web app routes on it (`#/...`). Browsers
+/// read both `//host` and `/\host` as protocol-relative authorities, so a
+/// leading slash alone doesn't make a path site-relative; an `@` is where an
+/// authority's user part ends.
+fn is_safe_part(kind: RedirectPart, layer: &str) -> bool {
+    if layer.contains('\\') || layer.chars().any(char::is_control) {
         return false;
     }
     let lower = layer.to_ascii_lowercase();
-    if lower.contains("%2f") || lower.contains("%5c") {
+    if lower.contains("%5c") {
         return false;
     }
-    let after_gateway = rest
-        .strip_prefix("@warpgate")
-        .filter(|after| after.is_empty() || after.starts_with(['/', '?', '#']))
-        .unwrap_or(rest);
-    !after_gateway.contains('@')
+    if !matches!(kind, RedirectPart::Query) && lower.contains("%2f") {
+        return false;
+    }
+    let at_checked = match kind {
+        RedirectPart::Path => {
+            let Some(rest) = layer.strip_prefix('/') else {
+                return false;
+            };
+            if rest.starts_with('/') {
+                return false;
+            }
+            rest.strip_prefix("@warpgate")
+                .filter(|after| after.is_empty() || after.starts_with(['/', '?', '#']))
+                .unwrap_or(rest)
+        }
+        RedirectPart::Query | RedirectPart::Fragment => layer,
+    };
+    !at_checked.contains('@')
 }
 
 /// The hosts an absolute `next` may name, each with the port Warpgate is
@@ -1498,8 +1547,71 @@ mod tests {
             "/%250a",
             // Not UTF-8 once decoded.
             "/%ff",
+            // The query's one relaxation is an encoded `/`: the path and the
+            // fragment keep it refused, at every layer.
+            "/%252f..",
+            "/a%252f..",
+            "/%5C%5Cevil",
+            "/user@evil.example",
+            "//evil.example?x",
+            "/@warpgate#/a%2Fb",
+            "/a#%2f",
+            "/a#b%252Fc",
+            "/a?b#%2F",
+            // The split is made once, on `next` as received, so an encoded
+            // `?` or `#` never ends the path: what follows it stays path,
+            // however often it is decoded.
+            "/x%3F%2F%2Fevil",
+            "/x%253F%25252F",
+            "/x%23%2F",
+            "/a%3F%2f",
+            "/a%3Fx=%2F%2Fevil",
+            "/a%253Fx=%252F%252Fevil",
+            "/a%253F%252F%252Fevil",
+            "/a%3F@evil.example",
+            // A query refuses the rest: `@`, a backslash (raw or `%5c`) and a
+            // control character, at every layer.
+            "/@warpgate/x?email=a@b.example",
+            "/a?b=%40c",
+            "/a?b=%2540c",
+            "/x?y\\z",
+            "/x#y\\z",
+            "/x?y%5Cz",
+            "/x?y%255cz",
+            "/x?y\nz",
+            "/x?y%0az",
+            "/x?y%250az",
+            "/p?u=%5Cevil",
+            // Not UTF-8 once decoded, in a query.
+            "/a?b=%ff",
         ] {
             assert!(!is_safe_redirect_target(next), "{next:?} was accepted");
+        }
+    }
+
+    /// The authorize link of cove's CLI sign-in, with its loopback
+    /// `redirect_uri` encoded in the query (as it travels in `next`).
+    const COVE_AUTHORIZE_NEXT: &str = "/oauth/authorize?response_type=code&client_id=cove-cli\
+         &redirect_uri=http%3A%2F%2F127.0.0.1%3A59716%2Fcallback\
+         &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+         &code_challenge_method=S256&state=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+    /// A query may carry an encoded `/` (an OAuth `redirect_uri`, say), at
+    /// any layer; nothing else of it, nor of the path or fragment, relaxes.
+    #[test]
+    fn accepts_a_next_whose_query_carries_an_encoded_url() {
+        for next in [
+            COVE_AUTHORIZE_NEXT,
+            "/a?b=%252F",
+            "/path?x=%252F",
+            "/p?next=%2F%2Fevil.example",
+            "/p?u=%2f",
+            "/@warpgate/x?u=%2F",
+            "/p?u=%25252F#top",
+            // An encoded `?` or `#` in the query is just query.
+            "/p?u=%3F%23%2F",
+        ] {
+            assert!(is_safe_redirect_target(next), "{next:?} was refused");
         }
     }
 
@@ -1531,6 +1643,35 @@ mod tests {
             ),
             "https://gate.example:8888/foo?x=1"
         );
+    }
+
+    /// The SSO return (`post_login_redirect`, `into_redirect_url_at`) and the
+    /// SSO entry (`is_allowed_next`) take the encoded-URL query too, and the
+    /// redirect carries `next` byte for byte: no decode, no re-serialising.
+    #[test]
+    fn the_sso_routes_carry_an_encoded_url_in_the_query_unchanged() {
+        assert_eq!(
+            post_login_redirect(
+                Some(COVE_AUTHORIZE_NEXT),
+                "https://gate.example:8888",
+                &NextOrigins::default()
+            ),
+            format!("https://gate.example:8888{COVE_AUTHORIZE_NEXT}")
+        );
+        assert!(is_allowed_next(COVE_AUTHORIZE_NEXT, &origins()));
+        let (before_query, query) = COVE_AUTHORIZE_NEXT.split_once('?').unwrap();
+        assert_eq!(
+            failure_url(SsoLoginError::AccessDenied, Some(COVE_AUTHORIZE_NEXT)),
+            format!("{ORIGIN}{before_query}?{query}&login_error=access_denied")
+        );
+        // The path and the fragment stay strict on the same routes.
+        for next in ["/x%3F%2F%2Fevil", "/@warpgate#/a%2Fb", "/a?b=@c"] {
+            assert!(!is_allowed_next(next, &origins()), "{next}");
+            assert_eq!(
+                post_login_redirect(Some(next), ORIGIN, &NextOrigins::default()),
+                format!("{ORIGIN}/@warpgate#/login")
+            );
+        }
     }
 
     #[test]
