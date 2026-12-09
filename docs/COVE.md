@@ -11,10 +11,16 @@ instead of to the `/@warpgate` login page.
 
 Only a safe `next` qualifies: a site-relative path starting with a single `/`
 (not `//`, not `/\`, not an absolute URL), and still one once
-percent-decoded, however many times it was encoded. A `next` is refused if
-any layer of it holds a backslash, an encoded `/` or `\` (`%2f`, `%5c`, in
+percent-decoded, however many times it was encoded. A `next` is split once,
+as received, into its path, its query and its fragment (a `%3F` or `%23`
+never starts a new part), and each part is checked at every decoding. A part
+is refused if any layer of it holds a backslash, an encoded `\` (`%5c`, in
 either case), a control character or an `@`, the one `@` allowed being the
-leading one of Warpgate's own `/@warpgate` path. The redirect goes to the
+leading one of Warpgate's own `/@warpgate` path. The path and the fragment
+also refuse an encoded `/` (`%2f`); the query alone may carry one, so an
+OAuth `redirect_uri` can travel in it
+(`/oauth/authorize?...&redirect_uri=http%3A%2F%2F127.0.0.1%3A59716%2Fcallback`).
+The redirect carries `next` as received, not decoded and re-encoded. It goes to the
 origin the SSO return URL named, so `next` can never carry the browser
 off-site. The same check applies to the `next` of the sign-in handoff's
 begin route (see "Starting a sign-in from a target's host").
@@ -938,7 +944,7 @@ refused; a browser that sends no `Sec-Fetch-Dest` is not).
 
 - `next` is the page on this host to come back to. It is checked as the SSO
   `next` is (see "SSO failure"): a site-relative path, still one after
-  decoding. Any other `next`, or none, answers 400.
+  decoding; its query may carry an encoded URL. Any other `next`, or none, answers 400.
 - The route starts the same handoff an unauthenticated navigation starts: it
   records the handoff, sets the `__Host-warpgate-handoff` cookie on this host
   (Secure, HttpOnly, SameSite=Lax) and sends the browser to the control

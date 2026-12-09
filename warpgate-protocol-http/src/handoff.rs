@@ -2965,6 +2965,59 @@ mod tests {
                 assert_eq!(HttpHandoff::Entity::find().all(&db).await.unwrap(), vec![]);
             }
 
+            /// A `next` whose query carries an encoded URL (the authorize link
+            /// of cove's CLI sign-in, with its loopback `redirect_uri`) is
+            /// accepted by the begin route, and the handoff returns the
+            /// browser to it byte for byte (no decode, no re-serialising). The
+            /// encoded `/` in a path or fragment is still refused.
+            #[tokio::test]
+            async fn begin_accepts_a_next_whose_query_carries_an_encoded_url() {
+                let db = memory_db().await;
+                let target = public_bound_target(&db).await;
+                let user = user_for(&db, target).await;
+                let cli = TestClient::new(begin_app(db.clone(), false).await);
+                let next = "/oauth/authorize?response_type=code&client_id=cove-cli\
+                    &redirect_uri=http%3A%2F%2F127.0.0.1%3A59716%2Fcallback\
+                    &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+                    &code_challenge_method=S256&state=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+                let (challenge, nonce) = begun(&cli, next).await;
+                let row = opened(&db, &challenge, OffsetDateTime::now_utc())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.next, next);
+
+                let stamp = OffsetDateTime::now_utc().unix_timestamp();
+                let resp = cli
+                    .get(format!("/sign-in?user={user}&stamp={stamp}"))
+                    .header("host", CONTROL_PLANE)
+                    .send()
+                    .await;
+                resp.assert_status_is_ok();
+                let control = session_cookie(&resp);
+                let redeem = redeem_for(&cli, &control, user, &challenge).await;
+                let resp = cli
+                    .get(&redeem)
+                    .header("host", HOST)
+                    .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}"))
+                    .send()
+                    .await;
+                resp.assert_status(StatusCode::SEE_OTHER);
+                resp.assert_header("location", format!("https://{HOST}{next}"));
+
+                for refused in [
+                    "/x%3F%2F%2Fevil",
+                    "/x%253F%25252F",
+                    "/x%23%2F",
+                    "/@warpgate#/a%2Fb",
+                    "/a?b=@c",
+                ] {
+                    let resp = begin(&cli, HOST, Some(refused), &[]).await;
+                    resp.assert_status(StatusCode::BAD_REQUEST);
+                }
+            }
+
             /// A framed begin is refused: `Sec-Fetch-Dest` other than
             /// `document` (`iframe`, `frame`, `empty`...) opens nothing, and
             /// sets no cookie; `document`, or no such header (an older
