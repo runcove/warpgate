@@ -9,7 +9,7 @@
 //! dropped: when the connection identifies, times out, fails, closes or its task panics.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -51,6 +51,19 @@ pub fn global_cap_for_open_file_limit(soft_limit: u64) -> Result<usize> {
 pub fn open_file_soft_limit() -> Result<u64> {
     let (soft, _hard) = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)?;
     Ok(soft)
+}
+
+/// The key one source's slots are counted under: an IPv4-mapped IPv6 address as its IPv4
+/// address, and any other IPv6 address as its /64, since one client is usually handed a
+/// whole /64 and could otherwise take a slot set per address in it.
+pub fn source_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
+    }
 }
 
 pub struct UnidentifiedGate {
@@ -97,6 +110,7 @@ impl UnidentifiedGate {
     /// process or that source is at its cap. A refusal is meant to close the connection
     /// at once; it is logged at most once per interval.
     pub fn admit(self: &Arc<Self>, source: IpAddr) -> Option<UnidentifiedGuard> {
+        let source = source_key(source);
         let Ok(permit) = self.global.clone().try_acquire_owned() else {
             self.note_refusal("the process");
             return None;
@@ -126,7 +140,10 @@ impl UnidentifiedGate {
 
     /// Slots `source` holds.
     pub fn held_by(&self, source: IpAddr) -> usize {
-        lock(&self.per_source).get(&source).copied().unwrap_or(0)
+        lock(&self.per_source)
+            .get(&source_key(source))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn release(&self, source: IpAddr) {
@@ -218,6 +235,27 @@ mod tests {
         assert_eq!(gate.available(), 1);
         assert_eq!(gate.held_by(ip(1)), 0);
         assert!(gate.admit(ip(2)).is_some());
+    }
+
+    #[test]
+    fn ipv6_sources_share_a_slot_set_per_64_and_mapped_ipv4_counts_as_ipv4() {
+        let gate = UnidentifiedGate::new(100, 2);
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let _a = gate.admit(a).unwrap();
+        let _b = gate.admit(b).unwrap();
+        assert!(gate.admit(a).is_none(), "the /64 is at its cap");
+        assert!(gate.admit(other).is_some(), "another /64 is not");
+
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        let _m = gate.admit(mapped).unwrap();
+        let _v4 = gate.admit(ip(1)).unwrap();
+        assert!(
+            gate.admit(ip(1)).is_none(),
+            "the mapped and plain forms share one count"
+        );
+        assert_eq!(gate.held_by(mapped), 2);
     }
 
     #[test]
