@@ -10,7 +10,7 @@ mod target_menu;
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::os::fd::AsFd;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,6 +26,10 @@ use tokio::sync::mpsc::unbounded_channel;
 use tracing::*;
 use warpgate_common::ListenEndpoint;
 use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::helpers::unidentified::{
+    MAX_UNIDENTIFIED_PER_SOURCE, UnidentifiedGate, UnidentifiedGuard,
+    global_cap_for_open_file_limit, open_file_soft_limit,
+};
 use warpgate_core::{Services, State, UserSessionStateInit};
 use warpgate_db_entities::Parameters;
 
@@ -49,6 +53,8 @@ pub async fn bind_server(
     });
 
     let listener = address.tcp_accept_stream().await?;
+    // Refuses to start when the open-file limit is too low to cap connections that have not identified.
+    let gate = unidentified_gate()?;
 
     Ok(async move {
         accept_loop(
@@ -58,8 +64,10 @@ pub async fn bind_server(
             move |stream, remote_address| {
                 let russh_config_init = russh_config_init.clone();
                 let services = services.clone();
+                let gate = gate.clone();
                 async move {
-                    _handle_connection(services, russh_config_init, stream, remote_address).await
+                    _handle_connection(services, russh_config_init, &gate, stream, remote_address)
+                        .await
                 }
             },
         )
@@ -69,12 +77,65 @@ pub async fn bind_server(
     .boxed())
 }
 
+/// How long a client has, from the moment Warpgate starts the SSH protocol on its
+/// connection, to send its identification line (`SSH-2.0-...`). Separate from, and much
+/// shorter than, `inactivity_timeout`, which also covers an admin-approval hold: a client
+/// that has not identified has nothing to wait for. GHSA-crrq-jm9w-rv67.
+const IDENTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The gate on connections waiting for their identification line: a process-wide cap sized
+/// from the open-file limit and a per-source cap (warpgate_common::helpers::unidentified).
+/// Set once, when the first SSH listener binds.
+static UNIDENTIFIED: OnceLock<Arc<UnidentifiedGate>> = OnceLock::new();
+
+fn unidentified_gate() -> Result<Arc<UnidentifiedGate>> {
+    if let Some(gate) = UNIDENTIFIED.get() {
+        return Ok(gate.clone());
+    }
+    let soft_limit = open_file_soft_limit().context("reading the open-file limit")?;
+    let cap = global_cap_for_open_file_limit(soft_limit)?;
+    info!(
+        open_file_limit = soft_limit,
+        unidentified_cap = cap,
+        unidentified_per_source = MAX_UNIDENTIFIED_PER_SOURCE,
+        "SSH connections waiting to identify are capped"
+    );
+    Ok(UNIDENTIFIED
+        .get_or_init(|| UnidentifiedGate::new(cap, MAX_UNIDENTIFIED_PER_SOURCE))
+        .clone())
+}
+
+/// Runs `identify` (the SSH protocol up to the client's identification line) under
+/// `deadline`, holding `slot` until it finishes either way.
+async fn identified_within<T, E, F, G>(slot: G, deadline: Duration, identify: F) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    E: Into<anyhow::Error>,
+{
+    let result = tokio::time::timeout(deadline, identify).await;
+    drop(slot);
+    match result {
+        Ok(inner) => inner.map_err(Into::into),
+        Err(_) => Err(anyhow::anyhow!(
+            "the client sent no SSH identification line within {deadline:?}"
+        )),
+    }
+}
+
 async fn _handle_connection(
     services: Services,
     russh_config_init: Arc<RusshConfigInit>,
+    gate: &Arc<UnidentifiedGate>,
     stream: TcpStream,
     remote_address: SocketAddr,
 ) -> Result<()> {
+    // Taken before anything is allocated for the connection and held by its protocol task
+    // until the client has identified (or the task ends any other way). At the cap the
+    // connection is closed at once; the gate logs refusals at a bounded rate.
+    let Some(slot) = gate.admit(remote_address.ip()) else {
+        return Ok(());
+    };
+
     let (session_handle, session_handle_rx) = SSHSessionHandle::new();
 
     // A second descriptor on the client socket. Everything else Warpgate can
@@ -190,7 +251,7 @@ async fn _handle_connection(
 
     tokio::task::Builder::new()
         .name(&format!("SSH {id} protocol"))
-        .spawn(_run_stream(russh_config, wrapped_stream, handler))?;
+        .spawn(_run_stream(russh_config, wrapped_stream, handler, slot))?;
 
     Ok(())
 }
@@ -199,12 +260,19 @@ async fn _run_stream<R>(
     config: Arc<russh::server::Config>,
     socket: R,
     handler: ServerHandler,
+    slot: UnidentifiedGuard,
 ) -> Result<()>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let ret = async move {
-        let session = russh::server::run_stream(config, socket, handler).await?;
+        // run_stream returns once the client's identification line is read.
+        let session = identified_within(
+            slot,
+            IDENTIFICATION_TIMEOUT,
+            russh::server::run_stream(config, socket, handler),
+        )
+        .await?;
         session.await?;
         Ok(())
     }
@@ -252,9 +320,138 @@ pub async fn get_allowed_auth_methods(services: &Services) -> Result<MethodSet> 
 mod tests {
     use std::net::Shutdown;
     use std::os::fd::AsFd;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc::unbounded_channel;
+    use warpgate_common::helpers::unidentified::UnidentifiedGate;
+
+    use super::identified_within;
+    use crate::server::{ChannelInputs, ServerHandler};
+
+    /// A server socket whose client has sent `sent` and then stalls, holding the connection open.
+    async fn stalled_client(sent: &'static [u8]) -> (TcpStream, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(sent).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    fn handler() -> ServerHandler {
+        let (event_tx, _event_rx) = unbounded_channel();
+        ServerHandler::new(
+            event_tx,
+            None,
+            Duration::from_secs(60),
+            ChannelInputs::default(),
+        )
+    }
+
+    fn config() -> Arc<russh::server::Config> {
+        Arc::new(russh::server::Config::default())
+    }
+
+    /// GHSA-crrq-jm9w-rv67: a client that sends part of an identification line and stalls is
+    /// dropped at the deadline, not after the inactivity timeout, and frees its slot.
+    #[tokio::test]
+    async fn a_client_that_never_identifies_is_dropped_at_the_deadline_and_frees_its_slot() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (server, client) = stalled_client(b"SSH-2.0-").await;
+        let source = server.peer_addr().unwrap().ip();
+        let slot = gate.admit(source).unwrap();
+        assert_eq!(gate.available(), 0);
+        let started = Instant::now();
+        let result = identified_within(
+            slot,
+            Duration::from_millis(300),
+            russh::server::run_stream(config(), server, handler()),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a client that never identifies must not get a session"
+        );
+        let error = result.err().unwrap();
+        assert!(
+            error.to_string().contains("no SSH identification line"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(gate.available(), 1);
+        assert_eq!(gate.held_by(source), 0);
+        client.abort();
+    }
+
+    /// A client that sends its identification line in time is not cut off, and frees its slot.
+    #[tokio::test]
+    async fn a_client_that_identifies_in_time_is_not_cut_off() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (server, client) = stalled_client(b"SSH-2.0-test\r\n").await;
+        let source = server.peer_addr().unwrap().ip();
+        let slot = gate.admit(source).unwrap();
+        let result = identified_within(
+            slot,
+            Duration::from_secs(5),
+            russh::server::run_stream(config(), server, handler()),
+        )
+        .await;
+        if let Err(error) = &result {
+            assert!(
+                !error.to_string().contains("no SSH identification line"),
+                "{error}"
+            );
+        }
+        assert_eq!(gate.available(), 1);
+        client.abort();
+    }
+
+    /// Fill the cap with stalled clients from one source and from several; once they time
+    /// out, every slot is free again and a fresh connection is admitted.
+    #[tokio::test]
+    async fn a_full_gate_admits_again_once_its_stalled_clients_time_out() {
+        let gate = UnidentifiedGate::new(4, 2);
+        let mut clients = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let (server, client) = stalled_client(b"S").await;
+            clients.push(client);
+            let source = server.peer_addr().unwrap().ip();
+            // All test clients share 127.0.0.1: the per-source cap of 2 refuses the third.
+            let Some(slot) = gate.admit(source) else {
+                assert_eq!(gate.held_by(source), 2);
+                continue;
+            };
+            tasks.push(tokio::spawn(identified_within(
+                slot,
+                Duration::from_millis(300),
+                russh::server::run_stream(config(), server, handler()),
+            )));
+        }
+        assert_eq!(tasks.len(), 2);
+        let other_source = "192.0.2.7".parse().unwrap();
+        let _other_a = gate.admit(other_source).unwrap();
+        let _other_b = gate.admit(other_source).unwrap();
+        assert!(
+            gate.admit("192.0.2.8".parse().unwrap()).is_none(),
+            "the process cap is full"
+        );
+        for task in tasks {
+            assert!(task.await.unwrap().is_err());
+        }
+        let loopback = "127.0.0.1".parse().unwrap();
+        assert_eq!(gate.held_by(loopback), 0);
+        assert!(gate.admit(loopback).is_some());
+        for client in clients {
+            client.abort();
+        }
+    }
 
     /// A write parked on a peer that never reads must fail once the duplicate
     /// descriptor is shut down; that wake-up is what ends a stalled client.

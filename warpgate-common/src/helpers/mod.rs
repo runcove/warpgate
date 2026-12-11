@@ -11,5 +11,6 @@ pub mod proxy_protocol;
 pub mod rng;
 pub mod serde_base64;
 pub mod serde_base64_secret;
+pub mod unidentified;
 pub mod username;
 pub mod websocket;
