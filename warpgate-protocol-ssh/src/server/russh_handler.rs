@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -14,6 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::*;
 use warpgate_common::Secret;
+use warpgate_common::helpers::unidentified::UnidentifiedGuard;
 
 use crate::common::{PtyRequest, ServerChannelId};
 use crate::{DirectTCPIPParams, X11Request};
@@ -473,7 +474,95 @@ async fn hold_input_until_closed(
 /// A wait for room longer than this is logged.
 const LONG_INPUT_WAIT: Duration = Duration::from_secs(1);
 
+/// Where a connection is on its way to being authenticated. Only ever moves forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PreAuthPhase {
+    /// Identified, key exchange not finished: no authentication request seen yet.
+    KeyExchange,
+    /// Key exchange finished; the client is authenticating.
+    Authentication,
+    /// The client is in a web-approval round, which waits on a person.
+    WebApproval,
+    /// Authenticated, or the handler is gone.
+    Done,
+}
+
+/// The sending end of a connection's [`PreAuthPhase`], shared by the handler and the session.
+#[derive(Clone)]
+pub struct PreAuthSignal {
+    phase: Arc<watch::Sender<PreAuthPhase>>,
+    /// The connection's slot, to ask it for the web-approval extension. Weak, so that the
+    /// session holding this signal does not keep the slot after login.
+    slot: Weak<UnidentifiedGuard>,
+}
+
+impl PreAuthSignal {
+    /// Moves the phase forward to `to`; a phase already at or past it is left alone.
+    fn advance(&self, to: PreAuthPhase) {
+        self.phase.send_if_modified(|phase| {
+            let forward = *phase < to;
+            if forward {
+                *phase = to;
+            }
+            forward
+        });
+    }
+
+    /// The client has begun a web-approval round: the wait that follows is on a person, so
+    /// the pre-authentication bound is extended to cover it, if neither the connection's
+    /// source nor the gate as a whole already has the most connections holding that
+    /// extension. Otherwise the connection keeps the shorter bound.
+    pub fn web_approval_started(&self) {
+        let Some(slot) = self.slot.upgrade() else {
+            return;
+        };
+        if slot.request_web_approval_extension() {
+            self.advance(PreAuthPhase::WebApproval);
+        }
+    }
+}
+
+/// A connection's hold on the unidentified-connection gate for its whole pre-authentication
+/// phase (see GHSA-crrq-jm9w-rv67), and the signal the phase deadline in `_run_stream`
+/// follows. The slot is freed when authentication succeeds or the handler is dropped,
+/// whichever comes first.
+pub struct PreAuth {
+    _slot: Arc<UnidentifiedGuard>,
+    signal: PreAuthSignal,
+}
+
+impl PreAuth {
+    pub fn new(slot: UnidentifiedGuard) -> (Self, watch::Receiver<PreAuthPhase>) {
+        let (phase, rx) = watch::channel(PreAuthPhase::KeyExchange);
+        let slot = Arc::new(slot);
+        let signal = PreAuthSignal {
+            phase: Arc::new(phase),
+            slot: Arc::downgrade(&slot),
+        };
+        (
+            Self {
+                _slot: slot,
+                signal,
+            },
+            rx,
+        )
+    }
+
+    /// A handle for the session to report web-approval rounds through.
+    pub fn signal(&self) -> PreAuthSignal {
+        self.signal.clone()
+    }
+}
+
+impl Drop for PreAuth {
+    fn drop(&mut self) {
+        self.signal.advance(PreAuthPhase::Done);
+    }
+}
+
 pub struct ServerHandler {
+    /// Held until the client has authenticated; `None` once released.
+    pub pre_auth: Option<PreAuth>,
     pub event_tx: UnboundedSender<ServerHandlerEvent>,
     /// Optional custom banner shown to the client during authentication.
     pub banner: Option<String>,
@@ -500,11 +589,25 @@ impl ServerHandler {
         channel_inputs: ChannelInputs,
     ) -> Self {
         Self {
+            pre_auth: None,
             event_tx,
             banner,
             channel_inputs,
             connection_input_budget: InputBudget::new(CONNECTION_INPUT_BUDGET),
             channel_stall_timeout,
+        }
+    }
+
+    /// Frees the connection's unidentified-gate slot and ends the pre-authentication
+    /// deadlines. Called once authentication has succeeded.
+    pub(crate) fn leave_pre_auth(&mut self) {
+        self.pre_auth = None;
+    }
+
+    /// Marks key exchange as finished: the first authentication request has arrived.
+    pub(crate) fn key_exchange_done(&self) {
+        if let Some(pre_auth) = &self.pre_auth {
+            pre_auth.signal.advance(PreAuthPhase::Authentication);
         }
     }
 
@@ -606,10 +709,13 @@ impl russh::server::Handler for ServerHandler {
     type Error = anyhow::Error;
 
     async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
+        // russh asks once, on the first authentication request, which only follows key exchange.
+        self.key_exchange_done();
         Ok(self.banner.clone())
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        self.leave_pre_auth();
         let handle = session.handle();
         self.send_event(ServerHandlerEvent::Authenticated(HandleWrapper(handle)))?;
         Ok(())

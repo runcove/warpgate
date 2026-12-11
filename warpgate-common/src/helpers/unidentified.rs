@@ -1,12 +1,13 @@
-//! A cap on connections that have not yet identified themselves (GHSA-crrq-jm9w-rv67).
+//! A cap on connections that have not yet authenticated (GHSA-crrq-jm9w-rv67).
 //!
-//! An unauthenticated client can open a connection, send a byte and stall before it
-//! finishes the protocol's opening line (SSH's `SSH-2.0-...`). Each such connection holds
-//! a descriptor; with no overall limit, enough of them run the listener out of descriptors
-//! and nobody can log in. The gate admits a connection into that phase only while both a
+//! A connection holds descriptors from accept until it authenticates (the SSH listener
+//! keeps two per connection: the stream and a duplicate used to cut it), and a client may
+//! take any time it likes to identify, exchange keys and log in. The gate bounds how many
+//! such connections the process holds at once, so that the descriptors left over always
+//! serve the logins that complete. It admits a connection into that phase only while both a
 //! process-wide slot and a slot for its source address are free, and refuses it at once
 //! otherwise. The slots are held by an [`UnidentifiedGuard`], which frees them when it is
-//! dropped: when the connection identifies, times out, fails, closes or its task panics.
+//! dropped: when the connection authenticates, times out, fails, closes or its task panics.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -18,11 +19,23 @@ use anyhow::{Result, bail};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 
-/// The most unidentified connections the process admits, whatever its open-file limit.
+/// The most unauthenticated connections the process admits, whatever its open-file limit.
 pub const MAX_UNIDENTIFIED_CONNECTIONS: usize = 1024;
 
-/// The most unidentified connections one source address may hold at once.
+/// The most unauthenticated connections one source address may hold at once. Since the slot
+/// is held until authentication succeeds, this also bounds the logins one source (an IPv4
+/// address, or an IPv6 /64) can have in progress at once, not only its identifications.
+/// Fixed at 8, not configurable; raised only if a real host hits it. A refusal at this cap
+/// is logged with the source and the cap (see [`UnidentifiedGate::admit`]), so a shared
+/// NAT or CI host that reaches it can be told apart from an attack.
 pub const MAX_UNIDENTIFIED_PER_SOURCE: usize = 8;
+
+/// The most connections one source address may have holding the web-approval extension of
+/// the pre-authentication bound at once. A connection that cannot take one keeps the shorter
+/// bound. Fixed, not configurable. Process-wide, at most a quarter of the gate's slots hold
+/// it (see [`UnidentifiedGate::web_approval_limit`], at least one), so on any gate of the
+/// configured minimum size rounds started with only a username cannot fill it.
+pub const MAX_WEB_APPROVAL_PER_SOURCE: usize = 2;
 
 /// The smallest process-wide cap the gate starts with; below it the open-file limit is
 /// too low to serve and start-up is refused.
@@ -31,9 +44,10 @@ pub const MIN_UNIDENTIFIED_CONNECTIONS: usize = 64;
 /// At most one refusal log line per this long, carrying the count refused since the last.
 const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The process-wide cap for a soft open-file limit: a quarter of it, so that identified
-/// sessions, their targets, the database and the other listeners keep three quarters,
-/// and never more than [`MAX_UNIDENTIFIED_CONNECTIONS`]. Refuses a limit too low to give
+/// The process-wide cap for a soft open-file limit: a quarter of it. A slot holds two
+/// descriptors, so a full gate takes half the limit and authenticated sessions, their
+/// targets, the database and the other listeners keep the other half. It is never more
+/// than [`MAX_UNIDENTIFIED_CONNECTIONS`]. Refuses a limit too low to give
 /// at least [`MIN_UNIDENTIFIED_CONNECTIONS`].
 pub fn global_cap_for_open_file_limit(soft_limit: u64) -> Result<usize> {
     let quarter = usize::try_from(soft_limit / 4).unwrap_or(usize::MAX);
@@ -41,7 +55,7 @@ pub fn global_cap_for_open_file_limit(soft_limit: u64) -> Result<usize> {
     if cap < MIN_UNIDENTIFIED_CONNECTIONS {
         bail!(
             "the open-file limit ({soft_limit}) is too low: a quarter of it ({quarter}) is under the \
-             {MIN_UNIDENTIFIED_CONNECTIONS} connections waiting to identify that Warpgate needs; raise RLIMIT_NOFILE"
+             {MIN_UNIDENTIFIED_CONNECTIONS} connections not yet authenticated that Warpgate needs; raise RLIMIT_NOFILE"
         );
     }
     Ok(cap)
@@ -66,23 +80,82 @@ pub fn source_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Which cap refused a connection, and the numbers a log line needs to say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refusal {
+    /// "the process" or "one source address".
+    cap: &'static str,
+    /// The cap's value.
+    limit: usize,
+    /// The source the refused connection came from, as the gate counts it.
+    source: IpAddr,
+}
+
+/// The connections holding the web-approval extension.
+#[derive(Debug, Default)]
+struct WebApprovalHeld {
+    per_source: HashMap<IpAddr, usize>,
+    total: usize,
+}
+
 pub struct UnidentifiedGate {
     global: Arc<Semaphore>,
+    global_limit: usize,
     per_source: Mutex<HashMap<IpAddr, usize>>,
     per_source_limit: usize,
+    /// The connections holding the web-approval extension, per source and in all.
+    web_approval: Mutex<WebApprovalHeld>,
     refused_since_log: AtomicU64,
     last_log: Mutex<Option<Instant>>,
 }
 
-/// Holds one connection's global and per-source slots; dropping it frees both.
+/// Holds one connection's global and per-source slots; dropping it frees both, and the
+/// web-approval extension if the connection holds it.
 pub struct UnidentifiedGuard {
     gate: Arc<UnidentifiedGate>,
     source: IpAddr,
+    /// `None` until the extension was asked for; then whether it was granted.
+    extension: Mutex<Option<bool>>,
     _permit: OwnedSemaphorePermit,
+}
+
+impl UnidentifiedGuard {
+    /// Asks for this connection's web-approval extension of the pre-authentication bound,
+    /// which at most [`MAX_WEB_APPROVAL_PER_SOURCE`] connections per source, and at most
+    /// [`UnidentifiedGate::web_approval_limit`] in all, hold at once. Decided on the first
+    /// call and the same answer after; a refusal leaves the connection with the shorter
+    /// bound and is logged like an admission refusal: at most once per interval, naming the
+    /// source, which cap and its value.
+    pub fn request_web_approval_extension(&self) -> bool {
+        let mut decided = lock(&self.extension);
+        if let Some(granted) = *decided {
+            return granted;
+        }
+        let granted = match self.gate.take_web_approval(self.source) {
+            Ok(()) => true,
+            Err(refusal) => {
+                if let Some(refused) = self.gate.note_refusal() {
+                    warn!(
+                        refused,
+                        cap = refusal.cap,
+                        limit = refusal.limit,
+                        source = %refusal.source,
+                        "Kept the shorter pre-authentication bound at the cap on web-approval extensions"
+                    );
+                }
+                false
+            }
+        };
+        *decided = Some(granted);
+        granted
+    }
 }
 
 impl Drop for UnidentifiedGuard {
     fn drop(&mut self) {
+        if *lock(&self.extension) == Some(true) {
+            self.gate.release_web_approval(self.source);
+        }
         self.gate.release(self.source);
     }
 }
@@ -99,8 +172,10 @@ impl UnidentifiedGate {
     pub fn new(global_limit: usize, per_source_limit: usize) -> Arc<Self> {
         Arc::new(Self {
             global: Arc::new(Semaphore::new(global_limit)),
+            global_limit,
             per_source: Mutex::new(HashMap::new()),
             per_source_limit,
+            web_approval: Mutex::new(WebApprovalHeld::default()),
             refused_since_log: AtomicU64::new(0),
             last_log: Mutex::new(None),
         })
@@ -108,27 +183,55 @@ impl UnidentifiedGate {
 
     /// Admits a connection from `source` into the unidentified phase, or None when the
     /// process or that source is at its cap. A refusal is meant to close the connection
-    /// at once; it is logged at most once per interval.
+    /// at once; it is logged at most once per interval, naming the source, which cap
+    /// (process-wide or per source) and its value, and how many were refused since.
     pub fn admit(self: &Arc<Self>, source: IpAddr) -> Option<UnidentifiedGuard> {
+        match self.try_admit(source) {
+            Ok(guard) => Some(guard),
+            Err(refusal) => {
+                if let Some(refused) = self.note_refusal() {
+                    warn!(
+                        refused,
+                        cap = refusal.cap,
+                        limit = refusal.limit,
+                        source = %refusal.source,
+                        "Closed connections at the cap on connections that have not authenticated"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    fn try_admit(self: &Arc<Self>, source: IpAddr) -> Result<UnidentifiedGuard, Refusal> {
         let source = source_key(source);
         let Ok(permit) = self.global.clone().try_acquire_owned() else {
-            self.note_refusal("the process");
-            return None;
+            return Err(Refusal {
+                cap: "the process",
+                limit: self.global_limit,
+                source,
+            });
         };
         {
             let mut per_source = lock(&self.per_source);
             let held = per_source.entry(source).or_insert(0);
             if *held >= self.per_source_limit {
-                drop(per_source);
-                drop(permit);
-                self.note_refusal("one source address");
-                return None;
+                // The entry just made for a source holding nothing is not kept.
+                if *held == 0 {
+                    per_source.remove(&source);
+                }
+                return Err(Refusal {
+                    cap: "one source address",
+                    limit: self.per_source_limit,
+                    source,
+                });
             }
             *held += 1;
         }
-        Some(UnidentifiedGuard {
+        Ok(UnidentifiedGuard {
             gate: self.clone(),
             source,
+            extension: Mutex::new(None),
             _permit: permit,
         })
     }
@@ -146,6 +249,46 @@ impl UnidentifiedGate {
             .unwrap_or(0)
     }
 
+    /// The most connections, process-wide, that hold the web-approval extension at once:
+    /// a quarter of the gate's slots, and at least one.
+    pub fn web_approval_limit(&self) -> usize {
+        (self.global_limit / 4).max(1)
+    }
+
+    fn take_web_approval(&self, source: IpAddr) -> Result<(), Refusal> {
+        let limit = self.web_approval_limit();
+        let mut held = lock(&self.web_approval);
+        if held.total >= limit {
+            return Err(Refusal {
+                cap: "web-approval extensions in the process",
+                limit,
+                source,
+            });
+        }
+        let count = held.per_source.get(&source).copied().unwrap_or(0);
+        if count >= MAX_WEB_APPROVAL_PER_SOURCE {
+            return Err(Refusal {
+                cap: "web-approval extensions from one source address",
+                limit: MAX_WEB_APPROVAL_PER_SOURCE,
+                source,
+            });
+        }
+        held.per_source.insert(source, count + 1);
+        held.total += 1;
+        Ok(())
+    }
+
+    fn release_web_approval(&self, source: IpAddr) {
+        let mut held = lock(&self.web_approval);
+        if let Some(count) = held.per_source.get_mut(&source) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.per_source.remove(&source);
+            }
+            held.total = held.total.saturating_sub(1);
+        }
+    }
+
     fn release(&self, source: IpAddr) {
         let mut per_source = lock(&self.per_source);
         if let Some(held) = per_source.get_mut(&source) {
@@ -156,20 +299,17 @@ impl UnidentifiedGate {
         }
     }
 
-    fn note_refusal(&self, which: &str) {
+    /// Counts a refusal. Returns the number refused since the last report when it is time to
+    /// log one (at most once per interval), else None.
+    fn note_refusal(&self) -> Option<u64> {
         self.refused_since_log.fetch_add(1, Ordering::Relaxed);
         let mut last = lock(&self.last_log);
         let now = Instant::now();
         if last.is_some_and(|at| now.duration_since(at) < REFUSAL_LOG_INTERVAL) {
-            return;
+            return None;
         }
         *last = Some(now);
-        let refused = self.refused_since_log.swap(0, Ordering::Relaxed);
-        warn!(
-            refused,
-            cap = which,
-            "Closed connections at the cap on connections waiting to identify"
-        );
+        Some(self.refused_since_log.swap(0, Ordering::Relaxed))
     }
 }
 
@@ -273,5 +413,121 @@ mod tests {
     #[test]
     fn this_process_has_a_readable_limit() {
         assert!(open_file_soft_limit().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_refusal_names_the_source_the_cap_and_its_value() {
+        let gate = UnidentifiedGate::new(100, 3);
+        let _held: Vec<_> = (0..3).map(|_| gate.admit(ip(1)).unwrap()).collect();
+        let refusal = gate.try_admit(ip(1)).err().unwrap();
+        assert_eq!(
+            refusal,
+            Refusal {
+                cap: "one source address",
+                limit: 3,
+                source: ip(1),
+            }
+        );
+
+        let gate = UnidentifiedGate::new(1, 8);
+        let _a = gate.admit(ip(1)).unwrap();
+        let refusal = gate.try_admit(ip(2)).err().unwrap();
+        assert_eq!(
+            refusal,
+            Refusal {
+                cap: "the process",
+                limit: 1,
+                source: ip(2),
+            }
+        );
+    }
+
+    #[test]
+    fn an_ipv6_refusal_names_the_slash_64_it_is_counted_under() {
+        let gate = UnidentifiedGate::new(100, 1);
+        let host: IpAddr = "2001:db8:1:2::5".parse().unwrap();
+        let _held = gate.admit(host).unwrap();
+        let refusal = gate
+            .try_admit("2001:db8:1:2::99".parse().unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(refusal.source, "2001:db8:1:2::".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn refusal_reports_are_rate_bounded_and_carry_the_count() {
+        let gate = UnidentifiedGate::new(1, 1);
+        // The first refusal reports at once; the rest within the interval stay quiet.
+        assert_eq!(gate.note_refusal(), Some(1));
+        assert_eq!(gate.note_refusal(), None);
+        assert_eq!(gate.note_refusal(), None);
+        // Once the interval has passed, the next report carries what was refused since.
+        *lock(&gate.last_log) = Instant::now().checked_sub(REFUSAL_LOG_INTERVAL * 2);
+        assert_eq!(gate.note_refusal(), Some(3));
+    }
+
+    #[test]
+    fn at_most_two_connections_per_source_hold_the_web_approval_extension() {
+        let gate = UnidentifiedGate::new(100, 8);
+        let first = gate.admit(ip(1)).unwrap();
+        let second = gate.admit(ip(1)).unwrap();
+        let third = gate.admit(ip(1)).unwrap();
+        assert!(first.request_web_approval_extension());
+        assert!(second.request_web_approval_extension());
+        assert!(!third.request_web_approval_extension());
+        // The answer is decided once, and a refused connection does not free anyone's.
+        assert!(first.request_web_approval_extension());
+        assert!(!third.request_web_approval_extension());
+        drop(third);
+        let fourth = gate.admit(ip(1)).unwrap();
+        assert!(!fourth.request_web_approval_extension());
+        // One holder going away frees its share for the next connection to ask; a connection
+        // already refused stays refused.
+        drop(first);
+        let fifth = gate.admit(ip(1)).unwrap();
+        assert!(fifth.request_web_approval_extension());
+        assert!(!fourth.request_web_approval_extension());
+        // Another source is unaffected.
+        let other = gate.admit(ip(2)).unwrap();
+        assert!(other.request_web_approval_extension());
+        drop((second, fourth, fifth, other));
+        assert!(lock(&gate.web_approval).per_source.is_empty());
+        assert_eq!(lock(&gate.web_approval).total, 0);
+    }
+
+    #[test]
+    fn at_most_a_quarter_of_the_gate_holds_the_web_approval_extension() {
+        // A gate of 8 slots: 2 extensions in all, whatever the sources.
+        let gate = UnidentifiedGate::new(8, 8);
+        assert_eq!(gate.web_approval_limit(), 2);
+        let a = gate.admit(ip(1)).unwrap();
+        let b = gate.admit(ip(2)).unwrap();
+        let c = gate.admit(ip(3)).unwrap();
+        assert!(a.request_web_approval_extension());
+        assert!(b.request_web_approval_extension());
+        assert!(!c.request_web_approval_extension());
+        assert_eq!(
+            gate.take_web_approval(source_key(ip(4)))
+                .err()
+                .map(|r| r.cap),
+            Some("web-approval extensions in the process")
+        );
+        // A holder going away frees a share for a connection that has not yet asked.
+        drop(a);
+        let d = gate.admit(ip(4)).unwrap();
+        assert!(d.request_web_approval_extension());
+        drop((b, c, d));
+        assert_eq!(lock(&gate.web_approval).total, 0);
+        // The limit is at least one, for the smallest gate.
+        assert_eq!(UnidentifiedGate::new(1, 1).web_approval_limit(), 1);
+    }
+
+    #[test]
+    fn a_connection_that_never_asked_holds_no_extension() {
+        let gate = UnidentifiedGate::new(100, 8);
+        let a = gate.admit(ip(1)).unwrap();
+        drop(a);
+        assert!(lock(&gate.web_approval).per_source.is_empty());
+        assert_eq!(lock(&gate.web_approval).total, 0);
     }
 }
