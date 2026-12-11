@@ -23,17 +23,19 @@ pub use session::ServerSession;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::watch;
 use tracing::*;
 use warpgate_common::ListenEndpoint;
 use warpgate_common::helpers::net::accept_loop;
 use warpgate_common::helpers::unidentified::{
-    MAX_UNIDENTIFIED_PER_SOURCE, UnidentifiedGate, UnidentifiedGuard,
-    global_cap_for_open_file_limit, open_file_soft_limit,
+    MAX_UNIDENTIFIED_PER_SOURCE, UnidentifiedGate, global_cap_for_open_file_limit,
+    open_file_soft_limit,
 };
 use warpgate_core::{Services, State, UserSessionStateInit};
 use warpgate_db_entities::Parameters;
 
 use crate::keys::load_host_keys;
+use crate::server::russh_handler::{PreAuth, PreAuthPhase};
 use crate::server::session_handle::SSHSessionHandle;
 
 #[derive(Clone)]
@@ -83,9 +85,101 @@ pub async fn bind_server(
 /// that has not identified has nothing to wait for. GHSA-crrq-jm9w-rv67.
 const IDENTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The gate on connections waiting for their identification line: a process-wide cap sized
-/// from the open-file limit and a per-source cap (warpgate_common::helpers::unidentified).
-/// Set once, when the first SSH listener binds.
+/// How long a client has, from its identification line, to authenticate. One bound for key
+/// exchange and authentication together, as sshd's `LoginGraceTime` (also two minutes): OpenSSH
+/// asks a first-time user to confirm the host key inside key exchange, so a short key-exchange
+/// bound would cut people who are only reading a fingerprint. It follows
+/// `IDENTIFICATION_TIMEOUT` (GHSA-crrq-jm9w-rv67) and is much shorter than
+/// `inactivity_timeout`. The admin approval hold is not inside this bound: it starts after
+/// authentication has succeeded.
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Time added to the web-approval waits when the pre-authentication bound is extended to
+/// cover them: the round trips around them and the attempt after the last.
+const WEB_APPROVAL_SLACK: Duration = Duration::from_secs(120);
+
+/// How long the phase before authentication may take. The connection keeps its slot in the
+/// unidentified-connection gate until authentication succeeds, and is cut at the bound.
+#[derive(Clone, Copy, Debug)]
+struct PreAuthDeadlines {
+    /// From identification to authentication.
+    pre_auth: Duration,
+    /// The extension: from the moment a web-approval round begins, at least this long is
+    /// allowed, so a wait on a person is not cut. A username is enough to start a round, so
+    /// at most `MAX_WEB_APPROVAL_PER_SOURCE` connections per source (an IPv4 address or an
+    /// IPv6 /64) hold the extension at once; the others keep `pre_auth`.
+    web_approval: Duration,
+}
+
+impl PreAuthDeadlines {
+    fn for_web_auth_wait(web_auth_wait: Duration) -> Self {
+        Self {
+            pre_auth: PRE_AUTH_TIMEOUT,
+            web_approval: web_auth_wait
+                .saturating_mul(u32::from(session::MAX_WEB_AUTH_WAITS))
+                .saturating_add(WEB_APPROVAL_SLACK),
+        }
+    }
+}
+
+/// Runs `session` to its end, but cuts the connection if authentication takes longer than
+/// `deadlines` allow. `phase` follows the handler and the session: entering a web-approval
+/// round makes the remaining bound at least `deadlines.web_approval`, and once it is `Done`
+/// the session runs without a bound here.
+///
+/// russh runs the session in a task of its own, which dropping `session` does not stop. The
+/// cut is `shutdown(2)` through `cut`, the client socket descriptor that `ServerSession`
+/// also holds (so a connection has two descriptors, not three): it fails the task's pending
+/// read or write wherever it is parked, including mid key exchange, and the task's end drops
+/// the handler and with it the slot.
+async fn run_within_pre_auth<F, E>(
+    session: F,
+    deadlines: PreAuthDeadlines,
+    mut phase: watch::Receiver<PreAuthPhase>,
+    cut: Arc<std::net::TcpStream>,
+) -> Result<()>
+where
+    F: std::future::Future<Output = std::result::Result<(), E>>,
+    E: Into<anyhow::Error>,
+{
+    let mut cut = Some(cut);
+    tokio::pin!(session);
+    let mut deadline = tokio::time::Instant::now() + deadlines.pre_auth;
+    let mut extended = false;
+    loop {
+        // Read on every pass, the first included: a phase already past key exchange gets
+        // its bound at once.
+        let current = *phase.borrow_and_update();
+        if current == PreAuthPhase::Done {
+            drop(cut.take());
+            return session.await.map_err(Into::into);
+        }
+        if current >= PreAuthPhase::WebApproval && !extended {
+            extended = true;
+            deadline = deadline.max(tokio::time::Instant::now() + deadlines.web_approval);
+        }
+        tokio::select! {
+            result = &mut session => return result.map_err(Into::into),
+            () = tokio::time::sleep_until(deadline) => {
+                if let Some(cut) = cut.take() {
+                    let _ = cut.shutdown(std::net::Shutdown::Both);
+                }
+                return Err(anyhow::anyhow!("the client did not authenticate in time"));
+            }
+            changed = phase.changed() => {
+                if changed.is_err() {
+                    drop(cut.take());
+                    return session.await.map_err(Into::into);
+                }
+            }
+        }
+    }
+}
+
+/// The gate on connections that have not authenticated: a process-wide cap sized from the
+/// open-file limit and a per-source cap (warpgate_common::helpers::unidentified). A
+/// connection holds its slot from accept until authentication succeeds. Set once, when the
+/// first SSH listener binds.
 static UNIDENTIFIED: OnceLock<Arc<UnidentifiedGate>> = OnceLock::new();
 
 fn unidentified_gate() -> Result<Arc<UnidentifiedGate>> {
@@ -98,7 +192,7 @@ fn unidentified_gate() -> Result<Arc<UnidentifiedGate>> {
         open_file_limit = soft_limit,
         unidentified_cap = cap,
         unidentified_per_source = MAX_UNIDENTIFIED_PER_SOURCE,
-        "SSH connections waiting to identify are capped"
+        "SSH connections that have not authenticated are capped"
     );
     Ok(UNIDENTIFIED
         .get_or_init(|| UnidentifiedGate::new(cap, MAX_UNIDENTIFIED_PER_SOURCE))
@@ -106,15 +200,14 @@ fn unidentified_gate() -> Result<Arc<UnidentifiedGate>> {
 }
 
 /// Runs `identify` (the SSH protocol up to the client's identification line) under
-/// `deadline`, holding `slot` until it finishes either way.
-async fn identified_within<T, E, F, G>(slot: G, deadline: Duration, identify: F) -> Result<T>
+/// `deadline`. Whatever `identify` owns, including the connection's gate slot, is freed
+/// when it times out.
+async fn identified_within<T, E, F>(deadline: Duration, identify: F) -> Result<T>
 where
     F: std::future::Future<Output = std::result::Result<T, E>>,
     E: Into<anyhow::Error>,
 {
-    let result = tokio::time::timeout(deadline, identify).await;
-    drop(slot);
-    match result {
+    match tokio::time::timeout(deadline, identify).await {
         Ok(inner) => inner.map_err(Into::into),
         Err(_) => Err(anyhow::anyhow!(
             "the client sent no SSH identification line within {deadline:?}"
@@ -129,8 +222,8 @@ async fn _handle_connection(
     stream: TcpStream,
     remote_address: SocketAddr,
 ) -> Result<()> {
-    // Taken before anything is allocated for the connection and held by its protocol task
-    // until the client has identified (or the task ends any other way). At the cap the
+    // Taken before anything is allocated for the connection and held by its handler until
+    // the client has authenticated (or the connection ends any other way). At the cap the
     // connection is closed at once; the gate logs refusals at a bounded rate.
     let Some(slot) = gate.admit(remote_address.ip()) else {
         return Ok(());
@@ -138,11 +231,15 @@ async fn _handle_connection(
 
     let (session_handle, session_handle_rx) = SSHSessionHandle::new();
 
-    // A second descriptor on the client socket. Everything else Warpgate can
-    // say to a client goes through russh, which cannot act on any of it while
-    // its loop is parked in a write the client never drains; `shutdown(2)`
-    // through this descriptor fails that write from underneath.
-    let client_socket = std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?);
+    // A second descriptor on the client socket (so a connection holds two). Everything
+    // else Warpgate can say to a client goes through russh, which cannot act on any of it
+    // while its loop is parked in a write the client never drains; `shutdown(2)` through
+    // this descriptor fails that write from underneath. The session uses it at teardown and
+    // the pre-authentication deadline uses it to cut a login past its bound; the deadline lets go
+    // of its share at login.
+    let client_socket = Arc::new(std::net::TcpStream::from(
+        stream.as_fd().try_clone_to_owned()?,
+    ));
 
     let (server_handle, wrapped_stream) = State::register_user_session_with_stream(
         &services.state,
@@ -182,12 +279,15 @@ async fn _handle_connection(
         }
     };
     let channel_inputs = ChannelInputs::default();
-    let handler = ServerHandler::new(
+    let (pre_auth, pre_auth_phase) = PreAuth::new(slot);
+    let mut handler = ServerHandler::new(
         event_tx,
         banner,
         channel_stall_timeout,
         channel_inputs.clone(),
     );
+    let pre_auth_signal = pre_auth.signal();
+    handler.pre_auth = Some(pre_auth);
 
     let session = match ServerSession::start(
         remote_address,
@@ -196,7 +296,8 @@ async fn _handle_connection(
         session_handle_rx,
         event_rx,
         channel_inputs,
-        client_socket,
+        client_socket.clone(),
+        pre_auth_signal,
     )
     .await
     {
@@ -206,6 +307,10 @@ async fn _handle_connection(
             return Err(error);
         }
     };
+
+    let deadlines = PreAuthDeadlines::for_web_auth_wait(
+        services.config.lock().await.store.ssh.web_auth_wait_timeout,
+    );
 
     let russh_config = {
         let config = services.config.lock().await;
@@ -251,7 +356,14 @@ async fn _handle_connection(
 
     tokio::task::Builder::new()
         .name(&format!("SSH {id} protocol"))
-        .spawn(_run_stream(russh_config, wrapped_stream, handler, slot))?;
+        .spawn(_run_stream(
+            russh_config,
+            wrapped_stream,
+            handler,
+            pre_auth_phase,
+            deadlines,
+            client_socket,
+        ))?;
 
     Ok(())
 }
@@ -260,21 +372,23 @@ async fn _run_stream<R>(
     config: Arc<russh::server::Config>,
     socket: R,
     handler: ServerHandler,
-    slot: UnidentifiedGuard,
+    pre_auth_phase: watch::Receiver<PreAuthPhase>,
+    deadlines: PreAuthDeadlines,
+    pre_auth_cut: Arc<std::net::TcpStream>,
 ) -> Result<()>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let ret = async move {
-        // run_stream returns once the client's identification line is read.
+        // run_stream returns once the client's identification line is read. The handler
+        // holds the gate slot until authentication succeeds, and the session task keeps
+        // running after a deadline cut only until its socket fails.
         let session = identified_within(
-            slot,
             IDENTIFICATION_TIMEOUT,
             russh::server::run_stream(config, socket, handler),
         )
         .await?;
-        session.await?;
-        Ok(())
+        run_within_pre_auth(session, deadlines, pre_auth_phase, pre_auth_cut).await
     }
     .await;
 
@@ -326,13 +440,15 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc::unbounded_channel;
-    use warpgate_common::helpers::unidentified::UnidentifiedGate;
+    use tokio::sync::watch;
+    use warpgate_common::helpers::unidentified::{UnidentifiedGate, UnidentifiedGuard};
 
-    use super::identified_within;
+    use super::{PreAuthDeadlines, identified_within, run_within_pre_auth};
+    use crate::server::russh_handler::{PreAuth, PreAuthPhase, ServerHandlerEvent};
     use crate::server::{ChannelInputs, ServerHandler};
 
-    /// A server socket whose client has sent `sent` and then stalls, holding the connection open.
-    async fn stalled_client(sent: &'static [u8]) -> (TcpStream, tokio::task::JoinHandle<()>) {
+    /// A server socket whose client has sent `sent` and then sends nothing more, holding the connection open.
+    async fn idle_client(sent: &'static [u8]) -> (TcpStream, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let client = tokio::spawn(async move {
@@ -344,34 +460,122 @@ mod tests {
         (server, client)
     }
 
-    fn handler() -> ServerHandler {
-        let (event_tx, _event_rx) = unbounded_channel();
-        ServerHandler::new(
+    /// The slot of a cut connection is freed when its session task ends, a moment after the cut.
+    async fn assert_slot_freed(gate: &Arc<UnidentifiedGate>, source: std::net::IpAddr) {
+        for _ in 0..100 {
+            if gate.available() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.available(), 1, "the slot was not freed");
+        assert_eq!(gate.held_by(source), 0);
+        assert!(gate.admit(source).is_some());
+    }
+
+    /// A client that sends `sent`, then one more byte of a never-finished packet every 50 ms,
+    /// so the connection is never quiet but never completes a packet.
+    async fn trickling_client(sent: &'static [u8]) -> (TcpStream, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(sent).await.unwrap();
+            // A packet length of 256, then the packet one byte at a time.
+            for byte in [0u8, 0, 1, 0].into_iter().chain(std::iter::repeat(0u8)) {
+                if stream.write_all(&[byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    /// A connected socket for tests that never cut it.
+    async fn unused_socket() -> Arc<std::net::TcpStream> {
+        let (server, _client) = idle_client(b"").await;
+        Arc::new(std::net::TcpStream::from(
+            server.as_fd().try_clone_to_owned().unwrap(),
+        ))
+    }
+
+    /// A handler that holds `slot` until authentication, as in `_handle_connection`.
+    fn new_handler(slot: UnidentifiedGuard) -> (ServerHandler, watch::Receiver<PreAuthPhase>) {
+        let (handler, phase, _events) = new_handler_with_events(slot);
+        (handler, phase)
+    }
+
+    /// As [`new_handler`], and the events the handler sends toward the session.
+    fn new_handler_with_events(
+        slot: UnidentifiedGuard,
+    ) -> (
+        ServerHandler,
+        watch::Receiver<PreAuthPhase>,
+        tokio::sync::mpsc::UnboundedReceiver<ServerHandlerEvent>,
+    ) {
+        let (event_tx, event_rx) = unbounded_channel();
+        let mut handler = ServerHandler::new(
             event_tx,
             None,
             Duration::from_secs(60),
             ChannelInputs::default(),
+        );
+        let (pre_auth, phase) = PreAuth::new(slot);
+        handler.pre_auth = Some(pre_auth);
+        (handler, phase, event_rx)
+    }
+
+    fn deadlines(pre_auth_ms: u64, web_approval_ms: u64) -> PreAuthDeadlines {
+        PreAuthDeadlines {
+            pre_auth: Duration::from_millis(pre_auth_ms),
+            web_approval: Duration::from_millis(web_approval_ms),
+        }
+    }
+
+    /// Identifies a client that has sent its identification line, and returns its running
+    /// session, with the slot held by its handler, and the descriptor that cuts it.
+    async fn identified_session(
+        gate: &Arc<UnidentifiedGate>,
+        server: TcpStream,
+    ) -> (
+        impl std::future::Future<Output = Result<(), anyhow::Error>> + use<>,
+        watch::Receiver<PreAuthPhase>,
+        Arc<std::net::TcpStream>,
+    ) {
+        let cut = Arc::new(std::net::TcpStream::from(
+            server.as_fd().try_clone_to_owned().unwrap(),
+        ));
+        let slot = gate.admit(server.peer_addr().unwrap().ip()).unwrap();
+        let (handler, phase) = new_handler(slot);
+        let session = identified_within(
+            Duration::from_secs(5),
+            russh::server::run_stream(config(), server, handler),
         )
+        .await
+        .unwrap();
+        (session, phase, cut)
     }
 
     fn config() -> Arc<russh::server::Config> {
         Arc::new(russh::server::Config::default())
     }
 
-    /// GHSA-crrq-jm9w-rv67: a client that sends part of an identification line and stalls is
+    /// GHSA-crrq-jm9w-rv67: a client that sends part of an identification line and nothing more is
     /// dropped at the deadline, not after the inactivity timeout, and frees its slot.
     #[tokio::test]
     async fn a_client_that_never_identifies_is_dropped_at_the_deadline_and_frees_its_slot() {
         let gate = UnidentifiedGate::new(1, 1);
-        let (server, client) = stalled_client(b"SSH-2.0-").await;
+        let (server, client) = idle_client(b"SSH-2.0-").await;
         let source = server.peer_addr().unwrap().ip();
         let slot = gate.admit(source).unwrap();
         assert_eq!(gate.available(), 0);
         let started = Instant::now();
+        let (handler, _phase) = new_handler(slot);
         let result = identified_within(
-            slot,
             Duration::from_millis(300),
-            russh::server::run_stream(config(), server, handler()),
+            russh::server::run_stream(config(), server, handler),
         )
         .await;
         assert!(
@@ -393,34 +597,42 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_identifies_in_time_is_not_cut_off() {
         let gate = UnidentifiedGate::new(1, 1);
-        let (server, client) = stalled_client(b"SSH-2.0-test\r\n").await;
+        let (server, client) = idle_client(b"SSH-2.0-test\r\n").await;
         let source = server.peer_addr().unwrap().ip();
         let slot = gate.admit(source).unwrap();
+        let (handler, _phase) = new_handler(slot);
         let result = identified_within(
-            slot,
             Duration::from_secs(5),
-            russh::server::run_stream(config(), server, handler()),
+            russh::server::run_stream(config(), server, handler),
         )
         .await;
-        if let Err(error) = &result {
-            assert!(
+        match result {
+            // Identified: the session task now owns the handler, so the slot stays held
+            // until the connection ends.
+            Ok(_session) => {
+                assert_eq!(gate.available(), 0);
+                client.abort();
+                assert_slot_freed(&gate, source).await;
+                return;
+            }
+            Err(error) => assert!(
                 !error.to_string().contains("no SSH identification line"),
                 "{error}"
-            );
+            ),
         }
         assert_eq!(gate.available(), 1);
         client.abort();
     }
 
-    /// Fill the cap with stalled clients from one source and from several; once they time
+    /// Fill the cap with idle clients from one source and from several; once they time
     /// out, every slot is free again and a fresh connection is admitted.
     #[tokio::test]
-    async fn a_full_gate_admits_again_once_its_stalled_clients_time_out() {
+    async fn a_full_gate_admits_again_once_its_idle_clients_time_out() {
         let gate = UnidentifiedGate::new(4, 2);
         let mut clients = Vec::new();
         let mut tasks = Vec::new();
         for _ in 0..4 {
-            let (server, client) = stalled_client(b"S").await;
+            let (server, client) = idle_client(b"S").await;
             clients.push(client);
             let source = server.peer_addr().unwrap().ip();
             // All test clients share 127.0.0.1: the per-source cap of 2 refuses the third.
@@ -428,10 +640,10 @@ mod tests {
                 assert_eq!(gate.held_by(source), 2);
                 continue;
             };
+            let (handler, _phase) = new_handler(slot);
             tasks.push(tokio::spawn(identified_within(
-                slot,
                 Duration::from_millis(300),
-                russh::server::run_stream(config(), server, handler()),
+                russh::server::run_stream(config(), server, handler),
             )));
         }
         assert_eq!(tasks.len(), 2);
@@ -453,8 +665,335 @@ mod tests {
         }
     }
 
+    /// A connection still in key exchange at the pre-auth bound is closed, and its slot is
+    /// free for the next connection.
+    #[tokio::test]
+    async fn a_connection_still_in_key_exchange_at_the_bound_is_closed_and_frees_its_slot() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (server, client) = idle_client(b"SSH-2.0-test\r\n").await;
+        let source = server.peer_addr().unwrap().ip();
+        let (session, phase, cut) = identified_session(&gate, server).await;
+        let started = Instant::now();
+        let result = run_within_pre_auth(session, deadlines(300, 5000), phase, cut).await;
+        let error = result.err().unwrap();
+        assert!(error.to_string().contains("authenticate"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_slot_freed(&gate, source).await;
+        client.abort();
+    }
+
+    /// Bytes arriving slower than a packet completes do not extend the pre-auth bound.
+    #[tokio::test]
+    async fn a_connection_sending_partial_packets_is_closed_at_the_bound() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (server, client) = trickling_client(b"SSH-2.0-test\r\n").await;
+        let source = server.peer_addr().unwrap().ip();
+        let (session, phase, cut) = identified_session(&gate, server).await;
+        let started = Instant::now();
+        let result = run_within_pre_auth(session, deadlines(400, 5000), phase, cut).await;
+        let error = result.err().unwrap();
+        assert!(error.to_string().contains("authenticate"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_slot_freed(&gate, source).await;
+        client.abort();
+    }
+
+    /// The slot stays held after identification, while the client is in
+    /// key exchange: a second connection from the same source is refused at cap 1.
+    #[tokio::test]
+    async fn the_slot_is_held_after_identification_until_the_connection_ends() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (server, client) = idle_client(b"SSH-2.0-test\r\n").await;
+        let source = server.peer_addr().unwrap().ip();
+        let (session, phase, cut) = identified_session(&gate, server).await;
+        let cut_later = cut.clone();
+        let task = tokio::spawn(run_within_pre_auth(
+            session,
+            deadlines(5000, 5000),
+            phase,
+            cut,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished());
+        assert_eq!(gate.available(), 0);
+        assert!(gate.admit(source).is_none(), "the slot must still be held");
+        // The connection ending any other way frees it too.
+        cut_later.shutdown(Shutdown::Both).unwrap();
+        let _ = task.await;
+        assert_slot_freed(&gate, source).await;
+        client.abort();
+    }
+
+    /// Authentication succeeding frees the slot and ends the deadlines, and the phase never
+    /// moves back once it is done.
+    #[tokio::test]
+    async fn the_slot_is_released_when_authentication_succeeds() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let source = "192.0.2.1".parse().unwrap();
+        let (mut handler, mut phase) = new_handler(gate.admit(source).unwrap());
+        let signal = handler.pre_auth.as_ref().unwrap().signal();
+        assert_eq!(gate.available(), 0);
+        assert_eq!(*phase.borrow_and_update(), PreAuthPhase::KeyExchange);
+        handler.key_exchange_done();
+        assert_eq!(*phase.borrow_and_update(), PreAuthPhase::Authentication);
+        assert_eq!(gate.available(), 0);
+        handler.leave_pre_auth();
+        assert_eq!(*phase.borrow_and_update(), PreAuthPhase::Done);
+        assert_eq!(gate.available(), 1);
+        assert_eq!(gate.held_by(source), 0);
+        signal.web_approval_started();
+        assert_eq!(*phase.borrow_and_update(), PreAuthPhase::Done);
+    }
+
+    /// The bound runs from identification to authentication: reaching the authentication
+    /// phase does not restart it.
+    #[tokio::test]
+    async fn a_connection_still_authenticating_at_the_bound_is_closed() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (handler, phase) = new_handler(gate.admit("192.0.2.1".parse().unwrap()).unwrap());
+        let started = Instant::now();
+        let task = tokio::spawn(run_within_pre_auth(
+            std::future::pending::<Result<(), anyhow::Error>>(),
+            deadlines(400, 5000),
+            phase,
+            unused_socket().await,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handler.key_exchange_done();
+        let error = task.await.unwrap().err().unwrap();
+        assert!(error.to_string().contains("authenticate"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(350));
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the bound was restarted"
+        );
+    }
+
+    /// A web-approval round extends the bound: a client that the anonymous bound would cut
+    /// is not cut once the round has begun, and is cut at the extended bound.
+    #[tokio::test]
+    async fn a_web_approval_round_extends_the_pre_auth_bound() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (handler, phase) = new_handler(gate.admit("192.0.2.1".parse().unwrap()).unwrap());
+        let signal = handler.pre_auth.as_ref().unwrap().signal();
+        let started = Instant::now();
+        let task = tokio::spawn(run_within_pre_auth(
+            std::future::pending::<Result<(), anyhow::Error>>(),
+            deadlines(300, 900),
+            phase,
+            unused_socket().await,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        signal.web_approval_started();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!task.is_finished(), "cut at the anonymous bound");
+        let error = task.await.unwrap().err().unwrap();
+        assert!(error.to_string().contains("authenticate"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert!(started.elapsed() < Duration::from_millis(2500));
+    }
+
+    /// A phase already past key exchange when the deadline starts to follow it gets its
+    /// bound at once.
+    #[tokio::test]
+    async fn a_connection_already_in_web_approval_gets_the_extended_bound() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (handler, phase) = new_handler(gate.admit("192.0.2.1".parse().unwrap()).unwrap());
+        handler
+            .pre_auth
+            .as_ref()
+            .unwrap()
+            .signal()
+            .web_approval_started();
+        let task = tokio::spawn(run_within_pre_auth(
+            std::future::pending::<Result<(), anyhow::Error>>(),
+            deadlines(100, 700),
+            phase,
+            unused_socket().await,
+        ));
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(!task.is_finished(), "cut at the anonymous bound");
+        assert!(task.await.unwrap().is_err());
+    }
+
+    /// Success removes the bound: a session that outlives it still completes.
+    #[tokio::test]
+    async fn authentication_success_ends_the_pre_auth_bound() {
+        let gate = UnidentifiedGate::new(1, 1);
+        let (mut handler, phase) = new_handler(gate.admit("192.0.2.1".parse().unwrap()).unwrap());
+        let task = tokio::spawn(run_within_pre_auth(
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok::<(), anyhow::Error>(())
+            },
+            deadlines(100, 200),
+            phase,
+            unused_socket().await,
+        ));
+        handler.key_exchange_done();
+        handler.leave_pre_auth();
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(gate.available(), 1);
+    }
+
+    /// At most `MAX_WEB_APPROVAL_PER_SOURCE` connections per source get the web-approval
+    /// extension: a third from the same source keeps the pre-auth bound, one that ends frees
+    /// its share, and another source is unaffected.
+    #[tokio::test]
+    async fn the_web_approval_extension_is_limited_per_source() {
+        let gate = UnidentifiedGate::new(100, 8);
+        let source = "192.0.2.1".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let (handler, phase) = new_handler(gate.admit(source).unwrap());
+            handler
+                .pre_auth
+                .as_ref()
+                .unwrap()
+                .signal()
+                .web_approval_started();
+            held.push((handler, phase));
+        }
+        let phases: Vec<_> = held.iter().map(|(_, phase)| *phase.borrow()).collect();
+        assert_eq!(
+            phases,
+            [
+                PreAuthPhase::WebApproval,
+                PreAuthPhase::WebApproval,
+                PreAuthPhase::KeyExchange,
+            ]
+        );
+
+        // The third also keeps the bound if it asks again.
+        held[2]
+            .0
+            .pre_auth
+            .as_ref()
+            .unwrap()
+            .signal()
+            .web_approval_started();
+        assert_eq!(*held[2].1.borrow(), PreAuthPhase::KeyExchange);
+
+        // One holder ending frees its share for a new connection.
+        drop(held.remove(0));
+        let (handler, phase) = new_handler(gate.admit(source).unwrap());
+        handler
+            .pre_auth
+            .as_ref()
+            .unwrap()
+            .signal()
+            .web_approval_started();
+        assert_eq!(*phase.borrow(), PreAuthPhase::WebApproval);
+
+        // Another source is unaffected.
+        let (other, other_phase) = new_handler(gate.admit("192.0.2.2".parse().unwrap()).unwrap());
+        other
+            .pre_auth
+            .as_ref()
+            .unwrap()
+            .signal()
+            .web_approval_started();
+        assert_eq!(*other_phase.borrow(), PreAuthPhase::WebApproval);
+    }
+
+    /// Two connected TCP streams: (server end, client end).
+    async fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    struct AcceptingClient;
+
+    impl russh::client::Handler for AcceptingClient {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// A real russh client against the real `ServerHandler`: the phase moves past key
+    /// exchange on its first authentication request (a `none` request here), the slot is
+    /// held while it is rejected, and it is freed when a password is accepted, while the
+    /// connection is still open. Fails if `authentication_banner` stops calling
+    /// `key_exchange_done`, or `auth_succeeded` stops calling `leave_pre_auth`. The session
+    /// side of the handler's events is a task that accepts every password.
+    #[tokio::test]
+    async fn a_real_client_moves_the_phase_past_key_exchange_and_login_frees_the_slot() {
+        use russh::keys::{Algorithm, PrivateKey};
+        use warpgate_common::helpers::rng::get_crypto_rng;
+
+        let gate = UnidentifiedGate::new(1, 1);
+        let (server, client_stream) = connected_pair().await;
+        let source = server.peer_addr().unwrap().ip();
+        let cut = Arc::new(std::net::TcpStream::from(
+            server.as_fd().try_clone_to_owned().unwrap(),
+        ));
+        let (handler, phase, mut events) = new_handler_with_events(gate.admit(source).unwrap());
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if let ServerHandlerEvent::AuthPassword(_, _, reply) = event {
+                    let _ = reply.send(russh::server::Auth::Accept);
+                }
+            }
+        });
+        let mut probe = phase.clone();
+
+        let server_config = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let server_task = tokio::spawn(async move {
+            let session = identified_within(
+                Duration::from_secs(5),
+                russh::server::run_stream(server_config, server, handler),
+            )
+            .await?;
+            run_within_pre_auth(session, deadlines(10_000, 10_000), phase, cut).await
+        });
+
+        let mut client = russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            client_stream,
+            AcceptingClient,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*probe.borrow_and_update(), PreAuthPhase::KeyExchange);
+        assert_eq!(gate.available(), 0);
+
+        let result = client.authenticate_none("user").await.unwrap();
+        assert!(!result.success());
+        assert_eq!(*probe.borrow_and_update(), PreAuthPhase::Authentication);
+        assert_eq!(gate.available(), 0, "the slot is held while authenticating");
+
+        let result = client.authenticate_password("user", "pw").await.unwrap();
+        assert!(result.success());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            probe.wait_for(|phase| *phase == PreAuthPhase::Done),
+        )
+        .await
+        .expect("the phase never reached Done")
+        .unwrap();
+        assert!(!server_task.is_finished(), "the connection is still open");
+        assert_slot_freed(&gate, source).await;
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    }
+
     /// A write parked on a peer that never reads must fail once the duplicate
-    /// descriptor is shut down; that wake-up is what ends a stalled client.
+    /// descriptor is shut down; that wake-up is what ends an idle client.
     #[tokio::test]
     async fn shutdown_through_duplicate_fd_releases_parked_write() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

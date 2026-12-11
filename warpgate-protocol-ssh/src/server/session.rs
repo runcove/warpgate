@@ -58,7 +58,7 @@ use super::channel_registry::{Channel, ChannelRegistry};
 use super::channel_writer::ChannelWriter;
 use super::event_intake::EventIntake;
 use super::exec_recording::is_scp_transfer;
-use super::russh_handler::{ChannelInputs, ServerHandlerEvent};
+use super::russh_handler::{ChannelInputs, PreAuthSignal, ServerHandlerEvent};
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
 use crate::server::get_allowed_auth_methods;
@@ -218,7 +218,7 @@ impl PendingKeyboardInteractiveAuth {
 /// This is the server-owned bound. The client's `number_of_password_prompts` is
 /// not a control we own, and russh's `max_auth_attempts` is a dead field —
 /// declared and defaulted, but nothing in the crate enforces it.
-const MAX_WEB_AUTH_WAITS: u8 = 3;
+pub(super) const MAX_WEB_AUTH_WAITS: u8 = 3;
 
 /// Charge one wait against the per-connection budget, returning the new count
 /// and whether the cap has been exceeded.
@@ -437,8 +437,12 @@ pub struct ServerSession {
     web_auth_waits_used: u8,
     /// A duplicate of the client's socket descriptor, shut down at teardown
     /// so the connection ends with the session rather than with russh's
-    /// inactivity timer. `None` once used.
-    client_socket: Option<std::net::TcpStream>,
+    /// inactivity timer. `None` once used. Shared with the pre-authentication
+    /// deadline, which cuts the connection through it and lets go at login.
+    client_socket: Option<Arc<std::net::TcpStream>>,
+    /// Where to report web-approval rounds to the pre-authentication deadline; `None` in
+    /// tests that build a session without a connection.
+    pre_auth: Option<PreAuthSignal>,
 }
 
 fn session_debug_tag(id: &UserSessionId, remote_address: &SocketAddr) -> String {
@@ -2073,7 +2077,8 @@ mod tests {
                 host_key_trust_prompt_active: Arc::new(AtomicBool::new(false)),
                 probe: ProbeState::NoAttempt,
                 web_auth_waits_used: 0,
-                client_socket: Some(client_socket),
+                client_socket: Some(Arc::new(client_socket)),
+                pre_auth: None,
             };
             SignIn {
                 db,
@@ -4690,7 +4695,8 @@ impl ServerSession {
         mut session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
         mut handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
         channel_inputs: ChannelInputs,
-        client_socket: std::net::TcpStream,
+        client_socket: Arc<std::net::TcpStream>,
+        pre_auth: PreAuthSignal,
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let id = server_handle.lock().await.user_session_id();
 
@@ -4708,6 +4714,7 @@ impl ServerSession {
             handler_event_rx,
             channel_inputs,
             client_socket,
+            pre_auth,
         )
         .instrument(span_.clone())
         .await?;
@@ -4722,7 +4729,8 @@ impl ServerSession {
         mut session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
         mut handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
         channel_inputs: ChannelInputs,
-        client_socket: std::net::TcpStream,
+        client_socket: Arc<std::net::TcpStream>,
+        pre_auth: PreAuthSignal,
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let mut rc_handles = RemoteClient::create(id, services.clone())?;
 
@@ -4780,6 +4788,7 @@ impl ServerSession {
             probe: ProbeState::NoAttempt,
             web_auth_waits_used: 0,
             client_socket: Some(client_socket),
+            pre_auth: Some(pre_auth),
         };
 
         let mut so_rx = this.service_output.subscribe();
@@ -7537,6 +7546,11 @@ impl ServerSession {
                 }
 
                 if kinds.contains(&CredentialKind::WebUserApproval) {
+                    // The waits below are on a person: the connection's
+                    // pre-authentication bound has to cover them.
+                    if let Some(pre_auth) = &self.pre_auth {
+                        pre_auth.web_approval_started();
+                    }
                     // Two implementations, selected at configuration level.
                     // Within a connection there is no fallback: auto-continue
                     // never degrades to a manual prompt mid-flight, because a
