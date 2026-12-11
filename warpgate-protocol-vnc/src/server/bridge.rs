@@ -447,7 +447,7 @@ mod tests {
     /// forwarded to the backend, and its abort signal.
     struct Proxy {
         session: JoinHandle<Result<()>>,
-        viewer: UnboundedSender<ClientEvent>,
+        viewer: mpsc::Sender<ClientEvent>,
         backend: Sender<DesktopEvent>,
         forwarded: Receiver<DesktopInput>,
         aborted: UnboundedReceiver<()>,
@@ -458,7 +458,7 @@ mod tests {
         let (ours, viewer_end) = tokio::io::duplex(1 << 16);
         let stream: Box<dyn ViewerStream> = Box::new(ours);
         let (viewer_rd, viewer_wr) = tokio::io::split(stream);
-        let (viewer, viewer_events) = mpsc::unbounded_channel();
+        let (viewer, viewer_events) = mpsc::channel(64);
         let reader = tokio::spawn(async move {
             std::future::pending::<()>().await;
             Ok(viewer_rd)
@@ -517,7 +517,7 @@ mod tests {
             let (mut inputs, mut forwarded) = (0, 0);
             let mut ended = None;
             for _ in 0..1000 {
-                p.viewer.send(pointer()).unwrap();
+                p.viewer.try_send(pointer()).unwrap();
                 inputs += 1;
                 // Each input is either forwarded or ends the session.
                 tokio::select! {
@@ -549,7 +549,7 @@ mod tests {
                 assert!(ended.is_none(), "the session went on");
                 assert_eq!(forwarded, inputs);
                 for _ in 0..3 {
-                    p.viewer.send(pointer()).unwrap();
+                    p.viewer.try_send(pointer()).unwrap();
                     tokio::time::timeout(Duration::from_secs(5), p.forwarded.recv())
                         .await
                         .expect("forwarded after the failure")

@@ -272,10 +272,30 @@ where
     Ok(())
 }
 
+/// The most viewer messages queued between the reader and the relay (GHSA-rjg6-g84c-6286).
+/// When the relay stops draining (for example while it is blocked writing to a viewer
+/// that does not read), the reader waits for room instead of queuing without limit, so
+/// the viewer's own socket fills and the backpressure reaches the viewer.
+pub const VIEWER_EVENT_QUEUE: usize = 64;
+
+/// Queues `event` for the relay, waiting for room. False when the session is stopping
+/// or the relay is gone: the reader then ends.
+async fn deliver(
+    events: &tokio::sync::mpsc::Sender<ClientEvent>,
+    stop: &mut tokio::sync::oneshot::Receiver<()>,
+    event: ClientEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = stop => false,
+        sent = events.send(event) => sent.is_ok(),
+    }
+}
+
 /// Protocol parse loop
 pub async fn read_client_messages<R>(
     mut reader: R,
-    events: tokio::sync::mpsc::UnboundedSender<ClientEvent>,
+    events: tokio::sync::mpsc::Sender<ClientEvent>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<R>
 where
@@ -309,7 +329,9 @@ where
                         parsed.bits_per_pixel
                     );
                 }
-                let _ = events.send(ClientEvent::PixelFormat(parsed));
+                if !deliver(&events, &mut stop, ClientEvent::PixelFormat(parsed)).await {
+                    break;
+                }
             }
             2 => {
                 // SetEncodings: 1 padding + 2 count + count * 4-byte encodings.
@@ -332,37 +354,63 @@ where
                     }
                 }
                 debug!(count, desktop_size, tight, "viewer SetEncodings");
-                let _ = events.send(ClientEvent::Encodings {
-                    desktop_size,
-                    tight,
-                });
+                if !deliver(
+                    &events,
+                    &mut stop,
+                    ClientEvent::Encodings {
+                        desktop_size,
+                        tight,
+                    },
+                )
+                .await
+                {
+                    break;
+                }
             }
             3 => {
                 // FramebufferUpdateRequest: incremental + x + y + w + h.
                 let mut rest = [0u8; 9];
                 reader.read_exact(&mut rest).await?;
-                let _ = events.send(ClientEvent::WantsFrame);
+                if !deliver(&events, &mut stop, ClientEvent::WantsFrame).await {
+                    break;
+                }
             }
             4 => {
                 // KeyEvent: down-flag(1) + padding(2) + keysym(4).
                 let mut rest = [0u8; 7];
                 reader.read_exact(&mut rest).await?;
                 let [down, _, _, k0, k1, k2, k3] = rest;
-                let _ = events.send(ClientEvent::Key {
-                    down: down != 0,
-                    keysym: u32::from_be_bytes([k0, k1, k2, k3]),
-                });
+                if !deliver(
+                    &events,
+                    &mut stop,
+                    ClientEvent::Key {
+                        down: down != 0,
+                        keysym: u32::from_be_bytes([k0, k1, k2, k3]),
+                    },
+                )
+                .await
+                {
+                    break;
+                }
             }
             5 => {
                 // PointerEvent: button-mask(1) + x(2) + y(2).
                 let mut rest = [0u8; 5];
                 reader.read_exact(&mut rest).await?;
                 let [buttons, x_hi, x_lo, y_hi, y_lo] = rest;
-                let _ = events.send(ClientEvent::Pointer {
-                    x: u16::from_be_bytes([x_hi, x_lo]),
-                    y: u16::from_be_bytes([y_hi, y_lo]),
-                    buttons,
-                });
+                if !deliver(
+                    &events,
+                    &mut stop,
+                    ClientEvent::Pointer {
+                        x: u16::from_be_bytes([x_hi, x_lo]),
+                        y: u16::from_be_bytes([y_hi, y_lo]),
+                        buttons,
+                    },
+                )
+                .await
+                {
+                    break;
+                }
             }
             6 => {
                 // ClientCutText: 3 padding + 4 length + text.
@@ -375,9 +423,15 @@ where
                 }
                 let mut text = vec![0u8; len];
                 reader.read_exact(&mut text).await?;
-                let _ = events.send(ClientEvent::Clipboard(
-                    String::from_utf8_lossy(&text).into_owned(),
-                ));
+                if !deliver(
+                    &events,
+                    &mut stop,
+                    ClientEvent::Clipboard(String::from_utf8_lossy(&text).into_owned()),
+                )
+                .await
+                {
+                    break;
+                }
             }
             150 => {
                 // EnableContinuousUpdates: enable + x + y + w + h.
@@ -414,4 +468,74 @@ where
         }
     }
     Ok(reader)
+}
+
+#[cfg(test)]
+mod viewer_queue_tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::{ClientEvent, VIEWER_EVENT_QUEUE, read_client_messages};
+
+    /// A FramebufferUpdateRequest: type 3 and nine bytes.
+    const WANTS_FRAME: [u8; 10] = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    /// GHSA-rjg6-g84c-6286: while the relay does not drain, the reader queues at most
+    /// VIEWER_EVENT_QUEUE events and then stops reading, so the rest stays in the
+    /// viewer's socket instead of the gateway's memory.
+    #[tokio::test]
+    async fn the_reader_stops_reading_once_the_queue_is_full() {
+        let (mut viewer, gateway) = tokio::io::duplex(64 * 1024);
+        let (events_tx, mut events_rx) = mpsc::channel(VIEWER_EVENT_QUEUE);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let reader = tokio::spawn(read_client_messages(gateway, events_tx, stop_rx));
+
+        let sent = VIEWER_EVENT_QUEUE * 10;
+        let writer = tokio::spawn(async move {
+            for _ in 0..sent {
+                viewer.write_all(&WANTS_FRAME).await.unwrap();
+            }
+            viewer
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut queued = 0;
+        while let Ok(event) = events_rx.try_recv() {
+            assert!(matches!(event, ClientEvent::WantsFrame));
+            queued += 1;
+        }
+        assert_eq!(
+            queued, VIEWER_EVENT_QUEUE,
+            "the queue held no more than its bound"
+        );
+
+        // A stop while the reader waits for room ends it.
+        let _viewer = writer.await.unwrap();
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("a reader waiting for room still honours stop")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A reader blocked on a full queue ends when the session stops, without draining.
+    #[tokio::test]
+    async fn a_reader_waiting_for_room_ends_on_stop() {
+        let (mut viewer, gateway) = tokio::io::duplex(64 * 1024);
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let reader = tokio::spawn(read_client_messages(gateway, events_tx, stop_rx));
+        for _ in 0..4 {
+            viewer.write_all(&WANTS_FRAME).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("stop ends a reader waiting for room")
+            .unwrap()
+            .unwrap();
+    }
 }
