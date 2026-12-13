@@ -291,6 +291,10 @@ enum ProbeState {
     Probe {
         username: String,
         method: &'static str,
+        /// An attempt got past login protection, so a guess was checked. A
+        /// session refused only because its address is blocked or its user is
+        /// locked checked nothing and is not charged at its end.
+        checked: bool,
     },
     /// Vindicated by a successful auth or guilty as charged with a failed login
     Settled,
@@ -4611,6 +4615,144 @@ mod tests {
                 }
             }
         }
+
+        /// A session refused by login protection alone (its address is
+        /// blocked or its user is locked) checked no guess, so it must not
+        /// add a failed attempt when it ends; a client retrying in a loop
+        /// would otherwise lock the account while no key was ever looked at.
+        mod login_protection_refusals {
+            use std::net::IpAddr;
+
+            use russh::keys::{Algorithm, PrivateKey};
+            use sea_orm::PaginatorTrait;
+            use warpgate_common::helpers::rng::get_crypto_rng;
+            use warpgate_core::login_protection::FailedAttemptInfo;
+
+            use super::*;
+
+            async fn attempts(db: &DatabaseConnection) -> u64 {
+                entities::FailedLoginAttempt::Entity::find()
+                    .count(db)
+                    .await
+                    .unwrap()
+            }
+
+            async fn fail(s: &SignIn, username: &str, ip: &str) {
+                s.session
+                    .services
+                    .login_protection
+                    .record_failed_attempt(FailedAttemptInfo {
+                        username: username.into(),
+                        remote_ip: ip.parse::<IpAddr>().unwrap(),
+                        protocol: crate::PROTOCOL_NAME,
+                        credential_type: "password".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            /// The client offers three keys none of which is registered, as
+            /// an agent does, then the connection ends.
+            async fn offer_three_keys_and_close(s: &mut SignIn) {
+                for _ in 0..3 {
+                    let key = PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519)
+                        .unwrap()
+                        .public_key()
+                        .clone();
+                    let auth = s
+                        .session
+                        ._auth_publickey_offer(Secret::new("alice".into()), key)
+                        .await;
+                    assert!(
+                        !matches!(auth, russh::server::Auth::Accept),
+                        "an unregistered key is accepted"
+                    );
+                }
+                s.session.settle_failed_probe().await;
+            }
+
+            #[tokio::test]
+            async fn a_session_from_a_blocked_address_adds_no_failed_attempt() {
+                let mut s = sign_in_from(INSIDE).await;
+                for _ in 0..5 {
+                    fail(&s, "bob", INSIDE).await;
+                }
+                let inside: IpAddr = INSIDE.parse().unwrap();
+                assert!(
+                    s.session
+                        .services
+                        .login_protection
+                        .check_ip_blocked(&inside)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "five failures block the address"
+                );
+                let before = attempts(&s.db).await;
+
+                offer_three_keys_and_close(&mut s).await;
+
+                assert_eq!(attempts(&s.db).await, before);
+            }
+
+            #[tokio::test]
+            async fn a_session_for_a_locked_user_adds_no_failed_attempt() {
+                let mut s = sign_in_from(INSIDE).await;
+                // Ten failures from ten addresses lock alice without blocking
+                // any one address.
+                for i in 1..=10 {
+                    fail(&s, "alice", &format!("198.51.100.{i}")).await;
+                }
+                assert!(
+                    s.session
+                        .services
+                        .login_protection
+                        .check_user_locked("alice")
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "ten failures lock alice"
+                );
+                let before = attempts(&s.db).await;
+
+                offer_three_keys_and_close(&mut s).await;
+
+                assert_eq!(attempts(&s.db).await, before);
+            }
+
+            #[tokio::test]
+            async fn a_checked_probe_stays_charged_after_an_attempt_as_a_locked_user() {
+                let mut s = sign_in_from(INSIDE).await;
+                for i in 1..=10 {
+                    fail(&s, "bob", &format!("198.51.100.{i}")).await;
+                }
+                let before = attempts(&s.db).await;
+                let key = PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519)
+                    .unwrap()
+                    .public_key()
+                    .clone();
+                let _ = s
+                    .session
+                    ._auth_publickey_offer(Secret::new("alice".into()), key.clone())
+                    .await;
+                let _ = s
+                    .session
+                    ._auth_publickey_offer(Secret::new("bob".into()), key)
+                    .await;
+                s.session.settle_failed_probe().await;
+
+                assert_eq!(attempts(&s.db).await, before + 1);
+            }
+
+            #[tokio::test]
+            async fn a_session_whose_keys_were_checked_and_refused_adds_one_failed_attempt() {
+                let mut s = sign_in_from(INSIDE).await;
+
+                offer_three_keys_and_close(&mut s).await;
+
+                assert_eq!(attempts(&s.db).await, 1);
+            }
+        }
     }
 }
 
@@ -5184,20 +5326,52 @@ impl ServerSession {
         if let AuthSelector::User { username, .. } = selector
             && !matches!(self.probe, ProbeState::Settled)
         {
+            // A checked probe stays charged: a later attempt under another
+            // name, refused by login protection, must not clear the charge.
+            if let ProbeState::Probe {
+                username: u,
+                checked: true,
+                ..
+            } = &self.probe
+                && u != username
+            {
+                return;
+            }
+            let checked = matches!(&self.probe, ProbeState::Probe { checked: true, .. });
             self.probe = ProbeState::Probe {
                 username: username.clone(),
                 method,
+                checked,
             };
         }
     }
 
+    /// An attempt for `username` passed the blocked-address and locked-user
+    /// checks: from here on its probe counts at the session's end.
+    fn note_probe_checked(&mut self, username: &str) {
+        if let ProbeState::Probe {
+            username: u,
+            checked,
+            ..
+        } = &mut self.probe
+            && u == username
+        {
+            *checked = true;
+        }
+    }
+
     /// At session end, record a failure if session only did
-    /// unsuccessful probes
+    /// unsuccessful probes that login protection let through
     async fn settle_failed_probe(&mut self) {
         if self.user_info.is_some() {
             return;
         }
-        if let ProbeState::Probe { username, method } = &self.probe {
+        if let ProbeState::Probe {
+            username,
+            method,
+            checked: true,
+        } = &self.probe
+        {
             let (username, method) = (username.clone(), *method);
             self.record_failed_login_attempt(&username, method).await;
         }
@@ -8041,6 +8215,7 @@ impl ServerSession {
                     warn!(username = %username, "SSH auth for locked user");
                     return Ok(AuthResult::Rejected);
                 }
+                self.note_probe_checked(username);
 
                 // Resolve default SSH target when no target is specified
                 let resolved_target_name = if target_name.is_empty() {
