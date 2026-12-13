@@ -35,7 +35,7 @@ use warpgate_core::{Services, State, UserSessionStateInit};
 use warpgate_db_entities::Parameters;
 
 use crate::keys::load_host_keys;
-use crate::server::russh_handler::{PreAuth, PreAuthPhase};
+use crate::server::russh_handler::{IpBlockCheck, PreAuth, PreAuthPhase};
 use crate::server::session_handle::SSHSessionHandle;
 
 #[derive(Clone)]
@@ -288,6 +288,10 @@ async fn _handle_connection(
     );
     let pre_auth_signal = pre_auth.signal();
     handler.pre_auth = Some(pre_auth);
+    handler.ip_block = Some(IpBlockCheck {
+        login_protection: services.login_protection.clone(),
+        ip: remote_address.ip(),
+    });
 
     let session = match ServerSession::start(
         remote_address,

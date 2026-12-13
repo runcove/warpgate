@@ -4745,6 +4745,30 @@ mod tests {
             }
 
             #[tokio::test]
+            async fn an_unlocked_name_checked_after_a_locked_one_adds_one_failed_attempt() {
+                let mut s = sign_in_from(INSIDE).await;
+                for i in 1..=10 {
+                    fail(&s, "bob", &format!("198.51.100.{i}")).await;
+                }
+                let before = attempts(&s.db).await;
+                let key = PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519)
+                    .unwrap()
+                    .public_key()
+                    .clone();
+                let _ = s
+                    .session
+                    ._auth_publickey_offer(Secret::new("bob".into()), key.clone())
+                    .await;
+                let _ = s
+                    .session
+                    ._auth_publickey_offer(Secret::new("alice".into()), key)
+                    .await;
+                s.session.settle_failed_probe().await;
+
+                assert_eq!(attempts(&s.db).await, before + 1);
+            }
+
+            #[tokio::test]
             async fn a_session_whose_keys_were_checked_and_refused_adds_one_failed_attempt() {
                 let mut s = sign_in_from(INSIDE).await;
 

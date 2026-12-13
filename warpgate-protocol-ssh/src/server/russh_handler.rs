@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::*;
 use warpgate_common::Secret;
 use warpgate_common::helpers::unidentified::UnidentifiedGuard;
+use warpgate_core::login_protection::LoginProtectionService;
 
 use crate::common::{PtyRequest, ServerChannelId};
 use crate::{DirectTCPIPParams, X11Request};
@@ -560,9 +561,32 @@ impl Drop for PreAuth {
     }
 }
 
+/// The client's address and the login protection to ask whether it is blocked.
+pub struct IpBlockCheck {
+    pub login_protection: Arc<LoginProtectionService>,
+    pub ip: std::net::IpAddr,
+}
+
+/// What a client whose address is blocked is told before it authenticates. It
+/// names the address, never the account: a block holds whatever name is tried,
+/// so the text says nothing about which accounts exist.
+pub fn ip_block_notice(expires_at: time::OffsetDateTime) -> String {
+    let t = expires_at.to_offset(time::UtcOffset::UTC);
+    format!(
+        "Sign-in from your address is paused after too many failed attempts. It lifts at {:04}-{:02}-{:02} {:02}:{:02} UTC, or ask your Warpgate administrator.\r\n",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+    )
+}
+
 pub struct ServerHandler {
     /// Held until the client has authenticated; `None` once released.
     pub pre_auth: Option<PreAuth>,
+    /// Set for a real connection: a blocked address is told so in the banner.
+    pub ip_block: Option<IpBlockCheck>,
     pub event_tx: UnboundedSender<ServerHandlerEvent>,
     /// Optional custom banner shown to the client during authentication.
     pub banner: Option<String>,
@@ -590,6 +614,7 @@ impl ServerHandler {
     ) -> Self {
         Self {
             pre_auth: None,
+            ip_block: None,
             event_tx,
             banner,
             channel_inputs,
@@ -698,6 +723,26 @@ impl ServerHandler {
         Ok(())
     }
 
+    /// The banner: the blocked-address notice, if the address is blocked,
+    /// then the configured banner. A failed check only drops the notice; the
+    /// block itself is enforced when the client authenticates.
+    async fn banner_text(&self) -> Option<String> {
+        let notice = match &self.ip_block {
+            Some(check) => match check.login_protection.check_ip_blocked(&check.ip).await {
+                Ok(block) => block.map(|b| ip_block_notice(b.expires_at)),
+                Err(error) => {
+                    warn!(%error, "Could not check whether the address is blocked for the banner");
+                    None
+                }
+            },
+            None => None,
+        };
+        match (notice, self.banner.clone()) {
+            (Some(notice), Some(banner)) => Some(notice + &banner),
+            (notice, banner) => notice.or(banner),
+        }
+    }
+
     fn send_event(&self, event: ServerHandlerEvent) -> Result<(), ServerHandlerError> {
         self.event_tx
             .send(event)
@@ -711,7 +756,7 @@ impl russh::server::Handler for ServerHandler {
     async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
         // russh asks once, on the first authentication request, which only follows key exchange.
         self.key_exchange_done();
-        Ok(self.banner.clone())
+        Ok(self.banner_text().await)
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
@@ -1221,6 +1266,86 @@ impl Debug for ServerHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blocked address is told so, with the lift time, before any name is
+    /// checked; an address that is not blocked sees only the configured banner.
+    mod blocked_address_banner {
+        use std::net::IpAddr;
+
+        use sea_orm::Database;
+        use tokio::sync::mpsc::unbounded_channel;
+        use warpgate_core::login_protection::FailedAttemptInfo;
+        use warpgate_db_entities::Parameters::{
+            ConfigMigrationValues, set_config_migration_values,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        use super::*;
+
+        const BLOCKED: &str = "10.1.2.3";
+        const OTHER: &str = "10.9.9.9";
+        const CONFIGURED: &str = "Welcome to the bastion.\r\n";
+
+        /// A handler for a connection from `ip`, with the configured banner,
+        /// after five failed attempts from `BLOCKED` blocked that address.
+        async fn handler_from(ip: &str) -> ServerHandler {
+            set_config_migration_values(ConfigMigrationValues::default());
+            let db = Database::connect("sqlite::memory:").await.unwrap();
+            migrate_database(&db).await.unwrap();
+            let login_protection = Arc::new(LoginProtectionService::new(db).await.unwrap());
+            for _ in 0..5 {
+                login_protection
+                    .record_failed_attempt(FailedAttemptInfo {
+                        username: "bob".into(),
+                        remote_ip: BLOCKED.parse::<IpAddr>().unwrap(),
+                        protocol: crate::PROTOCOL_NAME,
+                        credential_type: "password".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let (event_tx, _) = unbounded_channel();
+            let mut handler = ServerHandler::new(
+                event_tx,
+                Some(CONFIGURED.into()),
+                Duration::from_secs(60),
+                ChannelInputs::default(),
+            );
+            handler.ip_block = Some(IpBlockCheck {
+                login_protection,
+                ip: ip.parse().unwrap(),
+            });
+            handler
+        }
+
+        #[test]
+        fn the_notice_names_the_address_and_the_lift_time_in_utc() {
+            // 2026-12-13 15:04:59 at +01:00, which is 14:04:59 UTC.
+            let at = time::OffsetDateTime::from_unix_timestamp(1797170699)
+                .unwrap()
+                .to_offset(time::UtcOffset::from_hms(1, 0, 0).unwrap());
+            assert_eq!(
+                ip_block_notice(at),
+                "Sign-in from your address is paused after too many failed attempts. It lifts at 2026-12-13 14:04 UTC, or ask your Warpgate administrator.\r\n"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_blocked_address_sees_the_notice_then_the_configured_banner() {
+            let banner = handler_from(BLOCKED).await.banner_text().await.unwrap();
+            assert!(
+                banner.starts_with("Sign-in from your address is paused"),
+                "{banner:?}"
+            );
+            assert!(banner.ends_with(CONFIGURED), "{banner:?}");
+        }
+
+        #[tokio::test]
+        async fn an_address_that_is_not_blocked_sees_only_the_configured_banner() {
+            let banner = handler_from(OTHER).await.banner_text().await;
+            assert_eq!(banner.as_deref(), Some(CONFIGURED));
+        }
+    }
 
     const WAIT: Duration = Duration::from_millis(200);
 
