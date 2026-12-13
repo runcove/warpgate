@@ -218,12 +218,16 @@ async fn run(
     // Ask for an initial full frame.
     client.input(X11Event::FullRefresh).await.ok();
 
+    // The desktop size the target last announced. It is (0, 0) until the first
+    // `SetResolution`, so nothing is accepted before the target has said how big it is.
+    let mut screen = (0u16, 0u16);
+
     'session: loop {
         tokio::select! {
             event = client.poll_event() => {
                 match event {
                     Ok(Some(event)) => {
-                        if let Some(mapped) = map_event(event) {
+                        if let Some(mapped) = checked_event(event, &mut screen)? {
                             if let DesktopEvent::Resize { width, height } = mapped {
                                 check_desktop_size(width, height)?;
                             }
@@ -275,6 +279,54 @@ fn vnc_error(error: VncError) -> DesktopConnectionError {
     }
 }
 
+/// Whether `rect` lies wholly inside a `screen`-sized desktop. An edge sum that
+/// overflows `u16` does not fit.
+const fn rect_fits(rect: vnc::Rect, screen: (u16, u16)) -> bool {
+    matches!(
+        (
+            rect.x.checked_add(rect.width),
+            rect.y.checked_add(rect.height),
+        ),
+        (Some(right), Some(bottom)) if right <= screen.0 && bottom <= screen.1
+    )
+}
+
+fn require_fit(rect: vnc::Rect, screen: (u16, u16)) -> Result<(), DesktopConnectionError> {
+    if rect_fits(rect, screen) {
+        return Ok(());
+    }
+    Err(DesktopConnectionError::RectOutsideDesktop {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        desktop_width: screen.0,
+        desktop_height: screen.1,
+    })
+}
+
+/// Map one backend event, first refusing any image or copy rectangle that does not fit the
+/// desktop the target announced, so that a rectangle's declared size never reaches a
+/// decoder or the viewer. `screen` follows the target's resolution changes. The cursor
+/// image is not placed on the desktop (its x/y are the hotspot), so it is not checked.
+fn checked_event(
+    event: VncEvent,
+    screen: &mut (u16, u16),
+) -> Result<Option<DesktopEvent>, DesktopConnectionError> {
+    match &event {
+        VncEvent::SetResolution(resolution) => *screen = (resolution.width, resolution.height),
+        VncEvent::RawImage(rect, _) | VncEvent::JpegImage(rect, _) => {
+            require_fit(*rect, *screen)?;
+        }
+        VncEvent::Copy(dst, src) => {
+            require_fit(*dst, *screen)?;
+            require_fit(*src, *screen)?;
+        }
+        _ => {}
+    }
+    Ok(map_event(event))
+}
+
 fn map_event(event: VncEvent) -> Option<DesktopEvent> {
     Some(match event {
         VncEvent::SetResolution(screen) => DesktopEvent::Resize {
@@ -312,10 +364,152 @@ fn map_event(event: VncEvent) -> Option<DesktopEvent> {
 
 #[cfg(test)]
 mod tests {
-    use vnc::VncEvent;
-    use warpgate_core::DesktopEvent;
+    use vnc::{Rect, VncEvent};
+    use warpgate_core::{DesktopConnectionError, DesktopEvent};
 
-    use super::map_event;
+    use super::{checked_event, map_event};
+
+    const SCREEN: (u16, u16) = (640, 480);
+
+    const fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Rectangles that must be refused on a 640x480 desktop: too wide, too tall, past a
+    /// corner, an edge sum that overflows `u16`, and a huge declared size.
+    const OVERSIZED: [(u16, u16, u16, u16); 6] = [
+        (600, 0, 41, 10),
+        (0, 470, 10, 11),
+        (639, 479, 2, 2),
+        (65535, 0, 2, 1),
+        (0, 65535, 1, 2),
+        (0, 0, 16384, 16384),
+    ];
+
+    fn refused(event: VncEvent, screen: (u16, u16)) -> bool {
+        let mut screen = screen;
+        matches!(
+            checked_event(event, &mut screen),
+            Err(DesktopConnectionError::RectOutsideDesktop { .. })
+        )
+    }
+
+    #[test]
+    fn a_raw_rect_beyond_the_desktop_is_refused() {
+        for (x, y, w, h) in OVERSIZED {
+            assert!(
+                refused(VncEvent::RawImage(rect(x, y, w, h), vec![0; 4]), SCREEN),
+                "{x},{y} {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raw_rect_that_fits_is_passed_on() {
+        for (x, y, w, h) in [(0, 0, 640, 480), (600, 470, 40, 10), (640, 480, 0, 0)] {
+            let mut screen = SCREEN;
+            let mapped = checked_event(
+                VncEvent::RawImage(rect(x, y, w, h), vec![0; 4]),
+                &mut screen,
+            );
+            assert!(
+                matches!(mapped, Ok(Some(DesktopEvent::RawImage { .. }))),
+                "{x},{y} {w}x{h}: {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jpeg_rect_beyond_the_desktop_is_refused() {
+        for (x, y, w, h) in OVERSIZED {
+            assert!(
+                refused(
+                    VncEvent::JpegImage(rect(x, y, w, h), vec![0xff, 0xd8]),
+                    SCREEN
+                ),
+                "{x},{y} {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jpeg_rect_that_fits_is_passed_on() {
+        let mut screen = SCREEN;
+        let mapped = checked_event(
+            VncEvent::JpegImage(rect(100, 100, 540, 380), vec![0xff, 0xd8]),
+            &mut screen,
+        );
+        assert!(
+            matches!(mapped, Ok(Some(DesktopEvent::JpegImage { .. }))),
+            "{mapped:?}"
+        );
+    }
+
+    #[test]
+    fn a_copy_rect_with_either_end_beyond_the_desktop_is_refused() {
+        for (x, y, w, h) in OVERSIZED {
+            // The destination does not fit.
+            assert!(
+                refused(VncEvent::Copy(rect(x, y, w, h), rect(0, 0, w, h)), SCREEN),
+                "dst {x},{y} {w}x{h}"
+            );
+            // The source does not fit.
+            assert!(
+                refused(VncEvent::Copy(rect(0, 0, w, h), rect(x, y, w, h)), SCREEN),
+                "src {x},{y} {w}x{h}"
+            );
+        }
+        // A destination that fits with a source that is moved off the edge.
+        assert!(refused(
+            VncEvent::Copy(rect(0, 0, 100, 100), rect(600, 0, 100, 100)),
+            SCREEN
+        ));
+    }
+
+    #[test]
+    fn a_copy_rect_that_fits_is_passed_on() {
+        let mut screen = SCREEN;
+        let mapped = checked_event(
+            VncEvent::Copy(rect(0, 0, 100, 100), rect(540, 380, 100, 100)),
+            &mut screen,
+        );
+        assert!(
+            matches!(mapped, Ok(Some(DesktopEvent::CopyRect { .. }))),
+            "{mapped:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_is_accepted_before_the_target_announces_its_size() {
+        assert!(refused(
+            VncEvent::RawImage(rect(0, 0, 1, 1), vec![0; 4]),
+            (0, 0)
+        ));
+    }
+
+    #[test]
+    fn the_desktop_follows_the_targets_resolution() {
+        let mut screen = (0, 0);
+        checked_event(VncEvent::SetResolution((800, 600).into()), &mut screen).unwrap();
+        assert_eq!(screen, (800, 600));
+        assert!(
+            checked_event(
+                VncEvent::RawImage(rect(700, 500, 100, 100), vec![]),
+                &mut screen
+            )
+            .is_ok()
+        );
+        checked_event(VncEvent::SetResolution((320, 200).into()), &mut screen).unwrap();
+        assert!(refused(
+            VncEvent::RawImage(rect(700, 500, 100, 100), vec![]),
+            screen
+        ));
+    }
 
     #[test]
     fn a_decoder_error_is_not_shown_verbatim() {
