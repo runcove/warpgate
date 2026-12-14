@@ -235,6 +235,38 @@ pub enum AuditEvent {
         /// been applied.
         response_status: Option<u16>,
     },
+    /// A viewer WebSocket was accepted on a `single_websocket` target.
+    TargetViewerConnected {
+        session_id: Uuid,
+        user_id: Uuid,
+        username: String,
+        target_id: Uuid,
+        target_name: String,
+        client_ip: Option<String>,
+        path: String,
+    },
+    /// The same user's new viewer WebSocket replaced their old one.
+    TargetViewerTakeover {
+        old_session_id: Uuid,
+        new_session_id: Uuid,
+        old_client_ip: Option<String>,
+        new_client_ip: Option<String>,
+        user_id: Uuid,
+        target_id: Uuid,
+        path: String,
+    },
+    /// A viewer WebSocket ended. `reason` is a fixed string.
+    TargetViewerDisconnected {
+        session_id: Uuid,
+        user_id: Uuid,
+        username: String,
+        target_id: Uuid,
+        target_name: String,
+        client_ip: Option<String>,
+        path: String,
+        duration_ms: u64,
+        reason: &'static str,
+    },
 }
 
 impl AuditEvent {
@@ -735,6 +767,79 @@ impl AuditEvent {
                     reason = %reason,
                     response_status = response_status.map(tracing::field::display),
                     "Kubernetes request with an unparseable body"
+                );
+            }
+            Self::TargetViewerConnected {
+                session_id,
+                user_id,
+                username,
+                target_id,
+                target_name,
+                client_ip,
+                path,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "TargetViewerConnected1",
+                    session_id = %session_id,
+                    user_id = %user_id,
+                    username = %username,
+                    target_id = %target_id,
+                    target_name = %target_name,
+                    client_ip = client_ip.as_deref(),
+                    path = %path,
+                    related_users = %format_related_ids(&[*user_id]),
+                    "Viewer connected to target"
+                );
+            }
+            Self::TargetViewerTakeover {
+                old_session_id,
+                new_session_id,
+                old_client_ip,
+                new_client_ip,
+                user_id,
+                target_id,
+                path,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "TargetViewerTakeover1",
+                    old_session_id = %old_session_id,
+                    new_session_id = %new_session_id,
+                    old_client_ip = old_client_ip.as_deref(),
+                    new_client_ip = new_client_ip.as_deref(),
+                    user_id = %user_id,
+                    target_id = %target_id,
+                    path = %path,
+                    related_users = %format_related_ids(&[*user_id]),
+                    "Viewer took over the target's viewer slot"
+                );
+            }
+            Self::TargetViewerDisconnected {
+                session_id,
+                user_id,
+                username,
+                target_id,
+                target_name,
+                client_ip,
+                path,
+                duration_ms,
+                reason,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "TargetViewerDisconnected1",
+                    session_id = %session_id,
+                    user_id = %user_id,
+                    username = %username,
+                    target_id = %target_id,
+                    target_name = %target_name,
+                    client_ip = client_ip.as_deref(),
+                    path = %path,
+                    duration_ms = %duration_ms,
+                    reason = %reason,
+                    related_users = %format_related_ids(&[*user_id]),
+                    "Viewer disconnected from target"
                 );
             }
         }
