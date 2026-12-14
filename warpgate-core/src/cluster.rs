@@ -28,6 +28,11 @@ use crate::SessionsFilter;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const REAP_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A node reaps only if its own last heartbeat succeeded this recently. A
+/// heartbeat that hangs instead of failing never breaks the streak, so the
+/// streak alone would let a node that can no longer write its row go on
+/// judging its peers dead. Two intervals allow one slow write.
+const REAP_NEEDS_HEARTBEAT_WITHIN: Duration = Duration::from_secs(2 * HEARTBEAT_INTERVAL.as_secs());
 
 /// A node whose last successful heartbeat is older than this can no longer
 /// write its own database. The liveness endpoint reports it as stale, so the
@@ -61,9 +66,16 @@ pub(crate) fn heartbeat_health_at(
 /// that hit every node, the first node back would otherwise find every peer's
 /// row stale and reap it before the peer could heartbeat again, ending
 /// sessions of healthy nodes. The wait gives each peer a full timeout window
-/// to write its row.
-pub(crate) fn may_reap_at(streak_start: Option<Instant>, now: Instant) -> bool {
+/// to write its row. The last success must also be recent (see
+/// [`REAP_NEEDS_HEARTBEAT_WITHIN`]): a hung heartbeat keeps its streak.
+pub(crate) fn may_reap_at(
+    streak_start: Option<Instant>,
+    last_success: Option<Instant>,
+    now: Instant,
+) -> bool {
     streak_start.is_some_and(|start| now.saturating_duration_since(start) >= HEARTBEAT_TIMEOUT)
+        && last_success
+            .is_some_and(|last| now.saturating_duration_since(last) <= REAP_NEEDS_HEARTBEAT_WITHIN)
 }
 
 /// An interval for a periodic database task. A run that overruns its period
@@ -109,11 +121,18 @@ impl HeartbeatClock {
     /// Whether this node's own heartbeat has been unbroken long enough for it
     /// to judge its peers dead: see [`may_reap_at`].
     pub(crate) fn may_reap(&self) -> bool {
-        let start = match self.streak_start_ms.load(Ordering::Relaxed) {
+        may_reap_at(
+            self.instant_of(&self.streak_start_ms),
+            self.instant_of(&self.last_success_ms),
+            Instant::now(),
+        )
+    }
+
+    fn instant_of(&self, ms: &AtomicU64) -> Option<Instant> {
+        match ms.load(Ordering::Relaxed) {
             Self::NEVER => None,
             ms => Some(self.started + Duration::from_millis(ms)),
-        };
-        may_reap_at(start, Instant::now())
+        }
     }
 
     pub(crate) fn record_success(&self) {
@@ -128,11 +147,11 @@ impl HeartbeatClock {
     }
 
     pub(crate) fn health(&self) -> HeartbeatHealth {
-        let last = match self.last_success_ms.load(Ordering::Relaxed) {
-            Self::NEVER => None,
-            ms => Some(self.started + Duration::from_millis(ms)),
-        };
-        heartbeat_health_at(last, self.started, Instant::now())
+        heartbeat_health_at(
+            self.instant_of(&self.last_success_ms),
+            self.started,
+            Instant::now(),
+        )
     }
 }
 
@@ -923,13 +942,31 @@ mod tests {
     #[test]
     fn reaping_waits_for_an_unbroken_heartbeat_streak() {
         let now = Instant::now();
-        assert!(!may_reap_at(None, now));
-        assert!(!may_reap_at(Some(now), now));
+        let later = now + HEARTBEAT_TIMEOUT;
+        assert!(!may_reap_at(None, Some(later), later));
+        assert!(!may_reap_at(Some(now), Some(now), now));
+        let almost = now + HEARTBEAT_TIMEOUT - Duration::from_secs(1);
+        assert!(!may_reap_at(Some(now), Some(almost), almost));
+        assert!(may_reap_at(Some(now), Some(later), later));
+    }
+
+    #[test]
+    fn a_hung_heartbeat_stops_reaping_though_its_streak_holds() {
+        let now = Instant::now();
+        let later = now + HEARTBEAT_TIMEOUT + REAP_NEEDS_HEARTBEAT_WITHIN;
+        // Last success exactly at the limit still reaps
+        assert!(may_reap_at(
+            Some(now),
+            Some(later - REAP_NEEDS_HEARTBEAT_WITHIN),
+            later
+        ));
+        // One second older: the heartbeat has hung, no error broke the streak
         assert!(!may_reap_at(
             Some(now),
-            now + HEARTBEAT_TIMEOUT - Duration::from_secs(1)
+            Some(later - REAP_NEEDS_HEARTBEAT_WITHIN - Duration::from_secs(1)),
+            later
         ));
-        assert!(may_reap_at(Some(now), now + HEARTBEAT_TIMEOUT));
+        assert!(!may_reap_at(Some(now), None, later));
     }
 
     #[test]
