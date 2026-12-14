@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, broadcast};
-use tracing::error;
+use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::{NodeId, Protocol, Target, UserSessionId, WarpgateError};
@@ -204,6 +204,51 @@ impl State {
                 state.handle.close();
             }
         }
+    }
+
+    /// Closes every live session of this node whose database row is ended.
+    ///
+    /// Another node's reaper ends the rows of a node it believes dead, which
+    /// this node may merely have been cut off from the database for longer
+    /// than the heartbeat timeout. The sessions here keep running while their
+    /// rows read as ended, and ticket revocation only looks at open rows, so
+    /// nothing else would close them. One query over this node's own live
+    /// session ids. A row that does not exist (yet) is left alone: a session
+    /// being registered inserts its row before it enters the map, and a
+    /// deleted provisional session leaves the map itself, so only an existing
+    /// row with `ended` set proves the session was revoked.
+    ///
+    /// Closes through [`Self::close_local_sessions`], the path a remote close
+    /// takes. Returns the ids closed.
+    pub async fn close_local_sessions_ended_in_db(
+        this: &Arc<Mutex<Self>>,
+    ) -> Result<Vec<UserSessionId>, WarpgateError> {
+        let (db, live) = {
+            let this = this.lock().await;
+            (
+                this.db.clone(),
+                this.user_sessions.keys().copied().collect::<Vec<_>>(),
+            )
+        };
+        if live.is_empty() {
+            return Ok(vec![]);
+        }
+        let ended = UserSession::Entity::find()
+            .filter(UserSession::Column::Id.is_in(live))
+            .filter(UserSession::Column::Ended.is_not_null())
+            .all(&db)
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        if ended.is_empty() {
+            return Ok(ended);
+        }
+        for id in &ended {
+            warn!(session_id = %id, "Closing a live session whose database row is ended");
+        }
+        Self::close_local_sessions(this, &SessionsFilter::Sessions { ids: ended.clone() }).await;
+        Ok(ended)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -1025,5 +1070,65 @@ mod tests {
 
         assert_eq!(sessions[0].2.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(sessions[1].2.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A live session whose row another node's reaper ended is closed by the
+    /// reconcile; one with an open row is left alone.
+    #[tokio::test]
+    async fn reconcile_closes_live_sessions_whose_row_is_ended() {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()));
+
+        let mut sessions = vec![];
+        for _ in 0..2 {
+            let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let handle = State::register_node_local_user_session(
+                &state,
+                Protocol::Ssh,
+                UserSessionStateInit {
+                    remote_address: None,
+                    handle: Box::new(CountingHandle(closed.clone())),
+                },
+            )
+            .await
+            .unwrap();
+            let id = handle.lock().await.user_session_id();
+            sessions.push((handle, id, closed));
+        }
+        // A session in the map whose row is not committed yet
+        let uncommitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let uncommitted_id = UserSessionId(Uuid::new_v4());
+        let _uncommitted_handle = State::adopt_user_session(
+            &state,
+            uncommitted_id,
+            Protocol::Http,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(CountingHandle(uncommitted.clone())),
+            },
+        )
+        .await;
+
+        // Nothing ended: nothing closes
+        assert!(
+            State::close_local_sessions_ended_in_db(&state)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // What the reaper of another node does to the first session's row
+        UserSession::revoke(&db, sessions[0].1).await.unwrap();
+
+        let closed = State::close_local_sessions_ended_in_db(&state)
+            .await
+            .unwrap();
+        assert_eq!(closed, vec![sessions[0].1]);
+        assert_eq!(sessions[0].2.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(sessions[1].2.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(uncommitted.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

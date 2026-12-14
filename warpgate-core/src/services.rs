@@ -348,6 +348,22 @@ impl Services {
             });
         }
 
+        // Close live sessions whose row another node's reaper ended while this
+        // node was cut off from the database (see
+        // `State::close_local_sessions_ended_in_db`), on the reaper's cadence.
+        {
+            let state = services.state.clone();
+            tokio::spawn(async move {
+                let mut interval = crate::cluster::db_task_interval(crate::cluster::REAP_INTERVAL);
+                loop {
+                    interval.tick().await;
+                    if let Err(error) = State::close_local_sessions_ended_in_db(&state).await {
+                        warn!(%error, "Could not reconcile live sessions with the database");
+                    }
+                }
+            });
+        }
+
         Ok(services)
     }
 

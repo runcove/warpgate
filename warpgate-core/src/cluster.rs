@@ -26,7 +26,7 @@ use warpgate_tls::configure_cluster_tls_connector;
 use crate::SessionsFilter;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-const REAP_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const REAP_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A node whose last successful heartbeat is older than this can no longer
