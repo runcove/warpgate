@@ -1,14 +1,10 @@
-import sqlite3
 import time
 from uuid import UUID, uuid4
-
-import pytest
-import yaml
 
 from .api_client import admin_client, sdk
 from .conftest import ProcessManager
 from .test_ssh_proto import common_args, setup_user_and_target
-from .util import read_until, wait_port
+from .util import open_wg_sqlite_db, read_until, wait_port
 
 
 def _live_ssh_session_id(url, username):
@@ -117,15 +113,7 @@ class Test:
             processes, timeout, wg_c_ed25519_pubkey
         )
 
-        config = yaml.safe_load(node_a.config_path.open())
-        database_url = config.get("database_url", "")
-        if not database_url.startswith("sqlite:"):
-            pytest.skip("ends the row directly, which needs the shared sqlite file")
-        db_path = database_url.removeprefix("sqlite://").split("?")[0]
-        if not db_path.startswith("/"):
-            db_path = str(node_a.config_path.parent / db_path)
-
-        connection = sqlite3.connect(db_path, timeout=10)
+        connection = open_wg_sqlite_db(node_a.config_path)
         try:
             connection.execute(
                 "UPDATE user_sessions"

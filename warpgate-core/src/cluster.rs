@@ -56,6 +56,16 @@ pub(crate) fn heartbeat_health_at(
     }
 }
 
+/// A node may reap its peers only after its own heartbeat has been succeeding
+/// without a break for a full [`HEARTBEAT_TIMEOUT`]. After a database outage
+/// that hit every node, the first node back would otherwise find every peer's
+/// row stale and reap it before the peer could heartbeat again, ending
+/// sessions of healthy nodes. The wait gives each peer a full timeout window
+/// to write its row.
+pub(crate) fn may_reap_at(streak_start: Option<Instant>, now: Instant) -> bool {
+    streak_start.is_some_and(|start| now.saturating_duration_since(start) >= HEARTBEAT_TIMEOUT)
+}
+
 /// An interval for a periodic database task. A run that overruns its period
 /// delays the next one instead of triggering a burst of catch-up runs: with
 /// tokio's default, a task slower than its period runs back to back and can
@@ -72,6 +82,9 @@ pub(crate) struct HeartbeatClock {
     started: Instant,
     /// Milliseconds after `started` of the last success, or `NEVER`.
     last_success_ms: AtomicU64,
+    /// Milliseconds after `started` of the first success after the last
+    /// failure, or `NEVER`: when the current unbroken run of successes began.
+    streak_start_ms: AtomicU64,
 }
 
 impl HeartbeatClock {
@@ -81,12 +94,37 @@ impl HeartbeatClock {
         Self {
             started: Instant::now(),
             last_success_ms: AtomicU64::new(Self::NEVER),
+            streak_start_ms: AtomicU64::new(Self::NEVER),
         }
     }
 
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(Self::NEVER - 1)
+    }
+
+    pub(crate) fn record_failure(&self) {
+        self.streak_start_ms.store(Self::NEVER, Ordering::Relaxed);
+    }
+
+    /// Whether this node's own heartbeat has been unbroken long enough for it
+    /// to judge its peers dead: see [`may_reap_at`].
+    pub(crate) fn may_reap(&self) -> bool {
+        let start = match self.streak_start_ms.load(Ordering::Relaxed) {
+            Self::NEVER => None,
+            ms => Some(self.started + Duration::from_millis(ms)),
+        };
+        may_reap_at(start, Instant::now())
+    }
+
     pub(crate) fn record_success(&self) {
-        let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(Self::NEVER - 1);
+        let ms = self.elapsed_ms();
         self.last_success_ms.store(ms, Ordering::Relaxed);
+        let _ = self.streak_start_ms.compare_exchange(
+            Self::NEVER,
+            ms,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     pub(crate) fn health(&self) -> HeartbeatHealth {
@@ -355,6 +393,7 @@ impl Cluster {
                 loop {
                     interval.tick().await;
                     if let Err(error) = this.heartbeat().await {
+                        this.heartbeat_clock.record_failure();
                         warn!(%error, "Node heartbeat failed");
                     }
                 }
@@ -362,12 +401,15 @@ impl Cluster {
         });
 
         tokio::spawn({
-            let db = self.db.clone();
+            let this = Arc::clone(self);
             async move {
                 let mut interval = db_task_interval(REAP_INTERVAL);
                 loop {
                     interval.tick().await;
-                    if let Err(error) = reap(&db).await {
+                    if !this.heartbeat_clock.may_reap() {
+                        continue;
+                    }
+                    if let Err(error) = reap(&this.db).await {
                         warn!(%error, "Node reaper failed");
                     }
                 }
@@ -876,6 +918,37 @@ mod tests {
         .await
         .unwrap();
         id
+    }
+
+    #[test]
+    fn reaping_waits_for_an_unbroken_heartbeat_streak() {
+        let now = Instant::now();
+        assert!(!may_reap_at(None, now));
+        assert!(!may_reap_at(Some(now), now));
+        assert!(!may_reap_at(
+            Some(now),
+            now + HEARTBEAT_TIMEOUT - Duration::from_secs(1)
+        ));
+        assert!(may_reap_at(Some(now), now + HEARTBEAT_TIMEOUT));
+    }
+
+    #[test]
+    fn a_failed_heartbeat_restarts_the_reap_streak() {
+        let clock = HeartbeatClock::new();
+        assert!(!clock.may_reap());
+        clock.record_success();
+        assert!(!clock.may_reap());
+        let first = clock.streak_start_ms.load(Ordering::Relaxed);
+        // Later successes do not move the streak start
+        clock.record_success();
+        assert_eq!(clock.streak_start_ms.load(Ordering::Relaxed), first);
+        clock.record_failure();
+        assert_eq!(
+            clock.streak_start_ms.load(Ordering::Relaxed),
+            HeartbeatClock::NEVER
+        );
+        clock.record_success();
+        assert!(!clock.may_reap());
     }
 
     #[tokio::test]

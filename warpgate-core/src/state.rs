@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
+    QuerySelect,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -18,6 +19,9 @@ use warpgate_db_entities::{SessionApprovalRequest, TargetSession, UserSession};
 
 use crate::rate_limiting::{RateLimiterRegistry, RateLimiterStackHandle};
 use crate::{SessionHandle, WarpgateServerHandle};
+
+/// Session ids per query in [`State::close_local_sessions_ended_in_db`].
+const RECONCILE_CHUNK: usize = 1000;
 
 pub struct State {
     pub user_sessions: HashMap<UserSessionId, Arc<Mutex<UserSessionState>>>,
@@ -212,8 +216,8 @@ impl State {
     /// this node may merely have been cut off from the database for longer
     /// than the heartbeat timeout. The sessions here keep running while their
     /// rows read as ended, and ticket revocation only looks at open rows, so
-    /// nothing else would close them. One query over this node's own live
-    /// session ids. A row that does not exist (yet) is left alone: a session
+    /// nothing else would close them. One query per 1000 of this node's own
+    /// live session ids. A row that does not exist (yet) is left alone: a session
     /// being registered inserts its row before it enters the map, and a
     /// deleted provisional session leaves the map itself, so only an existing
     /// row with `ended` set proves the session was revoked.
@@ -233,14 +237,18 @@ impl State {
         if live.is_empty() {
             return Ok(vec![]);
         }
-        let ended = UserSession::Entity::find()
-            .filter(UserSession::Column::Id.is_in(live))
-            .filter(UserSession::Column::Ended.is_not_null())
-            .all(&db)
-            .await?
-            .into_iter()
-            .map(|row| row.id)
-            .collect::<Vec<_>>();
+        let mut ended: Vec<UserSessionId> = vec![];
+        for chunk in live.chunks(RECONCILE_CHUNK) {
+            let rows: Vec<UserSessionId> = UserSession::Entity::find()
+                .select_only()
+                .column(UserSession::Column::Id)
+                .filter(UserSession::Column::Id.is_in(chunk.iter().copied()))
+                .filter(UserSession::Column::Ended.is_not_null())
+                .into_tuple()
+                .all(&db)
+                .await?;
+            ended.extend(rows);
+        }
         if ended.is_empty() {
             return Ok(ended);
         }
