@@ -27,6 +27,7 @@ use crate::client_cache::HttpClientCache;
 use crate::common::SessionExt;
 use crate::proxy::{proxy_normal_request, proxy_websocket_request};
 use crate::session::SessionStore;
+use crate::viewer::{ViewerRefusal, claim_viewer, viewer_busy_response};
 
 #[derive(Deserialize)]
 struct QueryParams {
@@ -122,9 +123,38 @@ pub async fn catchall_endpoint(
     // `session` field is UserSession, not this
     let span = info_span!("", target_session=%admitted.id(), target=%admitted.target().name);
 
+    // A target with `single_websocket` on serves one viewer socket per path.
+    // The slot is claimed only now: the request is fully admitted and watched
+    // for revocation. A same-user claim waits for the old socket to let go, so
+    // nothing connects upstream while two sockets could be live.
+    let viewer = if ws.is_some()
+        && matches!(
+            &admitted.target().options,
+            TargetOptions::Http(options) if options.single_websocket
+        ) {
+        let claimed = claim_viewer(
+            req,
+            &ctx,
+            admitted.id().0,
+            admitted.target().id,
+            &admitted.target().name,
+        )
+        .instrument(span.clone())
+        .await;
+        match claimed {
+            Ok(lease) => Some(lease),
+            Err(ViewerRefusal::Busy) => return Ok(viewer_busy_response()),
+            Err(ViewerRefusal::NoUser) => {
+                return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+            }
+        }
+    } else {
+        None
+    };
+
     Ok(match ws.zip(ws_keepalive) {
         Some((ws, ws_keepalive)) => {
-            proxy_websocket_request(req, ws, &ctx, admitted, close_rx, ws_keepalive)
+            proxy_websocket_request(req, ws, &ctx, admitted, close_rx, ws_keepalive, viewer)
                 .instrument(span)
                 .await?
                 .into_response()

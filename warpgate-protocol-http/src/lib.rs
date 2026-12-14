@@ -17,6 +17,7 @@ mod step_up;
 mod test_db;
 mod unauthenticated_page;
 mod unix_socket;
+mod viewer;
 
 use std::fmt::Debug;
 use std::sync::Arc;
