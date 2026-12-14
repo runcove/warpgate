@@ -1485,6 +1485,7 @@ pub(crate) mod delivery {
             listener_status: Default::default(),
             secret_backends,
             live_streams: Default::default(),
+            viewer_slots: Default::default(),
             pending_revocations: Default::default(),
         }
     }

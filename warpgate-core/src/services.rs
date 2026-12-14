@@ -31,6 +31,7 @@ use crate::rate_limiting::RateLimiterRegistry;
 use crate::recordings::SessionRecordings;
 use crate::resources::AdmittedSessions;
 use crate::revocation::PendingRevocations;
+use crate::viewer_slots::ViewerSlots;
 use crate::{
     AuthStateStore, ConfigProviderEnum, DatabaseConfigProvider, ListenerStatusRegistry,
     SecretBackendRegistry, SessionsFilter, State,
@@ -54,6 +55,9 @@ pub struct Services {
     /// Live proxied HTTP requests by user and target, so a revocation can end
     /// them ([`Services::close_sessions_no_longer_authorised`]).
     pub live_streams: LiveStreams,
+    /// The one viewer socket per desktop at the HTTP proxy, for targets with
+    /// `single_websocket` on.
+    pub viewer_slots: ViewerSlots,
     /// Access changes whose session re-check failed, retried every 5 s.
     pub pending_revocations: PendingRevocations,
 }
@@ -260,6 +264,7 @@ impl Services {
             listener_status: Arc::default(),
             secret_backends,
             live_streams: LiveStreams::default(),
+            viewer_slots: ViewerSlots::default(),
             pending_revocations: PendingRevocations::default(),
         };
 

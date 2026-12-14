@@ -1,0 +1,332 @@
+//! One viewer socket per desktop: a per-node registry of the WebSocket that
+//! holds each viewer slot, keyed by the target and the socket's request path
+//! (no query).
+//!
+//! A slot is claimed after the request is fully admitted. A claim on a free
+//! slot succeeds. A claim by the user who holds the slot takes it over: the
+//! old socket is cancelled, and the claim waits (for a bounded time) for the
+//! old socket's guard to drop before it succeeds, so two sockets are never
+//! live at once. A claim by any other user is refused as [`Busy`], whatever
+//! that user's roles.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+/// How long a takeover waits for the old socket to let go of its slot.
+pub const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
+
+/// A slot: the target and the WebSocket request path, without its query.
+pub type ViewerKey = (Uuid, String);
+
+/// The slot is held by someone else, or its holder did not let go in time.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Busy;
+
+/// Who holds a slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewerOwner {
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    pub client_ip: Option<String>,
+}
+
+struct Slot {
+    owner: ViewerOwner,
+    generation: u64,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct Inner {
+    slots: Mutex<HashMap<ViewerKey, Slot>>,
+    next_generation: AtomicU64,
+    released: Notify,
+}
+
+/// This node's viewer slots.
+#[derive(Clone, Default)]
+pub struct ViewerSlots {
+    inner: Arc<Inner>,
+}
+
+/// Keeps a slot claimed until it is dropped. The drop frees the slot only
+/// while the slot is still this claim's generation, so a late drop of an old
+/// socket never frees its successor's slot.
+pub struct ViewerGuard {
+    slots: ViewerSlots,
+    key: ViewerKey,
+    generation: u64,
+    taken_over: Option<ViewerOwner>,
+}
+
+impl ViewerGuard {
+    /// The owner this claim took the slot from, if it was a takeover.
+    pub const fn taken_over(&self) -> Option<&ViewerOwner> {
+        self.taken_over.as_ref()
+    }
+}
+
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.slots.inner.slots.lock()
+            && slots
+                .get(&self.key)
+                .is_some_and(|slot| slot.generation == self.generation)
+        {
+            slots.remove(&self.key);
+        }
+        self.slots.inner.released.notify_waiters();
+    }
+}
+
+impl ViewerSlots {
+    /// Claims the slot `key` for `owner`, waiting up to [`TAKEOVER_WAIT`] for
+    /// the same user's old socket to let go. `cancel` is what ends this
+    /// socket if a later claim by the same user takes the slot over.
+    pub async fn claim(
+        &self,
+        key: ViewerKey,
+        owner: ViewerOwner,
+        cancel: CancellationToken,
+    ) -> Result<ViewerGuard, Busy> {
+        self.claim_within(key, owner, cancel, TAKEOVER_WAIT).await
+    }
+
+    /// [`Self::claim`] with the takeover wait given.
+    pub async fn claim_within(
+        &self,
+        key: ViewerKey,
+        owner: ViewerOwner,
+        cancel: CancellationToken,
+        wait: Duration,
+    ) -> Result<ViewerGuard, Busy> {
+        let deadline = Instant::now() + wait;
+        let mut taken_over = None;
+        loop {
+            // Listen before looking, so a release between the two is not lost.
+            let released = self.inner.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+
+            {
+                let mut slots = self.inner.slots.lock().map_err(|_| Busy)?;
+                match slots.get(&key) {
+                    None => {
+                        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+                        slots.insert(
+                            key.clone(),
+                            Slot {
+                                owner,
+                                generation,
+                                cancel,
+                            },
+                        );
+                        return Ok(ViewerGuard {
+                            slots: self.clone(),
+                            key,
+                            generation,
+                            taken_over,
+                        });
+                    }
+                    Some(slot) if slot.owner.user_id != owner.user_id => return Err(Busy),
+                    Some(slot) => {
+                        slot.cancel.cancel();
+                        taken_over.get_or_insert_with(|| slot.owner.clone());
+                    }
+                }
+            }
+
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
+                return Err(Busy);
+            }
+        }
+    }
+
+    /// Who holds `key` now, if anyone.
+    pub fn owner(&self, key: &ViewerKey) -> Option<ViewerOwner> {
+        self.inner
+            .slots
+            .lock()
+            .ok()?
+            .get(key)
+            .map(|slot| slot.owner.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALICE: Uuid = Uuid::from_u128(1);
+    const BOB: Uuid = Uuid::from_u128(2);
+    const DESKTOP: Uuid = Uuid::from_u128(10);
+
+    fn key() -> ViewerKey {
+        (DESKTOP, "/websockify".to_owned())
+    }
+
+    fn owner(user_id: Uuid, session: u128) -> ViewerOwner {
+        ViewerOwner {
+            user_id,
+            session_id: Uuid::from_u128(session),
+            client_ip: Some(format!("192.0.2.{session}")),
+        }
+    }
+
+    /// Drops `guard` once `cancel` fires, as a socket's pump does.
+    fn release_on_cancel(cancel: CancellationToken, guard: ViewerGuard, delay: Duration) {
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+            tokio::time::sleep(delay).await;
+            drop(guard);
+        });
+    }
+
+    /// A free slot is claimed, and a claim by another user is refused while
+    /// it is held; dropping the guard frees it.
+    #[tokio::test]
+    async fn another_user_is_refused_until_the_slot_is_released() {
+        let slots = ViewerSlots::default();
+        let guard = slots
+            .claim(key(), owner(ALICE, 1), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(guard.taken_over().is_none());
+        assert_eq!(slots.owner(&key()), Some(owner(ALICE, 1)));
+
+        let refused = slots
+            .claim(key(), owner(BOB, 2), CancellationToken::new())
+            .await;
+        assert_eq!(refused.err(), Some(Busy));
+
+        drop(guard);
+        assert_eq!(slots.owner(&key()), None);
+        slots
+            .claim(key(), owner(BOB, 2), CancellationToken::new())
+            .await
+            .unwrap();
+    }
+
+    /// Another target, or another path of the same target, is its own slot.
+    #[tokio::test]
+    async fn slots_are_per_target_and_path() {
+        let slots = ViewerSlots::default();
+        let _first = slots
+            .claim(key(), owner(ALICE, 1), CancellationToken::new())
+            .await
+            .unwrap();
+        for other in [
+            (Uuid::from_u128(11), "/websockify".to_owned()),
+            (DESKTOP, "/other".to_owned()),
+        ] {
+            slots
+                .claim(other, owner(BOB, 2), CancellationToken::new())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The same user's claim cancels the old socket and returns only after
+    /// the old socket's guard has dropped; the slot is then the new owner's.
+    #[tokio::test]
+    async fn same_user_takeover_cancels_the_old_socket_and_waits_for_it() {
+        let slots = ViewerSlots::default();
+        let old_cancel = CancellationToken::new();
+        let old = slots
+            .claim(key(), owner(ALICE, 1), old_cancel.clone())
+            .await
+            .unwrap();
+        release_on_cancel(old_cancel.clone(), old, Duration::from_millis(100));
+
+        let started = Instant::now();
+        let new = slots
+            .claim(key(), owner(ALICE, 2), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(old_cancel.is_cancelled());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(new.taken_over(), Some(&owner(ALICE, 1)));
+        assert_eq!(slots.owner(&key()), Some(owner(ALICE, 2)));
+    }
+
+    /// An old socket that does not let go in time is not replaced: the new
+    /// claim is refused and the old owner keeps the slot.
+    #[tokio::test]
+    async fn takeover_is_refused_when_the_old_socket_does_not_release() {
+        let slots = ViewerSlots::default();
+        let old_cancel = CancellationToken::new();
+        let _old = slots
+            .claim(key(), owner(ALICE, 1), old_cancel.clone())
+            .await
+            .unwrap();
+
+        let refused = slots
+            .claim_within(
+                key(),
+                owner(ALICE, 2),
+                CancellationToken::new(),
+                Duration::from_millis(100),
+            )
+            .await;
+
+        assert_eq!(refused.err(), Some(Busy));
+        assert!(old_cancel.is_cancelled());
+        assert_eq!(slots.owner(&key()), Some(owner(ALICE, 1)));
+    }
+
+    /// A different user never takes over and never cancels the holder.
+    #[tokio::test]
+    async fn a_different_user_never_takes_over() {
+        let slots = ViewerSlots::default();
+        let alice_cancel = CancellationToken::new();
+        let _alice = slots
+            .claim(key(), owner(ALICE, 1), alice_cancel.clone())
+            .await
+            .unwrap();
+
+        let refused = slots
+            .claim_within(
+                key(),
+                owner(BOB, 2),
+                CancellationToken::new(),
+                Duration::from_millis(100),
+            )
+            .await;
+
+        assert_eq!(refused.err(), Some(Busy));
+        assert!(!alice_cancel.is_cancelled());
+        assert_eq!(slots.owner(&key()), Some(owner(ALICE, 1)));
+    }
+
+    /// An old guard dropped after its successor claimed the slot leaves the
+    /// successor's slot alone.
+    #[tokio::test]
+    async fn a_late_old_drop_keeps_the_new_owners_slot() {
+        let slots = ViewerSlots::default();
+        let old = slots
+            .claim(key(), owner(ALICE, 1), CancellationToken::new())
+            .await
+            .unwrap();
+        // Take the slot out from under the old guard, as a claim that found
+        // it gone would.
+        slots.inner.slots.lock().unwrap().remove(&key());
+        let new = slots
+            .claim(key(), owner(ALICE, 2), CancellationToken::new())
+            .await
+            .unwrap();
+
+        drop(old);
+        assert_eq!(slots.owner(&key()), Some(owner(ALICE, 2)));
+
+        drop(new);
+        assert_eq!(slots.owner(&key()), None);
+    }
+}
