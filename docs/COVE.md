@@ -945,6 +945,13 @@ refused; a browser that sends no `Sec-Fetch-Dest` is not).
 - `next` is the page on this host to come back to. It is checked as the SSO
   `next` is (see "SSO failure"): a site-relative path, still one after
   decoding; its query may carry an encoded URL. Any other `next`, or none, answers 400.
+- An optional top-level `login=password` asks for the login page's password
+  form instead of single-provider auto-SSO: the route carries it to the
+  control plane's handoff start, which puts it on the login page's address
+  when it sends the browser there. Only a single `login` whose value is
+  exactly `password` counts; any other value, a case variant, an empty value
+  or a repeat is ignored, not refused. It only changes which form shows: it
+  grants nothing and `next` is checked as above.
 - The route starts the same handoff an unauthenticated navigation starts: it
   records the handoff, sets the `__Host-warpgate-handoff` cookie on this host
   (Secure, HttpOnly, SameSite=Lax) and sends the browser to the control
