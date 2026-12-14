@@ -62,7 +62,7 @@ use crate::api::sso_provider_list::is_safe_redirect_target;
 use crate::catchall::{bound_to_host, get_target_by_request_host};
 use crate::common::{
     BoundSessionAuthorization, GatewayPages, HANDOFF_COOKIE_NAME, SessionExt, SessionRotation,
-    bound_host_return_url, force_step_up, gateway_pages_for, gateway_redirect,
+    bound_host_return_url, force_step_up, gateway_pages_for, gateway_redirect_with,
     http_step_up_interval, is_https_navigation, open_handoff,
 };
 use crate::middleware::target_bound_to_request_host;
@@ -75,6 +75,13 @@ pub const BEGIN_PATH: &str = "/handoff/begin";
 /// The query parameter naming the page on the bound host to return to after
 /// [`BEGIN_PATH`]'s handoff.
 pub const BEGIN_NEXT_PARAM: &str = "next";
+/// The optional query parameter of [`BEGIN_PATH`] (and, carried on, of
+/// [`START_PATH`]) that asks for the gateway login page's password form
+/// instead of single-provider auto-SSO, when its one value is
+/// [`LOGIN_PASSWORD_VALUE`].
+pub const LOGIN_PARAM: &str = "login";
+/// The one value of [`LOGIN_PARAM`] that counts, compared exactly.
+pub const LOGIN_PASSWORD_VALUE: &str = "password";
 /// The control plane's mint route, under `/@warpgate`.
 pub const START_PATH: &str = "/handoff/start";
 /// The bound host's redeem route, under `/@warpgate`.
@@ -445,6 +452,12 @@ fn is_top_level_document(req: &Request) -> bool {
 /// any ticket in its query. Off a bound host this route is not found; a
 /// request that is not a top-level HTTPS navigation is refused (403), as is
 /// a missing or unsafe `next` (400).
+///
+/// A top-level [`LOGIN_PARAM`] of exactly `password` is carried to
+/// [`START_PATH`] ([`password_form_requested`]), which carries it to the
+/// login page, so the password form shows there instead of auto-SSO. It
+/// changes no check and grants nothing; any other use of the parameter is
+/// ignored, not refused.
 #[poem::handler]
 pub async fn begin_endpoint(req: &Request) -> poem::Result<Response> {
     let GatewayPages::ControlPlane {
@@ -464,9 +477,16 @@ pub async fn begin_endpoint(req: &Request) -> poem::Result<Response> {
     let Some(next) = next else {
         return Ok(refusal(StatusCode::BAD_REQUEST));
     };
-    open_handoff(req, &control_plane, target_id, &binding, &next)
-        .await
-        .ok_or_else(|| poem::Error::from_status(StatusCode::INTERNAL_SERVER_ERROR))
+    open_handoff(
+        req,
+        &control_plane,
+        target_id,
+        &binding,
+        &next,
+        password_form_requested(req),
+    )
+    .await
+    .ok_or_else(|| poem::Error::from_status(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 /// The control plane's [`START_PATH`]: mints a token for the challenge in the
@@ -475,7 +495,8 @@ pub async fn begin_endpoint(req: &Request) -> poem::Result<Response> {
 /// Only a top-level navigation signed in by session (not a ticket or token)
 /// gets a token, and only for an opened handoff whose target is still bound
 /// to the handoff's hostname and which the user may use. A browser not
-/// signed in is sent to sign in, then back here.
+/// signed in is sent to sign in, then back here, to the password form when
+/// the request asks for it ([`password_form_requested`]).
 #[poem::handler]
 pub async fn start_endpoint(req: &Request, session: &Session) -> poem::Result<Response> {
     let ctx = Data::<&UnauthenticatedRequestContext>::from_request_without_body(req).await?;
@@ -504,7 +525,7 @@ pub async fn start_endpoint(req: &Request, session: &Session) -> poem::Result<Re
             // A ticket, an API token or a cluster peer: never a handoff.
             return Ok(refusal(StatusCode::FORBIDDEN));
         }
-        return Ok(gateway_redirect(req));
+        return Ok(gateway_redirect_with(req, password_form_requested(req)));
     };
     let Some(user_session_id) = session.get_session_id() else {
         return Ok(refusal(StatusCode::FORBIDDEN));
@@ -527,7 +548,7 @@ pub async fn start_endpoint(req: &Request, session: &Session) -> poem::Result<Re
         now,
     ) {
         force_step_up(req, session).await?;
-        return Ok(gateway_redirect(req));
+        return Ok(gateway_redirect_with(req, password_form_requested(req)));
     }
     let target = get_target_by_request_host(services, &row.hostname)
         .await?
@@ -818,6 +839,23 @@ fn sign_in_too_slow() -> Response {
 
 const SIGN_IN_TOO_SLOW: &str =
     "Signing in took too long. Open the page you were going to again to continue.\n";
+
+/// Whether the request's query asks for the login page's password form:
+/// [`LOGIN_PARAM`] given once, with exactly [`LOGIN_PASSWORD_VALUE`]. Any
+/// other value, a case variant, an empty value or a repeated parameter asks
+/// for nothing.
+fn password_form_requested(req: &Request) -> bool {
+    let Some(query) = req.uri().query() else {
+        return false;
+    };
+    let mut values = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key == LOGIN_PARAM)
+        .map(|(_, value)| value);
+    matches!(
+        (values.next(), values.next()),
+        (Some(value), None) if value == LOGIN_PASSWORD_VALUE
+    )
+}
 
 /// The first value of the query parameter `name`.
 fn query_value(req: &Request, name: &str) -> Option<String> {
@@ -3037,6 +3075,242 @@ mod tests {
                     let resp = begin(&cli, HOST, Some("/page"), headers).await;
                     resp.assert_status(StatusCode::SEE_OTHER);
                 }
+            }
+
+            /// `GET` the begin route on [`HOST`] for `next` with `extra` as
+            /// the rest of the query, as a top-level navigation.
+            async fn begin_with_query(
+                cli: &TestClient<impl poem::Endpoint>,
+                next: Option<&str>,
+                extra: &str,
+            ) -> TestResponse {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                if let Some(next) = next {
+                    query.append_pair(BEGIN_NEXT_PARAM, next);
+                }
+                let query = query.finish();
+                let query = [query.as_str(), extra]
+                    .iter()
+                    .filter(|part| !part.is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("&");
+                cli.get(format!("/@warpgate{BEGIN_PATH}?{query}"))
+                    .header("host", HOST)
+                    .header("accept", "text/html")
+                    .header("sec-fetch-mode", "navigate")
+                    .send()
+                    .await
+            }
+
+            /// The `login` values in the query of `location`.
+            fn login_values(location: &str) -> Vec<String> {
+                url::Url::parse(location)
+                    .unwrap()
+                    .query_pairs()
+                    .filter(|(key, _)| key == LOGIN_PARAM)
+                    .map(|(_, value)| value.into_owned())
+                    .collect()
+            }
+
+            /// Where a browser not signed in on the control plane is sent
+            /// from `start` (the path and query of the start address).
+            async fn anonymous_start_location(
+                cli: &TestClient<impl poem::Endpoint>,
+                start: &str,
+            ) -> String {
+                let resp = cli
+                    .get(start)
+                    .header("host", CONTROL_PLANE)
+                    .header("accept", "text/html")
+                    .header("sec-fetch-mode", "navigate")
+                    .send()
+                    .await;
+                resp.assert_status(StatusCode::TEMPORARY_REDIRECT);
+                resp.0.headers()["location"].to_str().unwrap().to_owned()
+            }
+
+            /// The path and query of the control-plane start address in the
+            /// begin response's `location`.
+            fn start_path_and_query(location: &str) -> String {
+                let url = url::Url::parse(location).unwrap();
+                format!("{}?{}", url.path(), url.query().unwrap())
+            }
+
+            /// `login=password` on the begin route is carried to the start
+            /// and on to the gateway login page, as its password form flag,
+            /// whether the browser is not signed in or its sign-in is stale;
+            /// the login page is reached, not an identity provider, and the
+            /// handoff and its `next` are as without it.
+            #[tokio::test]
+            async fn begin_carries_login_password_to_the_gateway_login_page() {
+                let db = memory_db().await;
+                let target = public_bound_target(&db).await;
+                let user = user_for(&db, target).await;
+                let cli = TestClient::new(begin_app(db.clone(), false).await);
+
+                let resp = begin_with_query(&cli, Some("/page?x=1"), "login=password").await;
+                resp.assert_status(StatusCode::SEE_OTHER);
+                let location = resp.0.headers()["location"].to_str().unwrap().to_owned();
+                let challenge = challenge_in(&location);
+                assert_eq!(login_values(&location), vec!["password".to_owned()]);
+                let row = opened(&db, &challenge, OffsetDateTime::now_utc())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.next, "/page?x=1");
+                assert_eq!(row.hostname, HOST);
+                assert_eq!(set_cookies(&resp).len(), 1);
+
+                // Not signed in: the login page, with the flag after `next`.
+                let start = start_path_and_query(&location);
+                let login = anonymous_start_location(&cli, &start).await;
+                let next = percent_encoding::utf8_percent_encode(
+                    &start,
+                    percent_encoding::NON_ALPHANUMERIC,
+                );
+                assert_eq!(
+                    login,
+                    format!("/@warpgate#/login?next={next}&login=password")
+                );
+
+                // Signed in too long ago: sent to sign in again, to the same page.
+                let (cookie, handoff, _) = signed_in(&cli, &db, target, user, 3600).await;
+                let resp = cli
+                    .get(format!(
+                        "/@warpgate{START_PATH}?{HANDOFF_CHALLENGE_PARAM}={}&login=password",
+                        handoff.challenge
+                    ))
+                    .header("host", CONTROL_PLANE)
+                    .header("accept", "text/html")
+                    .header("cookie", &cookie)
+                    .header("x-test-user", user.to_string())
+                    .send()
+                    .await;
+                let location = resp.0.headers()["location"].to_str().unwrap().to_owned();
+                assert!(
+                    location.starts_with("/@warpgate#/login?next="),
+                    "{location}"
+                );
+                assert!(location.ends_with("&login=password"), "{location}");
+            }
+
+            /// Without `login=password` nothing is added: begin's start
+            /// address and the login page's address are what they were.
+            #[tokio::test]
+            async fn begin_without_login_password_changes_nothing() {
+                let db = memory_db().await;
+                public_bound_target(&db).await;
+                let cli = TestClient::new(begin_app(db.clone(), false).await);
+
+                let resp = begin_with_query(&cli, Some("/page"), "").await;
+                resp.assert_status(StatusCode::SEE_OTHER);
+                let location = resp.0.headers()["location"].to_str().unwrap().to_owned();
+                let challenge = challenge_in(&location);
+                assert_eq!(login_values(&location), Vec::<String>::new());
+                assert_eq!(
+                    start_path_and_query(&location),
+                    format!("/@warpgate{START_PATH}?{HANDOFF_CHALLENGE_PARAM}={challenge}")
+                );
+
+                let login = anonymous_start_location(&cli, &start_path_and_query(&location)).await;
+                assert!(login.starts_with("/@warpgate#/login?next="), "{login}");
+                assert!(!login.contains("login=password"), "{login}");
+                assert!(!login.contains("&"), "{login}");
+            }
+
+            /// Only a single `login` of exactly `password` counts: any other
+            /// value, a case variant, a repeat or an empty value is ignored
+            /// (begin still begins, and nothing is carried), at begin and at
+            /// start alike.
+            #[tokio::test]
+            async fn only_a_single_exact_login_password_is_carried() {
+                let db = memory_db().await;
+                public_bound_target(&db).await;
+                let cli = TestClient::new(begin_app(db.clone(), false).await);
+
+                for extra in [
+                    "login=sso",
+                    "login=PASSWORD",
+                    "login=Password",
+                    "login=password%20",
+                    "login=password&login=x",
+                    "login=x&login=password",
+                    "login=password&login=password",
+                    "login=",
+                    "login",
+                    "Login=password",
+                    "xlogin=password",
+                ] {
+                    let resp = begin_with_query(&cli, Some("/page"), extra).await;
+                    resp.assert_status(StatusCode::SEE_OTHER);
+                    let location = resp.0.headers()["location"].to_str().unwrap().to_owned();
+                    let challenge = challenge_in(&location);
+                    assert_eq!(login_values(&location), Vec::<String>::new(), "{extra}");
+
+                    let start = format!(
+                        "/@warpgate{START_PATH}?{HANDOFF_CHALLENGE_PARAM}={challenge}&{extra}"
+                    );
+                    let login = anonymous_start_location(&cli, &start).await;
+                    assert!(
+                        login.starts_with("/@warpgate#/login?next="),
+                        "{extra}: {login}"
+                    );
+                    assert!(!login.contains("&login=password"), "{extra}: {login}");
+                }
+
+                // A `login=password` inside `next` is part of the page, not
+                // the flag.
+                let resp = begin_with_query(&cli, Some("/page?login=password"), "").await;
+                resp.assert_status(StatusCode::SEE_OTHER);
+                let location = resp.0.headers()["location"].to_str().unwrap().to_owned();
+                assert_eq!(login_values(&location), Vec::<String>::new());
+            }
+
+            /// `next` is checked as ever with `login=password`: an unsafe or
+            /// missing one is refused and opens nothing, and a framed or
+            /// non-navigation begin is refused as well.
+            #[tokio::test]
+            async fn begin_refuses_a_bad_next_with_login_password_too() {
+                let db = memory_db().await;
+                public_bound_target(&db).await;
+                let cli = TestClient::new(begin_app(db.clone(), false).await);
+                for extra in ["", "login=password", "login=sso"] {
+                    for next in [
+                        None,
+                        Some(""),
+                        Some("page"),
+                        Some("//evil.example/"),
+                        Some("/\\evil.example/"),
+                        Some("/%2f/evil.example/"),
+                        Some("https://evil.example/"),
+                        Some("javascript:alert(1)"),
+                    ] {
+                        let resp = begin_with_query(&cli, next, extra).await;
+                        resp.assert_status(StatusCode::BAD_REQUEST);
+                        assert!(set_cookies(&resp).is_empty(), "{extra} {next:?}");
+                    }
+                }
+                let resp = cli
+                    .get(format!(
+                        "/@warpgate{BEGIN_PATH}?{BEGIN_NEXT_PARAM}=%2Fpage&login=password"
+                    ))
+                    .header("host", HOST)
+                    .send()
+                    .await;
+                resp.assert_status(StatusCode::FORBIDDEN);
+                let resp = cli
+                    .get(format!(
+                        "/@warpgate{BEGIN_PATH}?{BEGIN_NEXT_PARAM}=%2Fpage&login=password"
+                    ))
+                    .header("host", HOST)
+                    .header("accept", "text/html")
+                    .header("sec-fetch-mode", "navigate")
+                    .header("sec-fetch-dest", "iframe")
+                    .send()
+                    .await;
+                resp.assert_status(StatusCode::FORBIDDEN);
+                assert_eq!(HttpHandoff::Entity::find().all(&db).await.unwrap(), vec![]);
             }
 
             /// An anonymous visitor on a public target's own host begins a

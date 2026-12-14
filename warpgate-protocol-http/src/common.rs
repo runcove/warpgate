@@ -964,16 +964,34 @@ fn next_after_login(req: &Request) -> Option<String> {
 }
 
 pub fn gateway_redirect(req: &Request) -> Response {
+    gateway_redirect_with(req, false)
+}
+
+/// [`gateway_redirect`], optionally asking the login page for its password
+/// form (`password_form`) with the same `login=password` it honours
+/// everywhere else, so single-provider auto-SSO does not start there. It only
+/// changes which form shows; `next` is built as ever.
+pub(crate) fn gateway_redirect_with(req: &Request, password_form: bool) -> Response {
     let path = next_after_login(req).unwrap_or_default();
 
     redirect_navigations(
         req,
-        format!(
-            "/@warpgate#/login?next={}",
-            utf8_percent_encode(&path, NON_ALPHANUMERIC),
-        ),
+        gateway_login_location(&path, password_form),
         StatusCode::UNAUTHORIZED,
     )
+}
+
+/// The gateway login page's address, to return to `path` after the sign-in,
+/// with the break-glass `login=password` when `password_form`.
+fn gateway_login_location(path: &str, password_form: bool) -> String {
+    let mut location = format!(
+        "/@warpgate#/login?next={}",
+        utf8_percent_encode(path, NON_ALPHANUMERIC),
+    );
+    if password_form {
+        location.push_str("&login=password");
+    }
+    location
 }
 
 /// Where an unauthenticated navigation goes to sign in. A host bound to an
@@ -1063,7 +1081,7 @@ async fn handoff_redirect(
         return None;
     }
     let next = next_after_login(req).filter(|next| next.starts_with('/'))?;
-    open_handoff(req, control_plane, target_id, binding, &next).await
+    open_handoff(req, control_plane, target_id, binding, &next, false).await
 }
 
 /// Whether `req` is a top-level navigation over HTTPS, as a handoff needs:
@@ -1081,12 +1099,18 @@ pub fn is_https_navigation(req: &Request) -> bool {
 /// (`crate::handoff::begin_endpoint`); it changes no session. `None` when
 /// the handoff cannot be recorded; a source address past its rate limit, or
 /// a full handoff store, gets a plain refusal and records nothing.
+///
+/// With `password_form` the redirect carries `login=password` to the handoff
+/// start, which passes it on to the login page it may send the browser to, so
+/// the password form shows there. It is kept out of the handoff record: it
+/// only changes which form shows.
 pub async fn open_handoff(
     req: &Request,
     control_plane: &url::Url,
     target_id: Uuid,
     binding: &str,
     next: &str,
+    password_form: bool,
 ) -> Option<Response> {
     let ctx = req.data::<UnauthenticatedRequestContext>()?;
     if !crate::handoff::within_rate_limit(req, ctx.services(), crate::handoff::Step::Open).await {
@@ -1111,6 +1135,12 @@ pub async fn open_handoff(
     location
         .query_pairs_mut()
         .append_pair(crate::handoff::HANDOFF_CHALLENGE_PARAM, &opened.challenge);
+    if password_form {
+        location.query_pairs_mut().append_pair(
+            crate::handoff::LOGIN_PARAM,
+            crate::handoff::LOGIN_PASSWORD_VALUE,
+        );
+    }
     let nonce_cookie = format!(
         "{HANDOFF_COOKIE_NAME}={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
         opened.nonce,
