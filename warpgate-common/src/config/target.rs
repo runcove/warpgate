@@ -137,6 +137,15 @@ impl Default for SSHTargetAuth {
     }
 }
 
+/// Why a target's `path_allowlist` refuses a request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AllowlistRefusal {
+    /// The path is not listed: 403.
+    Path,
+    /// The path is listed but the method is not GET or HEAD: 405.
+    Method,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object)]
 pub struct TargetHTTPOptions {
     #[serde(default = "_default_empty_string")]
@@ -204,9 +213,48 @@ pub struct TargetHTTPOptions {
     #[serde(default)]
     #[oai(default)]
     pub single_websocket: bool,
+
+    /// When set, the proxy forwards a request to this target only if its
+    /// path equals one of these entries exactly, byte for byte: nothing is
+    /// decoded or normalised, so any other spelling is refused with 403. The
+    /// match is on the path alone; the query string is ignored. Only GET and
+    /// HEAD are forwarded (a WebSocket upgrade is a GET); any other method is
+    /// refused with 405. Each entry starts with `/` and holds no `?`, `#`,
+    /// `%` or `//`. Default unset: every path and method is forwarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_allowlist: Option<Vec<String>>,
 }
 
 impl TargetHTTPOptions {
+    /// Whether a request may be forwarded: always, with no allowlist;
+    /// otherwise only a GET or HEAD whose `path` (no query) equals an entry
+    /// exactly.
+    pub fn check_request(&self, method: &str, path: &str) -> Result<(), AllowlistRefusal> {
+        let Some(entries) = &self.path_allowlist else {
+            return Ok(());
+        };
+        if !entries.iter().any(|entry| entry == path) {
+            return Err(AllowlistRefusal::Path);
+        }
+        if method != "GET" && method != "HEAD" {
+            return Err(AllowlistRefusal::Method);
+        }
+        Ok(())
+    }
+
+    /// Refuses a `path_allowlist` entry that does not start with `/` or holds
+    /// `?`, `#`, `%` or `//`.
+    pub fn check_path_allowlist(&self) -> Result<(), String> {
+        for entry in self.path_allowlist.iter().flatten() {
+            if !entry.starts_with('/') || entry.contains(['?', '#', '%']) || entry.contains("//") {
+                return Err(format!(
+                    "`path_allowlist` entry {entry:?} must start with `/` and hold no `?`, `#`, `%` or `//`"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses `single_websocket` on a public target: a public request
     /// names no user, so no slot could tell a reload from a second viewer.
     pub fn check_single_websocket(&self) -> Result<(), String> {
@@ -279,6 +327,94 @@ pub fn check_unix_socket_path(path: &str) -> Result<(), String> {
         return Err("`unix_socket` must name a socket file".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod path_allowlist_tests {
+    use super::*;
+
+    fn options(entries: Option<&[&str]>) -> TargetHTTPOptions {
+        serde_json::from_value(serde_json::json!({
+            "url": "http://app.local",
+            "path_allowlist": entries,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_an_exact_entry_is_allowed() {
+        let allowed = options(Some(&["/ws"]));
+        assert_eq!(allowed.check_request("GET", "/ws"), Ok(()));
+        for path in ["//ws", "/ws/", "/%77s", "/ws;x", "/screenshot", "/WS", ""] {
+            assert_eq!(
+                allowed.check_request("GET", path),
+                Err(AllowlistRefusal::Path),
+                "{path}"
+            );
+        }
+        // No allowlist: everything passes. An empty one: nothing does.
+        assert_eq!(options(None).check_request("POST", "/screenshot"), Ok(()));
+        assert_eq!(
+            options(Some(&[])).check_request("GET", "/ws"),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    /// The match is on the path alone: a request's query never reaches it.
+    #[test]
+    fn the_query_is_ignored() {
+        let allowed = options(Some(&["/client.js"]));
+        let uri: poem::http::Uri = "/client.js?v=1".parse().unwrap();
+        assert_eq!(allowed.check_request("GET", uri.path()), Ok(()));
+        let uri: poem::http::Uri = "/screenshot?x=/client.js".parse().unwrap();
+        assert_eq!(
+            allowed.check_request("GET", uri.path()),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    #[test]
+    fn only_get_and_head_are_forwarded() {
+        let allowed = options(Some(&["/ws"]));
+        assert_eq!(allowed.check_request("HEAD", "/ws"), Ok(()));
+        for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            assert_eq!(
+                allowed.check_request(method, "/ws"),
+                Err(AllowlistRefusal::Method),
+                "{method}"
+            );
+        }
+        // An unlisted path is refused as a path whatever the method.
+        assert_eq!(
+            allowed.check_request("POST", "/other"),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    #[test]
+    fn bad_entries_are_refused() {
+        assert!(
+            options(Some(&["/ws", "/a/b"]))
+                .check_path_allowlist()
+                .is_ok()
+        );
+        assert!(options(None).check_path_allowlist().is_ok());
+        for entry in ["ws", "", "/ws?x", "/ws#x", "/%77s", "//ws", "/a//b"] {
+            assert!(
+                options(Some(&[entry])).check_path_allowlist().is_err(),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_to_unset_and_round_trips() {
+        let plain: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert_eq!(plain.path_allowlist, None);
+        let json = serde_json::to_value(options(Some(&["/ws"]))).unwrap();
+        assert_eq!(json["path_allowlist"], serde_json::json!(["/ws"]));
+    }
 }
 
 #[cfg(test)]

@@ -145,7 +145,22 @@ pub async fn claim_viewer(
             cancel.clone(),
         )
         .await
-        .map_err(|_| ViewerRefusal::Busy)?;
+        .map_err(|_| {
+            let slots = &ctx.services().viewer_slots;
+            if slots.refusal_due(user_id, target_id) {
+                AuditEvent::TargetViewerRefused {
+                    session_id,
+                    user_id,
+                    username: username.clone(),
+                    target_id,
+                    path: path.clone(),
+                    client_ip: client_ip.clone(),
+                    holder_user_id: slots.owner(&target_id).map(|owner| owner.user_id),
+                }
+                .emit();
+            }
+            ViewerRefusal::Busy
+        })?;
 
     if let Some(old) = guard.taken_over() {
         AuditEvent::TargetViewerTakeover {

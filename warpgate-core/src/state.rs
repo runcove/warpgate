@@ -430,6 +430,7 @@ mod tests {
                 unix_socket: None,
                 signed_statement: false,
                 single_websocket: false,
+                path_allowlist: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,

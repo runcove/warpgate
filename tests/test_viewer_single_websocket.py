@@ -207,6 +207,47 @@ class TestViewerSingleWebsocket:
         assert ws.recv() == "b"
         ws.close()
 
+    def test_path_allowlist_refuses_other_paths(
+        self, echo_server_port, shared_wg: WarpgateProcess
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid4()}"))
+            user = _create_user(api, role)
+            target = api.create_target(
+                sdk.TargetDataRequest(
+                    name=f"desktop-{uuid4()}",
+                    require_approval=False,
+                    ticket_requests_disabled=False,
+                    ticket_require_approval=False,
+                    options=_options(echo_server_port, path_allowlist=["/socket"]),
+                )
+            )
+            api.add_target_role(target.id, role.id)
+
+        cookie = _login_cookie(url, user)
+        for path in ["/screenshot", "//socket", "/socket/"]:
+            response = requests.get(
+                f"{url}{path}?warpgate-target={target.name}",
+                headers={"Cookie": cookie},
+                verify=False,
+            )
+            assert response.status_code == 403, path
+            assert response.text == "This path is not served for this target."
+
+        response = requests.post(
+            f"{url}/socket?warpgate-target={target.name}",
+            headers={"Cookie": cookie},
+            verify=False,
+        )
+        assert response.status_code == 405
+        assert response.text == "This method is not served for this target."
+
+        ws = _connect(shared_wg, target, cookie)
+        ws.send("a")
+        assert ws.recv() == "a"
+        ws.close()
+
     def test_public_target_cannot_be_single_websocket(
         self, echo_server_port, shared_wg: WarpgateProcess
     ):

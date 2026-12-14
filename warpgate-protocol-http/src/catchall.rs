@@ -10,7 +10,7 @@ use tracing::{Instrument, debug, info_span, warn};
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::{
-    HostBindingConflict, Target, TargetHTTPOptions, TargetOptions, WarpgateError,
+    AllowlistRefusal, HostBindingConflict, Target, TargetHTTPOptions, TargetOptions, WarpgateError,
     host_binding_conflict, same_binding_hostname,
 };
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
@@ -28,6 +28,22 @@ use crate::common::SessionExt;
 use crate::proxy::{proxy_normal_request, proxy_websocket_request};
 use crate::session::SessionStore;
 use crate::viewer::{ViewerRefusal, claim_viewer, viewer_busy_response};
+
+/// The 403 for a path a target's `path_allowlist` does not list.
+fn path_not_served_response() -> Response {
+    Response::builder()
+        .status(poem::http::StatusCode::FORBIDDEN)
+        .content_type("text/plain; charset=utf-8")
+        .body("This path is not served for this target.")
+}
+
+/// The 405 for a method a target with a `path_allowlist` does not forward.
+fn method_not_served_response() -> Response {
+    Response::builder()
+        .status(poem::http::StatusCode::METHOD_NOT_ALLOWED)
+        .content_type("text/plain; charset=utf-8")
+        .body("This method is not served for this target.")
+}
 
 #[derive(Deserialize)]
 struct QueryParams {
@@ -123,6 +139,17 @@ pub async fn catchall_endpoint(
     // `session` field is UserSession, not this
     let span = info_span!("", target_session=%admitted.id(), target=%admitted.target().name);
 
+    // A target with a `path_allowlist` forwards only the exact paths on it:
+    // checked before anything connects upstream or claims a viewer slot.
+    if let TargetOptions::Http(options) = &admitted.target().options
+        && let Err(refusal) = options.check_request(req.method().as_str(), req.uri().path())
+    {
+        return Ok(match refusal {
+            AllowlistRefusal::Path => path_not_served_response(),
+            AllowlistRefusal::Method => method_not_served_response(),
+        });
+    }
+
     // A target with `single_websocket` on serves one viewer socket in total.
     // The slot is claimed only now: the request is fully admitted and watched
     // for revocation. A same-user claim waits for the old socket to let go, so
@@ -143,7 +170,10 @@ pub async fn catchall_endpoint(
         .await;
         match claimed {
             Ok(lease) => Some(lease),
-            Err(ViewerRefusal::Busy) => return Ok(viewer_busy_response()),
+            Err(ViewerRefusal::Busy) => {
+                debug!(target = %admitted.target().name, "Viewer refused: desktop is held");
+                return Ok(viewer_busy_response());
+            }
             Err(ViewerRefusal::NoUser) => {
                 return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
             }
@@ -1474,6 +1504,7 @@ mod public_target_tests {
             unix_socket: None,
             signed_statement: false,
             single_websocket: false,
+            path_allowlist: None,
         }
     }
 
@@ -1823,6 +1854,7 @@ mod target_selection_tests {
                 unix_socket: None,
                 signed_statement: false,
                 single_websocket: false,
+                path_allowlist: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,

@@ -3234,6 +3234,7 @@ mod tests {
             unix_socket: None,
             signed_statement: false,
             single_websocket: false,
+            path_allowlist: None,
         }
     }
 

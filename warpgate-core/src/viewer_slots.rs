@@ -23,6 +23,9 @@ use uuid::Uuid;
 /// How long a takeover waits for the old socket to let go of its slot.
 pub const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
 
+/// At most one refusal is logged per user and target in this window.
+pub const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(60);
+
 /// A slot: the target. One live WebSocket per target, whatever its path.
 pub type ViewerKey = Uuid;
 
@@ -49,6 +52,8 @@ struct Inner {
     slots: Mutex<HashMap<ViewerKey, Slot>>,
     next_generation: AtomicU64,
     released: Notify,
+    /// When a refusal of (user, target) was last logged.
+    refusals_logged: Mutex<HashMap<(Uuid, Uuid), std::time::Instant>>,
 }
 
 /// This node's viewer slots.
@@ -148,6 +153,24 @@ impl ViewerSlots {
                 return Err(Busy);
             }
         }
+    }
+
+    /// Whether a refusal of `user_id` on `target_id` should be logged now:
+    /// true at most once per [`REFUSAL_LOG_WINDOW`], and records it if so.
+    pub fn refusal_due(&self, user_id: Uuid, target_id: Uuid) -> bool {
+        self.refusal_due_at(user_id, target_id, std::time::Instant::now())
+    }
+
+    fn refusal_due_at(&self, user_id: Uuid, target_id: Uuid, now: std::time::Instant) -> bool {
+        let Ok(mut logged) = self.inner.refusals_logged.lock() else {
+            return true;
+        };
+        logged.retain(|_, at| now.saturating_duration_since(*at) < REFUSAL_LOG_WINDOW);
+        if logged.contains_key(&(user_id, target_id)) {
+            return false;
+        }
+        logged.insert((user_id, target_id), now);
+        true
     }
 
     /// Who holds `key` now, if anyone.
@@ -300,6 +323,23 @@ mod tests {
         assert_eq!(refused.err(), Some(Busy));
         assert!(!alice_cancel.is_cancelled());
         assert_eq!(slots.owner(&key()), Some(owner(ALICE, 1)));
+    }
+
+    /// A refusal is due once per window per user and target, and again after.
+    #[test]
+    fn refusals_are_logged_once_per_window() {
+        let slots = ViewerSlots::default();
+        let t0 = std::time::Instant::now();
+        let step = Duration::from_secs;
+        assert!(slots.refusal_due_at(BOB, DESKTOP, t0));
+        assert!(!slots.refusal_due_at(BOB, DESKTOP, t0 + step(1)));
+        assert!(!slots.refusal_due_at(BOB, DESKTOP, t0 + step(59)));
+        // Another user, or another target, has its own window.
+        assert!(slots.refusal_due_at(ALICE, DESKTOP, t0 + step(1)));
+        assert!(slots.refusal_due_at(BOB, Uuid::from_u128(11), t0 + step(1)));
+        // The window is from the logged one, not the last refusal.
+        assert!(slots.refusal_due_at(BOB, DESKTOP, t0 + step(61)));
+        assert!(!slots.refusal_due_at(BOB, DESKTOP, t0 + step(62)));
     }
 
     /// An old guard dropped after its successor claimed the slot leaves the

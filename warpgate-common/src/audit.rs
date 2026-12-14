@@ -255,6 +255,17 @@ pub enum AuditEvent {
         target_id: Uuid,
         path: String,
     },
+    /// A viewer was refused because another user holds the desktop. Logged at
+    /// most once a minute per user and target.
+    TargetViewerRefused {
+        session_id: Uuid,
+        user_id: Uuid,
+        username: String,
+        target_id: Uuid,
+        path: String,
+        client_ip: Option<String>,
+        holder_user_id: Option<Uuid>,
+    },
     /// A viewer WebSocket ended. `reason` is a fixed string.
     TargetViewerDisconnected {
         session_id: Uuid,
@@ -813,6 +824,29 @@ impl AuditEvent {
                     path = %path,
                     related_users = %format_related_ids(&[*user_id]),
                     "Viewer took over the target's viewer slot"
+                );
+            }
+            Self::TargetViewerRefused {
+                session_id,
+                user_id,
+                username,
+                target_id,
+                path,
+                client_ip,
+                holder_user_id,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "TargetViewerRefused1",
+                    session_id = %session_id,
+                    user_id = %user_id,
+                    username = %username,
+                    target_id = %target_id,
+                    path = %path,
+                    client_ip = client_ip.as_deref(),
+                    holder_user_id = holder_user_id.map(tracing::field::display),
+                    related_users = %format_related_ids(&[*user_id]),
+                    "Viewer refused: the desktop is held by another viewer"
                 );
             }
             Self::TargetViewerDisconnected {
