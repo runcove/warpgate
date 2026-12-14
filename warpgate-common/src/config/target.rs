@@ -196,9 +196,9 @@ pub struct TargetHTTPOptions {
     #[oai(default)]
     pub signed_statement: bool,
 
-    /// When `true`, one WebSocket at a time is served per request path on
-    /// this target: a second signed-in user is refused with 409, and the
-    /// same user opening another socket on that path replaces the first.
+    /// When `true`, one WebSocket at a time is served on this target,
+    /// whatever its path: a second signed-in user is refused with 409, and
+    /// the same user opening another socket replaces the first.
     /// Refused together with `public`. Default `false`. `#[oai(default)]`
     /// for the same reason as on `public`.
     #[serde(default)]

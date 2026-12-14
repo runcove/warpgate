@@ -8026,7 +8026,7 @@
           },
           "single_websocket": {
             "type": "boolean",
-            "description": "When `true`, one WebSocket at a time is served per request path on\nthis target: a second signed-in user is refused with 409, and the\nsame user opening another socket on that path replaces the first.\nRefused together with `public`. Default `false`. `#[oai(default)]`\nfor the same reason as on `public`.",
+            "description": "When `true`, one WebSocket at a time is served on this target,\nwhatever its path: a second signed-in user is refused with 409, and\nthe same user opening another socket replaces the first.\nRefused together with `public`. Default `false`. `#[oai(default)]`\nfor the same reason as on `public`.",
             "default": false
           }
         }

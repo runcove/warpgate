@@ -1,6 +1,7 @@
 //! One viewer socket per desktop: a per-node registry of the WebSocket that
-//! holds each viewer slot, keyed by the target and the socket's request path
-//! (no query).
+//! holds each viewer slot, keyed by the target alone. The request path is no
+//! part of the key: a path has many spellings, and each would be a slot of its
+//! own.
 //!
 //! A slot is claimed after the request is fully admitted. A claim on a free
 //! slot succeeds. A claim by the user who holds the slot takes it over: the
@@ -22,8 +23,8 @@ use uuid::Uuid;
 /// How long a takeover waits for the old socket to let go of its slot.
 pub const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
 
-/// A slot: the target and the WebSocket request path, without its query.
-pub type ViewerKey = (Uuid, String);
+/// A slot: the target. One live WebSocket per target, whatever its path.
+pub type ViewerKey = Uuid;
 
 /// The slot is held by someone else, or its holder did not let go in time.
 #[derive(Debug, PartialEq, Eq)]
@@ -169,7 +170,7 @@ mod tests {
     const DESKTOP: Uuid = Uuid::from_u128(10);
 
     fn key() -> ViewerKey {
-        (DESKTOP, "/websockify".to_owned())
+        DESKTOP
     }
 
     fn owner(user_id: Uuid, session: u128) -> ViewerOwner {
@@ -214,23 +215,18 @@ mod tests {
             .unwrap();
     }
 
-    /// Another target, or another path of the same target, is its own slot.
+    /// Another target is its own slot.
     #[tokio::test]
-    async fn slots_are_per_target_and_path() {
+    async fn slots_are_per_target() {
         let slots = ViewerSlots::default();
         let _first = slots
             .claim(key(), owner(ALICE, 1), CancellationToken::new())
             .await
             .unwrap();
-        for other in [
-            (Uuid::from_u128(11), "/websockify".to_owned()),
-            (DESKTOP, "/other".to_owned()),
-        ] {
-            slots
-                .claim(other, owner(BOB, 2), CancellationToken::new())
-                .await
-                .unwrap();
-        }
+        slots
+            .claim(Uuid::from_u128(11), owner(BOB, 2), CancellationToken::new())
+            .await
+            .unwrap();
     }
 
     /// The same user's claim cancels the old socket and returns only after

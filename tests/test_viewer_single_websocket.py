@@ -48,9 +48,9 @@ def _login_cookie(url, user):
     return "; ".join(f"{k}={v}" for k, v in session.cookies.get_dict().items())
 
 
-def _connect(wg, target, cookie):
+def _connect(wg, target, cookie, path="/socket"):
     return create_connection(
-        f"wss://localhost:{wg.http_port}/socket?warpgate-target={target.name}",
+        f"wss://localhost:{wg.http_port}{path}?warpgate-target={target.name}",
         cookie=cookie,
         sslopt={"cert_reqs": ssl.CERT_NONE},
     )
@@ -105,6 +105,22 @@ class TestViewerSingleWebsocket:
         # The holder is untouched.
         first.send("still here")
         assert first.recv() == "still here"
+        first.close()
+
+    def test_other_path_spelling_does_not_get_a_slot(
+        self, echo_server_port, shared_wg: WarpgateProcess
+    ):
+        url, _role, (alice, bob), target = _setup(echo_server_port, shared_wg, users=2)
+        first = _connect(shared_wg, target, _login_cookie(url, alice))
+        first.send("a")
+        assert first.recv() == "a"
+
+        bob_cookie = _login_cookie(url, bob)
+        for path in ["//socket", "/socket/", "/%73ocket", "/socket;x=1", "/other"]:
+            with pytest.raises(WebSocketBadStatusException) as refused:
+                _connect(shared_wg, target, bob_cookie, path)
+            assert refused.value.status_code == 409, path
+            assert BUSY_BODY in str(refused.value.resp_body), path
         first.close()
 
     def test_same_user_reload_takes_over(

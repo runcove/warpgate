@@ -105,8 +105,9 @@ pub enum ViewerRefusal {
     NoUser,
 }
 
-/// Claims the viewer slot of `target_id` and the request's path for this
-/// request. Call it only once the request is fully admitted and registered
+/// Claims the viewer slot of `target_id` for this request. The slot is the
+/// target's alone: the path is only logged, as it has many spellings.
+/// Call it only once the request is fully admitted and registered
 /// for revocation. The slot is keyed on the user's id; a same-user claim
 /// takes the slot over only after the old socket has let go, and is logged as
 /// a takeover.
@@ -135,7 +136,7 @@ pub async fn claim_viewer(
         .services()
         .viewer_slots
         .claim(
-            (target_id, path.clone()),
+            target_id,
             ViewerOwner {
                 user_id,
                 session_id,

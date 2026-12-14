@@ -123,7 +123,7 @@ pub async fn catchall_endpoint(
     // `session` field is UserSession, not this
     let span = info_span!("", target_session=%admitted.id(), target=%admitted.target().name);
 
-    // A target with `single_websocket` on serves one viewer socket per path.
+    // A target with `single_websocket` on serves one viewer socket in total.
     // The slot is claimed only now: the request is fully admitted and watched
     // for revocation. A same-user claim waits for the old socket to let go, so
     // nothing connects upstream while two sockets could be live.
