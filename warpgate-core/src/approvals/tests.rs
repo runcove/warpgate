@@ -1901,6 +1901,7 @@ mod polled_gate {
                 public: false,
                 unix_socket: None,
                 signed_statement: false,
+                single_websocket: false,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
@@ -2390,6 +2391,7 @@ mod ticket_deletion {
                 public: false,
                 unix_socket: None,
                 signed_statement: false,
+                single_websocket: false,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
@@ -2668,6 +2670,7 @@ mod ticket_deletion {
             public: false,
             unix_socket: None,
             signed_statement: false,
+            single_websocket: false,
         }))
         .unwrap();
         Target::ActiveModel {

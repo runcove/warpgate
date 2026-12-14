@@ -195,9 +195,27 @@ pub struct TargetHTTPOptions {
     #[serde(default)]
     #[oai(default)]
     pub signed_statement: bool,
+
+    /// When `true`, one WebSocket at a time is served per request path on
+    /// this target: a second signed-in user is refused with 409, and the
+    /// same user opening another socket on that path replaces the first.
+    /// Refused together with `public`. Default `false`. `#[oai(default)]`
+    /// for the same reason as on `public`.
+    #[serde(default)]
+    #[oai(default)]
+    pub single_websocket: bool,
 }
 
 impl TargetHTTPOptions {
+    /// Refuses `single_websocket` on a public target: a public request
+    /// names no user, so no slot could tell a reload from a second viewer.
+    pub fn check_single_websocket(&self) -> Result<(), String> {
+        if self.single_websocket && self.public {
+            return Err("`single_websocket` cannot be combined with `public`".into());
+        }
+        Ok(())
+    }
+
     /// Refuses a `unix_socket` that cannot be served: when the HTTP listener
     /// is not in loopback mode, or when the path is not absolute or has `..`
     /// in it. The socket file itself is checked at each connection.
@@ -261,6 +279,40 @@ pub fn check_unix_socket_path(path: &str) -> Result<(), String> {
         return Err("`unix_socket` must name a socket file".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod single_websocket_tests {
+    use super::*;
+
+    #[test]
+    fn single_websocket_defaults_to_off_and_round_trips() {
+        let plain: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert!(!plain.single_websocket);
+
+        let on: TargetHTTPOptions = serde_json::from_value(
+            serde_json::json!({"url": "http://app.local", "single_websocket": true}),
+        )
+        .unwrap();
+        assert!(on.single_websocket);
+        assert_eq!(serde_json::to_value(&on).unwrap()["single_websocket"], true);
+    }
+
+    #[test]
+    fn single_websocket_is_refused_on_a_public_target() {
+        let options = |public: bool, single_websocket: bool| -> TargetHTTPOptions {
+            serde_json::from_value(serde_json::json!({
+                "url": "http://app.local",
+                "public": public,
+                "single_websocket": single_websocket,
+            }))
+            .unwrap()
+        };
+        assert!(options(true, true).check_single_websocket().is_err());
+        assert!(options(false, true).check_single_websocket().is_ok());
+        assert!(options(true, false).check_single_websocket().is_ok());
+    }
 }
 
 #[cfg(test)]

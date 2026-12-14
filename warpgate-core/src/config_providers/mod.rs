@@ -497,6 +497,7 @@ mod tests {
                 public: false,
                 unix_socket: None,
                 signed_statement: false,
+                single_websocket: false,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
