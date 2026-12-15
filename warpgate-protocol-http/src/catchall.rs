@@ -27,7 +27,9 @@ use crate::client_cache::HttpClientCache;
 use crate::common::SessionExt;
 use crate::proxy::{proxy_normal_request, proxy_websocket_request};
 use crate::session::SessionStore;
-use crate::viewer::{ViewerRefusal, claim_viewer, viewer_busy_response};
+use crate::viewer::{
+    ViewerRefusal, claim_viewer, viewer_busy_response, viewer_several_nodes_response,
+};
 
 /// The 403 for a path a target's `path_allowlist` does not list.
 fn path_not_served_response() -> Response {
@@ -175,6 +177,10 @@ pub async fn catchall_endpoint(
             Err(ViewerRefusal::Busy) => {
                 debug!(target = %admitted.target().name, "Viewer refused: desktop is held");
                 return Ok(viewer_busy_response());
+            }
+            Err(ViewerRefusal::SeveralNodes) => {
+                warn!(target = %admitted.target().name, "Viewer refused: several Warpgate nodes are live");
+                return Ok(viewer_several_nodes_response());
             }
             Err(ViewerRefusal::NoUser) => {
                 return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));

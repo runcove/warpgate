@@ -11,6 +11,7 @@ use warpgate_common::audit::AuditEvent;
 use warpgate_common_http::{
     AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization,
 };
+use warpgate_core::cluster::alive_nodes;
 use warpgate_core::viewer_slots::{CancellationToken, ViewerGuard, ViewerOwner};
 
 /// Body of the 409 a refused viewer gets.
@@ -103,6 +104,21 @@ pub enum ViewerRefusal {
     Busy,
     /// The request names no user to key a slot on (the public bypass).
     NoUser,
+    /// More than one Warpgate node is live (or the node list cannot be read),
+    /// so a per-node slot could not stop a second viewer on another node: 503.
+    SeveralNodes,
+}
+
+/// The body of the 503 given while several nodes are live.
+pub const VIEWER_SEVERAL_NODES_BODY: &str =
+    "This desktop's one-viewer limit cannot be held while several Warpgate nodes are live.";
+
+/// The 503 for a single-viewer target while more than one node is live.
+pub fn viewer_several_nodes_response() -> Response {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .content_type("text/plain; charset=utf-8")
+        .body(VIEWER_SEVERAL_NODES_BODY)
 }
 
 /// Claims the viewer slot of `target_id` for this request. The slot is the
@@ -118,16 +134,29 @@ pub async fn claim_viewer(
     target_id: Uuid,
     target_name: &str,
 ) -> Result<ViewerLease, ViewerRefusal> {
-    let (user_id, username) = match &ctx.auth {
-        RequestAuthorization::Session(SessionAuthorization::User { user_id, username })
-        | RequestAuthorization::Session(SessionAuthorization::Ticket {
+    // Only a full sign-in may take a held slot over; a ticket is a bearer
+    // secret with no second factor, so a ticket session claims a free slot only.
+    let (user_id, username, may_take_over) = match &ctx.auth {
+        RequestAuthorization::Session(SessionAuthorization::User { user_id, username }) => {
+            (*user_id, username.clone(), true)
+        }
+        RequestAuthorization::Session(SessionAuthorization::Ticket {
             user_id,
             username,
             ticket_id: Some(_),
             ..
-        }) => (*user_id, username.clone()),
+        }) => (*user_id, username.clone(), false),
         _ => return Err(ViewerRefusal::NoUser),
     };
+
+    // The slots live in this node's memory. With another node live on the same
+    // database each would grant its own slot, so the limit is refused outright
+    // (fail closed) rather than held on one node only. An unreadable node list
+    // refuses too.
+    match alive_nodes(&ctx.services().db).await {
+        Ok(nodes) if nodes.len() <= 1 => {}
+        _ => return Err(ViewerRefusal::SeveralNodes),
+    }
     let client_ip = ctx.trusted_client_ip(req);
     let path = req.uri().path().to_owned();
     let cancel = CancellationToken::new();
@@ -141,6 +170,7 @@ pub async fn claim_viewer(
                 user_id,
                 session_id,
                 client_ip: client_ip.clone(),
+                may_take_over,
             },
             cancel.clone(),
         )
@@ -207,6 +237,18 @@ mod tests {
         assert_eq!(
             response.into_body().into_string().await.unwrap(),
             "A viewer is already connected to this desktop."
+        );
+    }
+
+    /// While several nodes are live the limit is refused as a plain 503.
+    #[tokio::test]
+    async fn several_nodes_get_a_plain_503() {
+        let response = viewer_several_nodes_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.content_type(), Some("text/plain; charset=utf-8"));
+        assert_eq!(
+            response.into_body().into_string().await.unwrap(),
+            VIEWER_SEVERAL_NODES_BODY
         );
     }
 }

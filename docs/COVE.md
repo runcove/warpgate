@@ -1002,12 +1002,18 @@ viewer target uses all three.
   of a path gets no second socket. A different user is refused with `409`,
   `text/plain`, body `A viewer is already connected to this desktop.`, before
   the upgrade and before anything connects upstream. The same user (by user id)
-  opening a new socket, after passing the full sign-in and access checks, takes
-  the place of the old one: the old socket is closed first, and if it does not
-  close within a few seconds the new one gets the `409` instead. Two sockets
-  are never live together. Removing the user's access, or deleting the target,
+  opening a new socket on a full sign-in, after passing the full sign-in and
+  access checks, takes the place of the old one: the old socket is closed
+  first, and if it does not close within a few seconds the new one gets the
+  `409` instead. A ticket session never takes a socket over, even from its own
+  user: it gets the target only when no socket is open. Two sockets are never
+  live together. Removing the user's access, or deleting the target,
   ends the socket. Refused together with `public: true`, since a public request
-  names no user. The count is per Warpgate node.
+  names no user. The count is held in one Warpgate node's memory, so while
+  more than one node is live on the database (or the node list cannot be
+  read) every socket to the target is refused with `503`, body `This
+  desktop's one-viewer limit cannot be held while several Warpgate nodes are
+  live.`
 - **`path_allowlist: [..]`** forwards a request only when its path equals an
   entry exactly, byte for byte: no decoding or normalising, so `//ws`, `/ws/`,
   `/%77s` and `/ws;x` do not match `/ws`. The query string is not part of the

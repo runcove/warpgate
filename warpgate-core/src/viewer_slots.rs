@@ -39,6 +39,10 @@ pub struct ViewerOwner {
     pub user_id: Uuid,
     pub session_id: Uuid,
     pub client_ip: Option<String>,
+    /// Whether this claim may take a held slot over from the same user. Only a
+    /// full sign-in may: a ticket is a bearer secret with no second factor, so
+    /// a ticket session claims only a free slot.
+    pub may_take_over: bool,
 }
 
 struct Slot {
@@ -141,7 +145,9 @@ impl ViewerSlots {
                             taken_over,
                         });
                     }
-                    Some(slot) if slot.owner.user_id != owner.user_id => return Err(Busy),
+                    Some(slot) if slot.owner.user_id != owner.user_id || !owner.may_take_over => {
+                        return Err(Busy);
+                    }
                     Some(slot) => {
                         slot.cancel.cancel();
                         taken_over.get_or_insert_with(|| slot.owner.clone());
@@ -201,6 +207,7 @@ mod tests {
             user_id,
             session_id: Uuid::from_u128(session),
             client_ip: Some(format!("192.0.2.{session}")),
+            may_take_over: true,
         }
     }
 
@@ -364,5 +371,49 @@ mod tests {
 
         drop(new);
         assert_eq!(slots.owner(&key()), None);
+    }
+
+    /// A ticket session (may_take_over false) gets a free slot but never takes
+    /// one over, even from its own user.
+    #[tokio::test]
+    async fn a_ticket_claims_only_a_free_slot() {
+        let slots = ViewerSlots::default();
+        let ticket = ViewerOwner {
+            may_take_over: false,
+            ..owner(ALICE, 3)
+        };
+        let held = slots
+            .claim_within(
+                key(),
+                owner(ALICE, 1),
+                CancellationToken::new(),
+                Duration::from_millis(50),
+            )
+            .await
+            .ok();
+        assert!(held.is_some());
+        assert!(
+            slots
+                .claim_within(
+                    key(),
+                    ticket.clone(),
+                    CancellationToken::new(),
+                    Duration::from_millis(50)
+                )
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert!(
+            slots
+                .claim_within(
+                    key(),
+                    ticket,
+                    CancellationToken::new(),
+                    Duration::from_millis(50)
+                )
+                .await
+                .is_ok()
+        );
     }
 }
