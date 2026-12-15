@@ -1010,7 +1010,8 @@ viewer target uses all three.
   live together. Removing the user's access, or deleting the target,
   ends the socket. Refused together with `public: true`, since a public request
   names no user. The count is held in one Warpgate node's memory, so while
-  more than one node is live on the database (or the node list cannot be
+  the live nodes on the database are anything but this one node (another
+  node, this node's own heartbeat gone stale, or a node list that cannot be
   read) every socket to the target is refused with `503`, body `This
   desktop's one-viewer limit cannot be held while several Warpgate nodes are
   live.`

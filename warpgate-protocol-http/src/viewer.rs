@@ -7,6 +7,7 @@ use std::time::Instant;
 use poem::http::StatusCode;
 use poem::{Request, Response};
 use uuid::Uuid;
+use warpgate_common::NodeId;
 use warpgate_common::audit::AuditEvent;
 use warpgate_common_http::{
     AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization,
@@ -97,6 +98,12 @@ impl Drop for ViewerLease {
     }
 }
 
+/// Whether this node may hold a viewer slot: only when the live node set
+/// (`None` when it could not be read) is exactly this node.
+fn holds_alone(live: Option<&[NodeId]>, this_node: NodeId) -> bool {
+    matches!(live, Some([only]) if *only == this_node)
+}
+
 /// Why a viewer claim did not produce a lease.
 pub enum ViewerRefusal {
     /// Another user holds the desktop, or the same user's old socket did not
@@ -104,8 +111,9 @@ pub enum ViewerRefusal {
     Busy,
     /// The request names no user to key a slot on (the public bypass).
     NoUser,
-    /// More than one Warpgate node is live (or the node list cannot be read),
-    /// so a per-node slot could not stop a second viewer on another node: 503.
+    /// The live node set is not exactly this node (another node is live, this
+    /// node's heartbeat is stale, or the list cannot be read), so a per-node
+    /// slot could not stop a second viewer on another node: 503.
     SeveralNodes,
 }
 
@@ -150,12 +158,15 @@ pub async fn claim_viewer(
     };
 
     // The slots live in this node's memory. With another node live on the same
-    // database each would grant its own slot, so the limit is refused outright
-    // (fail closed) rather than held on one node only. An unreadable node list
-    // refuses too.
-    match alive_nodes(&ctx.services().db).await {
-        Ok(nodes) if nodes.len() <= 1 => {}
-        _ => return Err(ViewerRefusal::SeveralNodes),
+    // database each would grant its own slot, so the limit is held only while
+    // the live set is exactly this node. Anything else refuses (fail closed):
+    // another node, an empty list (this node's own heartbeat is stale) or a
+    // list that cannot be read.
+    let live = alive_nodes(&ctx.services().db)
+        .await
+        .map(|nodes| nodes.into_iter().map(|node| node.id).collect::<Vec<_>>());
+    if !holds_alone(live.as_deref().ok(), ctx.services().cluster.node_id) {
+        return Err(ViewerRefusal::SeveralNodes);
     }
     let client_ip = ctx.trusted_client_ip(req);
     let path = req.uri().path().to_owned();
@@ -250,5 +261,19 @@ mod tests {
             response.into_body().into_string().await.unwrap(),
             VIEWER_SEVERAL_NODES_BODY
         );
+    }
+
+    /// The slot is held only while the live set is exactly this node: not with
+    /// another node beside it, not with only another node (this node's own
+    /// heartbeat stale), not empty, not unreadable.
+    #[test]
+    fn only_this_node_alone_holds_a_slot() {
+        let this = NodeId(Uuid::from_u128(1));
+        let other = NodeId(Uuid::from_u128(2));
+        assert!(holds_alone(Some(&[this]), this));
+        assert!(!holds_alone(Some(&[this, other]), this));
+        assert!(!holds_alone(Some(&[other]), this));
+        assert!(!holds_alone(Some(&[]), this));
+        assert!(!holds_alone(None, this));
     }
 }
