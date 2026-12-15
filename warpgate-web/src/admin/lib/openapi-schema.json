@@ -8035,6 +8035,13 @@
             "items": {
               "type": "string"
             }
+          },
+          "websocket_paths": {
+            "type": "array",
+            "description": "The only paths a WebSocket upgrade is served on, matched exactly as\n`path_allowlist` is. When `path_allowlist` is set and this is unset, no\nupgrade is served at all, so a route the upstream adds later is refused\nwithout anyone listing it. A path here needs no `path_allowlist` entry;\na plain request to it still does. Same entry rules. Default unset.",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

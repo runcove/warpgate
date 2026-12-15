@@ -220,7 +220,11 @@ class TestViewerSingleWebsocket:
                     require_approval=False,
                     ticket_requests_disabled=False,
                     ticket_require_approval=False,
-                    options=_options(echo_server_port, path_allowlist=["/socket"]),
+                    options=_options(
+                        echo_server_port,
+                        path_allowlist=["/socket"],
+                        websocket_paths=["/socket"],
+                    ),
                 )
             )
             api.add_target_role(target.id, role.id)

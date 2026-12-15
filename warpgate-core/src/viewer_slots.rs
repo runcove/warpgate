@@ -127,7 +127,7 @@ impl ViewerSlots {
                     None => {
                         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
                         slots.insert(
-                            key.clone(),
+                            key,
                             Slot {
                                 owner,
                                 generation,

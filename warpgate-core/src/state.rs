@@ -431,6 +431,7 @@ mod tests {
                 signed_statement: false,
                 single_websocket: false,
                 path_allowlist: None,
+                websocket_paths: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,

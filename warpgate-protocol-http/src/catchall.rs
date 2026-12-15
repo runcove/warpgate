@@ -139,10 +139,12 @@ pub async fn catchall_endpoint(
     // `session` field is UserSession, not this
     let span = info_span!("", target_session=%admitted.id(), target=%admitted.target().name);
 
-    // A target with a `path_allowlist` forwards only the exact paths on it:
+    // A target with a `path_allowlist` forwards only the exact paths on it,
+    // and upgrades only on its `websocket_paths`:
     // checked before anything connects upstream or claims a viewer slot.
     if let TargetOptions::Http(options) = &admitted.target().options
-        && let Err(refusal) = options.check_request(req.method().as_str(), req.uri().path())
+        && let Err(refusal) =
+            options.check_request(req.method().as_str(), req.uri().path(), ws.is_some())
     {
         return Ok(match refusal {
             AllowlistRefusal::Path => path_not_served_response(),
@@ -1505,6 +1507,7 @@ mod public_target_tests {
             signed_statement: false,
             single_websocket: false,
             path_allowlist: None,
+            websocket_paths: None,
         }
     }
 
@@ -1855,6 +1858,7 @@ mod target_selection_tests {
                 signed_statement: false,
                 single_websocket: false,
                 path_allowlist: None,
+                websocket_paths: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,

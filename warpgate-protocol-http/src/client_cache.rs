@@ -89,6 +89,7 @@ mod tests {
             signed_statement: false,
             single_websocket: false,
             path_allowlist: None,
+            websocket_paths: None,
         }
     }
 
