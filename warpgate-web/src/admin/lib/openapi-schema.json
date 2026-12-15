@@ -8023,6 +8023,25 @@
             "type": "boolean",
             "description": "When `true`, every request Warpgate proxies to this target on a signed-in\nsession carries a short-lived signed statement of who the session is and\nwhen it last did single sign-on (header `x-warpgate-session-freshness`).\nTwo cases get none: a target bound to a host (`external_host` set)\noutside Warpgate's own host and its subdomains (where the session\ncookie is sent), and a ticket session (a ticket is a credential for one\ntarget, not a sign-in).\nThe keys that verify it are published at `/@warpgate/api/statement-keys`.\nDefault `false`. `#[oai(default)]` for the same reason as on `public`.",
             "default": false
+          },
+          "single_websocket": {
+            "type": "boolean",
+            "description": "When `true`, one WebSocket at a time is served on this target,\nwhatever its path: a second signed-in user is refused with 409, and\nthe same user opening another socket replaces the first.\nRefused together with `public`. Default `false`. `#[oai(default)]`\nfor the same reason as on `public`.",
+            "default": false
+          },
+          "path_allowlist": {
+            "type": "array",
+            "description": "When set, the proxy forwards a request to this target only if its\npath equals one of these entries exactly, byte for byte: nothing is\ndecoded or normalised, so any other spelling is refused with 403. The\nmatch is on the path alone; the query string is ignored. Only GET and\nHEAD are forwarded (a WebSocket upgrade is a GET); any other method is\nrefused with 405. Each entry starts with `/` and holds no `?`, `#`,\n`%` or `//`. Default unset: every path and method is forwarded.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "websocket_paths": {
+            "type": "array",
+            "description": "The only paths a WebSocket upgrade is served on, matched exactly as\n`path_allowlist` is. When `path_allowlist` is set and this is unset, no\nupgrade is served at all, so a route the upstream adds later is refused\nwithout anyone listing it. A path here needs no `path_allowlist` entry;\na plain request to it still does. Same entry rules. Default unset.",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

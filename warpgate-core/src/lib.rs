@@ -27,6 +27,7 @@ pub mod session_statement;
 mod state;
 pub mod statement_keys;
 pub mod ticket_requests;
+pub mod viewer_slots;
 pub use auth_state_store::*;
 pub use config_providers::*;
 pub use credential_encryption::*;

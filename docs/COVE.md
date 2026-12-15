@@ -992,6 +992,85 @@ The identity named to a public target is only ever the one Warpgate checked
 for this host: the handoff session made for this target on this host, or a
 ticket for this target. Anyone else is `<public>`.
 
+## One viewer per web target, and the paths it serves
+
+Three options on a web target's HTTP options, all off by default. A desktop
+viewer target uses all three.
+
+- **`single_websocket: true`** serves one WebSocket at a time on the target,
+  whatever its path. The count is per target, not per path, so another spelling
+  of a path gets no second socket. A different user is refused with `409`,
+  `text/plain`, body `A viewer is already connected to this desktop.`, before
+  the upgrade and before anything connects upstream. The same user (by user id)
+  opening a new socket on a full sign-in, after passing the full sign-in and
+  access checks, takes the place of the old one: the old socket is closed
+  first, and if it does not close within a few seconds the new one gets the
+  `409` instead. A ticket session never takes a socket over, even from its own
+  user: it gets the target only when no socket is open. Two sockets are never
+  live together. Removing the user's access, or deleting the target,
+  ends the socket. Refused together with `public: true`, since a public request
+  names no user. The count is held in one Warpgate node's memory, so while
+  the live nodes on the database are anything but this one node (another
+  node, this node's own heartbeat gone stale, or a node list that cannot be
+  read) every socket to the target is refused with `503`, body `This
+  desktop's one-viewer limit cannot be held while several Warpgate nodes are
+  live.`
+- **`path_allowlist: [..]`** forwards a request only when its path equals an
+  entry exactly, byte for byte: no decoding or normalising, so `//ws`, `/ws/`,
+  `/%77s` and `/ws;x` do not match `/ws`. The query string is not part of the
+  match. Anything else gets `403`, body `This path is not served for this
+  target.` Only GET and HEAD are forwarded. Any other method on a listed path
+  gets `405`, body `This method is not served for this target.`
+- **`websocket_paths: [..]`** lists the only paths a WebSocket upgrade is
+  served on, matched the same way. Once `path_allowlist` is set, an unset
+  `websocket_paths` serves no upgrade at all, so a socket route the upstream
+  adds later is refused without anyone listing it.
+
+Entries in both lists start with `/` and hold no `?`, `#`, `%` or `//`. The
+admin API refuses a target whose entries do not.
+
+An upgrade path goes in `websocket_paths` only. An upgrade is checked against
+`websocket_paths` and never against `path_allowlist`, so `/ws` need not, and
+for a viewer should not, be in `path_allowlist`: there it would also forward
+a plain `GET /ws`. Static paths are separate entries each: `/` and
+`/index.html` are two entries, and `/ws/` does not match `/ws`.
+
+### Setting them
+
+The three fields sit in a web target's `options` (the object whose `kind` is
+`"Http"` in the admin API), set through the admin API only, on `POST
+/@warpgate/admin/api/targets` or `PUT /@warpgate/admin/api/targets/{id}`.
+A `PUT` replaces the whole `options` object, so send every field you want
+kept. Other target kinds have no such fields.
+
+| Field | Type | Unset means |
+|---|---|---|
+| `single_websocket` | boolean | `false`: any number of sockets |
+| `path_allowlist` | array of strings | every path and method is forwarded |
+| `websocket_paths` | array of strings | upgrades on any path, unless `path_allowlist` is set, then none |
+
+A desktop viewer target's `options`, for example:
+
+```json
+{
+  "kind": "Http",
+  "url": "http://10.0.0.5:80",
+  "single_websocket": true,
+  "path_allowlist": ["/", "/index.html", "/client.js", "/worker.js",
+                     "/audio.js", "/favicon.ico", "/inter.woff2", "/healthz"],
+  "websocket_paths": ["/ws"]
+}
+```
+
+The access log records `TargetViewerConnected`, `TargetViewerTakeover` (old
+and new session ids and client addresses), and `TargetViewerDisconnected`
+(duration and reason). A refused viewer is recorded as
+`TargetViewerRefused`, naming who holds the target, at most once a minute
+for each user and target, because a refused page retries every second.
+
+Whoever sets the lists for an upstream pins its version and re-reads its
+routes when the pin moves.
+
 ## Sign-in handoff limits
 
 Each step of a handoff is rate-limited per client address, on each node.
