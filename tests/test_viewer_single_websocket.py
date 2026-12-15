@@ -239,9 +239,20 @@ class TestViewerSingleWebsocket:
             assert response.status_code == 403, path
             assert response.text == "This path is not served for this target."
 
+        # A cookie-carrying POST with no Origin is refused by the target
+        # origin check, before the allowlist sees it.
         response = requests.post(
             f"{url}/socket?warpgate-target={target.name}",
             headers={"Cookie": cookie},
+            verify=False,
+        )
+        assert response.status_code == 403
+
+        # From the target's own origin it reaches the allowlist, which forwards
+        # only GET and HEAD.
+        response = requests.post(
+            f"{url}/socket?warpgate-target={target.name}",
+            headers={"Cookie": cookie, "Origin": url, "Sec-Fetch-Site": "same-origin"},
             verify=False,
         )
         assert response.status_code == 405
