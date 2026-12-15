@@ -40,6 +40,7 @@ use warpgate_core::session_statement::{
     sign_statement,
 };
 use warpgate_core::statement_keys::{ActiveStatementKey, active_statement_key};
+use warpgate_core::viewer_slots::CancellationToken;
 use warpgate_tls::{TlsMode, configure_tls_connector};
 use warpgate_web::lookup_built_file;
 
@@ -49,6 +50,7 @@ use crate::common::{
 };
 use crate::step_up::StepUpSessionExt;
 use crate::unix_socket::checked_unix_socket;
+use crate::viewer::ViewerLease;
 
 /// Injecting the embedded UI needs the whole page in memory. A larger page is
 /// passed through unmodified.
@@ -1069,6 +1071,7 @@ pub async fn proxy_websocket_request(
     admitted: AdmittedTarget<TargetHTTPOptions>,
     close_rx: broadcast::Receiver<()>,
     keepalive_guard: SessionKeepaliveGuard,
+    viewer: Option<ViewerLease>,
 ) -> poem::Result<impl IntoResponse> {
     let options = admitted.specific_target().options().clone();
     let uri = construct_uri(req, &options, true)?;
@@ -1081,6 +1084,7 @@ pub async fn proxy_websocket_request(
         admitted.target().id,
         close_rx,
         keepalive_guard,
+        viewer,
     )
     .await
     .map_err(|error| {
@@ -1144,6 +1148,7 @@ async fn proxy_ws_inner(
     target_id: uuid::Uuid,
     mut close_rx: broadcast::Receiver<()>,
     keepalive_guard: SessionKeepaliveGuard,
+    viewer: Option<ViewerLease>,
 ) -> poem::Result<impl IntoResponse> {
     let (authorization_header, uri) = extract_basic_auth(uri)?;
     let mut client_request = http::request::Builder::new()
@@ -1187,9 +1192,13 @@ async fn proxy_ws_inner(
             .map_err(poem::error::InternalServerError)?,
         connector,
     );
+    let taken_over = viewer_cancelled(viewer.as_ref().map(|viewer| viewer.cancel().clone()));
     let (client, client_response) = tokio::select! {
         result = connect => result?,
         _ = close_rx.recv() => {
+            return Err(poem::Error::from_status(StatusCode::GONE));
+        }
+        () = taken_over => {
             return Err(poem::Error::from_status(StatusCode::GONE));
         }
     };
@@ -1202,11 +1211,11 @@ async fn proxy_ws_inner(
     let span = tracing::Span::current();
     let mut response = match client {
         UpstreamWebSocket::Tcp(client) => {
-            pump_upgraded_websocket(ws, client, close_rx, keepalive_guard, span)
+            pump_upgraded_websocket(ws, client, close_rx, keepalive_guard, viewer, span)
         }
         #[cfg(unix)]
         UpstreamWebSocket::Unix(client) => {
-            pump_upgraded_websocket(ws, client, close_rx, keepalive_guard, span)
+            pump_upgraded_websocket(ws, client, close_rx, keepalive_guard, viewer, span)
         }
     };
 
@@ -1294,6 +1303,7 @@ fn pump_upgraded_websocket<S>(
     client: WebSocketStream<S>,
     mut close_rx: broadcast::Receiver<()>,
     keepalive_guard: SessionKeepaliveGuard,
+    mut viewer: Option<ViewerLease>,
     span: tracing::Span,
 ) -> Response
 where
@@ -1301,6 +1311,11 @@ where
 {
     ws.on_upgrade(|socket| {
         async move {
+            if let Some(viewer) = viewer.as_mut() {
+                viewer.connected();
+            }
+            let taken_over =
+                viewer_cancelled(viewer.as_ref().map(|viewer| viewer.cancel().clone()));
             let (client_sink, client_source) = client.split();
             let (server_sink, server_source) = socket.split();
 
@@ -1340,6 +1355,11 @@ where
                         (false, Some(result))
                     }
                     _ = close_rx.recv() => {
+                        set_viewer_reason(&mut viewer, "revoked");
+                        (false, None)
+                    }
+                    () = taken_over => {
+                        set_viewer_reason(&mut viewer, "taken_over");
                         (false, None)
                     }
                 };
@@ -1348,11 +1368,13 @@ where
                     Some(result) if server_finished => {
                         client_to_server.abort();
                         let _ = client_to_server.await;
+                        set_viewer_reason(&mut viewer, pump_end_reason(&result));
                         result.context("server-to-client WebSocket pump task failed")??;
                     }
                     Some(result) => {
                         server_to_client.abort();
                         let _ = server_to_client.await;
+                        set_viewer_reason(&mut viewer, pump_end_reason(&result));
                         result.context("client-to-server WebSocket pump task failed")??;
                     }
                     None => {
@@ -1371,12 +1393,36 @@ where
             }
 
             drop(keepalive_guard);
+            drop(viewer);
 
             Ok::<_, anyhow::Error>(())
         }
         .instrument(span)
     })
     .into_response()
+}
+
+/// Resolves when a later socket of the same user takes the viewer's slot
+/// over; never, for a socket with no viewer slot.
+async fn viewer_cancelled(cancel: Option<CancellationToken>) {
+    match cancel {
+        Some(cancel) => cancel.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn set_viewer_reason(viewer: &mut Option<ViewerLease>, reason: &'static str) {
+    if let Some(viewer) = viewer.as_mut() {
+        viewer.set_reason(reason);
+    }
+}
+
+/// How a pump task ended, as a viewer's disconnect reason.
+fn pump_end_reason(result: &Result<anyhow::Result<()>, tokio::task::JoinError>) -> &'static str {
+    match result {
+        Ok(Ok(())) => "closed",
+        _ => "error",
+    }
 }
 
 #[cfg(test)]
@@ -3187,6 +3233,9 @@ mod tests {
             public: false,
             unix_socket: None,
             signed_statement: false,
+            single_websocket: false,
+            path_allowlist: None,
+            websocket_paths: None,
         }
     }
 
