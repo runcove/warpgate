@@ -35,6 +35,22 @@ async fn unix_socket_refusal(admin: &AdminContext, options: &TargetOptions) -> O
     options.check_unix_socket(loopback).err()
 }
 
+/// Why an HTTP target's `single_websocket` is refused, if it is.
+fn single_websocket_refusal(options: &TargetOptions) -> Option<String> {
+    let TargetOptions::Http(options) = options else {
+        return None;
+    };
+    options.check_single_websocket().err()
+}
+
+/// Why an HTTP target's `path_allowlist` is refused, if it is.
+fn path_allowlist_refusal(options: &TargetOptions) -> Option<String> {
+    let TargetOptions::Http(options) = options else {
+        return None;
+    };
+    options.check_path_allowlist().err()
+}
+
 /// Why an HTTP target's configured headers are refused, if they are: a name
 /// in the `x-warpgate-` family is Warpgate's own (identity headers, the
 /// session statement), compared ASCII case-insensitively.
@@ -182,6 +198,18 @@ impl ListApi {
                 "headers", &reason,
             )));
         }
+        if let Some(reason) = single_websocket_refusal(&body.options) {
+            return Ok(CreateTargetResponse::BadRequest(invalid_field(
+                "single_websocket",
+                &reason,
+            )));
+        }
+        if let Some(reason) = path_allowlist_refusal(&body.options) {
+            return Ok(CreateTargetResponse::BadRequest(invalid_field(
+                "path_allowlist",
+                &reason,
+            )));
+        }
         if let Some(reason) = host_binding_refusal(&admin, &body.options, None).await? {
             warn!("Rejecting request: {reason}");
             return Ok(CreateTargetResponse::Conflict(Json(reason)));
@@ -287,6 +315,20 @@ impl DetailApi {
             warn!("Rejecting request: {reason}");
             return Ok(UpdateTargetResponse::BadRequest(invalid_field(
                 "headers", &reason,
+            )));
+        }
+        if let Some(reason) = single_websocket_refusal(&body.options) {
+            warn!("Rejecting request: {reason}");
+            return Ok(UpdateTargetResponse::BadRequest(invalid_field(
+                "single_websocket",
+                &reason,
+            )));
+        }
+        if let Some(reason) = path_allowlist_refusal(&body.options) {
+            warn!("Rejecting request: {reason}");
+            return Ok(UpdateTargetResponse::BadRequest(invalid_field(
+                "path_allowlist",
+                &reason,
             )));
         }
         if let Some(reason) = host_binding_refusal(&admin, &body.options, Some(id.0)).await? {

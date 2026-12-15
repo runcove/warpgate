@@ -137,6 +137,15 @@ impl Default for SSHTargetAuth {
     }
 }
 
+/// Why a target's `path_allowlist` refuses a request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AllowlistRefusal {
+    /// The path is not listed: 403.
+    Path,
+    /// The path is listed but the method is not GET or HEAD: 405.
+    Method,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object)]
 pub struct TargetHTTPOptions {
     #[serde(default = "_default_empty_string")]
@@ -195,9 +204,96 @@ pub struct TargetHTTPOptions {
     #[serde(default)]
     #[oai(default)]
     pub signed_statement: bool,
+
+    /// When `true`, one WebSocket at a time is served on this target,
+    /// whatever its path: a second signed-in user is refused with 409, and
+    /// the same user opening another socket replaces the first.
+    /// Refused together with `public`. Default `false`. `#[oai(default)]`
+    /// for the same reason as on `public`.
+    #[serde(default)]
+    #[oai(default)]
+    pub single_websocket: bool,
+
+    /// When set, the proxy forwards a request to this target only if its
+    /// path equals one of these entries exactly, byte for byte: nothing is
+    /// decoded or normalised, so any other spelling is refused with 403. The
+    /// match is on the path alone; the query string is ignored. Only GET and
+    /// HEAD are forwarded (a WebSocket upgrade is a GET); any other method is
+    /// refused with 405. Each entry starts with `/` and holds no `?`, `#`,
+    /// `%` or `//`. Default unset: every path and method is forwarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_allowlist: Option<Vec<String>>,
+
+    /// The only paths a WebSocket upgrade is served on, matched exactly as
+    /// `path_allowlist` is. When `path_allowlist` is set and this is unset, no
+    /// upgrade is served at all, so a route the upstream adds later is refused
+    /// without anyone listing it. A path here needs no `path_allowlist` entry;
+    /// a plain request to it still does. Same entry rules. Default unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_paths: Option<Vec<String>>,
 }
 
 impl TargetHTTPOptions {
+    /// Whether a request may be forwarded. An upgrade must be on a
+    /// `websocket_paths` entry when that is set, or when `path_allowlist` is
+    /// set (then an unset `websocket_paths` serves no upgrade). With a
+    /// `path_allowlist`, any other request must be on one of its entries.
+    /// With a `path_allowlist`, only GET and HEAD are forwarded (an upgrade is
+    /// a GET). Matches are exact on the path alone (no query, no decoding).
+    pub fn check_request(
+        &self,
+        method: &str,
+        path: &str,
+        is_upgrade: bool,
+    ) -> Result<(), AllowlistRefusal> {
+        let listed = |entries: Option<&Vec<String>>| {
+            entries.is_some_and(|e| e.iter().any(|entry| entry == path))
+        };
+        if is_upgrade {
+            if (self.websocket_paths.is_some() || self.path_allowlist.is_some())
+                && !listed(self.websocket_paths.as_ref())
+            {
+                return Err(AllowlistRefusal::Path);
+            }
+        } else if self.path_allowlist.is_some() && !listed(self.path_allowlist.as_ref()) {
+            return Err(AllowlistRefusal::Path);
+        }
+        if self.path_allowlist.is_some() && method != "GET" && method != "HEAD" {
+            return Err(AllowlistRefusal::Method);
+        }
+        Ok(())
+    }
+
+    /// Refuses a `path_allowlist` entry that does not start with `/` or holds
+    /// `?`, `#`, `%` or `//`.
+    pub fn check_path_allowlist(&self) -> Result<(), String> {
+        for (name, list) in [
+            ("path_allowlist", &self.path_allowlist),
+            ("websocket_paths", &self.websocket_paths),
+        ] {
+            for entry in list.iter().flatten() {
+                if !entry.starts_with('/')
+                    || entry.contains(['?', '#', '%'])
+                    || entry.contains("//")
+                {
+                    return Err(format!(
+                        "`{name}` entry {entry:?} must start with `/` and hold no `?`, `#`, `%` or `//`"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses `single_websocket` on a public target: a public request
+    /// names no user, so no slot could tell a reload from a second viewer.
+    pub fn check_single_websocket(&self) -> Result<(), String> {
+        if self.single_websocket && self.public {
+            return Err("`single_websocket` cannot be combined with `public`".into());
+        }
+        Ok(())
+    }
+
     /// Refuses a `unix_socket` that cannot be served: when the HTTP listener
     /// is not in loopback mode, or when the path is not absolute or has `..`
     /// in it. The socket file itself is checked at each connection.
@@ -261,6 +357,189 @@ pub fn check_unix_socket_path(path: &str) -> Result<(), String> {
         return Err("`unix_socket` must name a socket file".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod path_allowlist_tests {
+    use super::*;
+
+    fn options(entries: Option<&[&str]>) -> TargetHTTPOptions {
+        serde_json::from_value(serde_json::json!({
+            "url": "http://app.local",
+            "path_allowlist": entries,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_an_exact_entry_is_allowed() {
+        let allowed = options(Some(&["/ws"]));
+        assert_eq!(allowed.check_request("GET", "/ws", false), Ok(()));
+        for path in ["//ws", "/ws/", "/%77s", "/ws;x", "/screenshot", "/WS", ""] {
+            assert_eq!(
+                allowed.check_request("GET", path, false),
+                Err(AllowlistRefusal::Path),
+                "{path}"
+            );
+        }
+        // No allowlist: everything passes. An empty one: nothing does.
+        assert_eq!(
+            options(None).check_request("POST", "/screenshot", false),
+            Ok(())
+        );
+        assert_eq!(
+            options(Some(&[])).check_request("GET", "/ws", false),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    /// The match is on the path alone: a request's query never reaches it.
+    #[test]
+    fn the_query_is_ignored() {
+        let allowed = options(Some(&["/client.js"]));
+        let uri: poem::http::Uri = "/client.js?v=1".parse().unwrap();
+        assert_eq!(allowed.check_request("GET", uri.path(), false), Ok(()));
+        let uri: poem::http::Uri = "/screenshot?x=/client.js".parse().unwrap();
+        assert_eq!(
+            allowed.check_request("GET", uri.path(), false),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    #[test]
+    fn only_get_and_head_are_forwarded() {
+        let allowed = options(Some(&["/ws"]));
+        assert_eq!(allowed.check_request("HEAD", "/ws", false), Ok(()));
+        for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            assert_eq!(
+                allowed.check_request(method, "/ws", false),
+                Err(AllowlistRefusal::Method),
+                "{method}"
+            );
+        }
+        // An unlisted path is refused as a path whatever the method.
+        assert_eq!(
+            allowed.check_request("POST", "/other", false),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    fn ws_options(allow: Option<&[&str]>, ws: Option<&[&str]>) -> TargetHTTPOptions {
+        serde_json::from_value(serde_json::json!({
+            "url": "http://app.local",
+            "path_allowlist": allow,
+            "websocket_paths": ws,
+        }))
+        .unwrap()
+    }
+
+    /// An upgrade is served only on a `websocket_paths` entry once either
+    /// list is set; a listed static path does not admit an upgrade.
+    #[test]
+    fn an_upgrade_is_served_only_on_a_websocket_path() {
+        let desktop = ws_options(Some(&["/", "/client.js"]), Some(&["/ws"]));
+        assert_eq!(desktop.check_request("GET", "/ws", true), Ok(()));
+        for path in ["/", "/client.js", "//ws", "/ws/", "/%77s", "/other"] {
+            assert_eq!(
+                desktop.check_request("GET", path, true),
+                Err(AllowlistRefusal::Path),
+                "{path}"
+            );
+        }
+        // A plain request to the socket path needs its own allowlist entry.
+        assert_eq!(
+            desktop.check_request("GET", "/ws", false),
+            Err(AllowlistRefusal::Path)
+        );
+        // An allowlist with no websocket_paths serves no upgrade at all.
+        let no_ws = ws_options(Some(&["/ws"]), None);
+        assert_eq!(
+            no_ws.check_request("GET", "/ws", true),
+            Err(AllowlistRefusal::Path)
+        );
+        // websocket_paths alone restricts upgrades and nothing else.
+        let ws_only = ws_options(None, Some(&["/ws"]));
+        assert_eq!(ws_only.check_request("GET", "/ws", true), Ok(()));
+        assert_eq!(
+            ws_only.check_request("GET", "/other", true),
+            Err(AllowlistRefusal::Path)
+        );
+        assert_eq!(ws_only.check_request("POST", "/other", false), Ok(()));
+        // Neither set: upgrades anywhere, as before.
+        assert_eq!(
+            ws_options(None, None).check_request("GET", "/any", true),
+            Ok(())
+        );
+        // The method rule holds for an upgrade too.
+        assert_eq!(
+            desktop.check_request("POST", "/ws", true),
+            Err(AllowlistRefusal::Method)
+        );
+        assert!(
+            ws_options(None, Some(&["//ws"]))
+                .check_path_allowlist()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bad_entries_are_refused() {
+        assert!(
+            options(Some(&["/ws", "/a/b"]))
+                .check_path_allowlist()
+                .is_ok()
+        );
+        assert!(options(None).check_path_allowlist().is_ok());
+        for entry in ["ws", "", "/ws?x", "/ws#x", "/%77s", "//ws", "/a//b"] {
+            assert!(
+                options(Some(&[entry])).check_path_allowlist().is_err(),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_to_unset_and_round_trips() {
+        let plain: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert_eq!(plain.path_allowlist, None);
+        let json = serde_json::to_value(options(Some(&["/ws"]))).unwrap();
+        assert_eq!(json["path_allowlist"], serde_json::json!(["/ws"]));
+    }
+}
+
+#[cfg(test)]
+mod single_websocket_tests {
+    use super::*;
+
+    #[test]
+    fn single_websocket_defaults_to_off_and_round_trips() {
+        let plain: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert!(!plain.single_websocket);
+
+        let on: TargetHTTPOptions = serde_json::from_value(
+            serde_json::json!({"url": "http://app.local", "single_websocket": true}),
+        )
+        .unwrap();
+        assert!(on.single_websocket);
+        assert_eq!(serde_json::to_value(&on).unwrap()["single_websocket"], true);
+    }
+
+    #[test]
+    fn single_websocket_is_refused_on_a_public_target() {
+        let options = |public: bool, single_websocket: bool| -> TargetHTTPOptions {
+            serde_json::from_value(serde_json::json!({
+                "url": "http://app.local",
+                "public": public,
+                "single_websocket": single_websocket,
+            }))
+            .unwrap()
+        };
+        assert!(options(true, true).check_single_websocket().is_err());
+        assert!(options(false, true).check_single_websocket().is_ok());
+        assert!(options(true, false).check_single_websocket().is_ok());
+    }
 }
 
 #[cfg(test)]

@@ -1485,6 +1485,7 @@ pub(crate) mod delivery {
             listener_status: Default::default(),
             secret_backends,
             live_streams: Default::default(),
+            viewer_slots: Default::default(),
             pending_revocations: Default::default(),
         }
     }
@@ -1900,6 +1901,9 @@ mod polled_gate {
                 public: false,
                 unix_socket: None,
                 signed_statement: false,
+                single_websocket: false,
+                path_allowlist: None,
+                websocket_paths: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
@@ -2389,6 +2393,9 @@ mod ticket_deletion {
                 public: false,
                 unix_socket: None,
                 signed_statement: false,
+                single_websocket: false,
+                path_allowlist: None,
+                websocket_paths: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
@@ -2667,6 +2674,9 @@ mod ticket_deletion {
             public: false,
             unix_socket: None,
             signed_statement: false,
+            single_websocket: false,
+            path_allowlist: None,
+            websocket_paths: None,
         }))
         .unwrap();
         Target::ActiveModel {
