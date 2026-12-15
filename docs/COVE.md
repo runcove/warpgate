@@ -1029,6 +1029,39 @@ viewer target uses all three.
 Entries in both lists start with `/` and hold no `?`, `#`, `%` or `//`. The
 admin API refuses a target whose entries do not.
 
+An upgrade path goes in `websocket_paths` only. An upgrade is checked against
+`websocket_paths` and never against `path_allowlist`, so `/ws` need not, and
+for a viewer should not, be in `path_allowlist`: there it would also forward
+a plain `GET /ws`. Static paths are separate entries each: `/` and
+`/index.html` are two entries, and `/ws/` does not match `/ws`.
+
+### Setting them
+
+The three fields sit in a web target's `options` (the object whose `kind` is
+`"Http"` in the admin API), set through the admin API only, on `POST
+/@warpgate/admin/api/targets` or `PUT /@warpgate/admin/api/targets/{id}`.
+A `PUT` replaces the whole `options` object, so send every field you want
+kept. Other target kinds have no such fields.
+
+| Field | Type | Unset means |
+|---|---|---|
+| `single_websocket` | boolean | `false`: any number of sockets |
+| `path_allowlist` | array of strings | every path and method is forwarded |
+| `websocket_paths` | array of strings | upgrades on any path, unless `path_allowlist` is set, then none |
+
+A desktop viewer target's `options`, for example:
+
+```json
+{
+  "kind": "Http",
+  "url": "http://10.0.0.5:80",
+  "single_websocket": true,
+  "path_allowlist": ["/", "/index.html", "/client.js", "/worker.js",
+                     "/audio.js", "/favicon.ico", "/inter.woff2", "/healthz"],
+  "websocket_paths": ["/ws"]
+}
+```
+
 The access log records `TargetViewerConnected`, `TargetViewerTakeover` (old
 and new session ids and client addresses), and `TargetViewerDisconnected`
 (duration and reason). A refused viewer is recorded as
