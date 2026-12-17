@@ -613,15 +613,38 @@ pub struct HttpConfig {
     pub api_token_service_users: Vec<String>,
 
     /// Limits named users to access roles whose names start with a prefix.
-    /// Maps a username (matched exactly, with case, like
-    /// `api_token_service_users`) to one prefix. Empty by default: no user is
-    /// limited. A listed user, signed in with a web session or an API token,
-    /// can create, rename, delete and assign access roles, and add them to or
-    /// remove them from targets, only when every role the request touches has
-    /// a name that starts with the user's prefix (case-sensitive). The same
-    /// user cannot manage admin roles or assign them. The admin token is never
-    /// limited. A key or prefix that is empty or has leading or trailing
-    /// whitespace is a start-up error.
+    /// Maps a username to one prefix. Empty by default: no user is limited.
+    /// Usernames are matched ignoring case, like account names everywhere
+    /// else; the prefix is matched exactly, with case. A listed user, signed
+    /// in with a web session or an API token (the admin token is never
+    /// limited), is held to these rules:
+    ///
+    /// - It can create, rename, edit, delete, assign and unassign access roles,
+    ///   and add them to or remove them from targets, only when every role the
+    ///   request touches (the current and the new name, on a rename) has a name
+    ///   that starts with its prefix.
+    /// - It can change or delete another user, or that user's credentials
+    ///   (password, public key, certificate, OTP, SSO), only when the user
+    ///   holds no admin role, holds at least one access role, and every access
+    ///   role the user holds starts with the prefix. Adding an in-prefix role
+    ///   to a user who has no role yet is allowed. Its own account is not
+    ///   covered, except that it cannot rename itself.
+    /// - A user it creates, or imports from LDAP, gets only the default roles
+    ///   inside its prefix. It cannot make a role a default role or stop it
+    ///   being one.
+    /// - It cannot manage admin roles or assign them, create or delete
+    ///   tickets, approve or deny ticket requests, resolve session approvals,
+    ///   or unlock a locked user.
+    ///
+    /// A start-up error is raised for an empty username or prefix, one with
+    /// leading or trailing whitespace, two usernames equal ignoring case, and
+    /// two prefixes where one starts with the other (including equal ones).
+    /// A name that matches no user is logged as a warning at start-up.
+    ///
+    /// Do not list an account whose client creates tickets or manages targets
+    /// until a follow-up limits listed users to the targets and users they
+    /// created. Until then such an account is refused tickets and is not
+    /// limited on targets.
     #[serde(default)]
     pub access_role_name_prefixes: BTreeMap<String, String>,
 
@@ -797,7 +820,21 @@ impl HttpConfig {
     /// match every role name, and a padded username matches no user, so
     /// either one would silently fail to limit anything.
     pub fn check_access_role_name_prefixes(&self) -> anyhow::Result<()> {
-        for (name, prefix) in &self.access_role_name_prefixes {
+        for (index, (name, prefix)) in self.access_role_name_prefixes.iter().enumerate() {
+            for (other, other_prefix) in self.access_role_name_prefixes.iter().skip(index + 1) {
+                if name.to_lowercase() == other.to_lowercase() {
+                    anyhow::bail!(
+                        "`http.access_role_name_prefixes` lists `{name}` and `{other}`, which are the same username ignoring case"
+                    );
+                }
+                if prefix.starts_with(other_prefix.as_str())
+                    || other_prefix.starts_with(prefix.as_str())
+                {
+                    anyhow::bail!(
+                        "`http.access_role_name_prefixes` gives `{name}` the prefix `{prefix}` and `{other}` the prefix `{other_prefix}`; one starts with the other, so a role name could fall under both"
+                    );
+                }
+            }
             if name.is_empty() || name.trim() != name {
                 anyhow::bail!(
                     "`http.access_role_name_prefixes` has the username `{name}`, which is empty or has leading or trailing whitespace; names are matched exactly, so it would match no user"
@@ -2140,6 +2177,32 @@ ssh:
                 "{yaml} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn unit_access_role_name_prefixes_refuse_case_twins_and_overlapping_prefixes() {
+        for yaml in [
+            "access_role_name_prefixes: {svc: \"a-\", SVC: \"b-\"}",
+            "access_role_name_prefixes: {x: \"cove\", y: \"cove-staging\"}",
+            "access_role_name_prefixes: {x: \"cove-staging\", y: \"cove\"}",
+            "access_role_name_prefixes: {x: \"same-\", y: \"same-\"}",
+        ] {
+            assert!(
+                http_config(yaml).check_access_role_name_prefixes().is_err(),
+                "{yaml} must be refused"
+            );
+        }
+        // Prefixes are case-sensitive, so these do not overlap.
+        assert!(
+            http_config("access_role_name_prefixes: {x: \"Cove-\", y: \"cove-\"}")
+                .check_access_role_name_prefixes()
+                .is_ok()
+        );
+        assert!(
+            http_config("access_role_name_prefixes: {x: \"a-\", y: \"b-\"}")
+                .check_access_role_name_prefixes()
+                .is_ok()
+        );
     }
 
     #[test]

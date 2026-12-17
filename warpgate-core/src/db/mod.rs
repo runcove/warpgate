@@ -1590,6 +1590,33 @@ mod sqlite_pool_tests {
     }
 }
 
+/// Start-up report on `http.access_role_name_prefixes`: a warning for each
+/// username that matches no user (matched ignoring case). The entry limits
+/// nobody until a user of that name exists, and the limit then applies from
+/// the first request, so this is not a refusal to start. Returns how many
+/// warnings were logged.
+pub async fn report_access_role_name_prefixes(
+    db: &DatabaseConnection,
+    prefixes: &std::collections::BTreeMap<String, String>,
+) -> Result<usize, DbErr> {
+    let mut warned = 0;
+    for name in prefixes.keys() {
+        if User::Entity::find()
+            .filter(User::Entity::username_eq_ci(name))
+            .one(db)
+            .await?
+            .is_none()
+        {
+            warn!(
+                username = %name,
+                "http.access_role_name_prefixes lists a name that matches no user; the limit applies once a user of that name exists"
+            );
+            warned += 1;
+        }
+    }
+    Ok(warned)
+}
+
 /// Start-up report on `http.api_token_service_users`: one info line naming the
 /// listed users, a warning for each name that matches no user, and a warning
 /// for each listed user that has a password, OTP or SSO credential (a service
@@ -1644,4 +1671,54 @@ pub async fn report_api_token_service_users(
         }
     }
     Ok(warned)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod prefix_report_tests {
+    use std::collections::BTreeMap;
+
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{ActiveModelTrait, Database};
+    use uuid::Uuid;
+    use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+    use warpgate_db_migrations::migrate_database;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_prefix_entry_naming_no_user_is_reported_ignoring_case() {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        User::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            username: Set("Alice".into()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({})),
+            rate_limit_bytes_per_second: Set(None),
+            ldap_server_id: Set(None),
+            ldap_object_uuid: Set(None),
+            allowed_ip_ranges: Set(serde_json::Value::Null),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let prefixes = BTreeMap::from([
+            ("alice".to_owned(), "a-".to_owned()),
+            ("ghost".to_owned(), "g-".to_owned()),
+        ]);
+        assert_eq!(
+            report_access_role_name_prefixes(&db, &prefixes)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            report_access_role_name_prefixes(&db, &BTreeMap::new())
+                .await
+                .unwrap(),
+            0
+        );
+    }
 }
