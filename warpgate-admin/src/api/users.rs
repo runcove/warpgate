@@ -23,9 +23,9 @@ use warpgate_db_entities::{
     User, UserAdminRoleAssignment, UserRoleAssignment,
 };
 
-use super::{AdminContext, guard_user_mutation};
+use super::{AdminContext, guard_user_mutation, guard_user_role_add};
 use crate::api::common::{
-    case_insensitive_search, require_access_role_names, require_may_rename_user,
+    caller_prefix, case_insensitive_search, require_access_role_names, require_may_rename_user,
     require_not_role_limited,
 };
 
@@ -137,7 +137,8 @@ impl ListApi {
         };
 
         let user = values.insert(db).await.map_err(WarpgateError::from)?;
-        on_user_created(db, &user, admin.auth.user_id()).await?;
+        let role_prefix = caller_prefix(&admin).await;
+        on_user_created(db, &user, admin.auth.user_id(), role_prefix.as_deref()).await?;
 
         Ok(CreateUserResponse::Created(Json(user.try_into()?)))
     }
@@ -147,8 +148,17 @@ pub(crate) async fn on_user_created(
     db: &sea_orm::DatabaseConnection,
     user: &User::Model,
     actor_user_id: Uuid,
+    role_prefix: Option<&str>,
 ) -> Result<(), WarpgateError> {
-    let default_roles = Role::Entity::grant_default_roles(db, user.id).await?;
+    // A caller limited to a role-name prefix gives the new user only the
+    // default roles inside that prefix.
+    let mut default_roles = Role::Entity::get_default_roles(db).await?;
+    if let Some(prefix) = role_prefix {
+        default_roles.retain(|role| role.name.starts_with(prefix));
+    }
+    for role in &default_roles {
+        UserRoleAssignment::Entity::idempotent_grant(db, user.id, role.id, None).await?;
+    }
 
     AuditEvent::UserCreated {
         user_id: user.id,
@@ -920,7 +930,7 @@ impl RolesApi {
         path = "/users/:id/roles/:role_id",
         method = "post",
         operation_id = "add_user_role",
-        transform = "guard_user_mutation"
+        transform = "guard_user_role_add"
     )]
     async fn api_add_user_role(
         &self,
@@ -2764,7 +2774,7 @@ mod user_owner_tests {
 
         // The guard every route under /users/:id runs before its handler.
         let admin = admin_as(&services, svc()).await;
-        require_may_change_user(&admin, "add role", user.id)
+        require_may_change_user(&admin, "add role", user.id, true)
             .await
             .unwrap();
         RolesApi
@@ -2782,7 +2792,7 @@ mod user_owner_tests {
         );
 
         let admin = admin_as(&services, svc()).await;
-        require_may_change_user(&admin, "set password", user.id)
+        require_may_change_user(&admin, "set password", user.id, false)
             .await
             .unwrap();
         let body = NewPasswordCredential::parse_from_json(Some(
@@ -2804,15 +2814,93 @@ mod user_owner_tests {
         for other in [Uuid::new_v4(), Uuid::new_v4()] {
             let admin = admin_as(&services, user_token_for("svc", other)).await;
             assert!(matches!(
-                require_may_change_user(&admin, "set password", user.id).await,
+                require_may_change_user(&admin, "set password", user.id, false).await,
                 Err(WarpgateError::UserNotOwned)
             ));
         }
         let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
         assert!(
-            require_may_change_user(&admin, "set password", user.id)
+            require_may_change_user(&admin, "set password", user.id, false)
                 .await
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod default_role_tests {
+    use warpgate_common_http::RequestAuthorization;
+    use warpgate_db_entities::Role;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, insert_role, services, setup_db, user_token};
+
+    async fn set_default(db: &DatabaseConnection, role: &Role::Model) {
+        let mut model: Role::ActiveModel = role.clone().into();
+        model.is_default = Set(true);
+        model.update(db).await.unwrap();
+    }
+
+    async fn role_names_of(db: &DatabaseConnection, username: &str) -> Vec<String> {
+        let user = User::Entity::find()
+            .filter(User::Column::Username.eq(username))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut names = vec![];
+        for assignment in UserRoleAssignment::Entity::find()
+            .filter(UserRoleAssignment::Column::UserId.eq(user.id))
+            .all(db)
+            .await
+            .unwrap()
+        {
+            let role = Role::Entity::find_by_id(assignment.role_id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap();
+            names.push(role.name);
+        }
+        names.sort();
+        names
+    }
+
+    fn new_user(name: &str) -> Json<CreateUserRequest> {
+        Json(CreateUserRequest {
+            username: name.into(),
+            description: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_user_created_by_a_limited_user_gets_only_default_roles_inside_its_prefix() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let inside = insert_role(&db, "team-a/base").await;
+        let outside = insert_role(&db, "team-b/base").await;
+        set_default(&db, &inside).await;
+        set_default(&db, &outside).await;
+
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(
+            ListApi
+                .api_create_user(limited, new_user("made-by-limited"))
+                .await
+                .is_ok()
+        );
+        assert_eq!(role_names_of(&db, "made-by-limited").await, ["team-a/base"]);
+
+        for (name, auth) in [
+            ("made-by-token", RequestAuthorization::AdminToken),
+            ("made-by-other", user_token("someone-else")),
+        ] {
+            let admin = admin_as(&services, auth).await;
+            assert!(ListApi.api_create_user(admin, new_user(name)).await.is_ok());
+            assert_eq!(
+                role_names_of(&db, name).await,
+                ["team-a/base", "team-b/base"]
+            );
+        }
     }
 }

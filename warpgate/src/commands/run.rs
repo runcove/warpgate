@@ -110,6 +110,18 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
         );
     }
 
+    if let Err(error) = warpgate_core::db::report_access_role_name_prefixes(
+        &services.db,
+        &config.store.http.access_role_name_prefixes,
+    )
+    .await
+    {
+        warn!(
+            ?error,
+            "Could not check http.access_role_name_prefixes against users"
+        );
+    }
+
     // Join the cluster before the credential backfill below
     services.cluster.start().await?;
 

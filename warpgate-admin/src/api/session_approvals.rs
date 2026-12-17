@@ -15,7 +15,8 @@ use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 
 use super::AdminContext;
 use crate::api::common::{
-    limited_caller_target_names, require_admin_permission, require_target_name_owned,
+    limited_caller_target_names, require_admin_permission, require_not_role_limited,
+    require_target_name_owned,
 };
 use crate::approvals::{Approver, find_pending_approval, resolve_pending_approval};
 
@@ -131,6 +132,11 @@ impl Api {
         body: Json<ApproveSessionRequest>,
     ) -> poem::Result<ActionResponse> {
         admin.require(AdminPermission::ApproveSessions)?;
+        if matches!(body.scope, ApprovalScope::AllTargets) {
+            // Only one target is the caller's to approve; a wider grant would
+            // reach targets it did not create.
+            require_not_role_limited(&admin, "approve a session for all targets").await?;
+        }
         resolve_inner(
             &admin,
             id,
@@ -167,4 +173,105 @@ pub async fn api_get_session_approvals_stream(
         ctx.services().cluster.subscribe(),
         |msg| matches!(msg, ClusterNotification::SessionApprovalsChanged).then(String::new),
     ))
+}
+
+#[cfg(test)]
+mod target_owner_tests {
+    use sea_orm::ActiveModelTrait;
+    use sea_orm::ActiveValue::Set;
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, insert_target, services, setup_db, user_token_for};
+
+    fn forbidden<T>(result: poem::Result<T>) -> bool {
+        result
+            .err()
+            .is_some_and(|e| e.status() == poem::http::StatusCode::FORBIDDEN)
+    }
+
+    fn approve(scope: ApprovalScope, target: &str) -> Json<ApproveSessionRequest> {
+        Json(ApproveSessionRequest {
+            scope,
+            target: target.into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_resolves_session_approvals_only_for_its_own_targets() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = uuid::Uuid::new_v4();
+        let svc = || user_token_for("svc", svc_id);
+        let own = insert_target(&db, "own").await;
+        warpgate_db_entities::Target::ActiveModel {
+            id: Set(own.id),
+            creator_user_id: Set(Some(svc_id)),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+        insert_target(&db, "foreign").await;
+        let session = || Path(UserSessionId(uuid::Uuid::new_v4()));
+
+        // Another's target, an empty name and a missing name are refused.
+        for name in ["foreign", "", "no-such-target"] {
+            let limited = admin_as(&services, svc()).await;
+            assert!(forbidden(
+                Api.api_reject(
+                    limited,
+                    session(),
+                    Json(RejectSessionRequest {
+                        target: name.into()
+                    })
+                )
+                .await
+            ));
+            let limited = admin_as(&services, svc()).await;
+            assert!(forbidden(
+                Api.api_approve(limited, session(), approve(ApprovalScope::Target, name))
+                    .await
+            ));
+        }
+
+        // Its own target passes the guard (then finds no pending approval).
+        for scope in [ApprovalScope::Once, ApprovalScope::Target] {
+            let limited = admin_as(&services, svc()).await;
+            assert!(matches!(
+                Api.api_approve(limited, session(), approve(scope, "own"))
+                    .await,
+                Ok(ActionResponse::NotFound)
+            ));
+        }
+
+        // A grant for all targets reaches past its own target: refused, even
+        // when the named target is its own.
+        let limited = admin_as(&services, svc()).await;
+        assert!(forbidden(
+            Api.api_approve(
+                limited,
+                session(),
+                approve(ApprovalScope::AllTargets, "own")
+            )
+            .await
+        ));
+
+        // Callers that are not limited are unchanged.
+        for auth in [
+            RequestAuthorization::AdminToken,
+            user_token_for("other", uuid::Uuid::new_v4()),
+        ] {
+            let admin = admin_as(&services, auth).await;
+            assert!(matches!(
+                Api.api_approve(
+                    admin,
+                    session(),
+                    approve(ApprovalScope::AllTargets, "foreign")
+                )
+                .await,
+                Ok(ActionResponse::NotFound)
+            ));
+        }
+    }
 }

@@ -17,6 +17,7 @@ use super::AdminContext;
 use super::targets::maybe_redacted_target;
 use crate::api::common::{
     case_insensitive_search, limited_caller_target_ids, require_access_role_names,
+    require_not_role_limited,
 };
 
 #[derive(ApiResponse)]
@@ -70,6 +71,9 @@ impl ListApi {
     ) -> Result<CreateRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesCreate)?;
         require_access_role_names(&admin, "create access role", &[&body.name]).await?;
+        if body.is_default == Some(true) {
+            require_not_role_limited(&admin, "make an access role a default role").await?;
+        }
 
         match store::create(&admin.services().db, &body).await {
             Ok(role) => Ok(CreateRoleResponse::Created(Json(role.into()))),
@@ -165,6 +169,13 @@ impl DetailApi {
             return Ok(UpdateRoleResponse::NotFound);
         };
         require_access_role_names(&admin, "edit access role", &[&role.name, &body.name]).await?;
+        if body
+            .is_default
+            .is_some_and(|wanted| wanted != role.is_default)
+        {
+            require_not_role_limited(&admin, "change whether an access role is a default role")
+                .await?;
+        }
 
         match store::update(&admin.services().db, id.0, &body).await {
             Ok(role) => Ok(UpdateRoleResponse::Ok(Json(role.into()))),
@@ -468,5 +479,85 @@ mod target_owner_tests {
             names(user_token_for("other", Uuid::new_v4())).await,
             ["foreign", "own"]
         );
+    }
+}
+
+#[cfg(test)]
+mod default_role_tests {
+    use sea_orm::EntityTrait;
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, insert_role, services, setup_db, user_token};
+
+    fn data(name: &str, is_default: Option<bool>) -> Json<RoleDataRequest> {
+        Json(RoleDataRequest {
+            name: name.into(),
+            description: None,
+            is_default,
+        })
+    }
+
+    fn limited_action<T>(result: &Result<T, WarpgateError>) -> bool {
+        matches!(result, Err(WarpgateError::AccessRolePrefixLimited))
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_set_or_change_the_default_flag() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let plain = insert_role(&db, "team-a/plain").await;
+
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(limited_action(
+            &ListApi
+                .api_create_role(limited, data("team-a/new", Some(true)))
+                .await
+        ));
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(
+            ListApi
+                .api_create_role(limited, data("team-a/new", Some(false)))
+                .await
+                .is_ok()
+        );
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(limited_action(
+            &DetailApi
+                .api_update_role(limited, data("team-a/plain", Some(true)), Path(plain.id))
+                .await
+        ));
+        // Leaving the flag alone, or sending its current value, is not a change.
+        for flag in [None, Some(false)] {
+            let limited = admin_as(&services, user_token("svc")).await;
+            assert!(
+                DetailApi
+                    .api_update_role(limited, data("team-a/plain", flag), Path(plain.id))
+                    .await
+                    .is_ok()
+            );
+        }
+        let stored = Role::Entity::find_by_id(plain.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.is_default);
+
+        // Unlimited callers may set it.
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(
+            DetailApi
+                .api_update_role(admin, data("team-a/plain", Some(true)), Path(plain.id))
+                .await
+                .is_ok()
+        );
+        // Once it is a default role, a limited user cannot turn it off.
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(limited_action(
+            &DetailApi
+                .api_update_role(limited, data("team-a/plain", Some(false)), Path(plain.id))
+                .await
+        ));
     }
 }

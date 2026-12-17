@@ -6,6 +6,7 @@ use sea_orm::{
     ColumnTrait, Condition, DbBackend, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter,
 };
 use tracing::warn;
+use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
@@ -74,9 +75,13 @@ async fn caller_role_prefix(
     Some((full.username().to_owned(), prefix.to_owned()))
 }
 
-/// The prefix `username` is limited to (matched exactly, with case).
+/// The prefix `username` is limited to (names are matched ignoring case, as
+/// account names are everywhere else).
 fn prefix_for<'a>(prefixes: &'a BTreeMap<String, String>, username: &str) -> Option<&'a str> {
-    prefixes.get(username).map(String::as_str)
+    prefixes
+        .iter()
+        .find(|(name, _)| username_eq_ci(name, username))
+        .map(|(_, prefix)| prefix.as_str())
 }
 
 /// The first of `role_names` that a user limited to `prefix` may not touch.
@@ -85,6 +90,13 @@ fn name_outside_prefix<'a>(prefix: &str, role_names: &[&'a str]) -> Option<&'a s
         .iter()
         .copied()
         .find(|name| !name.starts_with(prefix))
+}
+
+/// The role-name prefix the request's caller is limited to, if any.
+pub async fn caller_prefix(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Option<String> {
+    caller_role_prefix(ctx).await.map(|(_, prefix)| prefix)
 }
 
 /// Refuses a caller limited by `http.access_role_name_prefixes` unless every
@@ -192,7 +204,9 @@ pub async fn require_target_owned(
     refuse_unless_owned(ctx, &username, &prefix, action, &target)
 }
 
-/// [`require_target_owned`] for a target named rather than identified.
+/// [`require_target_owned`] for a target named rather than identified. A limited
+/// caller is refused a name that is empty or matches no target: the approval
+/// request carries only the name, so there is nothing to prove ownership of.
 pub async fn require_target_name_owned(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
     action: &str,
@@ -206,7 +220,11 @@ pub async fn require_target_name_owned(
         .one(&ctx.services().db)
         .await?
     else {
-        return Ok(());
+        warn!(
+            username,
+            action, target_name, prefix, "Refusing request: no target of that name"
+        );
+        return Err(WarpgateError::TargetNotOwned);
     };
     refuse_unless_owned(ctx, &username, &prefix, action, &target)
 }
@@ -274,16 +292,20 @@ pub async fn require_may_rename_user(
 
 /// Refuses a caller limited by `http.access_role_name_prefixes` a change to
 /// another user's account (record, credentials, roles, deletion) unless the
-/// caller created that user and it holds no admin role and every access role the user holds has a name
-/// that starts with the caller's prefix. Otherwise the caller could set a
+/// caller created that user, and that user holds no admin role, holds at least
+/// one access role, and every access role the user holds has a name that
+/// starts with the caller's prefix. Otherwise the caller could set a
 /// credential on a user with wider access and sign in as that user. A user
-/// with no roles passes; a caller's own account is not covered here. An access
-/// role counts as held until it is revoked, expired or not. Used by
-/// `guard_user_mutation`, so it covers every route behind it.
+/// with no roles is refused too, unless `allow_no_roles` (the route that adds
+/// a role, which checks the role itself). A caller's own account is not
+/// covered here. An access role counts as held until it is revoked, expired or
+/// not. Used by the user-mutation guards, so it covers every route behind
+/// them.
 pub async fn require_may_change_user(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
     action: &str,
     user_id: uuid::Uuid,
+    allow_no_roles: bool,
 ) -> Result<(), WarpgateError> {
     let Some((username, prefix)) = caller_role_prefix(ctx).await else {
         return Ok(());
@@ -322,7 +344,7 @@ pub async fn require_may_change_user(
         .await?;
     let names: Vec<&str> = roles.iter().map(|role| role.name.as_str()).collect();
     let outside = name_outside_prefix(&prefix, &names);
-    if admin_roles == 0 && outside.is_none() {
+    if admin_roles == 0 && outside.is_none() && (allow_no_roles || !names.is_empty()) {
         return Ok(());
     }
     warn!(
@@ -331,7 +353,7 @@ pub async fn require_may_change_user(
         %user_id,
         role_name = outside.unwrap_or_default(),
         prefix,
-        "Refusing request: the user holds an admin role or an access role outside the caller's prefix"
+        "Refusing request: the user holds an admin role, no access role, or an access role outside the caller's prefix"
     );
     Err(match outside {
         Some(_) => WarpgateError::AccessRoleOutsidePrefix(prefix),
@@ -480,10 +502,12 @@ mod role_prefix_tests {
     use crate::api::test_support::{context, services, setup_db, user_token};
 
     #[test]
-    fn prefix_is_looked_up_by_exact_username() {
+    fn prefix_is_looked_up_by_username_ignoring_case() {
         let map = BTreeMap::from([("Svc".to_owned(), "a-".to_owned())]);
         assert_eq!(prefix_for(&map, "Svc"), Some("a-"));
-        assert_eq!(prefix_for(&map, "svc"), None);
+        assert_eq!(prefix_for(&map, "svc"), Some("a-"));
+        assert_eq!(prefix_for(&map, "SVC"), Some("a-"));
+        assert_eq!(prefix_for(&map, "other"), None);
         assert_eq!(prefix_for(&map, "Svc "), None);
         assert_eq!(prefix_for(&BTreeMap::new(), "Svc"), None);
     }
@@ -522,7 +546,7 @@ mod role_prefix_tests {
         for (auth, limited) in [
             (user_token("svc"), true),
             (session, true),
-            (user_token("Svc"), false),
+            (user_token("SVC"), true),
             (user_token("other"), false),
             (RequestAuthorization::AdminToken, false),
             (RequestAuthorization::ClusterPeer, false),
@@ -598,7 +622,7 @@ mod change_user_tests {
     }
 
     #[tokio::test]
-    async fn a_limited_caller_changes_only_users_whose_roles_are_all_inside_its_prefix() {
+    async fn a_limited_caller_changes_only_users_with_roles_all_inside_its_prefix() {
         let db = setup_db().await;
         let services = services(&db, &[("svc", "team-a/")]).await;
         let svc_id = uuid::Uuid::new_v4();
@@ -628,14 +652,14 @@ mod change_user_tests {
 
         let limited = context(&services, user_token_for("svc", svc_id)).await;
         for (user, allowed) in [
-            (&none, true),
+            (&none, false),
             (&inside, true),
-            (&revoked, true),
+            (&revoked, false),
             (&mixed, false),
             (&outside, false),
             (&admin, false),
         ] {
-            let result = require_may_change_user(&limited, "test", user.id).await;
+            let result = require_may_change_user(&limited, "test", user.id, false).await;
             assert_eq!(result.is_ok(), allowed, "{}", user.username);
             if !allowed {
                 assert!(matches!(
@@ -646,6 +670,21 @@ mod change_user_tests {
             }
         }
 
+        // The route that adds a role lets a user with no role yet receive one, and
+        // nothing else changes: users that hold an admin role, or a role
+        // outside the prefix, are still refused.
+        for (user, allowed) in [
+            (&none, true),
+            (&revoked, true),
+            (&inside, true),
+            (&mixed, false),
+            (&outside, false),
+            (&admin, false),
+        ] {
+            let result = require_may_change_user(&limited, "test", user.id, true).await;
+            assert_eq!(result.is_ok(), allowed, "{} (role add)", user.username);
+        }
+
         // Callers that are not limited change anyone.
         for auth in [
             RequestAuthorization::AdminToken,
@@ -654,7 +693,11 @@ mod change_user_tests {
         ] {
             let ctx = context(&services, auth).await;
             for user in [&mixed, &outside, &admin] {
-                assert!(require_may_change_user(&ctx, "test", user.id).await.is_ok());
+                assert!(
+                    require_may_change_user(&ctx, "test", user.id, false)
+                        .await
+                        .is_ok()
+                );
             }
         }
     }
@@ -671,7 +714,11 @@ mod change_user_tests {
             username: "svc".into(),
         });
         let ctx = context(&services, session).await;
-        assert!(require_may_change_user(&ctx, "test", svc.id).await.is_ok());
+        assert!(
+            require_may_change_user(&ctx, "test", svc.id, false)
+                .await
+                .is_ok()
+        );
     }
 }
 
@@ -704,19 +751,25 @@ mod user_route_guard_tests {
             for block in source.split("#[oai(").skip(1) {
                 let attrs = block.split(")]").next().unwrap_or(block);
                 let under_user = attrs.contains("path = \"/users/:");
-                let mutating = ["\"post\"", "\"put\"", "\"delete\""]
+                let mutating = ["\"post\"", "\"put\"", "\"patch\"", "\"delete\""]
                     .iter()
                     .any(|m| attrs.contains(&format!("method = {m}")));
                 if under_user && mutating {
                     checked += 1;
                     assert!(
-                        attrs.contains("guard_user_mutation"),
+                        attrs.contains("guard_user_mutation")
+                            || attrs.contains("guard_user_role_add"),
                         "{file}: a mutating user route lacks the guard: {attrs}"
                     );
                 }
             }
         }
         assert!(checked >= 20, "only {checked} routes found");
+        // Only the role-add route may take a user with no roles.
+        let allowing = include_str!("users.rs")
+            .matches("transform = \"guard_user_role_add\"")
+            .count();
+        assert_eq!(allowing, 1);
     }
 }
 
@@ -781,6 +834,13 @@ mod target_owner_tests {
             require_target_name_owned(&limited, "t", "foreign").await,
             Err(WarpgateError::TargetNotOwned)
         ));
+        // A name that is empty or matches no target is refused, not passed.
+        for name in ["", "no-such-target"] {
+            assert!(matches!(
+                require_target_name_owned(&limited, "t", name).await,
+                Err(WarpgateError::TargetNotOwned)
+            ));
+        }
         assert!(!target_hidden_from_caller(&limited, own.id).await.unwrap());
         assert!(
             target_hidden_from_caller(&limited, foreign.id)
@@ -816,6 +876,11 @@ mod target_owner_tests {
                     .await
                     .is_ok()
             );
+            assert!(
+                require_target_name_owned(&ctx, "t", "no-such-target")
+                    .await
+                    .is_ok()
+            );
             assert!(!target_hidden_from_caller(&ctx, foreign.id).await.unwrap());
             assert_eq!(limited_caller_target_ids(&ctx).await.unwrap(), None);
             assert_eq!(limited_caller_target_names(&ctx).await.unwrap(), None);
@@ -832,22 +897,26 @@ mod target_owner_tests {
         let unowned = insert_user(&db, "unowned").await;
 
         let limited = context(&services, user_token_for("svc", svc_id)).await;
-        assert!(require_may_change_user(&limited, "t", own.id).await.is_ok());
+        assert!(
+            require_may_change_user(&limited, "t", own.id, true)
+                .await
+                .is_ok()
+        );
         for user in [&by_other, &unowned] {
             assert!(matches!(
-                require_may_change_user(&limited, "t", user.id).await,
+                require_may_change_user(&limited, "t", user.id, true).await,
                 Err(WarpgateError::UserNotOwned)
             ));
         }
         // A user recreated under the same name does not inherit the accounts.
         let recreated = context(&services, user_token_for("svc", uuid::Uuid::new_v4())).await;
         assert!(matches!(
-            require_may_change_user(&recreated, "t", own.id).await,
+            require_may_change_user(&recreated, "t", own.id, true).await,
             Err(WarpgateError::UserNotOwned)
         ));
         // A user that does not exist is left to the route's own 404.
         assert!(
-            require_may_change_user(&limited, "t", uuid::Uuid::new_v4())
+            require_may_change_user(&limited, "t", uuid::Uuid::new_v4(), true)
                 .await
                 .is_ok()
         );
@@ -858,7 +927,11 @@ mod target_owner_tests {
         ] {
             let ctx = context(&services, auth).await;
             for user in [&own, &by_other, &unowned] {
-                assert!(require_may_change_user(&ctx, "t", user.id).await.is_ok());
+                assert!(
+                    require_may_change_user(&ctx, "t", user.id, true)
+                        .await
+                        .is_ok()
+                );
             }
         }
     }
