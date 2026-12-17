@@ -10,7 +10,7 @@ use poem_openapi::auth::ApiKey;
 use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
 use warpgate_common_http::{AuthenticatedRequestContext, RequestAuthorization};
 
-use super::common::{admin_permission_set, user_admin_permission_set};
+use super::common::{admin_permission_set, require_may_change_user, user_admin_permission_set};
 
 /// Proof that a specific [`AdminPermission`] was checked. Minted only by
 /// [`AdminContext::require`]; take it where a permission must have been verified so
@@ -226,6 +226,8 @@ pub fn guard_user_mutation(ep: impl Endpoint) -> impl Endpoint {
         if !caller.is_superset_of(target) {
             return Err(WarpgateError::TargetUserOutranksAdmin.into());
         }
+        let action = format!("{} {}", req.method(), req.uri().path());
+        require_may_change_user(ctx, &action, user_id).await?;
         Ok(req)
     })
 }
