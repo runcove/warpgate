@@ -23,7 +23,9 @@ use warpgate_db_entities::{
     User, UserAdminRoleAssignment, UserRoleAssignment,
 };
 
-use super::{AdminContext, guard_user_mutation, guard_user_removal, guard_user_role_add};
+use super::{
+    AdminContext, guard_user_delete, guard_user_mutation, guard_user_removal, guard_user_role_add,
+};
 use crate::api::common::{
     caller_prefix, case_insensitive_search, require_access_role_names, require_may_rename_user,
     require_not_role_limited, warn_role_outside_creator_prefix,
@@ -606,7 +608,7 @@ impl DetailApi {
         path = "/users/:id",
         method = "delete",
         operation_id = "delete_user",
-        transform = "guard_user_removal"
+        transform = "guard_user_delete"
     )]
     async fn api_delete_user(
         &self,

@@ -217,6 +217,12 @@ pub fn guard_user_removal(ep: impl Endpoint) -> impl Endpoint {
 
 /// [`guard_user_removal`] for the route that adds an access role to a user:
 /// a user with no roles yet may receive one, since the role is checked on its own.
+/// [`guard_user_mutation`] for deleting a user: only a user the caller
+/// created, holding no admin role and no access role outside its prefix.
+pub fn guard_user_delete(ep: impl Endpoint) -> impl Endpoint {
+    guard_user_mutation_inner(ep, UserChange::OwnedDelete)
+}
+
 pub fn guard_user_role_add(ep: impl Endpoint) -> impl Endpoint {
     guard_user_mutation_inner(ep, UserChange::RoleAdd)
 }

@@ -502,6 +502,9 @@ pub enum UserChange {
     /// A removal or a role call (revoke a role, delete a key, delete the user):
     /// a user the caller created, or any user that passes the role rule.
     OwnedOrInPrefix,
+    /// Deleting a user: only a user the caller created, holding no admin role
+    /// and no live access role outside the prefix (it may hold none).
+    OwnedDelete,
     /// Adding an access role: any user that passes the role rule, a user the
     /// caller created that holds no admin role and no live role outside the
     /// prefix (it may hold none), or a user that never had a role row.
@@ -539,7 +542,8 @@ pub async fn require_may_change_user(
     let owned = user
         .as_ref()
         .is_some_and(|user| owns_target(ctx.auth.user_id(), user.creator_user_id));
-    if user.is_some() && !owned && change == UserChange::OwnedOnly {
+    if user.is_some() && !owned && matches!(change, UserChange::OwnedOnly | UserChange::OwnedDelete)
+    {
         warn!(
             username,
             action,
@@ -548,12 +552,6 @@ pub async fn require_may_change_user(
             "Refusing request: the user was not created by this caller"
         );
         return Err(WarpgateError::UserNotOwned);
-    }
-    // Removals only take access away: a user the caller created passes them
-    // whatever it holds. Adding a role to such a user still needs no admin role
-    // and no live role outside the prefix.
-    if owned && change == UserChange::OwnedOrInPrefix {
-        return Ok(());
     }
     let admin_roles = UserAdminRoleAssignment::Entity::find()
         .filter(UserAdminRoleAssignment::Column::UserId.eq(user_id))
@@ -583,10 +581,14 @@ pub async fn require_may_change_user(
             .count(db)
             .await?
             == 0;
-    let owned_role_add = owned && change == UserChange::RoleAdd;
+    // A user the caller created passes every call but a credential addition or
+    // record edit with no roles, so long as it holds no admin role and no live
+    // role outside the prefix: once an unlimited admin grants it one, the
+    // caller can no longer change it.
+    let owned_any_roles = owned && change != UserChange::OwnedOnly;
     if admin_roles == 0
         && outside.is_none()
-        && (never_had_a_role || owned_role_add || !names.is_empty())
+        && (never_had_a_role || owned_any_roles || !names.is_empty())
     {
         return Ok(());
     }
@@ -926,11 +928,27 @@ mod change_user_tests {
         make_admin(&db, admin.id).await;
 
         for user in [&fresh, &in_only] {
-            assert!(
-                require_may_change_user(&limited, "t", user.id, UserChange::RoleAdd)
-                    .await
-                    .is_ok()
-            );
+            for change in [
+                UserChange::RoleAdd,
+                UserChange::OwnedOrInPrefix,
+                UserChange::OwnedDelete,
+            ] {
+                assert!(
+                    require_may_change_user(&limited, "t", user.id, change)
+                        .await
+                        .is_ok()
+                );
+            }
+        }
+        // A user it did not create, even one with no roles, is never deleted.
+        let foreign = insert_user(&db, "foreign").await;
+        let foreign_in = insert_user(&db, "foreign-in").await;
+        grant(&db, foreign_in.id, &inside).await;
+        for user in [&foreign, &foreign_in] {
+            assert!(matches!(
+                require_may_change_user(&limited, "t", user.id, UserChange::OwnedDelete).await,
+                Err(warpgate_common::WarpgateError::UserNotOwned)
+            ));
         }
         for user in [&mixed, &admin] {
             assert!(
@@ -938,12 +956,15 @@ mod change_user_tests {
                     .await
                     .is_err()
             );
-            // Removals only take access away and stay allowed on an own user.
-            assert!(
-                require_may_change_user(&limited, "t", user.id, UserChange::OwnedOrInPrefix)
-                    .await
-                    .is_ok()
-            );
+            // Once it holds an admin role or a role outside the prefix, the
+            // caller can no longer remove its keys or delete it either.
+            for change in [UserChange::OwnedOrInPrefix, UserChange::OwnedDelete] {
+                assert!(
+                    require_may_change_user(&limited, "t", user.id, change)
+                        .await
+                        .is_err()
+                );
+            }
         }
     }
 
@@ -1138,7 +1159,8 @@ mod user_route_guard_tests {
                     assert!(
                         attrs.contains("guard_user_mutation")
                             || attrs.contains("guard_user_removal")
-                            || attrs.contains("guard_user_role_add"),
+                            || attrs.contains("guard_user_role_add")
+                            || attrs.contains("guard_user_delete"),
                         "{file}: a mutating user route lacks the guard: {attrs}"
                     );
                 }
@@ -1163,7 +1185,14 @@ mod user_route_guard_tests {
         .iter()
         .map(|source| source.matches("transform = \"guard_user_removal\"").count())
         .sum();
-        assert_eq!(removing, 3);
+        assert_eq!(removing, 2);
+        // Deleting a user takes only a user the caller created.
+        assert_eq!(
+            include_str!("users.rs")
+                .matches("transform = \"guard_user_delete\"")
+                .count(),
+            1
+        );
     }
 }
 

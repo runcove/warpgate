@@ -12,8 +12,8 @@ mod secret_backends;
 mod admin_scheme;
 pub(crate) mod common;
 pub(crate) use admin_scheme::{
-    AdminContext, ClusterOrAdminContext, guard_user_mutation, guard_user_removal,
-    guard_user_role_add,
+    AdminContext, ClusterOrAdminContext, guard_user_delete, guard_user_mutation,
+    guard_user_removal, guard_user_role_add,
 };
 pub use common::admin_permission_set;
 mod known_hosts_detail;

@@ -648,11 +648,13 @@ pub struct HttpConfig {
     ///   and add them to or remove them from targets, only when every role the
     ///   request touches (the current and the new name, on a rename) has a name
     ///   that starts with its prefix.
-    /// - Revoking another user's access role, deleting a public key
-    ///   credential, and deleting the user are allowed when the user is one it
-    ///   created, or when the user passes the role rule: no admin role, at
-    ///   least one access role that is not revoked, and every such role starts
-    ///   with the prefix.
+    /// - Revoking another user's access role and deleting a public key
+    ///   credential are allowed when the user passes the role rule (no admin
+    ///   role, at least one access role that is not revoked, and every such
+    ///   role starts with the prefix), or is one it created that holds no
+    ///   admin role and no role outside the prefix that is not revoked.
+    /// - Deleting a user needs a user it created that holds no admin role and
+    ///   no role outside the prefix that is not revoked.
     /// - Adding an access role to another user, or changing one (its expiry,
     ///   or clearing its revocation), needs a user that passes the role rule,
     ///   or a user it created that holds no admin role and no role outside the
@@ -703,7 +705,8 @@ pub struct HttpConfig {
     ///
     /// Do not list an account yet: a listed account can still reach targets
     /// and users it does not own through ticket users, target addresses, jump
-    /// hosts and secret references.
+    /// hosts and secret references, and reads such as users, credentials,
+    /// roles and logs are not filtered.
     ///
     /// The rules are checked when a listed user writes. Credentials it set on
     /// a user it created stay with that user if an unlimited admin later grants
