@@ -655,9 +655,20 @@ pub struct HttpConfig {
     /// - A user it creates, or imports from LDAP, gets only the default roles
     ///   inside its prefix. It cannot make a role a default role or stop it
     ///   being one.
-    /// - It cannot manage admin roles or assign them, create or delete
-    ///   tickets, approve or deny ticket requests, resolve session approvals,
-    ///   or unlock a locked user.
+    /// - It cannot manage admin roles or assign them, or unlock a locked user.
+    /// - It can create, rename and delete target groups, and read them, only
+    ///   when their names start with its prefix; a target's group can be set
+    ///   to such a group or to none.
+    /// - Each target and each user records the user that created it, in a
+    ///   column that is not part of any API payload. Existing rows have no
+    ///   creator and there is no backfill; the admin token and config sync
+    ///   leave it empty. The user may edit, delete, attach roles to, read the
+    ///   host keys of, issue tickets for and resolve ticket requests and
+    ///   session approvals on only the targets it created (a session approval
+    ///   for all targets is refused), and list only those. Every change to
+    ///   another user's account also needs a user it created, on top of the
+    ///   role rule above. A target or user with no creator is refused to every
+    ///   listed user.
     ///
     /// A start-up error is raised for an empty username or prefix, one with
     /// leading or trailing whitespace, two usernames equal ignoring case, and
@@ -670,10 +681,8 @@ pub struct HttpConfig {
     /// approval or termination, ticket requests, or the session and recording
     /// views.
     ///
-    /// Targets are not limited by name: a listed user's token can still add an
-    /// in-prefix role to any target, create a user, give it that role and sign
-    /// in to that target. Do not list an account until a follow-up limits
-    /// listed users to the targets and users they created.
+    /// A listed user can therefore add an in-prefix role only to targets it
+    /// created, and sign in only as users it created, with the roles above.
     #[serde(default)]
     pub access_role_name_prefixes: BTreeMap<String, String>,
 
