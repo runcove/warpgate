@@ -16,6 +16,7 @@ use warpgate_db_entities::Target::fuzzy_filter_targets;
 use warpgate_db_entities::{KnownHost, Role, Target, TargetGroup};
 
 use super::AdminContext;
+use crate::api::common::require_access_role_names;
 
 /// Why an HTTP target's `unix_socket` cannot be served by this Warpgate, if
 /// it cannot.
@@ -481,6 +482,22 @@ enum DeleteTargetRoleResponse {
 
 pub struct RolesApi;
 
+/// Loads the role and holds a caller limited to a role-name prefix to it. A
+/// role that does not exist is left to the store, which answers as before.
+async fn require_target_role_allowed(
+    admin: &AdminContext,
+    action: &str,
+    role_id: Uuid,
+) -> Result<(), WarpgateError> {
+    let Some(role) = Role::Entity::find_by_id(role_id)
+        .one(&admin.services().db)
+        .await?
+    else {
+        return Ok(());
+    };
+    require_access_role_names(admin, action, &[&role.name]).await
+}
+
 #[OpenApi]
 impl RolesApi {
     #[oai(
@@ -522,6 +539,7 @@ impl RolesApi {
         role_id: Path<Uuid>,
     ) -> Result<AddTargetRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesAssign)?;
+        require_target_role_allowed(&admin, "add access role to target", role_id.0).await?;
 
         match store::add_role(&admin.services().db, id.0, role_id.0).await {
             Ok(()) => Ok(AddTargetRoleResponse::Created),
@@ -542,6 +560,7 @@ impl RolesApi {
         role_id: Path<Uuid>,
     ) -> Result<DeleteTargetRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesAssign)?;
+        require_target_role_allowed(&admin, "remove access role from target", role_id.0).await?;
 
         match store::remove_role(&admin.services().db, id.0, role_id.0).await {
             Ok(()) => {
@@ -701,5 +720,79 @@ mod tests {
                 "{binding}: {refusal:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod role_prefix_tests {
+    use warpgate_common_http::RequestAuthorization;
+    use warpgate_db_entities::TargetRoleAssignment;
+
+    use super::*;
+    use crate::api::test_support::{
+        admin_as, insert_role, insert_target, services, setup_db, user_token,
+    };
+
+    fn refused<T>(result: &Result<T, WarpgateError>) -> bool {
+        matches!(result, Err(WarpgateError::AccessRoleOutsidePrefix(_)))
+    }
+
+    async fn linked(db: &sea_orm::DatabaseConnection, target: Uuid, role: Uuid) -> bool {
+        TargetRoleAssignment::Entity::find_by_id((target, role))
+            .one(db)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_adds_and_removes_only_roles_inside_its_prefix() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let target = insert_target(&db, "web").await;
+        let inside = insert_role(&db, "team-a/ops").await;
+        let outside = insert_role(&db, "team-b/ops").await;
+        let api = RolesApi;
+
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(refused(
+            &api.api_add_target_role(limited, Path(target.id), Path(outside.id))
+                .await
+        ));
+        assert!(!linked(&db, target.id, outside.id).await);
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(
+            api.api_add_target_role(limited, Path(target.id), Path(inside.id))
+                .await
+                .is_ok()
+        );
+        assert!(linked(&db, target.id, inside.id).await);
+
+        // The unlimited admin token links the outside role; the limited user cannot unlink it.
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(
+            api.api_add_target_role(admin, Path(target.id), Path(outside.id))
+                .await
+                .is_ok()
+        );
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(refused(
+            &api.api_delete_target_role(limited, Path(target.id), Path(outside.id))
+                .await
+        ));
+        assert!(linked(&db, target.id, outside.id).await);
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(
+            api.api_delete_target_role(limited, Path(target.id), Path(inside.id))
+                .await
+                .is_ok()
+        );
+        assert!(!linked(&db, target.id, inside.id).await);
+        let other = admin_as(&services, user_token("someone-else")).await;
+        assert!(
+            api.api_delete_target_role(other, Path(target.id), Path(outside.id))
+                .await
+                .is_ok()
+        );
     }
 }
