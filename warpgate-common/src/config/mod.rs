@@ -336,6 +336,29 @@ impl AdminPermissionSet {
         Self(AdminPermission::SessionsView.bit() | AdminPermission::RecordingsView.bit())
     }
 
+    /// What a user listed in `http.access_role_name_prefixes` may hold, whatever
+    /// its admin roles grant: managing targets, users, access roles and tickets,
+    /// each further limited by the prefix rules. Never configuration, admin
+    /// roles, session approval or termination, ticket requests, or the session
+    /// and recording views.
+    #[must_use]
+    pub const fn limited_subset() -> Self {
+        Self(
+            AdminPermission::TargetsCreate.bit()
+                | AdminPermission::TargetsEdit.bit()
+                | AdminPermission::TargetsDelete.bit()
+                | AdminPermission::UsersCreate.bit()
+                | AdminPermission::UsersEdit.bit()
+                | AdminPermission::UsersDelete.bit()
+                | AdminPermission::AccessRolesCreate.bit()
+                | AdminPermission::AccessRolesEdit.bit()
+                | AdminPermission::AccessRolesDelete.bit()
+                | AdminPermission::AccessRolesAssign.bit()
+                | AdminPermission::TicketsCreate.bit()
+                | AdminPermission::TicketsDelete.bit(),
+        )
+    }
+
     /// The permissions in both `self` and `other`.
     #[must_use]
     pub const fn intersection(self, other: Self) -> Self {
@@ -641,10 +664,16 @@ pub struct HttpConfig {
     /// two prefixes where one starts with the other (including equal ones).
     /// A name that matches no user is logged as a warning at start-up.
     ///
-    /// Do not list an account whose client creates tickets or manages targets
-    /// until a follow-up limits listed users to the targets and users they
-    /// created. Until then such an account is refused tickets and is not
-    /// limited on targets.
+    /// Whatever its admin roles grant, a listed user holds at most the target,
+    /// user, access role and ticket permissions. It never holds configuration
+    /// (known hosts, LDAP, parameters, IP unblock), admin roles, session
+    /// approval or termination, ticket requests, or the session and recording
+    /// views.
+    ///
+    /// Targets are not limited by name: a listed user's token can still add an
+    /// in-prefix role to any target, create a user, give it that role and sign
+    /// in to that target. Do not list an account until a follow-up limits
+    /// listed users to the targets and users they created.
     #[serde(default)]
     pub access_role_name_prefixes: BTreeMap<String, String>,
 

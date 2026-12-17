@@ -31,8 +31,13 @@ pub async fn admin_permission_set(
     };
 
     let set = user_admin_permission_set(&ctx.services().db, full.user_id()).await?;
+    let config = ctx.services().config.lock().await;
+    let set = mask_limited_set(
+        set,
+        full.username(),
+        &config.store.http.access_role_name_prefixes,
+    );
     if let RequestAuthorization::UserToken { username, .. } = &ctx.auth {
-        let config = ctx.services().config.lock().await;
         return Ok(mask_user_token_set(
             set,
             username,
@@ -40,6 +45,20 @@ pub async fn admin_permission_set(
         ));
     }
     Ok(set)
+}
+
+/// Limits a user listed in `http.access_role_name_prefixes` to
+/// [`AdminPermissionSet::limited_subset`], whatever its admin roles grant.
+fn mask_limited_set(
+    set: AdminPermissionSet,
+    username: &str,
+    prefixes: &BTreeMap<String, String>,
+) -> AdminPermissionSet {
+    if prefix_for(prefixes, username).is_some() {
+        set.intersection(AdminPermissionSet::limited_subset())
+    } else {
+        set
+    }
 }
 
 /// Limits the admin permissions of a user's API token to the read-only views, unless the
@@ -313,9 +332,67 @@ pub fn json_as_text<C: ColumnTrait>(backend: DbBackend, column: C) -> SimpleExpr
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use warpgate_common::{AdminPermission, AdminPermissionSet};
 
-    use super::mask_user_token_set;
+    use super::{mask_limited_set, mask_user_token_set};
+
+    fn prefixes() -> BTreeMap<String, String> {
+        BTreeMap::from([("svc-limited".to_owned(), "lim-".to_owned())])
+    }
+
+    #[test]
+    fn limited_user_holds_only_the_limited_subset() {
+        let masked = mask_limited_set(AdminPermissionSet::all(), "Svc-Limited", &prefixes());
+        assert_eq!(masked, AdminPermissionSet::limited_subset());
+        for perm in [
+            AdminPermission::ConfigEdit,
+            AdminPermission::AdminRolesManage,
+            AdminPermission::ApproveSessions,
+            AdminPermission::SessionsTerminate,
+            AdminPermission::TicketRequestsManage,
+            AdminPermission::SessionsView,
+            AdminPermission::RecordingsView,
+        ] {
+            assert!(!masked.contains(perm), "{perm:?} must not be held");
+        }
+        for perm in [
+            AdminPermission::TargetsCreate,
+            AdminPermission::TargetsEdit,
+            AdminPermission::TargetsDelete,
+            AdminPermission::UsersCreate,
+            AdminPermission::UsersEdit,
+            AdminPermission::UsersDelete,
+            AdminPermission::AccessRolesCreate,
+            AdminPermission::AccessRolesEdit,
+            AdminPermission::AccessRolesDelete,
+            AdminPermission::AccessRolesAssign,
+            AdminPermission::TicketsCreate,
+            AdminPermission::TicketsDelete,
+        ] {
+            assert!(masked.contains(perm), "{perm:?} must stay held");
+        }
+    }
+
+    #[test]
+    fn limited_mask_never_adds_a_permission() {
+        let none = mask_limited_set(AdminPermissionSet::none(), "svc-limited", &prefixes());
+        assert_eq!(none, AdminPermissionSet::none());
+        let one = AdminPermissionSet::all().intersection(AdminPermissionSet::token_subset());
+        assert_eq!(
+            mask_limited_set(one, "svc-limited", &prefixes()),
+            AdminPermissionSet::none()
+        );
+    }
+
+    #[test]
+    fn unlisted_user_keeps_its_set() {
+        let set = mask_limited_set(AdminPermissionSet::all(), "alice", &prefixes());
+        assert_eq!(set, AdminPermissionSet::all());
+        let set = mask_limited_set(AdminPermissionSet::all(), "alice", &BTreeMap::new());
+        assert_eq!(set, AdminPermissionSet::all());
+    }
 
     #[test]
     fn user_token_admin_set_is_masked() {
