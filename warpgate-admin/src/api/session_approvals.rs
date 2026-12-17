@@ -14,7 +14,7 @@ use warpgate_core::cluster::{ClusterNotification, refresh_notification_stream};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 
 use super::AdminContext;
-use crate::api::common::require_admin_permission;
+use crate::api::common::{require_admin_permission, require_not_role_limited};
 use crate::approvals::{Approver, find_pending_approval, resolve_pending_approval};
 
 pub struct Api;
@@ -126,6 +126,7 @@ impl Api {
         body: Json<ApproveSessionRequest>,
     ) -> poem::Result<ActionResponse> {
         admin.require(AdminPermission::ApproveSessions)?;
+        require_not_role_limited(&admin, "resolve session approval").await?;
         resolve_inner(
             &admin,
             id,
@@ -147,6 +148,7 @@ impl Api {
         body: Json<RejectSessionRequest>,
     ) -> poem::Result<ActionResponse> {
         admin.require(AdminPermission::ApproveSessions)?;
+        require_not_role_limited(&admin, "resolve session approval").await?;
         resolve_inner(&admin, id, &body.target, ApprovalDecision::Rejected).await
     }
 }
@@ -162,4 +164,28 @@ pub async fn api_get_session_approvals_stream(
         ctx.services().cluster.subscribe(),
         |msg| matches!(msg, ClusterNotification::SessionApprovalsChanged).then(String::new),
     ))
+}
+
+#[cfg(test)]
+mod role_limit_tests {
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token};
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_resolve_session_approvals() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let limited = admin_as(&services, user_token("svc")).await;
+        let result = Api
+            .api_reject(
+                limited,
+                Path(UserSessionId(uuid::Uuid::new_v4())),
+                Json(RejectSessionRequest {
+                    target: "web".into(),
+                }),
+            )
+            .await;
+        let err = result.err().expect("refused");
+        assert_eq!(err.status(), poem::http::StatusCode::FORBIDDEN);
+    }
 }

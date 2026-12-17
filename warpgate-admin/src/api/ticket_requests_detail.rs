@@ -7,6 +7,7 @@ use warpgate_common_http::AuthenticatedRequestContext;
 use warpgate_core::ticket_requests::{approve_ticket_request, deny_ticket_request};
 
 use super::AdminContext;
+use crate::api::common::require_not_role_limited;
 use crate::api::ticket_request_details::{
     TicketRequestDetails, batch_resolve_ticket_request_names,
 };
@@ -52,6 +53,7 @@ impl Api {
         id: Path<Uuid>,
     ) -> Result<ApproveTicketRequestResponse, WarpgateError> {
         admin.require(AdminPermission::TicketRequestsManage)?;
+        require_not_role_limited(&admin, "resolve ticket request").await?;
 
         let uid = admin_user_id(&admin);
         match approve_ticket_request(&admin.services().db, id.0, uid).await? {
@@ -81,6 +83,7 @@ impl Api {
         body: Json<DenyTicketRequestBody>,
     ) -> Result<DenyTicketRequestResponse, WarpgateError> {
         admin.require(AdminPermission::TicketRequestsManage)?;
+        require_not_role_limited(&admin, "resolve ticket request").await?;
 
         let uid = admin_user_id(&admin);
         match deny_ticket_request(&admin.services().db, id.0, uid, body.reason.clone()).await? {
@@ -96,5 +99,33 @@ impl Api {
             }
             None => Ok(DenyTicketRequestResponse::NotFound),
         }
+    }
+}
+
+#[cfg(test)]
+mod role_limit_tests {
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token};
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_approve_or_deny_ticket_requests() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(matches!(
+            Api.api_approve_ticket_request(limited, Path(Uuid::new_v4()))
+                .await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(matches!(
+            Api.api_deny_ticket_request(
+                limited,
+                Path(Uuid::new_v4()),
+                Json(DenyTicketRequestBody { reason: None })
+            )
+            .await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
     }
 }

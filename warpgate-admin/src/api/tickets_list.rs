@@ -14,6 +14,7 @@ use warpgate_core::logging::AuditEvent;
 use warpgate_db_entities::{Target, Ticket, User};
 
 use super::AdminContext;
+use crate::api::common::require_not_role_limited;
 
 pub struct Api;
 
@@ -133,6 +134,7 @@ impl Api {
         use warpgate_db_entities::Ticket;
 
         admin.require(AdminPermission::TicketsCreate)?;
+        require_not_role_limited(&admin, "create ticket").await?;
 
         if web_reauth_required(&admin, session).await? {
             return Ok(CreateTicketResponse::ReauthRequired);

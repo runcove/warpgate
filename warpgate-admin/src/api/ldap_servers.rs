@@ -58,6 +58,7 @@ impl ImportApi {
         };
         let ldap_config = warpgate_ldap::LdapConfig::try_from(&server)?;
         let all_users = warpgate_ldap::list_users(&ldap_config).await?;
+        let role_prefix = super::common::caller_prefix(&admin).await;
         let mut imported = Vec::new();
         for dn in &body.dns {
             if let Some(user) = all_users.iter().find(|u| &u.dn == dn) {
@@ -81,7 +82,13 @@ impl ImportApi {
                         allowed_ip_ranges: Set(serde_json::Value::Null),
                     };
                     let created = values.insert(db).await?;
-                    super::users::on_user_created(db, &created, admin.auth.user_id()).await?;
+                    super::users::on_user_created(
+                        db,
+                        &created,
+                        admin.auth.user_id(),
+                        role_prefix.as_deref(),
+                    )
+                    .await?;
                     imported.push(user.username.clone());
                 }
             }

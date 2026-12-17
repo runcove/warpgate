@@ -203,7 +203,17 @@ impl std::ops::Deref for ClusterOrAdminContext {
 ///
 /// expects user ID as first path param
 pub fn guard_user_mutation(ep: impl Endpoint) -> impl Endpoint {
-    ep.before(|req| async move {
+    guard_user_mutation_inner(ep, false)
+}
+
+/// [`guard_user_mutation`] for the route that adds an access role to a user:
+/// a user with no roles yet may receive one, since the role is checked on its own.
+pub fn guard_user_role_add(ep: impl Endpoint) -> impl Endpoint {
+    guard_user_mutation_inner(ep, true)
+}
+
+fn guard_user_mutation_inner(ep: impl Endpoint, allow_no_roles: bool) -> impl Endpoint {
+    ep.before(move |req| async move {
         let Some(ctx) = req.data::<AuthenticatedRequestContext>() else {
             return Err(WarpgateError::NoAdminAccess.into());
         };
@@ -227,7 +237,7 @@ pub fn guard_user_mutation(ep: impl Endpoint) -> impl Endpoint {
             return Err(WarpgateError::TargetUserOutranksAdmin.into());
         }
         let action = format!("{} {}", req.method(), req.uri().path());
-        require_may_change_user(ctx, &action, user_id).await?;
+        require_may_change_user(ctx, &action, user_id, allow_no_roles).await?;
         Ok(req)
     })
 }

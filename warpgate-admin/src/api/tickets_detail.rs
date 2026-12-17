@@ -7,6 +7,7 @@ use warpgate_core::logging::AuditEvent;
 use warpgate_db_entities::{Target, User};
 
 use super::AdminContext;
+use crate::api::common::require_not_role_limited;
 
 pub struct Api;
 
@@ -34,6 +35,7 @@ impl Api {
         use warpgate_db_entities::Ticket;
 
         admin.require(AdminPermission::TicketsDelete)?;
+        require_not_role_limited(&admin, "delete ticket").await?;
 
         let db = &admin.services().db;
 
@@ -61,5 +63,29 @@ impl Api {
             .delete_ticket_closing_sessions(ticket.id)
             .await?;
         Ok(DeleteTicketResponse::Deleted)
+    }
+}
+
+#[cfg(test)]
+mod role_limit_tests {
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token};
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_delete_a_ticket() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let limited = admin_as(&services, user_token("svc")).await;
+        let result = Api.api_delete_ticket(limited, Path(Uuid::new_v4())).await;
+        assert!(matches!(
+            result,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        // Not limited: the request goes on and finds no such ticket.
+        let other = admin_as(&services, user_token("other")).await;
+        assert!(matches!(
+            Api.api_delete_ticket(other, Path(Uuid::new_v4())).await,
+            Ok(DeleteTicketResponse::NotFound)
+        ));
     }
 }
