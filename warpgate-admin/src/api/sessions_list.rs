@@ -133,12 +133,26 @@ pub(super) fn own_target_sessions(creator: uuid::Uuid) -> Condition {
         .column(Target::Column::Id)
         .filter(Target::Column::CreatorUserId.eq(creator))
         .into_query();
+    let own_targets_again = Target::Entity::find()
+        .select_only()
+        .column(Target::Column::Id)
+        .filter(Target::Column::CreatorUserId.eq(creator))
+        .into_query();
     let sessions = TargetSession::Entity::find()
         .select_only()
         .column(TargetSession::Column::UserSessionId)
         .filter(TargetSession::Column::TargetId.in_subquery(own_targets))
         .into_query();
-    Condition::all().add(UserSession::Column::Id.in_subquery(sessions))
+    // The same rule as closing one: a session that also touches a target the
+    // caller did not create is not shown, so its other targets do not leak.
+    let foreign = TargetSession::Entity::find()
+        .select_only()
+        .column(TargetSession::Column::UserSessionId)
+        .filter(TargetSession::Column::TargetId.not_in_subquery(own_targets_again))
+        .into_query();
+    Condition::all()
+        .add(UserSession::Column::Id.in_subquery(sessions))
+        .add(UserSession::Column::Id.not_in_subquery(foreign))
 }
 
 pub(super) async fn user_session_snapshots(
@@ -360,9 +374,8 @@ mod own_target_tests {
         // A page smaller than the matches still counts the whole filtered set.
         let admin = admin_as(&services, user_token_for("svc", svc_id)).await;
         let (total, ids) = listed(admin).await;
-        assert_eq!(total, 2);
-        assert!(ids.contains(&on_own.0.to_string()));
-        assert_eq!(ids.len(), 2);
+        assert_eq!(total, 1);
+        assert_eq!(ids, vec![on_own.0.to_string()]);
 
         let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
         assert_eq!(listed(admin).await.0, 4);

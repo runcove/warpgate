@@ -157,12 +157,12 @@ mod own_target_tests {
         let on_none = insert_session_on(&db, &[]).await;
         let svc = || user_token_for("svc", svc_id);
 
-        // Detail: another account's session is invisible; one with a target
-        // session on an own target is not.
+        // Detail: only a session whose every target is an own one is visible,
+        // so another account's session, or its targets, never show.
         for (id, visible) in [
             (on_own, true),
             (on_other, false),
-            (mixed, true),
+            (mixed, false),
             (on_none, false),
         ] {
             let admin = admin_as(&services, svc()).await;

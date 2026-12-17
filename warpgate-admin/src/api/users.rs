@@ -1035,7 +1035,7 @@ impl RolesApi {
         path = "/users/:id/roles/:role_id",
         method = "put",
         operation_id = "update_user_role",
-        transform = "guard_user_removal"
+        transform = "guard_user_role_add"
     )]
     async fn api_update_user_role(
         &self,

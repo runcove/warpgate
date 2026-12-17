@@ -648,13 +648,15 @@ pub struct HttpConfig {
     ///   and add them to or remove them from targets, only when every role the
     ///   request touches (the current and the new name, on a rename) has a name
     ///   that starts with its prefix.
-    /// - Adding an access role to another user, revoking one or changing its
-    ///   expiry, deleting a public key credential, and deleting the user are
-    ///   allowed when the user is one it created, or when the user passes the
-    ///   role rule: no admin role, at least one access role that is not
-    ///   revoked, and every such role starts with the prefix. A user that has
-    ///   never had a role row may also be given an in-prefix role; a user it
-    ///   created whose roles were all revoked may be given a role again.
+    /// - Revoking another user's access role, deleting a public key
+    ///   credential, and deleting the user are allowed when the user is one it
+    ///   created, or when the user passes the role rule: no admin role, at
+    ///   least one access role that is not revoked, and every such role starts
+    ///   with the prefix.
+    /// - Adding an access role to another user, or changing one (its expiry,
+    ///   or clearing its revocation), needs a user that passes the role rule,
+    ///   or a user it created that holds no admin role and no role outside the
+    ///   prefix that is not revoked, or a user that has never had a role row.
     /// - Setting or replacing a password, adding a public key, OTP, single
     ///   sign-on or certificate credential, deleting or changing any other
     ///   credential, editing or renaming a user, and the LDAP link calls need

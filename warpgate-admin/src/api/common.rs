@@ -502,9 +502,9 @@ pub enum UserChange {
     /// A removal or a role call (revoke a role, delete a key, delete the user):
     /// a user the caller created, or any user that passes the role rule.
     OwnedOrInPrefix,
-    /// Adding an access role: as [`UserChange::OwnedOrInPrefix`], and a user
-    /// that never had a role row may also receive its first one, since the
-    /// role itself is checked on its own.
+    /// Adding an access role: any user that passes the role rule, a user the
+    /// caller created that holds no admin role and no live role outside the
+    /// prefix (it may hold none), or a user that never had a role row.
     RoleAdd,
 }
 
@@ -549,7 +549,10 @@ pub async fn require_may_change_user(
         );
         return Err(WarpgateError::UserNotOwned);
     }
-    if owned && change != UserChange::OwnedOnly {
+    // Removals only take access away: a user the caller created passes them
+    // whatever it holds. Adding a role to such a user still needs no admin role
+    // and no live role outside the prefix.
+    if owned && change == UserChange::OwnedOrInPrefix {
         return Ok(());
     }
     let admin_roles = UserAdminRoleAssignment::Entity::find()
@@ -580,7 +583,11 @@ pub async fn require_may_change_user(
             .count(db)
             .await?
             == 0;
-    if admin_roles == 0 && outside.is_none() && (never_had_a_role || !names.is_empty()) {
+    let owned_role_add = owned && change == UserChange::RoleAdd;
+    if admin_roles == 0
+        && outside.is_none()
+        && (never_had_a_role || owned_role_add || !names.is_empty())
+    {
         return Ok(());
     }
     warn!(
@@ -900,6 +907,46 @@ mod change_user_tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn role_add_to_an_own_user_keeps_the_prefix_rule() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = uuid::Uuid::new_v4();
+        let limited = context(&services, user_token_for("svc", svc_id)).await;
+        let inside = insert_role(&db, "team-a/x").await;
+        let outside = insert_role(&db, "prod-x").await;
+
+        let fresh = insert_user_by(&db, "fresh", Some(svc_id)).await;
+        let in_only = insert_user_by(&db, "in-only", Some(svc_id)).await;
+        grant(&db, in_only.id, &inside).await;
+        let mixed = insert_user_by(&db, "mixed", Some(svc_id)).await;
+        grant(&db, mixed.id, &inside).await;
+        grant(&db, mixed.id, &outside).await;
+        let admin = insert_user_by(&db, "admin", Some(svc_id)).await;
+        make_admin(&db, admin.id).await;
+
+        for user in [&fresh, &in_only] {
+            assert!(
+                require_may_change_user(&limited, "t", user.id, UserChange::RoleAdd)
+                    .await
+                    .is_ok()
+            );
+        }
+        for user in [&mixed, &admin] {
+            assert!(
+                require_may_change_user(&limited, "t", user.id, UserChange::RoleAdd)
+                    .await
+                    .is_err()
+            );
+            // Removals only take access away and stay allowed on an own user.
+            assert!(
+                require_may_change_user(&limited, "t", user.id, UserChange::OwnedOrInPrefix)
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
     async fn make_admin(db: &sea_orm::DatabaseConnection, user: uuid::Uuid) {
         let admin_role = warpgate_db_entities::AdminRole::Entity::find()
             .one(db)
@@ -965,15 +1012,16 @@ mod change_user_tests {
             }
         }
 
-        // The role and removal calls take any user the caller created, so a
-        // user whose roles were all revoked may get a role again.
+        // Adding a role to a user the caller created needs no admin role and
+        // no live role outside the prefix, so a user whose roles were all
+        // revoked may get a role again.
         for (user, allowed) in [
             (&none, true),
             (&revoked, true),
             (&inside, true),
-            (&mixed, true),
-            (&outside, true),
-            (&admin, true),
+            (&mixed, false),
+            (&outside, false),
+            (&admin, false),
         ] {
             let result =
                 require_may_change_user(&limited, "test", user.id, UserChange::RoleAdd).await;
@@ -1101,7 +1149,8 @@ mod user_route_guard_tests {
         let allowing = include_str!("users.rs")
             .matches("transform = \"guard_user_role_add\"")
             .count();
-        assert_eq!(allowing, 1);
+        // Adding a role, and changing one (which can clear a revocation).
+        assert_eq!(allowing, 2);
         // Only the removal and role routes take a user the caller did not create.
         let removing: usize = [
             include_str!("users.rs"),
@@ -1114,7 +1163,7 @@ mod user_route_guard_tests {
         .iter()
         .map(|source| source.matches("transform = \"guard_user_removal\"").count())
         .sum();
-        assert_eq!(removing, 4);
+        assert_eq!(removing, 3);
     }
 }
 
