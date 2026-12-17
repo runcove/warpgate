@@ -98,6 +98,8 @@ pub enum WarpgateError {
     TargetUserOutranksAdmin,
     #[error("this user can only manage access roles whose names start with {0:?}")]
     AccessRoleOutsidePrefix(String),
+    #[error("this user can only manage target groups whose names start with {0:?}")]
+    TargetGroupOutsidePrefix(String),
     #[error("this action is not available to a user limited to access roles with a name prefix")]
     AccessRolePrefixLimited,
     #[error("this user can only change targets it created")]
@@ -163,6 +165,7 @@ impl UserFacingReason for WarpgateError {
             | Self::NoAdminPermission(_)
             | Self::TargetUserOutranksAdmin
             | Self::AccessRoleOutsidePrefix(_)
+            | Self::TargetGroupOutsidePrefix(_)
             | Self::AccessRolePrefixLimited
             | Self::TargetNotOwned
             | Self::UserNotOwned
@@ -267,6 +270,7 @@ impl ResponseError for WarpgateError {
             | Self::NoAdminPermission(_)
             | Self::TargetUserOutranksAdmin
             | Self::AccessRoleOutsidePrefix(_)
+            | Self::TargetGroupOutsidePrefix(_)
             | Self::AccessRolePrefixLimited
             | Self::TargetNotOwned
             | Self::UserNotOwned

@@ -17,8 +17,8 @@ use warpgate_db_entities::{KnownHost, Role, Target, TargetGroup};
 
 use super::AdminContext;
 use crate::api::common::{
-    limited_caller_target_ids, require_access_role_names, require_target_owned,
-    target_hidden_from_caller,
+    limited_caller_target_ids, require_access_role_names, require_target_group_id,
+    require_target_owned, target_hidden_from_caller,
 };
 
 /// Why an HTTP target's `unix_socket` cannot be served by this Warpgate, if
@@ -193,6 +193,7 @@ impl ListApi {
         body: Json<TargetDataRequest>,
     ) -> Result<CreateTargetResponse, WarpgateError> {
         admin.require(AdminPermission::TargetsCreate)?;
+        require_target_group_id(&admin, "create target", body.group_id).await?;
 
         if let Some(reason) = unix_socket_refusal(&admin, &body.options).await {
             return Ok(CreateTargetResponse::BadRequest(invalid_field(
@@ -315,6 +316,7 @@ impl DetailApi {
     ) -> Result<UpdateTargetResponse, WarpgateError> {
         admin.require(AdminPermission::TargetsEdit)?;
         require_target_owned(&admin, "update target", id.0).await?;
+        require_target_group_id(&admin, "update target", body.group_id).await?;
 
         if let Some(reason) = unix_socket_refusal(&admin, &body.options).await {
             warn!("Rejecting request: {reason}");
@@ -1169,5 +1171,79 @@ mod target_owner_tests {
         assert!(!keys_hidden(svc(), own).await);
         assert!(keys_hidden(svc(), foreign).await);
         assert!(!keys_hidden(RequestAuthorization::AdminToken, foreign).await);
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_sets_only_an_inside_group_or_none_on_a_target() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let svc = || user_token_for("svc", svc_id);
+        let group = |name: &str| {
+            let db = db.clone();
+            let name = name.to_owned();
+            async move {
+                warpgate_core::resources::target_groups::create(
+                    &db,
+                    &warpgate_core::resources::target_groups::TargetGroupDataRequest {
+                        name,
+                        description: None,
+                        color: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .id
+            }
+        };
+        let inside = group("team-a/g").await;
+        let outside = group("team-b/g").await;
+        let with_group = |name: &str, group_id: Option<Uuid>| {
+            let mut data = request(name);
+            data.group_id = group_id;
+            data
+        };
+        fn group_refused<T>(r: &Result<T, WarpgateError>) -> bool {
+            matches!(r, Err(WarpgateError::TargetGroupOutsidePrefix(p)) if p == "team-a/")
+        }
+
+        for bad in [outside, Uuid::new_v4()] {
+            let limited = admin_as(&services, svc()).await;
+            assert!(group_refused(
+                &ListApi
+                    .api_create_target(limited, with_group("t", Some(bad)))
+                    .await
+            ));
+        }
+        let limited = admin_as(&services, svc()).await;
+        let own = created_id(
+            &ListApi
+                .api_create_target(limited, with_group("own", Some(inside)))
+                .await
+                .unwrap(),
+        );
+        let limited = admin_as(&services, svc()).await;
+        assert!(group_refused(
+            &DetailApi
+                .api_update_target(limited, with_group("own", Some(outside)), Path(own))
+                .await
+        ));
+        for ok in [None, Some(inside)] {
+            let limited = admin_as(&services, svc()).await;
+            assert!(matches!(
+                DetailApi
+                    .api_update_target(limited, with_group("own", ok), Path(own))
+                    .await,
+                Ok(UpdateTargetResponse::Ok(_))
+            ));
+        }
+        // Not limited: any group.
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(
+            ListApi
+                .api_create_target(admin, with_group("by-admin", Some(outside)))
+                .await
+                .is_ok()
+        );
     }
 }

@@ -11,7 +11,7 @@ use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
 use warpgate_db_entities::{
-    AdminRole, Role, Target, User, UserAdminRoleAssignment, UserRoleAssignment,
+    AdminRole, Role, Target, TargetGroup, User, UserAdminRoleAssignment, UserRoleAssignment,
 };
 
 /// The admin permissions the request's principal holds — the single place that resolves the
@@ -125,6 +125,62 @@ pub async fn require_access_role_names(
             Err(WarpgateError::AccessRoleOutsidePrefix(prefix))
         }
     }
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` unless every
+/// target group name the request touches starts with its prefix. Call it with
+/// the group's current name, and the new one too when the request renames it.
+/// A caller who is not limited always passes.
+pub async fn require_target_group_names(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    group_names: &[&str],
+) -> Result<(), WarpgateError> {
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    match name_outside_prefix(&prefix, group_names) {
+        None => Ok(()),
+        Some(group_name) => {
+            warn!(
+                username,
+                action,
+                group_name,
+                prefix,
+                "Refusing request: the target group's name does not start with the user's prefix"
+            );
+            Err(WarpgateError::TargetGroupOutsidePrefix(prefix))
+        }
+    }
+}
+
+/// Refuses a limited caller a `group_id` that is not `None` or a group whose
+/// name starts with its prefix (a group that does not exist is refused too).
+pub async fn require_target_group_id(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    group_id: Option<uuid::Uuid>,
+) -> Result<(), WarpgateError> {
+    let Some(group_id) = group_id else {
+        return Ok(());
+    };
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    let group = TargetGroup::Entity::find_by_id(group_id)
+        .one(&ctx.services().db)
+        .await?;
+    if group.as_ref().is_some_and(|g| g.name.starts_with(&prefix)) {
+        return Ok(());
+    }
+    warn!(
+        username,
+        action,
+        %group_id,
+        prefix,
+        "Refusing request: the target group is missing or its name does not start with the user's prefix"
+    );
+    Err(WarpgateError::TargetGroupOutsidePrefix(prefix))
 }
 
 /// Refuses a caller limited by `http.access_role_name_prefixes` outright, for
