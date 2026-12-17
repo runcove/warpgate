@@ -10,7 +10,7 @@ use warpgate_common::{AdminPermission, UserPublicKeyCredential, WarpgateError};
 use warpgate_core::logging::{AuditEvent, CredentialChangedVia};
 use warpgate_db_entities::{PublicKeyCredential, User};
 
-use super::{AdminContext, guard_user_mutation};
+use super::{AdminContext, guard_user_mutation, guard_user_removal};
 
 async fn check_user_ldap_linked(
     db: &DatabaseConnection,
@@ -273,7 +273,7 @@ impl DetailApi {
         path = "/users/:user_id/credentials/public-keys/:id",
         method = "delete",
         operation_id = "delete_public_key_credential",
-        transform = "guard_user_mutation"
+        transform = "guard_user_removal"
     )]
     async fn api_delete(
         &self,

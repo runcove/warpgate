@@ -10,7 +10,9 @@ use poem_openapi::auth::ApiKey;
 use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
 use warpgate_common_http::{AuthenticatedRequestContext, RequestAuthorization};
 
-use super::common::{admin_permission_set, require_may_change_user, user_admin_permission_set};
+use super::common::{
+    UserChange, admin_permission_set, require_may_change_user, user_admin_permission_set,
+};
 
 /// Proof that a specific [`AdminPermission`] was checked. Minted only by
 /// [`AdminContext::require`]; take it where a permission must have been verified so
@@ -203,16 +205,23 @@ impl std::ops::Deref for ClusterOrAdminContext {
 ///
 /// expects user ID as first path param
 pub fn guard_user_mutation(ep: impl Endpoint) -> impl Endpoint {
-    guard_user_mutation_inner(ep, false)
+    guard_user_mutation_inner(ep, UserChange::OwnedOnly)
 }
 
-/// [`guard_user_mutation`] for the route that adds an access role to a user:
+/// [`guard_user_mutation`] for the routes that remove or change roles and
+/// delete: a limited caller may also act on a user it did not create when
+/// that user passes the role rule.
+pub fn guard_user_removal(ep: impl Endpoint) -> impl Endpoint {
+    guard_user_mutation_inner(ep, UserChange::OwnedOrInPrefix)
+}
+
+/// [`guard_user_removal`] for the route that adds an access role to a user:
 /// a user with no roles yet may receive one, since the role is checked on its own.
 pub fn guard_user_role_add(ep: impl Endpoint) -> impl Endpoint {
-    guard_user_mutation_inner(ep, true)
+    guard_user_mutation_inner(ep, UserChange::RoleAdd)
 }
 
-fn guard_user_mutation_inner(ep: impl Endpoint, allow_no_roles: bool) -> impl Endpoint {
+fn guard_user_mutation_inner(ep: impl Endpoint, change: UserChange) -> impl Endpoint {
     ep.before(move |req| async move {
         let Some(ctx) = req.data::<AuthenticatedRequestContext>() else {
             return Err(WarpgateError::NoAdminAccess.into());
@@ -237,7 +246,7 @@ fn guard_user_mutation_inner(ep: impl Endpoint, allow_no_roles: bool) -> impl En
             return Err(WarpgateError::TargetUserOutranksAdmin.into());
         }
         let action = format!("{} {}", req.method(), req.uri().path());
-        require_may_change_user(ctx, &action, user_id, allow_no_roles).await?;
+        require_may_change_user(ctx, &action, user_id, change).await?;
         Ok(req)
     })
 }

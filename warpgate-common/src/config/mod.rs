@@ -338,9 +338,9 @@ impl AdminPermissionSet {
 
     /// What a user listed in `http.access_role_name_prefixes` may hold, whatever
     /// its admin roles grant: managing targets, users, access roles and tickets,
-    /// each further limited by the prefix rules. Never configuration, admin
-    /// roles, session approval or termination, ticket requests, or the session
-    /// and recording views.
+    /// each further limited by the prefix rules, and viewing and closing the
+    /// sessions on targets it created. Never configuration, admin roles,
+    /// session approval, ticket requests, or the recording views.
     #[must_use]
     pub const fn limited_subset() -> Self {
         Self(
@@ -355,7 +355,9 @@ impl AdminPermissionSet {
                 | AdminPermission::AccessRolesDelete.bit()
                 | AdminPermission::AccessRolesAssign.bit()
                 | AdminPermission::TicketsCreate.bit()
-                | AdminPermission::TicketsDelete.bit(),
+                | AdminPermission::TicketsDelete.bit()
+                | AdminPermission::SessionsView.bit()
+                | AdminPermission::SessionsTerminate.bit(),
         )
     }
 
@@ -646,13 +648,18 @@ pub struct HttpConfig {
     ///   and add them to or remove them from targets, only when every role the
     ///   request touches (the current and the new name, on a rename) has a name
     ///   that starts with its prefix.
-    /// - It can change or delete another user, or that user's credentials
-    ///   (password, public key, certificate, OTP, SSO), only when the user
-    ///   holds no admin role, holds at least one access role, and every access
-    ///   role the user holds starts with the prefix. Adding an in-prefix role
-    ///   to a user who has never had a role is allowed; a user whose roles
-    ///   were all revoked counts as having roles. Its own account is not
-    ///   covered, except that it cannot rename itself.
+    /// - Adding an access role to another user, revoking one or changing its
+    ///   expiry, deleting a public key credential, and deleting the user are
+    ///   allowed when the user is one it created, or when the user passes the
+    ///   role rule: no admin role, at least one access role that is not
+    ///   revoked, and every such role starts with the prefix. A user that has
+    ///   never had a role row may also be given an in-prefix role; a user it
+    ///   created whose roles were all revoked may be given a role again.
+    /// - Setting or replacing a password, adding a public key, OTP, single
+    ///   sign-on or certificate credential, deleting or changing any other
+    ///   credential, editing or renaming a user, and the LDAP link calls need
+    ///   a user it created, and the role rule on top. Its own account is not
+    ///   covered by either rule, except that it cannot rename itself.
     /// - A user it creates, or imports from LDAP, gets only the default roles
     ///   inside its prefix. It cannot make a role a default role or stop it
     ///   being one.
@@ -666,10 +673,14 @@ pub struct HttpConfig {
     ///   leave it empty. The user may edit, delete, attach roles to, read the
     ///   host keys of, issue tickets for and resolve ticket requests and
     ///   session approvals on only the targets it created (a session approval
-    ///   for all targets is refused), and list only those. Every change to
-    ///   another user's account also needs a user it created, on top of the
-    ///   role rule above. A target or user with no creator is refused to every
-    ///   listed user.
+    ///   for all targets is refused), and list only those. A target or user
+    ///   with no creator is not owned by any listed user.
+    /// - It can list and read, and close, only the user sessions that have at
+    ///   least one target session and whose target sessions are all on targets
+    ///   it created (other sessions are not found when read and not listed;
+    ///   the total counts the listed ones). Closing all sessions is refused.
+    ///   The sessions change stream carries no data and stays open to it.
+    ///   Recordings are refused.
     /// - It can add, list and delete SSH known host entries only for a host
     ///   and port that match an SSH target it created; the rest of the
     ///   configuration stays refused.
@@ -683,13 +694,14 @@ pub struct HttpConfig {
     /// checked before the account is listed.
     ///
     /// Whatever its admin roles grant, a listed user holds at most the target,
-    /// user, access role and ticket permissions. It never holds configuration
-    /// (known hosts, LDAP, parameters, IP unblock), admin roles, session
-    /// approval or termination, ticket requests, or the session and recording
-    /// views.
+    /// user, access role and ticket permissions and the session view and
+    /// terminate permissions. It never holds configuration (known hosts, LDAP,
+    /// parameters, IP unblock), admin roles, session approval, ticket
+    /// requests, or the recording views.
     ///
-    /// A listed user can therefore add an in-prefix role only to targets it
-    /// created, and sign in only as users it created, with the roles above.
+    /// Do not list an account yet: a listed account can still reach targets
+    /// and users it does not own through ticket users, target addresses, jump
+    /// hosts and secret references.
     ///
     /// The rules are checked when a listed user writes. Credentials it set on
     /// a user it created stay with that user if an unlimited admin later grants

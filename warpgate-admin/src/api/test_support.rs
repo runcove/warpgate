@@ -196,3 +196,42 @@ pub async fn insert_target(db: &DatabaseConnection, name: &str) -> Target::Model
     .await
     .unwrap()
 }
+
+/// A live user session with one target session on each of `target_ids`.
+pub async fn insert_session_on(
+    db: &DatabaseConnection,
+    target_ids: &[Uuid],
+) -> warpgate_common::UserSessionId {
+    let id = warpgate_common::UserSessionId(Uuid::new_v4());
+    let started = time::OffsetDateTime::now_utc();
+    warpgate_db_entities::UserSession::ActiveModel {
+        id: Set(id),
+        username: Set(Some("alice".into())),
+        user_id: Set(Some(Uuid::new_v4())),
+        remote_address: Set("127.0.0.1:22".into()),
+        started: Set(started),
+        ended: Set(None),
+        protocol: Set("SSH".into()),
+        node_id: Set(None),
+        auth_state_node_id: Set(None),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    for target_id in target_ids {
+        warpgate_db_entities::TargetSession::ActiveModel {
+            id: Set(warpgate_common::TargetSessionId(Uuid::new_v4())),
+            user_session_id: Set(id),
+            target_snapshot: Set(r#"{"name":"t"}"#.into()),
+            target_id: Set(*target_id),
+            started: Set(started),
+            ended: Set(None),
+            ticket_id: Set(None),
+            node_id: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+    id
+}

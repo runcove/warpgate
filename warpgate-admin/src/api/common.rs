@@ -11,7 +11,8 @@ use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
 use warpgate_db_entities::{
-    AdminRole, Role, Target, TargetGroup, User, UserAdminRoleAssignment, UserRoleAssignment,
+    AdminRole, Role, Target, TargetGroup, TargetSession, User, UserAdminRoleAssignment,
+    UserRoleAssignment,
 };
 
 /// The admin permissions the request's principal holds — the single place that resolves the
@@ -368,6 +369,44 @@ pub async fn is_own_ssh_endpoint(
         .is_some_and(|endpoints| endpoints.contains(&(host.to_owned(), port))))
 }
 
+/// Whether the caller is limited by `http.access_role_name_prefixes`, and the
+/// id of its account if so (the nil id is no account, and owns nothing).
+pub async fn limited_caller_user_id(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Option<uuid::Uuid> {
+    caller_role_prefix(ctx).await?;
+    Some(ctx.auth.user_id())
+}
+
+/// Refuses a limited caller a session unless it has at least one target
+/// session and every target session is on a target the caller created.
+/// Call it before closing; a caller who is not limited always passes.
+pub async fn require_session_on_own_targets(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    session_id: warpgate_common::UserSessionId,
+) -> Result<(), WarpgateError> {
+    let Some(own_ids) = limited_caller_target_ids(ctx).await? else {
+        return Ok(());
+    };
+    let target_ids: Vec<uuid::Uuid> = TargetSession::Entity::find()
+        .filter(TargetSession::Column::UserSessionId.eq(session_id))
+        .all(&ctx.services().db)
+        .await?
+        .into_iter()
+        .map(|session| session.target_id)
+        .collect();
+    if !target_ids.is_empty() && target_ids.iter().all(|id| own_ids.contains(id)) {
+        return Ok(());
+    }
+    warn!(
+        action,
+        %session_id,
+        "Refusing request: the session is not only on targets this user created"
+    );
+    Err(WarpgateError::TargetNotOwned)
+}
+
 /// The names of the targets a limited caller created (`None` when not limited).
 pub async fn limited_caller_target_names(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
@@ -453,23 +492,40 @@ pub async fn require_may_rename_user(
     }
 }
 
+/// Which rule a request to change another user's account is held to when the
+/// caller is limited by `http.access_role_name_prefixes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserChange {
+    /// A credential addition or a record edit: only a user the caller created,
+    /// and that user must also pass the role rule.
+    OwnedOnly,
+    /// A removal or a role call (revoke a role, delete a key, delete the user):
+    /// a user the caller created, or any user that passes the role rule.
+    OwnedOrInPrefix,
+    /// Adding an access role: as [`UserChange::OwnedOrInPrefix`], and a user
+    /// that never had a role row may also receive its first one, since the
+    /// role itself is checked on its own.
+    RoleAdd,
+}
+
 /// Refuses a caller limited by `http.access_role_name_prefixes` a change to
-/// another user's account (record, credentials, roles, deletion) unless the
-/// caller created that user, and that user holds no admin role, holds at least
-/// one access role, and every access role the user holds has a name that
+/// another user's account (record, credentials, roles, deletion), by the rule
+/// of `change`. The role rule: the user holds no admin role, holds at least one
+/// live access role, and every live access role it holds has a name that
 /// starts with the caller's prefix. Otherwise the caller could set a
 /// credential on a user with wider access and sign in as that user. A user
-/// with no roles is refused too, unless `allow_no_roles` (the route that adds
-/// a role, which checks the role itself) and the user has no role rows at all,
-/// revoked ones included. A caller's own account is not
-/// covered here. An access role counts as held until it is revoked, expired or
-/// not. Used by the user-mutation guards, so it covers every route behind
-/// them.
+/// with no live roles fails the role rule, except for [`UserChange::RoleAdd`]
+/// when the user has no role rows at all, revoked ones included. A user the
+/// caller created passes every rule but [`UserChange::OwnedOnly`]'s role rule,
+/// so it may be given a role again once all its roles were revoked. A caller's
+/// own account is not covered here. An access
+/// role counts as held until it is revoked, expired or not. Used by the
+/// user-mutation guards, so it covers every route behind them.
 pub async fn require_may_change_user(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
     action: &str,
     user_id: uuid::Uuid,
-    allow_no_roles: bool,
+    change: UserChange,
 ) -> Result<(), WarpgateError> {
     let Some((username, prefix)) = caller_role_prefix(ctx).await else {
         return Ok(());
@@ -478,9 +534,12 @@ pub async fn require_may_change_user(
         return Ok(());
     }
     let db = &ctx.services().db;
-    if let Some(user) = User::Entity::find_by_id(user_id).one(db).await?
-        && !owns_target(ctx.auth.user_id(), user.creator_user_id)
-    {
+    // A user that does not exist is not owned, and is held to the role rule.
+    let user = User::Entity::find_by_id(user_id).one(db).await?;
+    let owned = user
+        .as_ref()
+        .is_some_and(|user| owns_target(ctx.auth.user_id(), user.creator_user_id));
+    if user.is_some() && !owned && change == UserChange::OwnedOnly {
         warn!(
             username,
             action,
@@ -489,6 +548,9 @@ pub async fn require_may_change_user(
             "Refusing request: the user was not created by this caller"
         );
         return Err(WarpgateError::UserNotOwned);
+    }
+    if owned && change != UserChange::OwnedOnly {
+        return Ok(());
     }
     let admin_roles = UserAdminRoleAssignment::Entity::find()
         .filter(UserAdminRoleAssignment::Column::UserId.eq(user_id))
@@ -511,7 +573,7 @@ pub async fn require_may_change_user(
     // The exception for the route that adds a role is for a user that never
     // had one: a user whose roles were all revoked has held roles, and gets the
     // normal rule.
-    let never_had_a_role = allow_no_roles
+    let never_had_a_role = change == UserChange::RoleAdd
         && names.is_empty()
         && UserRoleAssignment::Entity::find()
             .filter(UserRoleAssignment::Column::UserId.eq(user_id))
@@ -642,9 +704,7 @@ mod tests {
             AdminPermission::ConfigEdit,
             AdminPermission::AdminRolesManage,
             AdminPermission::ApproveSessions,
-            AdminPermission::SessionsTerminate,
             AdminPermission::TicketRequestsManage,
-            AdminPermission::SessionsView,
             AdminPermission::RecordingsView,
         ] {
             assert!(!masked.contains(perm), "{perm:?} must not be held");
@@ -662,6 +722,8 @@ mod tests {
             AdminPermission::AccessRolesAssign,
             AdminPermission::TicketsCreate,
             AdminPermission::TicketsDelete,
+            AdminPermission::SessionsView,
+            AdminPermission::SessionsTerminate,
         ] {
             assert!(masked.contains(perm), "{perm:?} must stay held");
         }
@@ -672,10 +734,10 @@ mod tests {
         let none = mask_limited_set(AdminPermissionSet::none(), "svc-limited", &prefixes());
         assert_eq!(none, AdminPermissionSet::none());
         let one = AdminPermissionSet::all().intersection(AdminPermissionSet::token_subset());
-        assert_eq!(
-            mask_limited_set(one, "svc-limited", &prefixes()),
-            AdminPermissionSet::none()
-        );
+        // Only the session view is in both the token and the limited subsets.
+        let masked = mask_limited_set(one, "svc-limited", &prefixes());
+        assert!(masked.contains(AdminPermission::SessionsView));
+        assert!(!masked.contains(AdminPermission::RecordingsView));
     }
 
     #[test]
@@ -826,7 +888,7 @@ mod change_user_tests {
     use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
     use warpgate_db_entities::{Role, UserAdminRoleAssignment, UserRoleAssignment};
 
-    use super::{require_may_change_user, warn_role_outside_creator_prefix};
+    use super::{UserChange, require_may_change_user, warn_role_outside_creator_prefix};
     use crate::api::test_support::{
         context, insert_role, insert_user, insert_user_by, services, setup_db, user_token,
         user_token_for,
@@ -891,7 +953,8 @@ mod change_user_tests {
             (&outside, false),
             (&admin, false),
         ] {
-            let result = require_may_change_user(&limited, "test", user.id, false).await;
+            let result =
+                require_may_change_user(&limited, "test", user.id, UserChange::OwnedOnly).await;
             assert_eq!(result.is_ok(), allowed, "{}", user.username);
             if !allowed {
                 assert!(matches!(
@@ -902,19 +965,18 @@ mod change_user_tests {
             }
         }
 
-        // The route that adds a role lets a user that never had a role receive
-        // one, and nothing else changes: a user whose roles were all revoked,
-        // one that holds an admin role, or one with a role outside the prefix
-        // is held to the normal rule.
+        // The role and removal calls take any user the caller created, so a
+        // user whose roles were all revoked may get a role again.
         for (user, allowed) in [
             (&none, true),
-            (&revoked, false),
+            (&revoked, true),
             (&inside, true),
-            (&mixed, false),
-            (&outside, false),
-            (&admin, false),
+            (&mixed, true),
+            (&outside, true),
+            (&admin, true),
         ] {
-            let result = require_may_change_user(&limited, "test", user.id, true).await;
+            let result =
+                require_may_change_user(&limited, "test", user.id, UserChange::RoleAdd).await;
             assert_eq!(result.is_ok(), allowed, "{} (role add)", user.username);
         }
 
@@ -927,7 +989,7 @@ mod change_user_tests {
             let ctx = context(&services, auth).await;
             for user in [&mixed, &outside, &admin] {
                 assert!(
-                    require_may_change_user(&ctx, "test", user.id, false)
+                    require_may_change_user(&ctx, "test", user.id, UserChange::OwnedOnly)
                         .await
                         .is_ok()
                 );
@@ -984,7 +1046,7 @@ mod change_user_tests {
         });
         let ctx = context(&services, session).await;
         assert!(
-            require_may_change_user(&ctx, "test", svc.id, false)
+            require_may_change_user(&ctx, "test", svc.id, UserChange::OwnedOnly)
                 .await
                 .is_ok()
         );
@@ -1027,6 +1089,7 @@ mod user_route_guard_tests {
                     checked += 1;
                     assert!(
                         attrs.contains("guard_user_mutation")
+                            || attrs.contains("guard_user_removal")
                             || attrs.contains("guard_user_role_add"),
                         "{file}: a mutating user route lacks the guard: {attrs}"
                     );
@@ -1039,6 +1102,19 @@ mod user_route_guard_tests {
             .matches("transform = \"guard_user_role_add\"")
             .count();
         assert_eq!(allowing, 1);
+        // Only the removal and role routes take a user the caller did not create.
+        let removing: usize = [
+            include_str!("users.rs"),
+            include_str!("public_key_credentials.rs"),
+            include_str!("password_credentials.rs"),
+            include_str!("otp_credentials.rs"),
+            include_str!("certificate_credentials.rs"),
+            include_str!("sso_credentials.rs"),
+        ]
+        .iter()
+        .map(|source| source.matches("transform = \"guard_user_removal\"").count())
+        .sum();
+        assert_eq!(removing, 4);
     }
 }
 
@@ -1051,7 +1127,7 @@ mod target_owner_tests {
     use warpgate_db_entities::Target;
 
     use super::{
-        limited_caller_target_ids, limited_caller_target_names, owns_target,
+        UserChange, limited_caller_target_ids, limited_caller_target_names, owns_target,
         require_may_change_user, require_target_name_owned, require_target_owned,
         target_hidden_from_caller,
     };
@@ -1167,25 +1243,25 @@ mod target_owner_tests {
 
         let limited = context(&services, user_token_for("svc", svc_id)).await;
         assert!(
-            require_may_change_user(&limited, "t", own.id, true)
+            require_may_change_user(&limited, "t", own.id, UserChange::RoleAdd)
                 .await
                 .is_ok()
         );
         for user in [&by_other, &unowned] {
             assert!(matches!(
-                require_may_change_user(&limited, "t", user.id, true).await,
+                require_may_change_user(&limited, "t", user.id, UserChange::OwnedOnly).await,
                 Err(WarpgateError::UserNotOwned)
             ));
         }
         // A user recreated under the same name does not inherit the accounts.
         let recreated = context(&services, user_token_for("svc", uuid::Uuid::new_v4())).await;
         assert!(matches!(
-            require_may_change_user(&recreated, "t", own.id, true).await,
+            require_may_change_user(&recreated, "t", own.id, UserChange::OwnedOnly).await,
             Err(WarpgateError::UserNotOwned)
         ));
         // A user that does not exist is left to the route's own 404.
         assert!(
-            require_may_change_user(&limited, "t", uuid::Uuid::new_v4(), true)
+            require_may_change_user(&limited, "t", uuid::Uuid::new_v4(), UserChange::RoleAdd)
                 .await
                 .is_ok()
         );
@@ -1197,7 +1273,7 @@ mod target_owner_tests {
             let ctx = context(&services, auth).await;
             for user in [&own, &by_other, &unowned] {
                 assert!(
-                    require_may_change_user(&ctx, "t", user.id, true)
+                    require_may_change_user(&ctx, "t", user.id, UserChange::RoleAdd)
                         .await
                         .is_ok()
                 );
