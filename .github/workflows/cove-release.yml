@@ -24,6 +24,16 @@ name: cove-release
 #   build may be dispatched from any branch.
 # Upstream tags (v0.30.2) do not match the push pattern.
 #
+# A RELEASE TAG MUST BE SIGNED BY THE RELEASE KEY. The tag name alone says nothing: the mirror
+# copies every tag the forge has, so someone who can write the forge but does not hold the release
+# key could push a v*-cove.* tag here. Before it decides anything, `which` runs runcove's
+# verify-release-tag.sh (the copy under .github/cove-ci, with the release public key and its
+# pinned fingerprint beside it) on the tagged commit: an annotated tag, on this commit, signed by
+# exactly that key. Anything else, or no verdict, fails `which`, and every other job needs it, so
+# nothing is built or published. LIMIT: GitHub runs this workflow from the tagged commit itself, so
+# the check stops only a tag on a commit whose workflow contains it. The GitHub tag ruleset (only
+# the mirror's deploy key writes v*-cove.* tags) and the release-branch rule cover the rest.
+#
 # A RELEASE IS DECIDED AS THE FORGE DECIDES IT: version.sh --is-release accepts
 # the tag, the tag points AT the commit built, exactly one release tag points
 # at that commit, and release_branch.py (fed a one-line `upstream_tag:` file
@@ -63,12 +73,14 @@ name: cove-release
 # accepted trade: a commit carries its own copy of the machinery that builds it
 # (the sandbox wrapper is installed into the compile container from the host
 # checkout, never from the tree copied into it). runcove keeps the canonical
-# copies, and while forge CI runs its warpgate-ci suite checks that the nine
-# runcove scripts here are byte-identical to its own. build-in-container.sh and
+# copies, and while forge CI runs its warpgate-ci suite checks that the runcove
+# files here (the scripts, the release public key and its fingerprint) are
+# byte-identical to its own. build-in-container.sh and
 # elf-check.py are this repository's own.
 #
 # ASSETS of a Release (names unchanged from the forge's package):
 #   warpgate-<tag>-x86_64-unknown-linux-musl, BUILDINFO, THIRD-PARTY-NOTICES.txt, SHA256SUMS
+#   (each SHA256SUMS lists its binary, BUILDINFO, notices file and LICENSE)
 #   warpgate-<tag>-aarch64-unknown-linux-musl, BUILDINFO-aarch64-unknown-linux-musl,
 #   THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt, SHA256SUMS-aarch64-unknown-linux-musl
 #   LICENSE
@@ -190,6 +202,7 @@ jobs:
           INPUT_X86_ONLY: ${{ inputs.x86_64_only }}
           VERSION_SH: ${{ github.workspace }}/.github/cove-ci/version.sh
           RELEASE_BRANCH_PY: ${{ github.workspace }}/.github/cove-ci/release_branch.py
+          VERIFY_TAG_SH: ${{ github.workspace }}/.github/cove-ci/verify-release-tag.sh
         run: |
           set -euo pipefail
           refuse() { echo "REFUSING: $*" >&2; exit 64; }
@@ -218,6 +231,10 @@ jobs:
             if ! bash "$VERSION_SH" --is-release "$TAG" >/dev/null 2>&1; then refuse "tag '$TAG' is not a release tag (v<x.y.z>-cove.<n>)."; fi
             TAG_SHA=$(git rev-parse --verify -q "refs/tags/$TAG^{commit}") || refuse "tag '$TAG' does not exist here."
             [ "$TAG_SHA" = "$SHA" ] || refuse "checked out $SHA, tag $TAG points at $TAG_SHA."
+            # The tag must be signed by the release key (see the header). No verdict is a refusal: a script that
+            # is missing, or a tool it needs that is not installed, fails here and nothing after this runs.
+            vrc=0; TMPDIR="$RUNNER_TEMP" bash "$VERIFY_TAG_SH" "$GITHUB_WORKSPACE" || vrc=$?
+            [ "$vrc" -eq 0 ] || refuse "tag '$TAG' is not signed by the release key (verify-release-tag.sh exit $vrc, its reason is above); nothing is built or published."
           else
             case "$INPUT_SHA" in
               *[!0-9a-f]*|'') refuse "sha '$INPUT_SHA' is not a lowercase hex commit id." ;;
@@ -978,6 +995,8 @@ jobs:
           set -euo pipefail
           R="$RUNNER_TEMP/release"
           mkdir -p "$R"
+          # LICENSE goes in first: each SHA256SUMS lists it, so the attested sums cover it too.
+          cp "$GITHUB_WORKSPACE/LICENSE" "$R/LICENSE"
           RECORDS=''
           # assemble TARGET INFO SUMS NOTICES NOTICES_SHA256 NOTICES_BASE_SHA256 BUILD_DIR NOTICES_DIR RUNNER_IMAGE SHARING
           assemble() {
@@ -1021,7 +1040,7 @@ jobs:
               echo "workflow run: $RUN_URL"
               echo "build runner image: $rimage"
             } >> "$R/$info"
-            ( cd "$R" && sha256sum "$outbin" "$info" "$notices" > "$sums" )
+            ( cd "$R" && sha256sum "$outbin" "$info" "$notices" LICENSE > "$sums" )
             RECORDS="$RECORDS$tgt $bin_sha $nsha $notices"$'\n'
             # Prefixed with a visible "| ": the runner trims leading spaces before looking for "::", so a line
             # the build wrote can never be read as a workflow command.
@@ -1036,7 +1055,6 @@ jobs:
               "$ARM_NOTICES_SHA256" "$ARM_NOTICES_BASE_SHA256" build-aarch64 notices-aarch64 "$ARM_RUNNER_IMAGE" \
               "aarch64's own file (it links a different crate set from x86_64), whose part 7 is the x86_64 file's part 7 byte for byte; built natively on an arm runner"
           fi
-          cp "$GITHUB_WORKSPACE/LICENSE" "$R/LICENSE"
           printf '%s' "$RECORDS" > "$RUNNER_TEMP/records.txt"
           ls -la --quoting-style=c "$R"
 
