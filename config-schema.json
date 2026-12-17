@@ -17,6 +17,7 @@
     "http": {
       "$ref": "#/$defs/HttpConfig",
       "default": {
+        "access_role_name_prefixes": {},
         "api_token_service_users": [],
         "certificate": "",
         "client_ip_header": null,
@@ -157,6 +158,14 @@
     "HttpConfig": {
       "type": "object",
       "properties": {
+        "access_role_name_prefixes": {
+          "description": "Limits named users to access roles whose names start with a prefix.\nMaps a username to one prefix. Empty by default: no user is limited.\nUsernames are matched ignoring case, like account names everywhere\nelse; the prefix is matched exactly, with case. A listed user, signed\nin with a web session or an API token (the admin token is never\nlimited), is held to these rules:\n\n- It can create, rename, edit, delete, assign and unassign access roles,\n  and add them to or remove them from targets, only when every role the\n  request touches (the current and the new name, on a rename) has a name\n  that starts with its prefix.\n- It can change or delete another user, or that user's credentials\n  (password, public key, certificate, OTP, SSO), only when the user\n  holds no admin role, holds at least one access role, and every access\n  role the user holds starts with the prefix. Adding an in-prefix role\n  to a user who has no role yet is allowed. Its own account is not\n  covered, except that it cannot rename itself.\n- A user it creates, or imports from LDAP, gets only the default roles\n  inside its prefix. It cannot make a role a default role or stop it\n  being one.\n- It cannot manage admin roles or assign them, create or delete\n  tickets, approve or deny ticket requests, resolve session approvals,\n  or unlock a locked user.\n\nA start-up error is raised for an empty username or prefix, one with\nleading or trailing whitespace, two usernames equal ignoring case, and\ntwo prefixes where one starts with the other (including equal ones).\nA name that matches no user is logged as a warning at start-up.\n\nWhatever its admin roles grant, a listed user holds at most the target,\nuser, access role and ticket permissions. It never holds configuration\n(known hosts, LDAP, parameters, IP unblock), admin roles, session\napproval or termination, ticket requests, or the session and recording\nviews.\n\nTargets are not limited by name: a listed user's token can still add an\nin-prefix role to any target, create a user, give it that role and sign\nin to that target. Do not list an account until a follow-up limits\nlisted users to the targets and users they created.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
         "api_token_service_users": {
           "description": "Usernames whose API tokens keep the user's full admin permissions.\nEmpty by default: the admin API treats every other user's API token as\nread-only (sessions and recordings views), whatever admin roles the\nuser holds, while the user's own web session keeps them. Names are\nmatched exactly, with case. The check is made on each request from the\ntoken's user, so renaming or deleting the user ends the exemption.\nA token, listed or not, never changes its own user's account (credentials,\nroles, the user record) and never uses the self-service ticket and login\napproval endpoints. A listed user should have no password, OTP or SSO\ncredential; start-up warns when it has one.",
           "type": "array",

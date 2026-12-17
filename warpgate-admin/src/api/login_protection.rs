@@ -8,6 +8,7 @@ use tracing::warn;
 use warpgate_common::{AdminPermission, WarpgateError};
 
 use super::AdminContext;
+use crate::api::common::require_not_role_limited;
 
 pub struct Api;
 
@@ -174,6 +175,7 @@ impl Api {
         username: Path<String>,
     ) -> Result<UnlockUserResponse, WarpgateError> {
         admin.require(AdminPermission::ConfigEdit)?;
+        require_not_role_limited(&admin, "unlock user").await?;
         admin
             .services()
             .login_protection
@@ -203,5 +205,24 @@ impl Api {
             failed_attempts_last_hour: status.failed_attempts_last_hour,
             failed_attempts_last_24h: status.failed_attempts_last_24h,
         })))
+    }
+}
+
+#[cfg(test)]
+mod role_limit_tests {
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token};
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_unlock_a_user() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(matches!(
+            Api.unlock_user(limited, Path("alice".into())).await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        let other = admin_as(&services, user_token("other")).await;
+        assert!(Api.unlock_user(other, Path("alice".into())).await.is_ok());
     }
 }

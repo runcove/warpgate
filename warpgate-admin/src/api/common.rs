@@ -1,10 +1,16 @@
+use std::collections::BTreeMap;
+
 use sea_orm::prelude::Expr;
 use sea_orm::sea_query::{Alias, Func, IntoCondition, SimpleExpr};
-use sea_orm::{ColumnTrait, Condition, DbBackend, EntityTrait, ModelTrait};
+use sea_orm::{
+    ColumnTrait, Condition, DbBackend, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter,
+};
+use tracing::warn;
+use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
-use warpgate_db_entities::{AdminRole, User};
+use warpgate_db_entities::{AdminRole, Role, User, UserAdminRoleAssignment, UserRoleAssignment};
 
 /// The admin permissions the request's principal holds — the single place that resolves the
 /// permission model from the DB. `has_admin_permission`, `is_user_admin` and the `/info` UI
@@ -25,8 +31,13 @@ pub async fn admin_permission_set(
     };
 
     let set = user_admin_permission_set(&ctx.services().db, full.user_id()).await?;
+    let config = ctx.services().config.lock().await;
+    let set = mask_limited_set(
+        set,
+        full.username(),
+        &config.store.http.access_role_name_prefixes,
+    );
     if let RequestAuthorization::UserToken { username, .. } = &ctx.auth {
-        let config = ctx.services().config.lock().await;
         return Ok(mask_user_token_set(
             set,
             username,
@@ -34,6 +45,20 @@ pub async fn admin_permission_set(
         ));
     }
     Ok(set)
+}
+
+/// Limits a user listed in `http.access_role_name_prefixes` to
+/// [`AdminPermissionSet::limited_subset`], whatever its admin roles grant.
+fn mask_limited_set(
+    set: AdminPermissionSet,
+    username: &str,
+    prefixes: &BTreeMap<String, String>,
+) -> AdminPermissionSet {
+    if prefix_for(prefixes, username).is_some() {
+        set.intersection(AdminPermissionSet::limited_subset())
+    } else {
+        set
+    }
 }
 
 /// Limits the admin permissions of a user's API token to the read-only views, unless the
@@ -48,6 +73,174 @@ fn mask_user_token_set(
     } else {
         set.intersection(AdminPermissionSet::token_subset())
     }
+}
+
+/// The username and role-name prefix the request's caller is limited to by
+/// `http.access_role_name_prefixes`, if any. Only a full user (a web session
+/// or a user's API token) can be limited: the admin token, a ticket and a
+/// cluster peer never are. A peer-forwarded request was already checked on the
+/// node that received it from the user.
+async fn caller_role_prefix(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Option<(String, String)> {
+    let full = ctx.auth.as_full_user()?;
+    let config = ctx.services().config.lock().await;
+    let prefix = prefix_for(
+        &config.store.http.access_role_name_prefixes,
+        full.username(),
+    )?;
+    Some((full.username().to_owned(), prefix.to_owned()))
+}
+
+/// The prefix `username` is limited to (names are matched ignoring case, as
+/// account names are everywhere else).
+fn prefix_for<'a>(prefixes: &'a BTreeMap<String, String>, username: &str) -> Option<&'a str> {
+    prefixes
+        .iter()
+        .find(|(name, _)| username_eq_ci(name, username))
+        .map(|(_, prefix)| prefix.as_str())
+}
+
+/// The first of `role_names` that a user limited to `prefix` may not touch.
+fn name_outside_prefix<'a>(prefix: &str, role_names: &[&'a str]) -> Option<&'a str> {
+    role_names
+        .iter()
+        .copied()
+        .find(|name| !name.starts_with(prefix))
+}
+
+/// The role-name prefix the request's caller is limited to, if any.
+pub async fn caller_prefix(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Option<String> {
+    caller_role_prefix(ctx).await.map(|(_, prefix)| prefix)
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` unless every
+/// access role the request touches has a name that starts with its prefix.
+/// Call it with the role's current name, and the new one too when the request
+/// renames it, after loading the role and before writing anything. A caller
+/// who is not limited always passes.
+pub async fn require_access_role_names(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    role_names: &[&str],
+) -> Result<(), WarpgateError> {
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    match name_outside_prefix(&prefix, role_names) {
+        None => Ok(()),
+        Some(role_name) => {
+            warn!(
+                username,
+                action,
+                role_name,
+                prefix,
+                "Refusing request: the access role's name does not start with the user's prefix"
+            );
+            Err(WarpgateError::AccessRoleOutsidePrefix(prefix))
+        }
+    }
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` outright, for
+/// requests that cannot be held to a role-name prefix (admin roles and who
+/// holds them).
+pub async fn require_not_role_limited(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+) -> Result<(), WarpgateError> {
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    warn!(
+        username,
+        action, prefix, "Refusing request: not available to a user limited to a role-name prefix"
+    );
+    Err(WarpgateError::AccessRolePrefixLimited)
+}
+
+/// Refuses a limited caller renaming a user that is itself limited: the name
+/// is what the limit is keyed on, so a rename would lift it.
+pub async fn require_may_rename_user(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    current_username: &str,
+) -> Result<(), WarpgateError> {
+    if caller_role_prefix(ctx).await.is_none() {
+        return Ok(());
+    }
+    let limited = {
+        let config = ctx.services().config.lock().await;
+        prefix_for(
+            &config.store.http.access_role_name_prefixes,
+            current_username,
+        )
+        .is_some()
+    };
+    if limited {
+        require_not_role_limited(ctx, "rename a limited user").await
+    } else {
+        Ok(())
+    }
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` a change to
+/// another user's account (record, credentials, roles, deletion) unless that
+/// user holds no admin role, holds at least one access role, and every access
+/// role the user holds has a name that starts with the caller's prefix.
+/// Otherwise the caller could set a credential on a user with wider access
+/// and sign in as that user. A user with no roles is refused too, unless
+/// `allow_no_roles` (the route that adds a role, which checks the role
+/// itself). A caller's own account is not covered here. An access role counts
+/// as held until it is revoked, expired or not. Used by the user-mutation
+/// guards, so it covers every route behind them.
+pub async fn require_may_change_user(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    user_id: uuid::Uuid,
+    allow_no_roles: bool,
+) -> Result<(), WarpgateError> {
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    if ctx.auth.user_id() == user_id {
+        return Ok(());
+    }
+    let db = &ctx.services().db;
+    let admin_roles = UserAdminRoleAssignment::Entity::find()
+        .filter(UserAdminRoleAssignment::Column::UserId.eq(user_id))
+        .count(db)
+        .await?;
+    let role_ids: Vec<uuid::Uuid> = UserRoleAssignment::Entity::find()
+        .filter(UserRoleAssignment::Column::UserId.eq(user_id))
+        .filter(UserRoleAssignment::Column::RevokedAt.is_null())
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|assignment| assignment.role_id)
+        .collect();
+    let roles = Role::Entity::find()
+        .filter(Role::Column::Id.is_in(role_ids))
+        .all(db)
+        .await?;
+    let names: Vec<&str> = roles.iter().map(|role| role.name.as_str()).collect();
+    let outside = name_outside_prefix(&prefix, &names);
+    if admin_roles == 0 && outside.is_none() && (allow_no_roles || !names.is_empty()) {
+        return Ok(());
+    }
+    warn!(
+        username,
+        action,
+        %user_id,
+        role_name = outside.unwrap_or_default(),
+        prefix,
+        "Refusing request: the user holds an admin role, no access role, or an access role outside the caller's prefix"
+    );
+    Err(match outside {
+        Some(_) => WarpgateError::AccessRoleOutsidePrefix(prefix),
+        None => WarpgateError::AccessRolePrefixLimited,
+    })
 }
 
 pub async fn user_admin_permission_set(
@@ -139,9 +332,67 @@ pub fn json_as_text<C: ColumnTrait>(backend: DbBackend, column: C) -> SimpleExpr
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use warpgate_common::{AdminPermission, AdminPermissionSet};
 
-    use super::mask_user_token_set;
+    use super::{mask_limited_set, mask_user_token_set};
+
+    fn prefixes() -> BTreeMap<String, String> {
+        BTreeMap::from([("svc-limited".to_owned(), "lim-".to_owned())])
+    }
+
+    #[test]
+    fn limited_user_holds_only_the_limited_subset() {
+        let masked = mask_limited_set(AdminPermissionSet::all(), "Svc-Limited", &prefixes());
+        assert_eq!(masked, AdminPermissionSet::limited_subset());
+        for perm in [
+            AdminPermission::ConfigEdit,
+            AdminPermission::AdminRolesManage,
+            AdminPermission::ApproveSessions,
+            AdminPermission::SessionsTerminate,
+            AdminPermission::TicketRequestsManage,
+            AdminPermission::SessionsView,
+            AdminPermission::RecordingsView,
+        ] {
+            assert!(!masked.contains(perm), "{perm:?} must not be held");
+        }
+        for perm in [
+            AdminPermission::TargetsCreate,
+            AdminPermission::TargetsEdit,
+            AdminPermission::TargetsDelete,
+            AdminPermission::UsersCreate,
+            AdminPermission::UsersEdit,
+            AdminPermission::UsersDelete,
+            AdminPermission::AccessRolesCreate,
+            AdminPermission::AccessRolesEdit,
+            AdminPermission::AccessRolesDelete,
+            AdminPermission::AccessRolesAssign,
+            AdminPermission::TicketsCreate,
+            AdminPermission::TicketsDelete,
+        ] {
+            assert!(masked.contains(perm), "{perm:?} must stay held");
+        }
+    }
+
+    #[test]
+    fn limited_mask_never_adds_a_permission() {
+        let none = mask_limited_set(AdminPermissionSet::none(), "svc-limited", &prefixes());
+        assert_eq!(none, AdminPermissionSet::none());
+        let one = AdminPermissionSet::all().intersection(AdminPermissionSet::token_subset());
+        assert_eq!(
+            mask_limited_set(one, "svc-limited", &prefixes()),
+            AdminPermissionSet::none()
+        );
+    }
+
+    #[test]
+    fn unlisted_user_keeps_its_set() {
+        let set = mask_limited_set(AdminPermissionSet::all(), "alice", &prefixes());
+        assert_eq!(set, AdminPermissionSet::all());
+        let set = mask_limited_set(AdminPermissionSet::all(), "alice", &BTreeMap::new());
+        assert_eq!(set, AdminPermissionSet::all());
+    }
 
     #[test]
     fn user_token_admin_set_is_masked() {
@@ -174,5 +425,288 @@ mod tests {
             mask_user_token_set(AdminPermissionSet::all(), "alice", &listed),
             AdminPermissionSet::token_subset()
         );
+    }
+}
+
+#[cfg(test)]
+mod role_prefix_tests {
+    use std::collections::BTreeMap;
+
+    use warpgate_common::WarpgateError;
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+
+    use super::{
+        name_outside_prefix, prefix_for, require_access_role_names, require_may_rename_user,
+        require_not_role_limited,
+    };
+    use crate::api::test_support::{context, services, setup_db, user_token};
+
+    #[test]
+    fn prefix_is_looked_up_by_username_ignoring_case() {
+        let map = BTreeMap::from([("Svc".to_owned(), "a-".to_owned())]);
+        assert_eq!(prefix_for(&map, "Svc"), Some("a-"));
+        assert_eq!(prefix_for(&map, "svc"), Some("a-"));
+        assert_eq!(prefix_for(&map, "SVC"), Some("a-"));
+        assert_eq!(prefix_for(&map, "other"), None);
+        assert_eq!(prefix_for(&map, "Svc "), None);
+        assert_eq!(prefix_for(&BTreeMap::new(), "Svc"), None);
+    }
+
+    #[test]
+    fn names_are_checked_with_a_case_sensitive_starts_with() {
+        assert_eq!(name_outside_prefix("a-", &[]), None);
+        assert_eq!(name_outside_prefix("a-", &["a-x", "a-"]), None);
+        assert_eq!(name_outside_prefix("a-", &["a-x", "b-x"]), Some("b-x"));
+        assert_eq!(name_outside_prefix("a-", &["A-x"]), Some("A-x"));
+        assert_eq!(name_outside_prefix("a-", &["xa-"]), Some("xa-"));
+        assert_eq!(name_outside_prefix("a-", &["a"]), Some("a"));
+        assert_eq!(name_outside_prefix("a-", &[""]), Some(""));
+        // every name is checked, not just the first
+        assert_eq!(
+            name_outside_prefix("a-", &["a-old", "b-new"]),
+            Some("b-new")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_listed_full_user_is_limited() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "a-")]).await;
+        let session = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id: uuid::Uuid::new_v4(),
+            username: "svc".into(),
+        });
+        let ticket = RequestAuthorization::Session(SessionAuthorization::Ticket {
+            user_id: uuid::Uuid::new_v4(),
+            username: "svc".into(),
+            target_id: uuid::Uuid::new_v4(),
+            ticket_id: None,
+        });
+
+        for (auth, limited) in [
+            (user_token("svc"), true),
+            (session, true),
+            (user_token("SVC"), true),
+            (user_token("other"), false),
+            (RequestAuthorization::AdminToken, false),
+            (RequestAuthorization::ClusterPeer, false),
+            (ticket, false),
+        ] {
+            let ctx = context(&services, auth).await;
+            let result = require_access_role_names(&ctx, "test", &["b-role"]).await;
+            assert_eq!(
+                matches!(result, Err(WarpgateError::AccessRoleOutsidePrefix(ref p)) if p == "a-"),
+                limited
+            );
+            assert_eq!(
+                require_access_role_names(&ctx, "test", &["a-role"])
+                    .await
+                    .is_ok(),
+                true
+            );
+            assert_eq!(
+                require_not_role_limited(&ctx, "test").await.is_err(),
+                limited
+            );
+            assert_eq!(require_may_rename_user(&ctx, "svc").await.is_err(), limited);
+            assert!(require_may_rename_user(&ctx, "alice").await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_prefixes_configured_nobody_is_limited() {
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let ctx = context(&services, user_token("svc")).await;
+        assert!(
+            require_access_role_names(&ctx, "test", &["anything"])
+                .await
+                .is_ok()
+        );
+        assert!(require_not_role_limited(&ctx, "test").await.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod change_user_tests {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    use warpgate_common::WarpgateError;
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_db_entities::{Role, UserAdminRoleAssignment, UserRoleAssignment};
+
+    use super::require_may_change_user;
+    use crate::api::test_support::{
+        context, insert_role, insert_user, services, setup_db, user_token,
+    };
+
+    async fn grant(db: &sea_orm::DatabaseConnection, user: uuid::Uuid, role: &Role::Model) {
+        UserRoleAssignment::Entity::idempotent_grant(db, user, role.id, None)
+            .await
+            .unwrap();
+    }
+
+    async fn make_admin(db: &sea_orm::DatabaseConnection, user: uuid::Uuid) {
+        let admin_role = warpgate_db_entities::AdminRole::Entity::find()
+            .one(db)
+            .await
+            .unwrap()
+            .expect("a built-in admin role exists");
+        UserAdminRoleAssignment::ActiveModel {
+            user_id: Set(user),
+            admin_role_id: Set(admin_role.id),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_limited_caller_changes_only_users_with_roles_all_inside_its_prefix() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let none = insert_user(&db, "no-roles").await;
+        let inside = insert_user(&db, "inside").await;
+        let mixed = insert_user(&db, "mixed").await;
+        let outside = insert_user(&db, "outside").await;
+        let admin = insert_user(&db, "admin").await;
+        let revoked = insert_user(&db, "revoked").await;
+        let a = insert_role(&db, "team-a/ops").await;
+        let b = insert_role(&db, "team-b/ops").await;
+        grant(&db, inside.id, &a).await;
+        grant(&db, mixed.id, &a).await;
+        grant(&db, mixed.id, &b).await;
+        grant(&db, outside.id, &b).await;
+        make_admin(&db, admin.id).await;
+        grant(&db, revoked.id, &b).await;
+        UserRoleAssignment::Entity::update_many()
+            .col_expr(
+                UserRoleAssignment::Column::RevokedAt,
+                sea_orm::sea_query::Expr::value(time::OffsetDateTime::now_utc()),
+            )
+            .filter(UserRoleAssignment::Column::UserId.eq(revoked.id))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        let limited = context(&services, user_token("svc")).await;
+        for (user, allowed) in [
+            (&none, false),
+            (&inside, true),
+            (&revoked, false),
+            (&mixed, false),
+            (&outside, false),
+            (&admin, false),
+        ] {
+            let result = require_may_change_user(&limited, "test", user.id, false).await;
+            assert_eq!(result.is_ok(), allowed, "{}", user.username);
+            if !allowed {
+                assert!(matches!(
+                    result,
+                    Err(WarpgateError::AccessRoleOutsidePrefix(_)
+                        | WarpgateError::AccessRolePrefixLimited)
+                ));
+            }
+        }
+
+        // The route that adds a role lets a user with no role yet receive one, and
+        // nothing else changes: users that hold an admin role, or a role
+        // outside the prefix, are still refused.
+        for (user, allowed) in [
+            (&none, true),
+            (&revoked, true),
+            (&inside, true),
+            (&mixed, false),
+            (&outside, false),
+            (&admin, false),
+        ] {
+            let result = require_may_change_user(&limited, "test", user.id, true).await;
+            assert_eq!(result.is_ok(), allowed, "{} (role add)", user.username);
+        }
+
+        // Callers that are not limited change anyone.
+        for auth in [
+            RequestAuthorization::AdminToken,
+            user_token("someone-else"),
+            RequestAuthorization::ClusterPeer,
+        ] {
+            let ctx = context(&services, auth).await;
+            for user in [&mixed, &outside, &admin] {
+                assert!(
+                    require_may_change_user(&ctx, "test", user.id, false)
+                        .await
+                        .is_ok()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limited_callers_own_account_is_not_covered() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc = insert_user(&db, "svc").await;
+        let b = insert_role(&db, "team-b/ops").await;
+        grant(&db, svc.id, &b).await;
+        let session = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id: svc.id,
+            username: "svc".into(),
+        });
+        let ctx = context(&services, session).await;
+        assert!(
+            require_may_change_user(&ctx, "test", svc.id, false)
+                .await
+                .is_ok()
+        );
+    }
+}
+
+/// Every admin route that changes a user's account carries the user-mutation
+/// guard, which is what holds a limited caller to the users it may change.
+#[cfg(test)]
+mod user_route_guard_tests {
+    #[test]
+    fn every_mutating_route_under_a_user_has_the_guard() {
+        let sources = [
+            ("users.rs", include_str!("users.rs")),
+            (
+                "password_credentials.rs",
+                include_str!("password_credentials.rs"),
+            ),
+            ("otp_credentials.rs", include_str!("otp_credentials.rs")),
+            (
+                "public_key_credentials.rs",
+                include_str!("public_key_credentials.rs"),
+            ),
+            (
+                "certificate_credentials.rs",
+                include_str!("certificate_credentials.rs"),
+            ),
+            ("sso_credentials.rs", include_str!("sso_credentials.rs")),
+        ];
+        let mut checked = 0;
+        for (file, source) in sources {
+            let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+            for block in source.split("#[oai(").skip(1) {
+                let attrs = block.split(")]").next().unwrap_or(block);
+                let under_user = attrs.contains("path = \"/users/:");
+                let mutating = ["\"post\"", "\"put\"", "\"patch\"", "\"delete\""]
+                    .iter()
+                    .any(|m| attrs.contains(&format!("method = {m}")));
+                if under_user && mutating {
+                    checked += 1;
+                    assert!(
+                        attrs.contains("guard_user_mutation")
+                            || attrs.contains("guard_user_role_add"),
+                        "{file}: a mutating user route lacks the guard: {attrs}"
+                    );
+                }
+            }
+        }
+        assert!(checked >= 20, "only {checked} routes found");
+        // Only the role-add route may take a user with no roles.
+        let allowing = include_str!("users.rs")
+            .matches("transform = \"guard_user_role_add\"")
+            .count();
+        assert_eq!(allowing, 1);
     }
 }

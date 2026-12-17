@@ -11,7 +11,9 @@ mod secret_backends;
 #[allow(dead_code)]
 mod admin_scheme;
 pub(crate) mod common;
-pub(crate) use admin_scheme::{AdminContext, ClusterOrAdminContext, guard_user_mutation};
+pub(crate) use admin_scheme::{
+    AdminContext, ClusterOrAdminContext, guard_user_mutation, guard_user_role_add,
+};
 pub use common::admin_permission_set;
 mod known_hosts_detail;
 mod known_hosts_list;
@@ -34,6 +36,8 @@ mod ssh_keys;
 mod sso_credentials;
 mod target_groups;
 mod targets;
+#[cfg(test)]
+mod test_support;
 pub mod ticket_request_details;
 mod ticket_requests_detail;
 mod ticket_requests_list;

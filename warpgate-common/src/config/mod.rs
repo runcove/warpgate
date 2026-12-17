@@ -4,6 +4,7 @@ mod specific_target;
 mod target;
 mod warnings;
 
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -335,6 +336,29 @@ impl AdminPermissionSet {
         Self(AdminPermission::SessionsView.bit() | AdminPermission::RecordingsView.bit())
     }
 
+    /// What a user listed in `http.access_role_name_prefixes` may hold, whatever
+    /// its admin roles grant: managing targets, users, access roles and tickets,
+    /// each further limited by the prefix rules. Never configuration, admin
+    /// roles, session approval or termination, ticket requests, or the session
+    /// and recording views.
+    #[must_use]
+    pub const fn limited_subset() -> Self {
+        Self(
+            AdminPermission::TargetsCreate.bit()
+                | AdminPermission::TargetsEdit.bit()
+                | AdminPermission::TargetsDelete.bit()
+                | AdminPermission::UsersCreate.bit()
+                | AdminPermission::UsersEdit.bit()
+                | AdminPermission::UsersDelete.bit()
+                | AdminPermission::AccessRolesCreate.bit()
+                | AdminPermission::AccessRolesEdit.bit()
+                | AdminPermission::AccessRolesDelete.bit()
+                | AdminPermission::AccessRolesAssign.bit()
+                | AdminPermission::TicketsCreate.bit()
+                | AdminPermission::TicketsDelete.bit(),
+        )
+    }
+
     /// The permissions in both `self` and `other`.
     #[must_use]
     pub const fn intersection(self, other: Self) -> Self {
@@ -611,6 +635,48 @@ pub struct HttpConfig {
     #[serde(default)]
     pub api_token_service_users: Vec<String>,
 
+    /// Limits named users to access roles whose names start with a prefix.
+    /// Maps a username to one prefix. Empty by default: no user is limited.
+    /// Usernames are matched ignoring case, like account names everywhere
+    /// else; the prefix is matched exactly, with case. A listed user, signed
+    /// in with a web session or an API token (the admin token is never
+    /// limited), is held to these rules:
+    ///
+    /// - It can create, rename, edit, delete, assign and unassign access roles,
+    ///   and add them to or remove them from targets, only when every role the
+    ///   request touches (the current and the new name, on a rename) has a name
+    ///   that starts with its prefix.
+    /// - It can change or delete another user, or that user's credentials
+    ///   (password, public key, certificate, OTP, SSO), only when the user
+    ///   holds no admin role, holds at least one access role, and every access
+    ///   role the user holds starts with the prefix. Adding an in-prefix role
+    ///   to a user who has no role yet is allowed. Its own account is not
+    ///   covered, except that it cannot rename itself.
+    /// - A user it creates, or imports from LDAP, gets only the default roles
+    ///   inside its prefix. It cannot make a role a default role or stop it
+    ///   being one.
+    /// - It cannot manage admin roles or assign them, create or delete
+    ///   tickets, approve or deny ticket requests, resolve session approvals,
+    ///   or unlock a locked user.
+    ///
+    /// A start-up error is raised for an empty username or prefix, one with
+    /// leading or trailing whitespace, two usernames equal ignoring case, and
+    /// two prefixes where one starts with the other (including equal ones).
+    /// A name that matches no user is logged as a warning at start-up.
+    ///
+    /// Whatever its admin roles grant, a listed user holds at most the target,
+    /// user, access role and ticket permissions. It never holds configuration
+    /// (known hosts, LDAP, parameters, IP unblock), admin roles, session
+    /// approval or termination, ticket requests, or the session and recording
+    /// views.
+    ///
+    /// Targets are not limited by name: a listed user's token can still add an
+    /// in-prefix role to any target, create a user, give it that role and sign
+    /// in to that target. Do not list an account until a follow-up limits
+    /// listed users to the targets and users they created.
+    #[serde(default)]
+    pub access_role_name_prefixes: BTreeMap<String, String>,
+
     /// One address, or a list of addresses (e.g. `127.0.0.1:8888` and
     /// `[::1]:8888`), all served by the same HTTP server. A list is never
     /// empty and has no repeated address. Without `external_port` they must
@@ -734,6 +800,7 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             api_token_service_users: vec![],
+            access_role_name_prefixes: BTreeMap::new(),
             listen: _default_http_listen(),
             proxy_protocol: false,
             external_port: None,
@@ -773,6 +840,40 @@ impl HttpConfig {
                 "`http.listen` ({:?}) has addresses on different ports; set `http.external_port` or use one port",
                 self.listen
             );
+        }
+        Ok(())
+    }
+
+    /// Refuses an `access_role_name_prefixes` entry whose username or prefix
+    /// is empty or has leading or trailing whitespace. An empty prefix would
+    /// match every role name, and a padded username matches no user, so
+    /// either one would silently fail to limit anything.
+    pub fn check_access_role_name_prefixes(&self) -> anyhow::Result<()> {
+        for (index, (name, prefix)) in self.access_role_name_prefixes.iter().enumerate() {
+            for (other, other_prefix) in self.access_role_name_prefixes.iter().skip(index + 1) {
+                if name.to_lowercase() == other.to_lowercase() {
+                    anyhow::bail!(
+                        "`http.access_role_name_prefixes` lists `{name}` and `{other}`, which are the same username ignoring case"
+                    );
+                }
+                if prefix.starts_with(other_prefix.as_str())
+                    || other_prefix.starts_with(prefix.as_str())
+                {
+                    anyhow::bail!(
+                        "`http.access_role_name_prefixes` gives `{name}` the prefix `{prefix}` and `{other}` the prefix `{other_prefix}`; one starts with the other, so a role name could fall under both"
+                    );
+                }
+            }
+            if name.is_empty() || name.trim() != name {
+                anyhow::bail!(
+                    "`http.access_role_name_prefixes` has the username `{name}`, which is empty or has leading or trailing whitespace; names are matched exactly, so it would match no user"
+                );
+            }
+            if prefix.is_empty() || prefix.trim() != prefix {
+                anyhow::bail!(
+                    "`http.access_role_name_prefixes` gives `{name}` the prefix `{prefix}`, which is empty or has leading or trailing whitespace; an empty prefix would match every role name"
+                );
+            }
         }
         Ok(())
     }
@@ -2068,6 +2169,69 @@ ssh:
         );
         let parsed = http_config("api_token_service_users: [svc-a, Svc-B]");
         assert_eq!(parsed.api_token_service_users, vec!["svc-a", "Svc-B"]);
+    }
+
+    #[test]
+    fn unit_access_role_name_prefixes_default_is_empty_and_parses() {
+        assert!(HttpConfig::default().access_role_name_prefixes.is_empty());
+        assert!(
+            http_config("listen: \"0.0.0.0:8888\"")
+                .access_role_name_prefixes
+                .is_empty()
+        );
+        let parsed = http_config("access_role_name_prefixes: {svc-a: \"team-a/\", Svc-B: \"b-\"}");
+        assert_eq!(parsed.access_role_name_prefixes.len(), 2);
+        assert_eq!(parsed.access_role_name_prefixes["svc-a"], "team-a/");
+        assert_eq!(parsed.access_role_name_prefixes["Svc-B"], "b-");
+        assert!(parsed.check_access_role_name_prefixes().is_ok());
+        assert!(
+            HttpConfig::default()
+                .check_access_role_name_prefixes()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn unit_access_role_name_prefixes_refuse_empty_and_padded_entries() {
+        for yaml in [
+            "access_role_name_prefixes: {\"\": \"a-\"}",
+            "access_role_name_prefixes: {\" svc\": \"a-\"}",
+            "access_role_name_prefixes: {\"svc \": \"a-\"}",
+            "access_role_name_prefixes: {svc: \"\"}",
+            "access_role_name_prefixes: {svc: \" a-\"}",
+            "access_role_name_prefixes: {svc: \"a- \"}",
+        ] {
+            assert!(
+                http_config(yaml).check_access_role_name_prefixes().is_err(),
+                "{yaml} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_access_role_name_prefixes_refuse_case_twins_and_overlapping_prefixes() {
+        for yaml in [
+            "access_role_name_prefixes: {svc: \"a-\", SVC: \"b-\"}",
+            "access_role_name_prefixes: {x: \"cove\", y: \"cove-staging\"}",
+            "access_role_name_prefixes: {x: \"cove-staging\", y: \"cove\"}",
+            "access_role_name_prefixes: {x: \"same-\", y: \"same-\"}",
+        ] {
+            assert!(
+                http_config(yaml).check_access_role_name_prefixes().is_err(),
+                "{yaml} must be refused"
+            );
+        }
+        // Prefixes are case-sensitive, so these do not overlap.
+        assert!(
+            http_config("access_role_name_prefixes: {x: \"Cove-\", y: \"cove-\"}")
+                .check_access_role_name_prefixes()
+                .is_ok()
+        );
+        assert!(
+            http_config("access_role_name_prefixes: {x: \"a-\", y: \"b-\"}")
+                .check_access_role_name_prefixes()
+                .is_ok()
+        );
     }
 
     #[test]
