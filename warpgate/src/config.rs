@@ -58,6 +58,7 @@ pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig
     // keeps the running config.
     config.store.http.check_plain_http_on_loopback()?;
     config.store.http.check_listen_ports()?;
+    config.store.http.check_access_role_name_prefixes()?;
     if let Some(warning) = config.store.http.serve_unbound_http_targets_warning() {
         emit_config_warning(warning);
     }

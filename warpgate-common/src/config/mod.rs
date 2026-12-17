@@ -4,6 +4,7 @@ mod specific_target;
 mod target;
 mod warnings;
 
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -611,6 +612,19 @@ pub struct HttpConfig {
     #[serde(default)]
     pub api_token_service_users: Vec<String>,
 
+    /// Limits named users to access roles whose names start with a prefix.
+    /// Maps a username (matched exactly, with case, like
+    /// `api_token_service_users`) to one prefix. Empty by default: no user is
+    /// limited. A listed user, signed in with a web session or an API token,
+    /// can create, rename, delete and assign access roles, and add them to or
+    /// remove them from targets, only when every role the request touches has
+    /// a name that starts with the user's prefix (case-sensitive). The same
+    /// user cannot manage admin roles or assign them. The admin token is never
+    /// limited. A key or prefix that is empty or has leading or trailing
+    /// whitespace is a start-up error.
+    #[serde(default)]
+    pub access_role_name_prefixes: BTreeMap<String, String>,
+
     /// One address, or a list of addresses (e.g. `127.0.0.1:8888` and
     /// `[::1]:8888`), all served by the same HTTP server. A list is never
     /// empty and has no repeated address. Without `external_port` they must
@@ -734,6 +748,7 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             api_token_service_users: vec![],
+            access_role_name_prefixes: BTreeMap::new(),
             listen: _default_http_listen(),
             proxy_protocol: false,
             external_port: None,
@@ -773,6 +788,26 @@ impl HttpConfig {
                 "`http.listen` ({:?}) has addresses on different ports; set `http.external_port` or use one port",
                 self.listen
             );
+        }
+        Ok(())
+    }
+
+    /// Refuses an `access_role_name_prefixes` entry whose username or prefix
+    /// is empty or has leading or trailing whitespace. An empty prefix would
+    /// match every role name, and a padded username matches no user, so
+    /// either one would silently fail to limit anything.
+    pub fn check_access_role_name_prefixes(&self) -> anyhow::Result<()> {
+        for (name, prefix) in &self.access_role_name_prefixes {
+            if name.is_empty() || name.trim() != name {
+                anyhow::bail!(
+                    "`http.access_role_name_prefixes` has the username `{name}`, which is empty or has leading or trailing whitespace; names are matched exactly, so it would match no user"
+                );
+            }
+            if prefix.is_empty() || prefix.trim() != prefix {
+                anyhow::bail!(
+                    "`http.access_role_name_prefixes` gives `{name}` the prefix `{prefix}`, which is empty or has leading or trailing whitespace; an empty prefix would match every role name"
+                );
+            }
         }
         Ok(())
     }
@@ -2068,6 +2103,43 @@ ssh:
         );
         let parsed = http_config("api_token_service_users: [svc-a, Svc-B]");
         assert_eq!(parsed.api_token_service_users, vec!["svc-a", "Svc-B"]);
+    }
+
+    #[test]
+    fn unit_access_role_name_prefixes_default_is_empty_and_parses() {
+        assert!(HttpConfig::default().access_role_name_prefixes.is_empty());
+        assert!(
+            http_config("listen: \"0.0.0.0:8888\"")
+                .access_role_name_prefixes
+                .is_empty()
+        );
+        let parsed = http_config("access_role_name_prefixes: {svc-a: \"team-a/\", Svc-B: \"b-\"}");
+        assert_eq!(parsed.access_role_name_prefixes.len(), 2);
+        assert_eq!(parsed.access_role_name_prefixes["svc-a"], "team-a/");
+        assert_eq!(parsed.access_role_name_prefixes["Svc-B"], "b-");
+        assert!(parsed.check_access_role_name_prefixes().is_ok());
+        assert!(
+            HttpConfig::default()
+                .check_access_role_name_prefixes()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn unit_access_role_name_prefixes_refuse_empty_and_padded_entries() {
+        for yaml in [
+            "access_role_name_prefixes: {\"\": \"a-\"}",
+            "access_role_name_prefixes: {\" svc\": \"a-\"}",
+            "access_role_name_prefixes: {\"svc \": \"a-\"}",
+            "access_role_name_prefixes: {svc: \"\"}",
+            "access_role_name_prefixes: {svc: \" a-\"}",
+            "access_role_name_prefixes: {svc: \"a- \"}",
+        ] {
+            assert!(
+                http_config(yaml).check_access_role_name_prefixes().is_err(),
+                "{yaml} must be refused"
+            );
+        }
     }
 
     #[test]

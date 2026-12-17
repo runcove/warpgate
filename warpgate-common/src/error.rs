@@ -96,6 +96,10 @@ pub enum WarpgateError {
     NoAdminPermission(AdminPermission),
     #[error("cannot modify a user with admin permissions you do not hold")]
     TargetUserOutranksAdmin,
+    #[error("this user can only manage access roles whose names start with {0:?}")]
+    AccessRoleOutsidePrefix(String),
+    #[error("this action is not available to a user limited to access roles with a name prefix")]
+    AccessRolePrefixLimited,
     #[error("an API token cannot change its own user's account")]
     TokenOwnAccount,
     #[error("AWS: {0}")]
@@ -154,6 +158,8 @@ impl UserFacingReason for WarpgateError {
             | Self::NoAdminAccess
             | Self::NoAdminPermission(_)
             | Self::TargetUserOutranksAdmin
+            | Self::AccessRoleOutsidePrefix(_)
+            | Self::AccessRolePrefixLimited
             | Self::TokenOwnAccount
             | Self::IpAddrNotAllowed(..)
             | Self::InvalidNetworkAddress(_)
@@ -254,6 +260,8 @@ impl ResponseError for WarpgateError {
             Self::NoAdminAccess
             | Self::NoAdminPermission(_)
             | Self::TargetUserOutranksAdmin
+            | Self::AccessRoleOutsidePrefix(_)
+            | Self::AccessRolePrefixLimited
             | Self::TokenOwnAccount => poem::http::StatusCode::FORBIDDEN,
             Self::SessionLimitReached => poem::http::StatusCode::TOO_MANY_REQUESTS,
             Self::SessionNotApproved | Self::TicketSessionSignIn => {
