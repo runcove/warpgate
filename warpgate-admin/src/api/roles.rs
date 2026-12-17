@@ -15,7 +15,9 @@ use warpgate_db_entities::{Role, Target, User};
 
 use super::AdminContext;
 use super::targets::maybe_redacted_target;
-use crate::api::common::{case_insensitive_search, require_access_role_names};
+use crate::api::common::{
+    case_insensitive_search, limited_caller_target_ids, require_access_role_names,
+};
 
 #[derive(ApiResponse)]
 enum GetRolesResponse {
@@ -112,7 +114,7 @@ enum DeleteRoleResponse {
 }
 
 #[derive(ApiResponse)]
-enum GetRoleTargetsResponse {
+pub(crate) enum GetRoleTargetsResponse {
     #[oai(status = 200)]
     Ok(Json<Vec<TargetConfig>>),
     #[oai(status = 404)]
@@ -213,7 +215,7 @@ impl DetailApi {
         method = "get",
         operation_id = "get_role_targets"
     )]
-    async fn api_get_role_targets(
+    pub(crate) async fn api_get_role_targets(
         &self,
         admin: AdminContext,
         id: Path<Uuid>,
@@ -224,7 +226,10 @@ impl DetailApi {
             return Ok(GetRoleTargetsResponse::NotFound);
         };
 
-        let targets = role.find_related(Target::Entity).all(db).await?;
+        let mut targets = role.find_related(Target::Entity).all(db).await?;
+        if let Some(own) = limited_caller_target_ids(&admin).await? {
+            targets.retain(|target| own.contains(&target.id));
+        }
 
         Ok(GetRoleTargetsResponse::Ok(Json(
             targets
@@ -397,6 +402,71 @@ mod tests {
                 .api_delete_role(admin, Path(role.id))
                 .await
                 .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod target_owner_tests {
+    use sea_orm::ActiveModelTrait;
+    use sea_orm::ActiveValue::Set;
+    use warpgate_common_http::RequestAuthorization;
+    use warpgate_db_entities::TargetRoleAssignment;
+
+    use super::*;
+    use crate::api::test_support::{
+        admin_as, insert_role, insert_target, services, setup_db, user_token_for,
+    };
+
+    #[tokio::test]
+    async fn a_limited_user_lists_only_its_own_targets_of_a_role() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let role = insert_role(&db, "team-a/ops").await;
+        let own = insert_target(&db, "own").await;
+        let foreign = insert_target(&db, "foreign").await;
+        Target::ActiveModel {
+            id: Set(own.id),
+            creator_user_id: Set(Some(svc_id)),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+        for target in [&own, &foreign] {
+            TargetRoleAssignment::ActiveModel {
+                target_id: Set(target.id),
+                role_id: Set(role.id),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        let names = |auth| {
+            let services = &services;
+            let role = role.id;
+            async move {
+                let Ok(GetRoleTargetsResponse::Ok(Json(targets))) = DetailApi
+                    .api_get_role_targets(admin_as(services, auth).await, Path(role))
+                    .await
+                else {
+                    panic!("role targets not listed");
+                };
+                let mut names: Vec<String> = targets.into_iter().map(|t| t.name).collect();
+                names.sort();
+                names
+            }
+        };
+        assert_eq!(names(user_token_for("svc", svc_id)).await, ["own"]);
+        assert_eq!(
+            names(RequestAuthorization::AdminToken).await,
+            ["foreign", "own"]
+        );
+        assert_eq!(
+            names(user_token_for("other", Uuid::new_v4())).await,
+            ["foreign", "own"]
         );
     }
 }

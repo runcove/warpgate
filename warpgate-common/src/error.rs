@@ -100,6 +100,10 @@ pub enum WarpgateError {
     AccessRoleOutsidePrefix(String),
     #[error("this action is not available to a user limited to access roles with a name prefix")]
     AccessRolePrefixLimited,
+    #[error("this user can only change targets it created")]
+    TargetNotOwned,
+    #[error("this user can only change users it created")]
+    UserNotOwned,
     #[error("an API token cannot change its own user's account")]
     TokenOwnAccount,
     #[error("AWS: {0}")]
@@ -160,6 +164,8 @@ impl UserFacingReason for WarpgateError {
             | Self::TargetUserOutranksAdmin
             | Self::AccessRoleOutsidePrefix(_)
             | Self::AccessRolePrefixLimited
+            | Self::TargetNotOwned
+            | Self::UserNotOwned
             | Self::TokenOwnAccount
             | Self::IpAddrNotAllowed(..)
             | Self::InvalidNetworkAddress(_)
@@ -262,6 +268,8 @@ impl ResponseError for WarpgateError {
             | Self::TargetUserOutranksAdmin
             | Self::AccessRoleOutsidePrefix(_)
             | Self::AccessRolePrefixLimited
+            | Self::TargetNotOwned
+            | Self::UserNotOwned
             | Self::TokenOwnAccount => poem::http::StatusCode::FORBIDDEN,
             Self::SessionLimitReached => poem::http::StatusCode::TOO_MANY_REQUESTS,
             Self::SessionNotApproved | Self::TicketSessionSignIn => {

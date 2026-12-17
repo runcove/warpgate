@@ -132,6 +132,7 @@ impl ListApi {
             rate_limit_bytes_per_second: Set(None),
             ldap_server_id: Set(None),
             ldap_object_uuid: Set(None),
+            creator_user_id: Set(admin.auth.as_full_user().map(|user| user.user_id())),
             allowed_ip_ranges: Set(serde_json::Value::Null),
         };
 
@@ -1298,6 +1299,7 @@ mod tests {
             rate_limit_bytes_per_second: Set(None),
             ldap_server_id: Set(None),
             ldap_object_uuid: Set(None),
+            creator_user_id: Set(None),
             allowed_ip_ranges: Set(serde_json::Value::Null),
         }
         .insert(db)
@@ -1320,6 +1322,7 @@ mod tests {
             ticket_require_approval: Set(false),
             ticket_max_uses: Set(None),
             require_approval: Set(false),
+            creator_user_id: Set(None),
         }
         .insert(db)
         .await
@@ -2713,6 +2716,101 @@ mod role_prefix_tests {
                     rename("alice2"),
                     Path(other.id)
                 )
+                .await
+                .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod user_owner_tests {
+    use poem_openapi::types::ParseFromJSON;
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::common::require_may_change_user;
+    use crate::api::password_credentials::{
+        CreatePasswordCredentialResponse, ListApi as PasswordApi, NewPasswordCredential,
+    };
+    use crate::api::test_support::{admin_as, insert_role, services, setup_db, user_token_for};
+
+    #[tokio::test]
+    async fn a_limited_user_creates_a_user_grants_an_inside_role_and_sets_a_password() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let svc = || user_token_for("svc", svc_id);
+        let role = insert_role(&db, "team-a/ops").await;
+
+        let created = ListApi
+            .api_create_user(
+                admin_as(&services, svc()).await,
+                Json(CreateUserRequest {
+                    username: "vm-user".into(),
+                    description: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let CreateUserResponse::Created(Json(user)) = created else {
+            panic!("user not created");
+        };
+        let stored = User::Entity::find_by_id(user.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.creator_user_id, Some(svc_id));
+
+        // The guard every route under /users/:id runs before its handler.
+        let admin = admin_as(&services, svc()).await;
+        require_may_change_user(&admin, "add role", user.id)
+            .await
+            .unwrap();
+        RolesApi
+            .api_add_user_role(admin, Path(user.id), Path(role.id), Json(None))
+            .await
+            .unwrap();
+        assert!(
+            UserRoleAssignment::Entity::find()
+                .filter(UserRoleAssignment::Column::UserId.eq(user.id))
+                .filter(UserRoleAssignment::Column::RoleId.eq(role.id))
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let admin = admin_as(&services, svc()).await;
+        require_may_change_user(&admin, "set password", user.id)
+            .await
+            .unwrap();
+        let body = NewPasswordCredential::parse_from_json(Some(
+            serde_json::json!({"password": "Correct-Horse-Battery-9!x"}),
+        ))
+        .ok()
+        .unwrap();
+        let result = PasswordApi
+            .api_create(admin, Json(body), Path(user.id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            CreatePasswordCredentialResponse::Created(_)
+        ));
+
+        // The same account is out of reach for another limited caller, and
+        // for a user of the same name recreated with a new id.
+        for other in [Uuid::new_v4(), Uuid::new_v4()] {
+            let admin = admin_as(&services, user_token_for("svc", other)).await;
+            assert!(matches!(
+                require_may_change_user(&admin, "set password", user.id).await,
+                Err(WarpgateError::UserNotOwned)
+            ));
+        }
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(
+            require_may_change_user(&admin, "set password", user.id)
                 .await
                 .is_ok()
         );

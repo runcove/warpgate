@@ -60,6 +60,11 @@ pub struct Model {
     pub ticket_require_approval: bool,
     pub ticket_max_uses: Option<i16>,
     pub require_approval: bool,
+    /// The user that created the target through the admin API, by id. Not
+    /// part of any API payload.
+    #[serde(skip)]
+    #[oai(skip)]
+    pub creator_user_id: Option<Uuid>,
 }
 
 impl Related<super::Role::Entity> for Entity {

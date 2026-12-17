@@ -77,6 +77,7 @@ impl ImportApi {
                         description: Set(user.display_name.clone().unwrap_or_default()),
                         rate_limit_bytes_per_second: Set(None),
                         ldap_object_uuid: Set(Some(user.object_uuid)),
+                        creator_user_id: Set(admin.auth.as_full_user().map(|user| user.user_id())),
                         ldap_server_id: Set(Some(server.id)),
                         allowed_ip_ranges: Set(serde_json::Value::Null),
                     };

@@ -31,6 +31,11 @@ pub struct Model {
     pub ldap_object_uuid: Option<Uuid>,
     #[sea_orm(column_type = "Text", nullable)]
     pub allowed_ip_ranges: serde_json::Value,
+    /// The user that created this account through the admin API, by id.
+    /// Not part of any API payload.
+    #[serde(skip)]
+    #[oai(skip)]
+    pub creator_user_id: Option<Uuid>,
 }
 
 impl Related<super::Role::Entity> for Entity {

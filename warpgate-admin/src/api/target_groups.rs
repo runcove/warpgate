@@ -11,6 +11,7 @@ use warpgate_core::resources::target_groups::{self as store, TargetGroupDataRequ
 use warpgate_db_entities::TargetGroup;
 
 use super::AdminContext;
+use crate::api::common::require_not_role_limited;
 
 #[derive(ApiResponse)]
 enum GetTargetGroupsResponse {
@@ -63,6 +64,7 @@ impl ListApi {
         body: Json<TargetGroupDataRequest>,
     ) -> Result<CreateTargetGroupResponse, WarpgateError> {
         admin.require(AdminPermission::TargetsCreate)?;
+        require_not_role_limited(&admin, "create target group").await?;
 
         match store::create(&admin.services().db, &body).await {
             Ok(group) => Ok(CreateTargetGroupResponse::Created(Json(group))),
@@ -141,6 +143,7 @@ impl DetailApi {
         body: Json<TargetGroupDataRequest>,
     ) -> Result<UpdateTargetGroupResponse, WarpgateError> {
         admin.require(AdminPermission::TargetsEdit)?;
+        require_not_role_limited(&admin, "update target group").await?;
 
         match store::update(&admin.services().db, id.0, &body).await {
             Ok(group) => Ok(UpdateTargetGroupResponse::Ok(Json(group))),
@@ -167,11 +170,81 @@ impl DetailApi {
         id: Path<Uuid>,
     ) -> Result<DeleteTargetGroupResponse, WarpgateError> {
         admin.require(AdminPermission::TargetsDelete)?;
+        require_not_role_limited(&admin, "delete target group").await?;
 
         match store::delete(&admin.services().db, id.0).await {
             Ok(()) => Ok(DeleteTargetGroupResponse::Deleted),
             Err(ResourceError::NotFound) => Ok(DeleteTargetGroupResponse::NotFound),
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod role_prefix_tests {
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token_for};
+
+    fn request(name: &str) -> Json<TargetGroupDataRequest> {
+        Json(TargetGroupDataRequest {
+            name: name.into(),
+            description: None,
+            color: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_change_target_groups() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc = || user_token_for("svc", Uuid::new_v4());
+
+        let group = {
+            let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+            match ListApi.api_create_target_group(admin, request("g")).await {
+                Ok(CreateTargetGroupResponse::Created(Json(group))) => group.id,
+                _ => panic!("group not created"),
+            }
+        };
+
+        let refused =
+            |r: &Result<_, WarpgateError>| matches!(r, Err(WarpgateError::AccessRolePrefixLimited));
+        let limited = admin_as(&services, svc()).await;
+        assert!(refused(
+            &ListApi
+                .api_create_target_group(limited, request("h"))
+                .await
+                .map(|_| ())
+        ));
+        let limited = admin_as(&services, svc()).await;
+        assert!(refused(
+            &DetailApi
+                .api_update_target_group(limited, Path(group), request("renamed"))
+                .await
+                .map(|_| ())
+        ));
+        let limited = admin_as(&services, svc()).await;
+        assert!(refused(
+            &DetailApi
+                .api_delete_target_group(limited, Path(group))
+                .await
+                .map(|_| ())
+        ));
+        assert!(
+            TargetGroup::Entity::find_by_id(group)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Not limited: the same calls go through.
+        let other = admin_as(&services, user_token_for("other", Uuid::new_v4())).await;
+        assert!(matches!(
+            DetailApi.api_delete_target_group(other, Path(group)).await,
+            Ok(DeleteTargetGroupResponse::Deleted)
+        ));
     }
 }

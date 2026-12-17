@@ -16,7 +16,10 @@ use warpgate_db_entities::Target::fuzzy_filter_targets;
 use warpgate_db_entities::{KnownHost, Role, Target, TargetGroup};
 
 use super::AdminContext;
-use crate::api::common::require_access_role_names;
+use crate::api::common::{
+    limited_caller_target_ids, require_access_role_names, require_target_owned,
+    target_hidden_from_caller,
+};
 
 /// Why an HTTP target's `unix_socket` cannot be served by this Warpgate, if
 /// it cannot.
@@ -136,7 +139,7 @@ enum GetTargetsResponse {
 
 #[allow(clippy::large_enum_variant)]
 #[derive(ApiResponse)]
-enum CreateTargetResponse {
+pub(crate) enum CreateTargetResponse {
     #[oai(status = 201)]
     Created(Json<TargetConfig>),
 
@@ -167,7 +170,10 @@ impl ListApi {
             targets = targets.filter(Target::Column::GroupId.eq(group_id));
         }
 
-        let all_targets = targets.all(db).await.map_err(WarpgateError::from)?;
+        let mut all_targets = targets.all(db).await.map_err(WarpgateError::from)?;
+        if let Some(own) = limited_caller_target_ids(&admin).await? {
+            all_targets.retain(|target| own.contains(&target.id));
+        }
 
         let targets =
             fuzzy_filter_targets(&all_targets, &groups, search.as_deref().unwrap_or_default());
@@ -181,7 +187,7 @@ impl ListApi {
     }
 
     #[oai(path = "/targets", method = "post", operation_id = "create_target")]
-    async fn api_create_target(
+    pub(crate) async fn api_create_target(
         &self,
         admin: AdminContext,
         body: Json<TargetDataRequest>,
@@ -216,7 +222,8 @@ impl ListApi {
             return Ok(CreateTargetResponse::Conflict(Json(reason)));
         }
 
-        match store::create(&admin.services().db, &body).await {
+        let creator = admin.auth.as_full_user().map(|user| user.user_id());
+        match store::create_for(&admin.services().db, &body, creator).await {
             Ok(target) => Ok(CreateTargetResponse::Created(Json(maybe_redacted_target(
                 &admin, target,
             )?))),
@@ -243,7 +250,7 @@ enum GetTargetResponse {
 
 #[allow(clippy::large_enum_variant)]
 #[derive(ApiResponse)]
-enum UpdateTargetResponse {
+pub(crate) enum UpdateTargetResponse {
     #[oai(status = 200)]
     Ok(Json<TargetConfig>),
     #[oai(status = 400)]
@@ -255,7 +262,7 @@ enum UpdateTargetResponse {
 }
 
 #[derive(ApiResponse)]
-enum DeleteTargetResponse {
+pub(crate) enum DeleteTargetResponse {
     #[oai(status = 204)]
     Deleted,
 
@@ -287,6 +294,9 @@ impl DetailApi {
     ) -> Result<GetTargetResponse, WarpgateError> {
         let db = &admin.services().db;
 
+        if target_hidden_from_caller(&admin, id.0).await? {
+            return Ok(GetTargetResponse::NotFound);
+        }
         let Some(target) = Target::Entity::find_by_id(id.0).one(db).await? else {
             return Ok(GetTargetResponse::NotFound);
         };
@@ -297,13 +307,14 @@ impl DetailApi {
     }
 
     #[oai(path = "/targets/:id", method = "put", operation_id = "update_target")]
-    async fn api_update_target(
+    pub(crate) async fn api_update_target(
         &self,
         admin: AdminContext,
         body: Json<TargetDataRequest>,
         id: Path<Uuid>,
     ) -> Result<UpdateTargetResponse, WarpgateError> {
         admin.require(AdminPermission::TargetsEdit)?;
+        require_target_owned(&admin, "update target", id.0).await?;
 
         if let Some(reason) = unix_socket_refusal(&admin, &body.options).await {
             warn!("Rejecting request: {reason}");
@@ -388,12 +399,13 @@ impl DetailApi {
         method = "delete",
         operation_id = "delete_target"
     )]
-    async fn api_delete_target(
+    pub(crate) async fn api_delete_target(
         &self,
         admin: AdminContext,
         id: Path<Uuid>,
     ) -> Result<DeleteTargetResponse, WarpgateError> {
         admin.require(AdminPermission::TargetsDelete)?;
+        require_target_owned(&admin, "delete target", id.0).await?;
 
         let services = admin.services();
         match store::delete(&services.db, id.0).await {
@@ -429,6 +441,9 @@ impl DetailApi {
 
         let db = &admin.services().db;
 
+        if target_hidden_from_caller(&admin, id.0).await? {
+            return Ok(TargetKnownSshHostKeysResponse::NotFound);
+        }
         let Some(target) = Target::Entity::find_by_id(id.0).one(db).await? else {
             return Ok(TargetKnownSshHostKeysResponse::NotFound);
         };
@@ -457,7 +472,7 @@ impl DetailApi {
 }
 
 #[derive(ApiResponse)]
-enum GetTargetRolesResponse {
+pub(crate) enum GetTargetRolesResponse {
     #[oai(status = 200)]
     Ok(Json<Vec<RoleConfig>>),
     #[oai(status = 404)]
@@ -465,7 +480,7 @@ enum GetTargetRolesResponse {
 }
 
 #[derive(ApiResponse)]
-enum AddTargetRoleResponse {
+pub(crate) enum AddTargetRoleResponse {
     #[oai(status = 201)]
     Created,
     #[oai(status = 409)]
@@ -473,7 +488,7 @@ enum AddTargetRoleResponse {
 }
 
 #[derive(ApiResponse)]
-enum DeleteTargetRoleResponse {
+pub(crate) enum DeleteTargetRoleResponse {
     #[oai(status = 204)]
     Deleted,
     #[oai(status = 404)]
@@ -505,13 +520,16 @@ impl RolesApi {
         method = "get",
         operation_id = "get_target_roles"
     )]
-    async fn api_get_target_roles(
+    pub(crate) async fn api_get_target_roles(
         &self,
         admin: AdminContext,
         id: Path<Uuid>,
     ) -> Result<GetTargetRolesResponse, WarpgateError> {
         let db = &admin.services().db;
 
+        if target_hidden_from_caller(&admin, id.0).await? {
+            return Ok(GetTargetRolesResponse::NotFound);
+        }
         let Some((_, roles)) = Target::Entity::find_by_id(*id)
             .find_with_related(Role::Entity)
             .all(db)
@@ -532,13 +550,14 @@ impl RolesApi {
         method = "post",
         operation_id = "add_target_role"
     )]
-    async fn api_add_target_role(
+    pub(crate) async fn api_add_target_role(
         &self,
         admin: AdminContext,
         id: Path<Uuid>,
         role_id: Path<Uuid>,
     ) -> Result<AddTargetRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesAssign)?;
+        require_target_owned(&admin, "add access role to target", id.0).await?;
         require_target_role_allowed(&admin, "add access role to target", role_id.0).await?;
 
         match store::add_role(&admin.services().db, id.0, role_id.0).await {
@@ -553,13 +572,14 @@ impl RolesApi {
         method = "delete",
         operation_id = "delete_target_role"
     )]
-    async fn api_delete_target_role(
+    pub(crate) async fn api_delete_target_role(
         &self,
         admin: AdminContext,
         id: Path<Uuid>,
         role_id: Path<Uuid>,
     ) -> Result<DeleteTargetRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesAssign)?;
+        require_target_owned(&admin, "remove access role from target", id.0).await?;
         require_target_role_allowed(&admin, "remove access role from target", role_id.0).await?;
 
         match store::remove_role(&admin.services().db, id.0, role_id.0).await {
@@ -609,6 +629,7 @@ mod tests {
             ticket_require_approval: Set(false),
             ticket_max_uses: Set(None),
             require_approval: Set(false),
+            creator_user_id: Set(None),
         }
         .insert(db)
         .await
@@ -725,12 +746,13 @@ mod tests {
 
 #[cfg(test)]
 mod role_prefix_tests {
+    use sea_orm::ActiveModelTrait as _;
     use warpgate_common_http::RequestAuthorization;
     use warpgate_db_entities::TargetRoleAssignment;
 
     use super::*;
     use crate::api::test_support::{
-        admin_as, insert_role, insert_target, services, setup_db, user_token,
+        admin_as, insert_role, insert_target, services, setup_db, user_token, user_token_for,
     };
 
     fn refused<T>(result: &Result<T, WarpgateError>) -> bool {
@@ -750,17 +772,27 @@ mod role_prefix_tests {
         let db = setup_db().await;
         let services = services(&db, &[("svc", "team-a/")]).await;
         let target = insert_target(&db, "web").await;
+        // The limited user created the target: only the role is in question.
+        let svc_id = Uuid::new_v4();
+        Target::ActiveModel {
+            id: sea_orm::ActiveValue::Set(target.id),
+            creator_user_id: sea_orm::ActiveValue::Set(Some(svc_id)),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
         let inside = insert_role(&db, "team-a/ops").await;
         let outside = insert_role(&db, "team-b/ops").await;
         let api = RolesApi;
 
-        let limited = admin_as(&services, user_token("svc")).await;
+        let limited = admin_as(&services, user_token_for("svc", svc_id)).await;
         assert!(refused(
             &api.api_add_target_role(limited, Path(target.id), Path(outside.id))
                 .await
         ));
         assert!(!linked(&db, target.id, outside.id).await);
-        let limited = admin_as(&services, user_token("svc")).await;
+        let limited = admin_as(&services, user_token_for("svc", svc_id)).await;
         assert!(
             api.api_add_target_role(limited, Path(target.id), Path(inside.id))
                 .await
@@ -775,13 +807,13 @@ mod role_prefix_tests {
                 .await
                 .is_ok()
         );
-        let limited = admin_as(&services, user_token("svc")).await;
+        let limited = admin_as(&services, user_token_for("svc", svc_id)).await;
         assert!(refused(
             &api.api_delete_target_role(limited, Path(target.id), Path(outside.id))
                 .await
         ));
         assert!(linked(&db, target.id, outside.id).await);
-        let limited = admin_as(&services, user_token("svc")).await;
+        let limited = admin_as(&services, user_token_for("svc", svc_id)).await;
         assert!(
             api.api_delete_target_role(limited, Path(target.id), Path(inside.id))
                 .await
@@ -794,5 +826,348 @@ mod role_prefix_tests {
                 .await
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod target_owner_tests {
+    use warpgate_common_http::RequestAuthorization;
+    use warpgate_db_entities::TargetRoleAssignment;
+
+    use super::*;
+    use crate::api::test_support::{
+        admin_as, insert_role, insert_target, services, setup_db, user_token_for,
+    };
+
+    fn refused<T>(result: &Result<T, WarpgateError>) -> bool {
+        matches!(result, Err(WarpgateError::TargetNotOwned))
+    }
+
+    fn request(name: &str) -> Json<TargetDataRequest> {
+        Json(TargetDataRequest {
+            name: name.into(),
+            description: None,
+            options: http_options(""),
+            rate_limit_bytes_per_second: None,
+            group_id: None,
+            ticket_max_duration_seconds: None,
+            ticket_requests_disabled: false,
+            ticket_require_approval: false,
+            require_approval: false,
+            ticket_max_uses: None,
+        })
+    }
+
+    fn http_options(external_host: &str) -> TargetOptions {
+        serde_json::from_value(serde_json::json!({
+            "http": {"url": "http://h", "external_host": external_host}
+        }))
+        .unwrap()
+    }
+
+    async fn creator_of(db: &sea_orm::DatabaseConnection, id: Uuid) -> Option<Uuid> {
+        Target::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .creator_user_id
+    }
+
+    async fn exists(db: &sea_orm::DatabaseConnection, id: Uuid) -> bool {
+        Target::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    async fn linked(db: &sea_orm::DatabaseConnection, target: Uuid, role: Uuid) -> bool {
+        TargetRoleAssignment::Entity::find_by_id((target, role))
+            .one(db)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    fn created_id(response: &CreateTargetResponse) -> Uuid {
+        match response {
+            CreateTargetResponse::Created(json) => json.id,
+            _ => panic!("target not created"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_records_the_creating_user_and_only_a_full_user() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let list = ListApi;
+
+        let by_limited = admin_as(&services, user_token_for("svc", svc_id)).await;
+        let a = created_id(
+            &list
+                .api_create_target(by_limited, request("a"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(creator_of(&db, a).await, Some(svc_id));
+
+        let other_id = Uuid::new_v4();
+        let by_other = admin_as(&services, user_token_for("other", other_id)).await;
+        let b = created_id(
+            &list
+                .api_create_target(by_other, request("b"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(creator_of(&db, b).await, Some(other_id));
+
+        let by_admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        let c = created_id(
+            &list
+                .api_create_target(by_admin, request("c"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(creator_of(&db, c).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_edits_and_deletes_only_its_own_targets() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let svc = || user_token_for("svc", svc_id);
+        let list = ListApi;
+        let detail = DetailApi;
+
+        let own = created_id(
+            &list
+                .api_create_target(admin_as(&services, svc()).await, request("own"))
+                .await
+                .unwrap(),
+        );
+        let by_other = created_id(
+            &list
+                .api_create_target(
+                    admin_as(&services, user_token_for("other", Uuid::new_v4())).await,
+                    request("by-other"),
+                )
+                .await
+                .unwrap(),
+        );
+        let unowned = insert_target(&db, "unowned").await.id;
+
+        for id in [by_other, unowned] {
+            let limited = admin_as(&services, svc()).await;
+            assert!(refused(
+                &detail
+                    .api_update_target(limited, request("renamed"), Path(id))
+                    .await
+            ));
+            let limited = admin_as(&services, svc()).await;
+            assert!(refused(&detail.api_delete_target(limited, Path(id)).await));
+            assert!(exists(&db, id).await);
+            let target = Target::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(target.name, "renamed");
+        }
+
+        let limited = admin_as(&services, svc()).await;
+        assert!(matches!(
+            detail
+                .api_update_target(limited, request("own-renamed"), Path(own))
+                .await,
+            Ok(UpdateTargetResponse::Ok(_))
+        ));
+        // The creator survives an edit.
+        assert_eq!(creator_of(&db, own).await, Some(svc_id));
+        let limited = admin_as(&services, svc()).await;
+        assert!(matches!(
+            detail.api_delete_target(limited, Path(own)).await,
+            Ok(DeleteTargetResponse::Deleted)
+        ));
+        assert!(!exists(&db, own).await);
+
+        // Callers that are not limited change any target.
+        let other = admin_as(&services, user_token_for("other", Uuid::new_v4())).await;
+        assert!(matches!(
+            detail.api_delete_target(other, Path(by_other)).await,
+            Ok(DeleteTargetResponse::Deleted)
+        ));
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(matches!(
+            detail
+                .api_update_target(admin, request("by-admin"), Path(unowned))
+                .await,
+            Ok(UpdateTargetResponse::Ok(_))
+        ));
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(matches!(
+            detail.api_delete_target(admin, Path(unowned)).await,
+            Ok(DeleteTargetResponse::Deleted)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_attaches_only_its_own_target_to_a_role_inside_its_prefix() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let svc = || user_token_for("svc", svc_id);
+        let own = created_id(
+            &ListApi
+                .api_create_target(admin_as(&services, svc()).await, request("own"))
+                .await
+                .unwrap(),
+        );
+        let foreign = insert_target(&db, "foreign").await.id;
+        let inside = insert_role(&db, "team-a/ops").await.id;
+        let outside = insert_role(&db, "team-b/ops").await.id;
+        let api = RolesApi;
+
+        // Another's target, and an unowned one, with a role inside the prefix.
+        let limited = admin_as(&services, svc()).await;
+        assert!(refused(
+            &api.api_add_target_role(limited, Path(foreign), Path(inside))
+                .await
+        ));
+        assert!(!linked(&db, foreign, inside).await);
+        // Its own target, with a role outside the prefix.
+        let limited = admin_as(&services, svc()).await;
+        assert!(matches!(
+            api.api_add_target_role(limited, Path(own), Path(outside))
+                .await,
+            Err(WarpgateError::AccessRoleOutsidePrefix(_))
+        ));
+        assert!(!linked(&db, own, outside).await);
+        // Its own target, inside the prefix.
+        let limited = admin_as(&services, svc()).await;
+        assert!(
+            api.api_add_target_role(limited, Path(own), Path(inside))
+                .await
+                .is_ok()
+        );
+        assert!(linked(&db, own, inside).await);
+
+        // Detach: refused on another's target, allowed on its own.
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        api.api_add_target_role(admin, Path(foreign), Path(inside))
+            .await
+            .unwrap();
+        let limited = admin_as(&services, svc()).await;
+        assert!(refused(
+            &api.api_delete_target_role(limited, Path(foreign), Path(inside))
+                .await
+        ));
+        assert!(linked(&db, foreign, inside).await);
+        let limited = admin_as(&services, svc()).await;
+        assert!(
+            api.api_delete_target_role(limited, Path(own), Path(inside))
+                .await
+                .is_ok()
+        );
+        assert!(!linked(&db, own, inside).await);
+
+        // An unlimited user attaches anything.
+        let other = admin_as(&services, user_token_for("other", Uuid::new_v4())).await;
+        assert!(
+            api.api_add_target_role(other, Path(own), Path(outside))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_sees_only_its_own_targets() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let svc = || user_token_for("svc", svc_id);
+        let own = created_id(
+            &ListApi
+                .api_create_target(admin_as(&services, svc()).await, request("own"))
+                .await
+                .unwrap(),
+        );
+        let foreign = insert_target(&db, "foreign").await.id;
+        let role = insert_role(&db, "team-a/ops").await.id;
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        for target in [own, foreign] {
+            RolesApi
+                .api_add_target_role(
+                    admin_as(&services, RequestAuthorization::AdminToken).await,
+                    Path(target),
+                    Path(role),
+                )
+                .await
+                .unwrap();
+        }
+        drop(admin);
+
+        let names = |response: GetTargetsResponse| {
+            let GetTargetsResponse::Ok(Json(targets)) = response;
+            let mut names: Vec<String> = targets.into_iter().map(|t| t.name).collect();
+            names.sort();
+            names
+        };
+        let services = &services;
+        let listed = |auth| async move {
+            names(
+                ListApi
+                    .api_get_all_targets(admin_as(services, auth).await, Query(None), Query(None))
+                    .await
+                    .unwrap(),
+            )
+        };
+        assert_eq!(listed(svc()).await, ["own"]);
+        assert_eq!(
+            listed(RequestAuthorization::AdminToken).await,
+            ["foreign", "own"]
+        );
+        assert_eq!(
+            listed(user_token_for("other", Uuid::new_v4())).await,
+            ["foreign", "own"]
+        );
+
+        let get = |auth, id| async move {
+            matches!(
+                DetailApi
+                    .api_get_target(admin_as(services, auth).await, Path(id))
+                    .await,
+                Ok(GetTargetResponse::Ok(_))
+            )
+        };
+        assert!(get(svc(), own).await);
+        assert!(!get(svc(), foreign).await);
+        assert!(get(RequestAuthorization::AdminToken, foreign).await);
+
+        let target_roles = |auth, id| async move {
+            matches!(
+                RolesApi
+                    .api_get_target_roles(admin_as(&services, auth).await, Path(id))
+                    .await,
+                Ok(GetTargetRolesResponse::Ok(_))
+            )
+        };
+        assert!(target_roles(svc(), own).await);
+        assert!(!target_roles(svc(), foreign).await);
+        assert!(target_roles(RequestAuthorization::AdminToken, foreign).await);
+
+        let keys_hidden = |auth, id| async move {
+            matches!(
+                DetailApi
+                    .get_ssh_target_known_ssh_host_keys(admin_as(&services, auth).await, Path(id))
+                    .await,
+                Ok(TargetKnownSshHostKeysResponse::NotFound)
+            )
+        };
+        assert!(!keys_hidden(svc(), own).await);
+        assert!(keys_hidden(svc(), foreign).await);
+        assert!(!keys_hidden(RequestAuthorization::AdminToken, foreign).await);
     }
 }

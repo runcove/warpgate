@@ -649,6 +649,7 @@ mod tests {
             rate_limit_bytes_per_second: Set(None),
             ldap_server_id: Set(None),
             ldap_object_uuid: Set(None),
+            creator_user_id: Set(None),
             allowed_ip_ranges: Set(serde_json::Value::Null),
         }
         .insert(db)
@@ -686,6 +687,7 @@ mod tests {
             ticket_require_approval: Set(false),
             ticket_max_uses: Set(None),
             require_approval: Set(false),
+            creator_user_id: Set(None),
         }
         .insert(db)
         .await
@@ -1163,6 +1165,7 @@ mod tests {
             ticket_require_approval: Set(false),
             ticket_max_uses: Set(None),
             require_approval: Set(false),
+            creator_user_id: Set(None),
         }
         .insert(db)
         .await

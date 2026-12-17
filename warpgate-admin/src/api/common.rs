@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use sea_orm::prelude::Expr;
 use sea_orm::sea_query::{Alias, Func, IntoCondition, SimpleExpr};
@@ -9,7 +9,9 @@ use tracing::warn;
 use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
-use warpgate_db_entities::{AdminRole, Role, User, UserAdminRoleAssignment, UserRoleAssignment};
+use warpgate_db_entities::{
+    AdminRole, Role, Target, User, UserAdminRoleAssignment, UserRoleAssignment,
+};
 
 /// The admin permissions the request's principal holds — the single place that resolves the
 /// permission model from the DB. `has_admin_permission`, `is_user_admin` and the `/info` UI
@@ -130,6 +132,122 @@ pub async fn require_not_role_limited(
     Err(WarpgateError::AccessRolePrefixLimited)
 }
 
+/// Whether a target or user with creator `creator` belongs to the user
+/// `user_id`. One with no creator belongs to no one, and the nil id is no user.
+fn owns_target(user_id: uuid::Uuid, creator: Option<uuid::Uuid>) -> bool {
+    !user_id.is_nil() && creator == Some(user_id)
+}
+
+/// The ids of the targets a caller limited by `http.access_role_name_prefixes`
+/// created, or `None` when the caller is not limited and sees every target.
+pub async fn limited_caller_target_ids(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Result<Option<HashSet<uuid::Uuid>>, WarpgateError> {
+    if caller_role_prefix(ctx).await.is_none() {
+        return Ok(None);
+    }
+    let user_id = ctx.auth.user_id();
+    if user_id.is_nil() {
+        return Ok(Some(HashSet::new()));
+    }
+    let ids = Target::Entity::find()
+        .filter(Target::Column::CreatorUserId.eq(user_id))
+        .all(&ctx.services().db)
+        .await?
+        .into_iter()
+        .map(|target| target.id)
+        .collect();
+    Ok(Some(ids))
+}
+
+/// Whether the target `target_id` is out of a limited caller's sight: the
+/// caller is limited and did not create it (or it does not exist). A caller
+/// who is not limited sees everything.
+pub async fn target_hidden_from_caller(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    target_id: uuid::Uuid,
+) -> Result<bool, WarpgateError> {
+    Ok(limited_caller_target_ids(ctx)
+        .await?
+        .is_some_and(|ids| !ids.contains(&target_id)))
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` a change to a
+/// target it did not create. Call it before writing; a target that does not exist passes, so the route answers 404 as
+/// before. A caller who is not limited always passes.
+pub async fn require_target_owned(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    target_id: uuid::Uuid,
+) -> Result<(), WarpgateError> {
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    let Some(target) = Target::Entity::find_by_id(target_id)
+        .one(&ctx.services().db)
+        .await?
+    else {
+        return Ok(());
+    };
+    refuse_unless_owned(ctx, &username, &prefix, action, &target)
+}
+
+/// [`require_target_owned`] for a target named rather than identified.
+pub async fn require_target_name_owned(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    target_name: &str,
+) -> Result<(), WarpgateError> {
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    let Some(target) = Target::Entity::find()
+        .filter(Target::Column::Name.eq(target_name))
+        .one(&ctx.services().db)
+        .await?
+    else {
+        return Ok(());
+    };
+    refuse_unless_owned(ctx, &username, &prefix, action, &target)
+}
+
+fn refuse_unless_owned(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    username: &str,
+    prefix: &str,
+    action: &str,
+    target: &Target::Model,
+) -> Result<(), WarpgateError> {
+    if owns_target(ctx.auth.user_id(), target.creator_user_id) {
+        return Ok(());
+    }
+    warn!(
+        username,
+        action,
+        target_id = %target.id,
+        prefix,
+        "Refusing request: the target was not created by this user"
+    );
+    Err(WarpgateError::TargetNotOwned)
+}
+
+/// The names of the targets a limited caller created (`None` when not limited).
+pub async fn limited_caller_target_names(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Result<Option<HashSet<String>>, WarpgateError> {
+    let Some(ids) = limited_caller_target_ids(ctx).await? else {
+        return Ok(None);
+    };
+    let names = Target::Entity::find()
+        .filter(Target::Column::Id.is_in(ids))
+        .all(&ctx.services().db)
+        .await?
+        .into_iter()
+        .map(|target| target.name)
+        .collect();
+    Ok(Some(names))
+}
+
 /// Refuses a limited caller renaming a user that is itself limited: the name
 /// is what the limit is keyed on, so a rename would lift it.
 pub async fn require_may_rename_user(
@@ -155,8 +273,8 @@ pub async fn require_may_rename_user(
 }
 
 /// Refuses a caller limited by `http.access_role_name_prefixes` a change to
-/// another user's account (record, credentials, roles, deletion) unless that
-/// user holds no admin role and every access role the user holds has a name
+/// another user's account (record, credentials, roles, deletion) unless the
+/// caller created that user and it holds no admin role and every access role the user holds has a name
 /// that starts with the caller's prefix. Otherwise the caller could set a
 /// credential on a user with wider access and sign in as that user. A user
 /// with no roles passes; a caller's own account is not covered here. An access
@@ -174,6 +292,18 @@ pub async fn require_may_change_user(
         return Ok(());
     }
     let db = &ctx.services().db;
+    if let Some(user) = User::Entity::find_by_id(user_id).one(db).await?
+        && !owns_target(ctx.auth.user_id(), user.creator_user_id)
+    {
+        warn!(
+            username,
+            action,
+            %user_id,
+            prefix,
+            "Refusing request: the user was not created by this caller"
+        );
+        return Err(WarpgateError::UserNotOwned);
+    }
     let admin_roles = UserAdminRoleAssignment::Entity::find()
         .filter(UserAdminRoleAssignment::Column::UserId.eq(user_id))
         .count(db)
@@ -442,7 +572,8 @@ mod change_user_tests {
 
     use super::require_may_change_user;
     use crate::api::test_support::{
-        context, insert_role, insert_user, services, setup_db, user_token,
+        context, insert_role, insert_user, insert_user_by, services, setup_db, user_token,
+        user_token_for,
     };
 
     async fn grant(db: &sea_orm::DatabaseConnection, user: uuid::Uuid, role: &Role::Model) {
@@ -470,12 +601,13 @@ mod change_user_tests {
     async fn a_limited_caller_changes_only_users_whose_roles_are_all_inside_its_prefix() {
         let db = setup_db().await;
         let services = services(&db, &[("svc", "team-a/")]).await;
-        let none = insert_user(&db, "no-roles").await;
-        let inside = insert_user(&db, "inside").await;
-        let mixed = insert_user(&db, "mixed").await;
-        let outside = insert_user(&db, "outside").await;
-        let admin = insert_user(&db, "admin").await;
-        let revoked = insert_user(&db, "revoked").await;
+        let svc_id = uuid::Uuid::new_v4();
+        let none = insert_user_by(&db, "no-roles", Some(svc_id)).await;
+        let inside = insert_user_by(&db, "inside", Some(svc_id)).await;
+        let mixed = insert_user_by(&db, "mixed", Some(svc_id)).await;
+        let outside = insert_user_by(&db, "outside", Some(svc_id)).await;
+        let admin = insert_user_by(&db, "admin", Some(svc_id)).await;
+        let revoked = insert_user_by(&db, "revoked", Some(svc_id)).await;
         let a = insert_role(&db, "team-a/ops").await;
         let b = insert_role(&db, "team-b/ops").await;
         grant(&db, inside.id, &a).await;
@@ -494,7 +626,7 @@ mod change_user_tests {
             .await
             .unwrap();
 
-        let limited = context(&services, user_token("svc")).await;
+        let limited = context(&services, user_token_for("svc", svc_id)).await;
         for (user, allowed) in [
             (&none, true),
             (&inside, true),
@@ -585,5 +717,149 @@ mod user_route_guard_tests {
             }
         }
         assert!(checked >= 20, "only {checked} routes found");
+    }
+}
+
+#[cfg(test)]
+mod target_owner_tests {
+    use sea_orm::{ActiveModelTrait, Set};
+    use uuid::Uuid;
+    use warpgate_common::WarpgateError;
+    use warpgate_common_http::RequestAuthorization;
+    use warpgate_db_entities::Target;
+
+    use super::{
+        limited_caller_target_ids, limited_caller_target_names, owns_target,
+        require_may_change_user, require_target_name_owned, require_target_owned,
+        target_hidden_from_caller,
+    };
+    use crate::api::test_support::{
+        context, insert_target, insert_user, insert_user_by, services, setup_db, user_token_for,
+    };
+
+    #[test]
+    fn a_target_belongs_only_to_the_user_that_created_it() {
+        let user = Uuid::new_v4();
+        assert!(owns_target(user, Some(user)));
+        assert!(!owns_target(user, Some(Uuid::new_v4())));
+        assert!(!owns_target(user, None));
+        assert!(!owns_target(Uuid::nil(), None));
+        assert!(!owns_target(Uuid::nil(), Some(Uuid::nil())));
+    }
+
+    #[tokio::test]
+    async fn ownership_is_held_only_against_a_limited_caller() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let own = insert_target(&db, "own").await;
+        Target::ActiveModel {
+            id: Set(own.id),
+            creator_user_id: Set(Some(svc_id)),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+        let foreign = insert_target(&db, "foreign").await;
+        let missing = Uuid::new_v4();
+
+        let limited = context(&services, user_token_for("svc", svc_id)).await;
+        assert!(require_target_owned(&limited, "t", own.id).await.is_ok());
+        assert!(matches!(
+            require_target_owned(&limited, "t", foreign.id).await,
+            Err(WarpgateError::TargetNotOwned)
+        ));
+        // A target that does not exist is left to the route's own 404.
+        assert!(require_target_owned(&limited, "t", missing).await.is_ok());
+        assert!(
+            require_target_name_owned(&limited, "t", "own")
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            require_target_name_owned(&limited, "t", "foreign").await,
+            Err(WarpgateError::TargetNotOwned)
+        ));
+        assert!(!target_hidden_from_caller(&limited, own.id).await.unwrap());
+        assert!(
+            target_hidden_from_caller(&limited, foreign.id)
+                .await
+                .unwrap()
+        );
+        assert!(target_hidden_from_caller(&limited, missing).await.unwrap());
+        assert_eq!(
+            limited_caller_target_ids(&limited).await.unwrap(),
+            Some([own.id].into())
+        );
+        assert_eq!(
+            limited_caller_target_names(&limited).await.unwrap(),
+            Some(["own".to_owned()].into())
+        );
+
+        // A same-named user with another id does not inherit the target.
+        let recreated = context(&services, user_token_for("svc", Uuid::new_v4())).await;
+        assert!(matches!(
+            require_target_owned(&recreated, "t", own.id).await,
+            Err(WarpgateError::TargetNotOwned)
+        ));
+
+        for auth in [
+            RequestAuthorization::AdminToken,
+            RequestAuthorization::ClusterPeer,
+            user_token_for("other", Uuid::new_v4()),
+        ] {
+            let ctx = context(&services, auth).await;
+            assert!(require_target_owned(&ctx, "t", foreign.id).await.is_ok());
+            assert!(
+                require_target_name_owned(&ctx, "t", "foreign")
+                    .await
+                    .is_ok()
+            );
+            assert!(!target_hidden_from_caller(&ctx, foreign.id).await.unwrap());
+            assert_eq!(limited_caller_target_ids(&ctx).await.unwrap(), None);
+            assert_eq!(limited_caller_target_names(&ctx).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limited_caller_changes_only_users_it_created() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = uuid::Uuid::new_v4();
+        let own = insert_user_by(&db, "own", Some(svc_id)).await;
+        let by_other = insert_user_by(&db, "by-other", Some(uuid::Uuid::new_v4())).await;
+        let unowned = insert_user(&db, "unowned").await;
+
+        let limited = context(&services, user_token_for("svc", svc_id)).await;
+        assert!(require_may_change_user(&limited, "t", own.id).await.is_ok());
+        for user in [&by_other, &unowned] {
+            assert!(matches!(
+                require_may_change_user(&limited, "t", user.id).await,
+                Err(WarpgateError::UserNotOwned)
+            ));
+        }
+        // A user recreated under the same name does not inherit the accounts.
+        let recreated = context(&services, user_token_for("svc", uuid::Uuid::new_v4())).await;
+        assert!(matches!(
+            require_may_change_user(&recreated, "t", own.id).await,
+            Err(WarpgateError::UserNotOwned)
+        ));
+        // A user that does not exist is left to the route's own 404.
+        assert!(
+            require_may_change_user(&limited, "t", uuid::Uuid::new_v4())
+                .await
+                .is_ok()
+        );
+        // Callers that are not limited change anyone.
+        for auth in [
+            RequestAuthorization::AdminToken,
+            user_token_for("other", uuid::Uuid::new_v4()),
+        ] {
+            let ctx = context(&services, auth).await;
+            for user in [&own, &by_other, &unowned] {
+                assert!(require_may_change_user(&ctx, "t", user.id).await.is_ok());
+            }
+        }
     }
 }

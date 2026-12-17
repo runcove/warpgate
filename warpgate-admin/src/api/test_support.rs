@@ -83,12 +83,29 @@ pub fn user_token(username: &str) -> RequestAuthorization {
     }
 }
 
+/// A user's API token for the user `user_id`.
+pub fn user_token_for(username: &str, user_id: Uuid) -> RequestAuthorization {
+    RequestAuthorization::UserToken {
+        user_id,
+        username: username.to_owned(),
+    }
+}
+
 /// An admin context holding every permission for `auth`.
 pub async fn admin_as(services: &Services, auth: RequestAuthorization) -> AdminContext {
     AdminContext::for_test(context(services, auth).await, AdminPermissionSet::all())
 }
 
 pub async fn insert_user(db: &DatabaseConnection, username: &str) -> User::Model {
+    insert_user_by(db, username, None).await
+}
+
+/// A user created by the user `creator`.
+pub async fn insert_user_by(
+    db: &DatabaseConnection,
+    username: &str,
+    creator: Option<Uuid>,
+) -> User::Model {
     User::ActiveModel {
         id: Set(Uuid::new_v4()),
         username: Set(username.into()),
@@ -97,6 +114,7 @@ pub async fn insert_user(db: &DatabaseConnection, username: &str) -> User::Model
         rate_limit_bytes_per_second: Set(None),
         ldap_server_id: Set(None),
         ldap_object_uuid: Set(None),
+        creator_user_id: Set(creator),
         allowed_ip_ranges: Set(serde_json::Value::Null),
     }
     .insert(db)
@@ -122,7 +140,7 @@ pub async fn insert_target(db: &DatabaseConnection, name: &str) -> Target::Model
         name: Set(name.into()),
         description: Set(String::new()),
         kind: Set(Target::TargetKind::Http),
-        options: Set(serde_json::json!({})),
+        options: Set(serde_json::json!({"http": {"url": "http://h"}})),
         rate_limit_bytes_per_second: Set(None),
         group_id: Set(None),
         ticket_max_duration_seconds: Set(None),
@@ -130,6 +148,7 @@ pub async fn insert_target(db: &DatabaseConnection, name: &str) -> Target::Model
         ticket_require_approval: Set(false),
         ticket_max_uses: Set(None),
         require_approval: Set(false),
+        creator_user_id: Set(None),
     }
     .insert(db)
     .await

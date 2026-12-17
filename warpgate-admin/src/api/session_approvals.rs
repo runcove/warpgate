@@ -14,7 +14,9 @@ use warpgate_core::cluster::{ClusterNotification, refresh_notification_stream};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 
 use super::AdminContext;
-use crate::api::common::require_admin_permission;
+use crate::api::common::{
+    limited_caller_target_names, require_admin_permission, require_target_name_owned,
+};
 use crate::approvals::{Approver, find_pending_approval, resolve_pending_approval};
 
 pub struct Api;
@@ -61,6 +63,7 @@ async fn resolve_inner(
     target: &str, // target seen by the approval to ensure no TOCTOU
     decision: ApprovalDecision,
 ) -> poem::Result<ActionResponse> {
+    require_target_name_owned(ctx, "resolve session approval", target).await?;
     let Some(pending) = find_pending_approval(ctx, session_id, ApprovalKind::Admin, target).await?
     else {
         return Ok(ActionResponse::NotFound);
@@ -85,6 +88,7 @@ impl Api {
 
         use SessionApprovalRequest as SAR;
 
+        let own = limited_caller_target_names(&admin).await?;
         let requests = SAR::Entity::find()
             .filter(SAR::Column::Kind.eq(ApprovalKind::Admin))
             .filter(SAR::Column::Status.eq(SAR::ApprovalRequestStatus::Pending))
@@ -101,6 +105,7 @@ impl Api {
         Ok(ListResponse::Ok(Json(
             requests
                 .into_iter()
+                .filter(|r| own.as_ref().is_none_or(|own| own.contains(&r.target)))
                 .map(|r| SessionApprovalItem {
                     id: r.session_id.to_string(),
                     protocol: r.protocol,
