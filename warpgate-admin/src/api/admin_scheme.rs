@@ -114,6 +114,15 @@ impl AdminContext {
     pub(crate) const fn require(&self, permission: AdminPermission) -> Result<(), WarpgateError> {
         self.access().require(permission)
     }
+
+    /// A context holding `permissions`, for handler tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        ctx: AuthenticatedRequestContext,
+        permissions: AdminPermissionSet,
+    ) -> Self {
+        Self::Token(AdminTokenAuth(AdminAccess { ctx, permissions }))
+    }
 }
 
 impl std::ops::Deref for AdminContext {

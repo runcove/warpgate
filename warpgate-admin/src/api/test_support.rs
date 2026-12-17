@@ -1,0 +1,137 @@
+//! Shared setup for the handler-level tests: an in-memory database, the
+//! services over it, and request contexts for each kind of caller.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, Set};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+use warpgate_common::{AdminPermissionSet, GlobalParams, WarpgateConfig, WarpgateConfigStore};
+use warpgate_common_http::auth::UnauthenticatedRequestContext;
+use warpgate_common_http::{AuthenticatedRequestContext, RequestAuthorization};
+use warpgate_core::cluster::Cluster;
+use warpgate_core::login_protection::LoginProtectionService;
+use warpgate_core::rate_limiting::RateLimiterRegistry;
+use warpgate_core::recordings::SessionRecordings;
+use warpgate_core::{
+    ApprovalRequestSink, AuthStateStore, DatabaseConfigProvider, SecretBackendRegistry, Services,
+    State,
+};
+use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+use warpgate_db_entities::{Role, Target, User};
+use warpgate_db_migrations::migrate_database;
+
+use super::AdminContext;
+
+pub async fn setup_db() -> DatabaseConnection {
+    set_config_migration_values(ConfigMigrationValues::default());
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    migrate_database(&db).await.unwrap();
+    db
+}
+
+/// The services a node runs with, over `db`, with `prefixes` as
+/// `http.access_role_name_prefixes`.
+pub async fn services(db: &DatabaseConnection, prefixes: &[(&str, &str)]) -> Services {
+    let params = GlobalParams::new(PathBuf::from("/warpgate.yaml"), false).unwrap();
+    let rate_limiter_registry = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+    let cluster = Arc::new(Cluster::new(db.clone(), 0).await.unwrap());
+    let mut store = WarpgateConfigStore::default();
+    store.http.access_role_name_prefixes = prefixes
+        .iter()
+        .map(|(name, prefix)| ((*name).to_owned(), (*prefix).to_owned()))
+        .collect::<BTreeMap<_, _>>();
+    Services {
+        db: db.clone(),
+        recordings: Arc::new(SessionRecordings::new(db.clone(), &params)),
+        config: Arc::new(Mutex::new(WarpgateConfig { store })),
+        state: State::new(db, &rate_limiter_registry, cluster.node_id),
+        cluster: cluster.clone(),
+        rate_limiter_registry,
+        config_provider: Arc::new(DatabaseConfigProvider::new(db).into()),
+        auth_state_store: Arc::new(Mutex::new(AuthStateStore::new(ApprovalRequestSink {
+            db: db.clone(),
+            cluster: cluster.clone(),
+        }))),
+        admin_token: Arc::new(None),
+        login_protection: Arc::new(LoginProtectionService::new(db.clone()).await.unwrap()),
+        global_params: Arc::new(params),
+        listener_status: Default::default(),
+        secret_backends: Arc::new(SecretBackendRegistry::new(db.clone())),
+        live_streams: Default::default(),
+        viewer_slots: Default::default(),
+        pending_revocations: Default::default(),
+    }
+}
+
+pub async fn context(
+    services: &Services,
+    auth: RequestAuthorization,
+) -> AuthenticatedRequestContext {
+    UnauthenticatedRequestContext::new(services.clone())
+        .await
+        .to_authenticated(auth)
+}
+
+/// A user's API token, as the request authorization of `username`.
+pub fn user_token(username: &str) -> RequestAuthorization {
+    RequestAuthorization::UserToken {
+        user_id: Uuid::new_v4(),
+        username: username.to_owned(),
+    }
+}
+
+/// An admin context holding every permission for `auth`.
+pub async fn admin_as(services: &Services, auth: RequestAuthorization) -> AdminContext {
+    AdminContext::for_test(context(services, auth).await, AdminPermissionSet::all())
+}
+
+pub async fn insert_user(db: &DatabaseConnection, username: &str) -> User::Model {
+    User::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        username: Set(username.into()),
+        description: Set(String::new()),
+        credential_policy: Set(serde_json::json!({})),
+        rate_limit_bytes_per_second: Set(None),
+        ldap_server_id: Set(None),
+        ldap_object_uuid: Set(None),
+        allowed_ip_ranges: Set(serde_json::Value::Null),
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+pub async fn insert_role(db: &DatabaseConnection, name: &str) -> Role::Model {
+    Role::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set(name.into()),
+        description: Set(String::new()),
+        is_default: Set(false),
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+pub async fn insert_target(db: &DatabaseConnection, name: &str) -> Target::Model {
+    Target::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set(name.into()),
+        description: Set(String::new()),
+        kind: Set(Target::TargetKind::Http),
+        options: Set(serde_json::json!({})),
+        rate_limit_bytes_per_second: Set(None),
+        group_id: Set(None),
+        ticket_max_duration_seconds: Set(None),
+        ticket_requests_disabled: Set(false),
+        ticket_require_approval: Set(false),
+        ticket_max_uses: Set(None),
+        require_approval: Set(false),
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}

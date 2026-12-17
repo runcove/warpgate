@@ -34,6 +34,8 @@ mod ssh_keys;
 mod sso_credentials;
 mod target_groups;
 mod targets;
+#[cfg(test)]
+mod test_support;
 pub mod ticket_request_details;
 mod ticket_requests_detail;
 mod ticket_requests_list;

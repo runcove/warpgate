@@ -15,7 +15,7 @@ use warpgate_db_entities::{Role, Target, User};
 
 use super::AdminContext;
 use super::targets::maybe_redacted_target;
-use crate::api::common::case_insensitive_search;
+use crate::api::common::{case_insensitive_search, require_access_role_names};
 
 #[derive(ApiResponse)]
 enum GetRolesResponse {
@@ -67,6 +67,7 @@ impl ListApi {
         body: Json<RoleDataRequest>,
     ) -> Result<CreateRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesCreate)?;
+        require_access_role_names(&admin, "create access role", &[&body.name]).await?;
 
         match store::create(&admin.services().db, &body).await {
             Ok(role) => Ok(CreateRoleResponse::Created(Json(role.into()))),
@@ -155,6 +156,14 @@ impl DetailApi {
     ) -> Result<UpdateRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesEdit)?;
 
+        let Some(role) = Role::Entity::find_by_id(id.0)
+            .one(&admin.services().db)
+            .await?
+        else {
+            return Ok(UpdateRoleResponse::NotFound);
+        };
+        require_access_role_names(&admin, "edit access role", &[&role.name, &body.name]).await?;
+
         match store::update(&admin.services().db, id.0, &body).await {
             Ok(role) => Ok(UpdateRoleResponse::Ok(Json(role.into()))),
             Err(ResourceError::EmptyName) => {
@@ -176,6 +185,14 @@ impl DetailApi {
         id: Path<Uuid>,
     ) -> Result<DeleteRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesDelete)?;
+
+        let Some(role) = Role::Entity::find_by_id(id.0)
+            .one(&admin.services().db)
+            .await?
+        else {
+            return Ok(DeleteRoleResponse::NotFound);
+        };
+        require_access_role_names(&admin, "delete access role", &[&role.name]).await?;
 
         match store::delete(&admin.services().db, id.0).await {
             Ok(()) => {
@@ -241,5 +258,145 @@ impl DetailApi {
                 .map(TryInto::try_into)
                 .collect::<Result<Vec<_>, WarpgateError>>()?,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::EntityTrait;
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, insert_role, services, setup_db, user_token};
+
+    fn data(name: &str) -> Json<RoleDataRequest> {
+        Json(RoleDataRequest {
+            name: name.into(),
+            description: None,
+            is_default: None,
+        })
+    }
+
+    fn refused<T>(result: &Result<T, WarpgateError>) -> bool {
+        matches!(result, Err(WarpgateError::AccessRoleOutsidePrefix(_)))
+    }
+
+    async fn exists(db: &sea_orm::DatabaseConnection, id: Uuid) -> bool {
+        Role::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_creates_only_roles_inside_its_prefix() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let limited = admin_as(&services, user_token("svc")).await;
+
+        assert!(refused(
+            &ListApi.api_create_role(limited, data("team-b/ops")).await
+        ));
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(refused(
+            &ListApi.api_create_role(limited, data("Team-a/ops")).await
+        ));
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(
+            ListApi
+                .api_create_role(limited, data("team-a/ops"))
+                .await
+                .is_ok()
+        );
+        assert_eq!(Role::Entity::find().all(&db).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_edits_a_role_only_while_old_and_new_names_are_inside_its_prefix() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let inside = insert_role(&db, "team-a/ops").await;
+        let outside = insert_role(&db, "team-b/ops").await;
+
+        let api = DetailApi;
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(refused(
+            &api.api_update_role(limited, data("team-a/x"), Path(outside.id))
+                .await
+        ));
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(refused(
+            &api.api_update_role(limited, data("team-b/x"), Path(inside.id))
+                .await
+        ));
+        let stored = Role::Entity::find_by_id(inside.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.name, "team-a/ops");
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(
+            api.api_update_role(limited, data("team-a/renamed"), Path(inside.id))
+                .await
+                .is_ok()
+        );
+        // A role that does not exist keeps answering 404.
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(matches!(
+            api.api_update_role(limited, data("team-b/x"), Path(Uuid::new_v4()))
+                .await,
+            Ok(UpdateRoleResponse::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_deletes_only_roles_inside_its_prefix() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let inside = insert_role(&db, "team-a/ops").await;
+        let outside = insert_role(&db, "team-b/ops").await;
+
+        let api = DetailApi;
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(refused(
+            &api.api_delete_role(limited, Path(outside.id)).await
+        ));
+        assert!(exists(&db, outside.id).await);
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(api.api_delete_role(limited, Path(inside.id)).await.is_ok());
+        assert!(!exists(&db, inside.id).await);
+    }
+
+    #[tokio::test]
+    async fn the_admin_token_and_unlisted_users_are_not_limited() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let role = insert_role(&db, "team-b/ops").await;
+
+        for auth in [RequestAuthorization::AdminToken, user_token("someone-else")] {
+            let admin = admin_as(&services, auth).await;
+            assert!(
+                DetailApi
+                    .api_update_role(admin, data("team-b/ops2"), Path(role.id))
+                    .await
+                    .is_ok()
+            );
+        }
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(
+            ListApi
+                .api_create_role(admin, data("anything"))
+                .await
+                .is_ok()
+        );
+        let admin = admin_as(&services, user_token("someone-else")).await;
+        assert!(
+            DetailApi
+                .api_delete_role(admin, Path(role.id))
+                .await
+                .is_ok()
+        );
     }
 }

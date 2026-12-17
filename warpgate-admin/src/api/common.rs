@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use sea_orm::prelude::Expr;
 use sea_orm::sea_query::{Alias, Func, IntoCondition, SimpleExpr};
 use sea_orm::{ColumnTrait, Condition, DbBackend, EntityTrait, ModelTrait};
+use tracing::warn;
 use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
@@ -47,6 +50,105 @@ fn mask_user_token_set(
         set
     } else {
         set.intersection(AdminPermissionSet::token_subset())
+    }
+}
+
+/// The username and role-name prefix the request's caller is limited to by
+/// `http.access_role_name_prefixes`, if any. Only a full user (a web session
+/// or a user's API token) can be limited: the admin token, a ticket and a
+/// cluster peer never are. A peer-forwarded request was already checked on the
+/// node that received it from the user.
+async fn caller_role_prefix(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Option<(String, String)> {
+    let full = ctx.auth.as_full_user()?;
+    let config = ctx.services().config.lock().await;
+    let prefix = prefix_for(
+        &config.store.http.access_role_name_prefixes,
+        full.username(),
+    )?;
+    Some((full.username().to_owned(), prefix.to_owned()))
+}
+
+/// The prefix `username` is limited to (matched exactly, with case).
+fn prefix_for<'a>(prefixes: &'a BTreeMap<String, String>, username: &str) -> Option<&'a str> {
+    prefixes.get(username).map(String::as_str)
+}
+
+/// The first of `role_names` that a user limited to `prefix` may not touch.
+fn name_outside_prefix<'a>(prefix: &str, role_names: &[&'a str]) -> Option<&'a str> {
+    role_names
+        .iter()
+        .copied()
+        .find(|name| !name.starts_with(prefix))
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` unless every
+/// access role the request touches has a name that starts with its prefix.
+/// Call it with the role's current name, and the new one too when the request
+/// renames it, after loading the role and before writing anything. A caller
+/// who is not limited always passes.
+pub async fn require_access_role_names(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    role_names: &[&str],
+) -> Result<(), WarpgateError> {
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    match name_outside_prefix(&prefix, role_names) {
+        None => Ok(()),
+        Some(role_name) => {
+            warn!(
+                username,
+                action,
+                role_name,
+                prefix,
+                "Refusing request: the access role's name does not start with the user's prefix"
+            );
+            Err(WarpgateError::AccessRoleOutsidePrefix(prefix))
+        }
+    }
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` outright, for
+/// requests that cannot be held to a role-name prefix (admin roles and who
+/// holds them).
+pub async fn require_not_role_limited(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+) -> Result<(), WarpgateError> {
+    let Some((username, prefix)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    warn!(
+        username,
+        action, prefix, "Refusing request: not available to a user limited to a role-name prefix"
+    );
+    Err(WarpgateError::AccessRolePrefixLimited)
+}
+
+/// Refuses a limited caller renaming a user that is itself limited: the name
+/// is what the limit is keyed on, so a rename would lift it.
+pub async fn require_may_rename_user(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    current_username: &str,
+) -> Result<(), WarpgateError> {
+    if caller_role_prefix(ctx).await.is_none() {
+        return Ok(());
+    }
+    let limited = {
+        let config = ctx.services().config.lock().await;
+        prefix_for(
+            &config.store.http.access_role_name_prefixes,
+            current_username,
+        )
+        .is_some()
+    };
+    if limited {
+        require_not_role_limited(ctx, "rename a limited user").await
+    } else {
+        Ok(())
     }
 }
 
@@ -174,5 +276,102 @@ mod tests {
             mask_user_token_set(AdminPermissionSet::all(), "alice", &listed),
             AdminPermissionSet::token_subset()
         );
+    }
+}
+
+#[cfg(test)]
+mod role_prefix_tests {
+    use std::collections::BTreeMap;
+
+    use warpgate_common::WarpgateError;
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+
+    use super::{
+        name_outside_prefix, prefix_for, require_access_role_names, require_may_rename_user,
+        require_not_role_limited,
+    };
+    use crate::api::test_support::{context, services, setup_db, user_token};
+
+    #[test]
+    fn prefix_is_looked_up_by_exact_username() {
+        let map = BTreeMap::from([("Svc".to_owned(), "a-".to_owned())]);
+        assert_eq!(prefix_for(&map, "Svc"), Some("a-"));
+        assert_eq!(prefix_for(&map, "svc"), None);
+        assert_eq!(prefix_for(&map, "Svc "), None);
+        assert_eq!(prefix_for(&BTreeMap::new(), "Svc"), None);
+    }
+
+    #[test]
+    fn names_are_checked_with_a_case_sensitive_starts_with() {
+        assert_eq!(name_outside_prefix("a-", &[]), None);
+        assert_eq!(name_outside_prefix("a-", &["a-x", "a-"]), None);
+        assert_eq!(name_outside_prefix("a-", &["a-x", "b-x"]), Some("b-x"));
+        assert_eq!(name_outside_prefix("a-", &["A-x"]), Some("A-x"));
+        assert_eq!(name_outside_prefix("a-", &["xa-"]), Some("xa-"));
+        assert_eq!(name_outside_prefix("a-", &["a"]), Some("a"));
+        assert_eq!(name_outside_prefix("a-", &[""]), Some(""));
+        // every name is checked, not just the first
+        assert_eq!(
+            name_outside_prefix("a-", &["a-old", "b-new"]),
+            Some("b-new")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_listed_full_user_is_limited() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "a-")]).await;
+        let session = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id: uuid::Uuid::new_v4(),
+            username: "svc".into(),
+        });
+        let ticket = RequestAuthorization::Session(SessionAuthorization::Ticket {
+            user_id: uuid::Uuid::new_v4(),
+            username: "svc".into(),
+            target_id: uuid::Uuid::new_v4(),
+            ticket_id: None,
+        });
+
+        for (auth, limited) in [
+            (user_token("svc"), true),
+            (session, true),
+            (user_token("Svc"), false),
+            (user_token("other"), false),
+            (RequestAuthorization::AdminToken, false),
+            (RequestAuthorization::ClusterPeer, false),
+            (ticket, false),
+        ] {
+            let ctx = context(&services, auth).await;
+            let result = require_access_role_names(&ctx, "test", &["b-role"]).await;
+            assert_eq!(
+                matches!(result, Err(WarpgateError::AccessRoleOutsidePrefix(ref p)) if p == "a-"),
+                limited
+            );
+            assert_eq!(
+                require_access_role_names(&ctx, "test", &["a-role"])
+                    .await
+                    .is_ok(),
+                true
+            );
+            assert_eq!(
+                require_not_role_limited(&ctx, "test").await.is_err(),
+                limited
+            );
+            assert_eq!(require_may_rename_user(&ctx, "svc").await.is_err(), limited);
+            assert!(require_may_rename_user(&ctx, "alice").await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_prefixes_configured_nobody_is_limited() {
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let ctx = context(&services, user_token("svc")).await;
+        assert!(
+            require_access_role_names(&ctx, "test", &["anything"])
+                .await
+                .is_ok()
+        );
+        assert!(require_not_role_limited(&ctx, "test").await.is_ok());
     }
 }
