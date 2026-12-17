@@ -324,6 +324,50 @@ fn refuse_unless_owned(
     Err(WarpgateError::TargetNotOwned)
 }
 
+/// The host and port pairs of the SSH targets a caller limited by
+/// `http.access_role_name_prefixes` created, or `None` when the caller is not
+/// limited. A port left out of the target's options is the default, 22.
+pub async fn limited_caller_ssh_endpoints(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Result<Option<HashSet<(String, i32)>>, WarpgateError> {
+    if caller_role_prefix(ctx).await.is_none() {
+        return Ok(None);
+    }
+    let user_id = ctx.auth.user_id();
+    if user_id.is_nil() {
+        return Ok(Some(HashSet::new()));
+    }
+    let endpoints = Target::Entity::find()
+        .filter(Target::Column::CreatorUserId.eq(user_id))
+        .filter(Target::Column::Kind.eq(Target::TargetKind::Ssh))
+        .all(&ctx.services().db)
+        .await?
+        .into_iter()
+        .filter_map(|target| {
+            let host = target.options.pointer("/ssh/host")?.as_str()?.to_owned();
+            let port = target
+                .options
+                .pointer("/ssh/port")
+                .map_or(Some(22), serde_json::Value::as_i64)?;
+            Some((host, i32::try_from(port).ok()?))
+        })
+        .collect();
+    Ok(Some(endpoints))
+}
+
+/// Whether a caller limited by `http.access_role_name_prefixes` created an SSH
+/// target at `host` and `port`. A caller who is not limited gets `false`: it
+/// needs the configuration permission instead.
+pub async fn is_own_ssh_endpoint(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    host: &str,
+    port: i32,
+) -> Result<bool, WarpgateError> {
+    Ok(limited_caller_ssh_endpoints(ctx)
+        .await?
+        .is_some_and(|endpoints| endpoints.contains(&(host.to_owned(), port))))
+}
+
 /// The names of the targets a limited caller created (`None` when not limited).
 pub async fn limited_caller_target_names(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
@@ -339,6 +383,50 @@ pub async fn limited_caller_target_names(
         .map(|target| target.name)
         .collect();
     Ok(Some(names))
+}
+
+/// Logs a warning when `role_name` is granted to `grantee`, a user created by
+/// an account listed in `http.access_role_name_prefixes`, and the name is
+/// outside that account's prefix. It never refuses: an unlimited admin may
+/// grant any role, but the credentials the listed account set on the user stay
+/// with the user, so the grant is worth a line in the log. Returns whether it
+/// warned. Call it for any caller, once the grant is made.
+pub async fn warn_role_outside_creator_prefix(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    grantee: &User::Model,
+    role_name: &str,
+) -> Result<bool, WarpgateError> {
+    let Some(creator_id) = grantee.creator_user_id else {
+        return Ok(false);
+    };
+    let Some(creator) = User::Entity::find_by_id(creator_id)
+        .one(&ctx.services().db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let prefix = {
+        let config = ctx.services().config.lock().await;
+        prefix_for(
+            &config.store.http.access_role_name_prefixes,
+            &creator.username,
+        )
+        .map(str::to_owned)
+    };
+    let Some(prefix) = prefix else {
+        return Ok(false);
+    };
+    if name_outside_prefix(&prefix, &[role_name]).is_none() {
+        return Ok(false);
+    }
+    warn!(
+        username = %grantee.username,
+        role_name,
+        creator = %creator.username,
+        prefix,
+        "An access role outside the creating account's prefix was granted to a user that account created; credentials it set on the user stay with the user"
+    );
+    Ok(true)
 }
 
 /// Refuses a limited caller renaming a user that is itself limited: the name
@@ -372,7 +460,8 @@ pub async fn require_may_rename_user(
 /// starts with the caller's prefix. Otherwise the caller could set a
 /// credential on a user with wider access and sign in as that user. A user
 /// with no roles is refused too, unless `allow_no_roles` (the route that adds
-/// a role, which checks the role itself). A caller's own account is not
+/// a role, which checks the role itself) and the user has no role rows at all,
+/// revoked ones included. A caller's own account is not
 /// covered here. An access role counts as held until it is revoked, expired or
 /// not. Used by the user-mutation guards, so it covers every route behind
 /// them.
@@ -419,7 +508,17 @@ pub async fn require_may_change_user(
         .await?;
     let names: Vec<&str> = roles.iter().map(|role| role.name.as_str()).collect();
     let outside = name_outside_prefix(&prefix, &names);
-    if admin_roles == 0 && outside.is_none() && (allow_no_roles || !names.is_empty()) {
+    // The exception for the route that adds a role is for a user that never
+    // had one: a user whose roles were all revoked has held roles, and gets the
+    // normal rule.
+    let never_had_a_role = allow_no_roles
+        && names.is_empty()
+        && UserRoleAssignment::Entity::find()
+            .filter(UserRoleAssignment::Column::UserId.eq(user_id))
+            .count(db)
+            .await?
+            == 0;
+    if admin_roles == 0 && outside.is_none() && (never_had_a_role || !names.is_empty()) {
         return Ok(());
     }
     warn!(
@@ -727,7 +826,7 @@ mod change_user_tests {
     use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
     use warpgate_db_entities::{Role, UserAdminRoleAssignment, UserRoleAssignment};
 
-    use super::require_may_change_user;
+    use super::{require_may_change_user, warn_role_outside_creator_prefix};
     use crate::api::test_support::{
         context, insert_role, insert_user, insert_user_by, services, setup_db, user_token,
         user_token_for,
@@ -803,12 +902,13 @@ mod change_user_tests {
             }
         }
 
-        // The route that adds a role lets a user with no role yet receive one, and
-        // nothing else changes: users that hold an admin role, or a role
-        // outside the prefix, are still refused.
+        // The route that adds a role lets a user that never had a role receive
+        // one, and nothing else changes: a user whose roles were all revoked,
+        // one that holds an admin role, or one with a role outside the prefix
+        // is held to the normal rule.
         for (user, allowed) in [
             (&none, true),
-            (&revoked, true),
+            (&revoked, false),
             (&inside, true),
             (&mixed, false),
             (&outside, false),
@@ -833,6 +933,42 @@ mod change_user_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_grant_outside_the_creating_accounts_prefix_is_noticed() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc = insert_user(&db, "svc").await;
+        let other = insert_user(&db, "other").await;
+        let made = insert_user_by(&db, "made", Some(svc.id)).await;
+        let made_by_other = insert_user_by(&db, "made-by-other", Some(other.id)).await;
+        let unowned = insert_user(&db, "unowned").await;
+        let admin = context(&services, RequestAuthorization::AdminToken).await;
+
+        // Any caller is covered, the admin token included.
+        assert!(
+            warn_role_outside_creator_prefix(&admin, &made, "team-b/ops")
+                .await
+                .unwrap()
+        );
+        // A role inside the prefix, a creator that is not listed and a user
+        // nobody created are not.
+        assert!(
+            !warn_role_outside_creator_prefix(&admin, &made, "team-a/ops")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !warn_role_outside_creator_prefix(&admin, &made_by_other, "team-b/ops")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !warn_role_outside_creator_prefix(&admin, &unowned, "team-b/ops")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

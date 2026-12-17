@@ -96,6 +96,15 @@ pub async fn admin_as(services: &Services, auth: RequestAuthorization) -> AdminC
     AdminContext::for_test(context(services, auth).await, AdminPermissionSet::all())
 }
 
+/// An admin context holding exactly `permissions` for `auth`.
+pub async fn admin_with(
+    services: &Services,
+    auth: RequestAuthorization,
+    permissions: AdminPermissionSet,
+) -> AdminContext {
+    AdminContext::for_test(context(services, auth).await, permissions)
+}
+
 pub async fn insert_user(db: &DatabaseConnection, username: &str) -> User::Model {
     insert_user_by(db, username, None).await
 }
@@ -128,6 +137,39 @@ pub async fn insert_role(db: &DatabaseConnection, name: &str) -> Role::Model {
         name: Set(name.into()),
         description: Set(String::new()),
         is_default: Set(false),
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+/// An SSH target at `host`:`port` (`None` leaves the port out, so it is 22)
+/// created by `creator`.
+pub async fn insert_ssh_target(
+    db: &DatabaseConnection,
+    name: &str,
+    host: &str,
+    port: Option<u16>,
+    creator: Option<Uuid>,
+) -> Target::Model {
+    let mut ssh = serde_json::json!({"host": host});
+    if let Some(port) = port {
+        ssh["port"] = port.into();
+    }
+    Target::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set(name.into()),
+        description: Set(String::new()),
+        kind: Set(Target::TargetKind::Ssh),
+        options: Set(serde_json::json!({ "ssh": ssh })),
+        rate_limit_bytes_per_second: Set(None),
+        group_id: Set(None),
+        ticket_max_duration_seconds: Set(None),
+        ticket_requests_disabled: Set(false),
+        ticket_require_approval: Set(false),
+        ticket_max_uses: Set(None),
+        require_approval: Set(false),
+        creator_user_id: Set(creator),
     }
     .insert(db)
     .await

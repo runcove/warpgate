@@ -650,7 +650,8 @@ pub struct HttpConfig {
     ///   (password, public key, certificate, OTP, SSO), only when the user
     ///   holds no admin role, holds at least one access role, and every access
     ///   role the user holds starts with the prefix. Adding an in-prefix role
-    ///   to a user who has no role yet is allowed. Its own account is not
+    ///   to a user who has never had a role is allowed; a user whose roles
+    ///   were all revoked counts as having roles. Its own account is not
     ///   covered, except that it cannot rename itself.
     /// - A user it creates, or imports from LDAP, gets only the default roles
     ///   inside its prefix. It cannot make a role a default role or stop it
@@ -669,11 +670,17 @@ pub struct HttpConfig {
     ///   another user's account also needs a user it created, on top of the
     ///   role rule above. A target or user with no creator is refused to every
     ///   listed user.
+    /// - It can add, list and delete SSH known host entries only for a host
+    ///   and port that match an SSH target it created; the rest of the
+    ///   configuration stays refused.
     ///
     /// A start-up error is raised for an empty username or prefix, one with
     /// leading or trailing whitespace, two usernames equal ignoring case, and
     /// two prefixes where one starts with the other (including equal ones).
-    /// A name that matches no user is logged as a warning at start-up.
+    /// A name that matches no user is logged as a warning at start-up, and so
+    /// is each prefix that some existing access roles or target groups already
+    /// start with (with the count and up to 20 names of each), so they can be
+    /// checked before the account is listed.
     ///
     /// Whatever its admin roles grant, a listed user holds at most the target,
     /// user, access role and ticket permissions. It never holds configuration
@@ -683,6 +690,14 @@ pub struct HttpConfig {
     ///
     /// A listed user can therefore add an in-prefix role only to targets it
     /// created, and sign in only as users it created, with the roles above.
+    ///
+    /// The rules are checked when a listed user writes. Credentials it set on
+    /// a user it created stay with that user if an unlimited admin later grants
+    /// the user other roles, and roles that single sign-on mappings grant
+    /// follow the same rule, so the user can then sign in with them. A grant
+    /// by any caller of a role outside the prefix to a user created by a
+    /// listed account is not refused but is logged as a warning, naming the
+    /// user, the role and the creating account.
     #[serde(default)]
     pub access_role_name_prefixes: BTreeMap<String, String>,
 

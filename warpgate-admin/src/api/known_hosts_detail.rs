@@ -6,6 +6,7 @@ use warpgate_common::{AdminPermission, WarpgateError};
 use warpgate_db_entities::KnownHost;
 
 use super::AdminContext;
+use super::common::is_own_ssh_endpoint;
 pub struct Api;
 
 #[derive(ApiResponse)]
@@ -29,11 +30,26 @@ impl Api {
         admin: AdminContext,
         id: Path<Uuid>,
     ) -> Result<DeleteSSHKnownHostResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        let refusal = admin.require(AdminPermission::ConfigEdit).err();
 
         let db = &admin.services().db;
 
         let known_host = KnownHost::Entity::find_by_id(id.0).one(db).await?;
+
+        // A limited caller may remove only the host keys of its own SSH
+        // targets; for anything else, or an entry that does not exist, it is
+        // refused as before.
+        if let Some(refusal) = refusal {
+            let own = match &known_host {
+                Some(known_host) => {
+                    is_own_ssh_endpoint(&admin, &known_host.host, known_host.port).await?
+                }
+                None => false,
+            };
+            if !own {
+                return Err(refusal);
+            }
+        }
 
         match known_host {
             Some(known_host) => {
@@ -42,5 +58,93 @@ impl Api {
             }
             None => Ok(DeleteSSHKnownHostResponse::NotFound),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ActiveModelTrait, Set};
+    use warpgate_common::AdminPermissionSet;
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{
+        admin_as, admin_with, insert_ssh_target, services, setup_db, user_token_for,
+    };
+
+    async fn known_host(
+        db: &sea_orm::DatabaseConnection,
+        host: &str,
+        port: i32,
+    ) -> KnownHost::Model {
+        KnownHost::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            host: Set(host.into()),
+            port: Set(port),
+            key_type: Set("ssh-ed25519".into()),
+            key_base64: Set("AAAA".into()),
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    fn refused<T>(result: &Result<T, WarpgateError>) -> bool {
+        matches!(result, Err(WarpgateError::NoAdminPermission(_)))
+    }
+
+    #[tokio::test]
+    async fn a_limited_caller_deletes_only_host_keys_of_its_own_ssh_targets() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        insert_ssh_target(&db, "own", "vm-1.internal", Some(2222), Some(svc_id)).await;
+        insert_ssh_target(
+            &db,
+            "other",
+            "vm-3.internal",
+            Some(22),
+            Some(Uuid::new_v4()),
+        )
+        .await;
+        let mine = known_host(&db, "vm-1.internal", 2222).await;
+        let wrong_port = known_host(&db, "vm-1.internal", 22).await;
+        let theirs = known_host(&db, "vm-3.internal", 22).await;
+        let api = Api;
+        let limited = || async {
+            admin_with(
+                &services,
+                user_token_for("svc", svc_id),
+                AdminPermissionSet::limited_subset(),
+            )
+            .await
+        };
+
+        for id in [theirs.id, wrong_port.id, Uuid::new_v4()] {
+            assert!(refused(
+                &api.api_ssh_delete_known_host(limited().await, Path(id))
+                    .await
+            ));
+        }
+        assert_eq!(KnownHost::Entity::find().all(&db).await.unwrap().len(), 3);
+        assert!(matches!(
+            api.api_ssh_delete_known_host(limited().await, Path(mine.id))
+                .await,
+            Ok(DeleteSSHKnownHostResponse::Deleted)
+        ));
+        assert_eq!(KnownHost::Entity::find().all(&db).await.unwrap().len(), 2);
+
+        // Callers with ConfigEdit delete any entry, and a missing one is still a 404.
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(matches!(
+            api.api_ssh_delete_known_host(admin, Path(theirs.id)).await,
+            Ok(DeleteSSHKnownHostResponse::Deleted)
+        ));
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(matches!(
+            api.api_ssh_delete_known_host(admin, Path(Uuid::new_v4()))
+                .await,
+            Ok(DeleteSSHKnownHostResponse::NotFound)
+        ));
     }
 }

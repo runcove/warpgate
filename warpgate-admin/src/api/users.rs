@@ -26,7 +26,7 @@ use warpgate_db_entities::{
 use super::{AdminContext, guard_user_mutation, guard_user_role_add};
 use crate::api::common::{
     caller_prefix, case_insensitive_search, require_access_role_names, require_may_rename_user,
-    require_not_role_limited,
+    require_not_role_limited, warn_role_outside_creator_prefix,
 };
 
 #[derive(Object)]
@@ -955,6 +955,7 @@ impl RolesApi {
 
         let assignment =
             UserRoleAssignment::Entity::idempotent_grant(db, id.0, role_id.0, expires_at).await?;
+        warn_role_outside_creator_prefix(&admin, &grantee, &role.name).await?;
 
         AuditEvent::AccessRoleGranted {
             grantee_id: grantee.id,
