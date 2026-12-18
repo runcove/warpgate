@@ -33,8 +33,9 @@ cdx.xml
 
 node_modules
 
-.github
+/.github/*
 !/.github/workflows
+!/.github/cove-ci
 /*.md
 !/AGENTS.md
 .env
