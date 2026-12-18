@@ -169,31 +169,44 @@ GENERIC_TEXT_IS_WHOLE = ("Apache-2.0", "MPL-2.0")
 # graph needed with cargo-about 0.9.2 (17 Oct 2026), and rustify_derive 0.5.5,
 # which v0.30.0 brings in (its package holds only Cargo.toml, Cargo.lock,
 # README.md and src/; 20 Oct 2026). Another version fails the build until it
-# is looked at again (does it ship a licence file now?).
+# is looked at again (does it ship a licence file now?). lazy-regex-proc_macros
+# 3.6.2 and sea-bae 0.2.2 (v0.32.0; 17 Dec 2026): still no licence file in the
+# package (lazy-regex-proc_macros' file list is that of 3.6.0; sea-bae adds only
+# Cargo.lock), the same MIT declaration, authors and repository; the v0.30.2 line
+# still pins 3.6.0 and 0.2.1.
 NO_LICENCE_FILE = frozenset((
     ("base64-simd", "0.8.0"), ("dotenv", "0.15.0"), ("governor", "0.10.4"), ("lazy-regex-proc_macros", "3.6.0"),
-    ("phf", "0.8.0"), ("phf_shared", "0.8.0"), ("rustify_derive", "0.5.5"), ("sea-bae", "0.2.1"),
-    ("seahash", "4.1.0"), ("vsimd", "0.8.0"), ("vtparse", "0.6.2"), ("wezterm-input-types", "0.1.0")))
+    ("lazy-regex-proc_macros", "3.6.2"), ("phf", "0.8.0"), ("phf_shared", "0.8.0"), ("rustify_derive", "0.5.5"),
+    ("sea-bae", "0.2.1"), ("sea-bae", "0.2.2"), ("seahash", "4.1.0"), ("vsimd", "0.8.0"), ("vtparse", "0.6.2"), ("wezterm-input-types", "0.1.0")))
 # Crates whose own licence file cargo-about cannot match to the licence they
 # declare (a combined file, extra notices, a narrower layout, another text),
 # so it supplies the generic text: their files are laid out VERBATIM in part
 # 3, which is what carries their copyright lines, and the generic text is
-# then accepted beside them. One version from crates.io each, measured on
+# then accepted beside them. Keyed by name and version, from crates.io, measured on
 # v0.29.1-cove.26's graph with cargo-about 0.9.2 (17 Oct 2026); aws-lc-rs and
 # aws-lc-sys moved to v0.30.0's versions, whose LICENSE files are byte for
 # byte the earlier ones' (20 Oct 2026), and again to v0.30.2-cove.5's
 # (aws-lc-rs 1.19.0, aws-lc-sys 0.47.0; 30 Oct 2026), the same files again.
 VERBATIM = {
-    "async-stream": ("0.3.6", ("LICENSE",), "its MIT text, laid out in narrower lines"),
-    "async-stream-impl": ("0.3.6", ("LICENSE",), "its MIT text, laid out in narrower lines"),
-    "aws-lc-rs": ("1.19.0", ("LICENSE",), "one file holding its Apache-2.0 and ISC texts"),
-    "aws-lc-sys": ("0.47.0", ("LICENSE",), "one file describing each part of AWS-LC and the licences of each"),
-    "curve25519-dalek": ("4.1.3", ("LICENSE",), "its BSD-3-Clause text with the project's own notices"),
-    "finl_unicode": ("1.4.0", ("LICENSE-UNICODE",), "it declares Unicode-DFS-2016; its file is the Unicode "
-                                                    "License V3"),
-    "jpeg-encoder": ("0.7.1", ("LICENSE-IJG",), "the crate's own statement of its IJG terms"),
-    "libm": ("0.2.16", ("LICENSE.txt",), "its MIT text with the notices of the code it is derived from"),
-    "wezterm-bidi": ("0.2.3", ("LICENSE.md",), "its MIT text and the Unicode data notice in one file"),
+    ("async-stream", "0.3.6"): (("LICENSE",), "its MIT text, laid out in narrower lines"),
+    ("async-stream-impl", "0.3.6"): (("LICENSE",), "its MIT text, laid out in narrower lines"),
+    ("aws-lc-rs", "1.19.0"): (("LICENSE",), "one file holding its Apache-2.0 and ISC texts"),
+    ("aws-lc-sys", "0.47.0"): (("LICENSE",), "one file describing each part of AWS-LC and the licences of each"),
+    ("curve25519-dalek", "4.1.3"): (("LICENSE",), "its BSD-3-Clause text with the project's own notices"),
+    # 5.1.0 (v0.32.0's pin; the v0.30.2 line has 4.1.3, and 5.1.0 beside it, uncompiled): its LICENSE is
+    # the BSD-3-Clause text alone, now with a third copyright line (The Beneficial AI Foundation); the
+    # Go Authors' licence for the code derived from agl/ed25519 moved out of it to ACKNOWLEDGEMENTS.md.
+    ("curve25519-dalek", "5.1.0"): (("LICENSE", "ACKNOWLEDGEMENTS.md"),
+                                    "its BSD-3-Clause text, and the Go Authors' licence for the code derived "
+                                    "from agl/ed25519, which moved to its ACKNOWLEDGEMENTS.md"),
+    # 1.5.1 (v0.32.0): LICENSE-APACHE, LICENSE-MIT and LICENSE-UNICODE byte for byte 1.4.0's.
+    ("finl_unicode", "1.4.0"): (("LICENSE-UNICODE",), "it declares Unicode-DFS-2016; its file is the Unicode "
+                                                     "License V3"),
+    ("finl_unicode", "1.5.1"): (("LICENSE-UNICODE",), "it declares Unicode-DFS-2016; its file is the Unicode "
+                                                     "License V3"),
+    ("jpeg-encoder", "0.7.1"): (("LICENSE-IJG",), "the crate's own statement of its IJG terms"),
+    ("libm", "0.2.16"): (("LICENSE.txt",), "its MIT text with the notices of the code it is derived from"),
+    ("wezterm-bidi", "0.2.3"): (("LICENSE.md",), "its MIT text and the Unicode data notice in one file"),
 }
 LICENCE_FILE = re.compile(r"(LICEN[CS]E|COPYING|UNLICENSE)([-._][A-Za-z0-9._-]*)?", re.I)
 # NATIVE CODE CRATES BUNDLE, as the engine's own table: every linked crate
@@ -227,10 +240,20 @@ NATIVE_CODE = {
     "fancy-regex": (("0.11.0", (), "the C under tests/ is a test fixture, never compiled in"),),
     "fsevent-sys": (("4.1.0", (), "a -sys name only: Rust declarations of CoreServices' FSEvents API; "
                                   "no build script, no C"),),
-    "inotify-sys": (("0.1.5", (), "a -sys name only: Rust declarations of the C library's inotify calls"),),
+    # 0.1.8 (v0.32.0): the same, plus a build script that only links libinotify on NetBSD and OpenBSD
+    # (the static targets are Linux musl); still no C in the package, LICENSE (ISC) byte for byte 0.1.5's.
+    "inotify-sys": (("0.1.5", (), "a -sys name only: Rust declarations of the C library's inotify calls"),
+                    ("0.1.8", (), "a -sys name only: Rust declarations of the C library's inotify calls; its "
+                                  "build script only links libinotify on NetBSD and OpenBSD, no C")),
     "libloading": (("0.8.9", (), "the DLLs under tests/ are test fixtures, never linked"),),
+    # 0.40.0 (v0.32.0): the bundled amalgamation is SQLite 3.54.1 (0.30.1's is 3.46.0), still in the
+    # public domain with the blessing in place of a licence and no licence file for it; the crate's own
+    # LICENSE is still MIT. The sqlcipher/ source and its LICENSE, bundled by 0.30.1, are no longer in
+    # the package (sqlcipher-src is a separate crate behind bundled-sqlcipher, not in the lock).
     "libsqlite3-sys": (("0.30.1", (), "the bundled SQLite amalgamation, compiled by its build script, is in the "
-                                     "public domain and carries no licence file"),),
+                                     "public domain and carries no licence file"),
+                       ("0.40.0", (), "the bundled SQLite amalgamation (3.54.1), compiled by its build script, is "
+                                      "in the public domain and carries no licence file")),
     "libz-sys": (("1.1.31", ("src/zlib/LICENSE",), "the zlib C library, compiled by its build script"),
                  ("1.1.33", ("src/zlib/LICENSE",), "the zlib C library, compiled by its build script")),
     "linux-raw-sys": (("0.12.1", (), "a -sys name only: Rust bindings generated from Linux's headers"),),
@@ -248,7 +271,8 @@ NATIVE_CODE = {
     "signal-hook": (("0.3.18", (), "src/low_level/extract.c is the crate's own code, under the crate's licence"),),
     "system-configuration-sys": (("0.6.0", (), "a -sys name only: Rust declarations of the "
                                                "SystemConfiguration framework; its build script only links it"),),
-    "walkdir": (("2.5.0", (), "compare/nftw.c is a benchmark comparison, never compiled in"),),
+    "walkdir": (("2.5.0", (), "compare/nftw.c is a benchmark comparison, never compiled in"),
+                ("2.5.1", (), "compare/nftw.c is a benchmark comparison, never compiled in")),
     # jemalloc (runcove-adcaz.36): the static build's allocator candidate. The C
     # under jemalloc/ is compiled by the build script; jemalloc/COPYING is its
     # BSD-2-Clause licence. The crate's own licence files cover the Rust part.
@@ -261,7 +285,16 @@ NATIVE_CODE = {
     "zstd-sys": (("2.0.16+zstd.1.5.7", ("LICENSE.BSD-3-Clause", "zstd/LICENSE"),
                   "the zstd C library, compiled by its build script, taken under BSD-3-Clause"),
                  ("2.1.2+zstd.1.5.7", ("LICENSE.BSD-3-Clause", "zstd/LICENSE"),
-                  "the zstd C library, compiled by its build script, taken under BSD-3-Clause")),
+                  "the zstd C library, compiled by its build script, taken under BSD-3-Clause"),
+                 # 2.2.0+zstd.1.6.0 (v0.32.0): zstd 1.6.0. LICENSE, LICENSE.BSD-3-Clause and zstd/LICENSE
+                 # are byte for byte 2.1.2's; a LICENSE.BSD-2-Clause is new (Yann Collet's text for the
+                 # legacy decoders) and the crate now declares "BSD-3-Clause AND BSD-2-Clause". Taken
+                 # as before: zstd/LICENSE is zstd's own, LICENSE.BSD-3-Clause the crate's, and the
+                 # legacy decoders' and dictionary builder's notices come from the engine's
+                 # BUNDLED_NOTICES (the same files hold them in 1.6.0).
+                 ("2.2.0+zstd.1.6.0", ("LICENSE.BSD-3-Clause", "LICENSE.BSD-2-Clause", "zstd/LICENSE"),
+                  "the zstd C library (1.6.0), compiled by its build script, taken under BSD-3-Clause AND "
+                  "BSD-2-Clause")),
 }
 # The nightly the fork pins ships a 1.5 MB COPYRIGHT-library.html (measured,
 # nightly-2026-07-09), over the engine's 1 MiB cap; every file read here may
@@ -462,8 +495,7 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
             generic = {t for i, t in rec["generic"] if i == lid}
             if found != generic or lid in GENERIC_TEXT_IS_WHOLE:
                 continue
-            kept = VERBATIM.get(name)
-            if kept is not None and kept[0] == version and engine.origin(source) == "crates.io":
+            if (name, version) in VERBATIM and engine.origin(source) == "crates.io":
                 continue
             if (name, version) not in NO_LICENCE_FILE or engine.origin(source) != "crates.io":
                 problems.append(f"{label}: ships no {lid} text of its own, and a generic {lid} text would drop "
@@ -501,12 +533,12 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
     extras, native = [], []
     for key in third:
         d, label = crates[key]["dir"], f"{key[0]} {key[1]}"
-        kept = VERBATIM.get(key[0])
-        if kept is not None and kept[0] == key[1] and engine.origin(key[2]) == "crates.io":
-            for rel in kept[1]:
+        kept = VERBATIM.get((key[0], key[1]))
+        if kept is not None and engine.origin(key[2]) == "crates.io":
+            for rel in kept[0]:
                 body = read(d, rel, problems, f"{label}: {rel}")
                 if body is not None:
-                    extras.append((key, f"{rel} ({kept[2]})", body))
+                    extras.append((key, f"{rel} ({kept[1]})", body))
         for name in sorted(os.listdir(d)) if d.is_dir() else []:
             if engine.EXTRA_FILE.fullmatch(name):
                 body = read(d, name, problems, f"{label}: {name}", may_be_empty=True)
@@ -611,9 +643,9 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
         w(f"  taken under: {'; '.join(under)}")
         if "MPL-2.0" in rec["ids"]:
             w(f"  source code: https://crates.io/crates/{name}/{version}")
-        kept = VERBATIM.get(name)
-        if kept is not None and kept[0] == version and key[2]:
-            w(f"  its own licence files, verbatim in part 3: {', '.join(kept[1])}")
+        kept = VERBATIM.get((name, version))
+        if kept is not None and key[2]:
+            w(f"  its own licence files, verbatim in part 3: {', '.join(kept[0])}")
         if key in bare:
             w("  ships no licence file; the standard text is given, with:")
             for a in rec["authors"]:
@@ -1210,8 +1242,11 @@ def check_lock(lock_path):
     nlf = {}
     for name, version in NO_LICENCE_FILE:
         nlf.setdefault(name, []).append(version)
+    verbatim = {}
+    for name, version in VERBATIM:
+        verbatim.setdefault(name, []).append(version)
     problems, compared = [], 0
-    for table, held in (("VERBATIM", {n: [e[0]] for n, e in VERBATIM.items()}),
+    for table, held in (("VERBATIM", verbatim),
                         ("NATIVE_CODE", {n: [e[0] for e in es] for n, es in NATIVE_CODE.items()}),
                         ("NO_LICENCE_FILE", nlf)):
         for name in sorted(held):
