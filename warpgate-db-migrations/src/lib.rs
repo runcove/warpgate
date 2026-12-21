@@ -131,8 +131,10 @@ mod m00096_cove_http_handoffs;
 mod m00097_cove_http_sso_stamps;
 // Keys that sign session statements for HTTP targets with `signed_statement`.
 mod m00098_cove_statement_keys;
+// The SSO stamp of the web session that decided a session approval.
+mod m00099_cove_approval_sso_stamp;
 // The user that created each target, which a limited admin user is held to.
-mod m00099_cove_target_creator;
+mod m00100_cove_target_creator;
 
 pub(crate) mod helpers;
 
@@ -248,7 +250,8 @@ impl MigratorTrait for Migrator {
             Box::new(m00096_cove_http_handoffs::Migration),
             Box::new(m00097_cove_http_sso_stamps::Migration),
             Box::new(m00098_cove_statement_keys::Migration),
-            Box::new(m00099_cove_target_creator::Migration),
+            Box::new(m00099_cove_approval_sso_stamp::Migration),
+            Box::new(m00100_cove_target_creator::Migration),
         ]
     }
 }
@@ -436,9 +439,10 @@ mod tests {
         opt.max_connections(100);
         let db = Database::connect(opt).await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The statement-key and target-creator migrations come after these
+        // The statement-key, approval-stamp and target-creator migrations come
+        // after these
         // two: set them aside so the rollback under test starts at m00097.
-        migrate_database_down(&db, 2).await.unwrap();
+        migrate_database_down(&db, 3).await.unwrap();
 
         let tables = ["cove_http_handoffs", "cove_http_sso_stamps"];
         let versions = ["m00096_cove_http_handoffs", "m00097_cove_http_sso_stamps"];
@@ -490,9 +494,10 @@ mod tests {
         opt.max_connections(100);
         let db = Database::connect(opt).await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The statement-key and target-creator migrations come after these
+        // The statement-key, approval-stamp and target-creator migrations come
+        // after these
         // two: set them aside so the rollback under test starts at m00097.
-        migrate_database_down(&db, 2).await.unwrap();
+        migrate_database_down(&db, 3).await.unwrap();
 
         migrate_database_down(&db, 1).await.unwrap();
         assert!(!table_exists(&db, "cove_http_sso_stamps").await);
@@ -538,8 +543,9 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The target-creator migration comes after: set it aside.
-        migrate_database_down(&db, 1).await.unwrap();
+        // The approval-stamp and target-creator migrations come after it: set
+        // them aside.
+        migrate_database_down(&db, 2).await.unwrap();
 
         let backend = db.get_database_backend();
         db.execute(Statement::from_string(
@@ -575,13 +581,14 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        migrate_database_down(&db, 2).await.unwrap();
+        migrate_database_down(&db, 3).await.unwrap();
         assert!(
             db.execute_unprepared("SELECT kid FROM cove_statement_keys")
                 .await
                 .is_err()
         );
 
+        migrate_database_up(&db, 1).await.unwrap();
         migrate_database_up(&db, 1).await.unwrap();
         migrate_database_up(&db, 1).await.unwrap();
         let insert = |kid: &str, slot: &str| {
@@ -610,7 +617,7 @@ mod tests {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
         migrate_database_down(&db, 1).await.unwrap();
-        assert!(!applied(&db, "m00099_cove_target_creator").await);
+        assert!(!applied(&db, "m00100_cove_target_creator").await);
         for table in ["targets", "users"] {
             assert!(
                 db.execute_unprepared(&format!("SELECT creator_user_id FROM {table}"))
@@ -627,7 +634,7 @@ mod tests {
         .unwrap();
 
         migrate_database_up(&db, 1).await.unwrap();
-        assert!(applied(&db, "m00099_cove_target_creator").await);
+        assert!(applied(&db, "m00100_cove_target_creator").await);
         db.execute_unprepared("SELECT creator_user_id FROM users")
             .await
             .unwrap();
@@ -642,7 +649,7 @@ mod tests {
         assert_eq!(row.try_get_by_index::<Option<String>>(0).unwrap(), None);
 
         migrate_database_down(&db, 1).await.unwrap();
-        assert!(!applied(&db, "m00099_cove_target_creator").await);
+        assert!(!applied(&db, "m00100_cove_target_creator").await);
         for table in ["targets", "users"] {
             assert!(
                 db.execute_unprepared(&format!("SELECT creator_user_id FROM {table}"))
@@ -658,5 +665,28 @@ mod tests {
             .await
             .unwrap();
         assert!(kept.is_some());
+    }
+
+    /// The approval-stamp migration adds one nullable column to
+    /// `session_approval_requests` and drops it again.
+    #[tokio::test]
+    async fn approval_sso_stamp_column_is_added_and_dropped() {
+        use sea_orm::ConnectionTrait;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        assert!(applied(&db, "m00099_cove_approval_sso_stamp").await);
+        db.execute_unprepared("SELECT resolved_sso_at FROM session_approval_requests")
+            .await
+            .unwrap();
+
+        migrate_database_down(&db, 1).await.unwrap();
+        assert!(!applied(&db, "m00099_cove_approval_sso_stamp").await);
+        assert!(
+            db.execute_unprepared("SELECT resolved_sso_at FROM session_approval_requests")
+                .await
+                .is_err()
+        );
     }
 }

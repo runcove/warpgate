@@ -202,7 +202,9 @@ pub async fn get_pubkey_last_sso_at(
 
 /// Stamp `last_sso_at` on the given pubkey credential row.
 ///
-/// Idempotent and forward-only: later stamps always overwrite earlier ones.
+/// Idempotent and forward-only: a stamp replaces an earlier or missing one and
+/// never an equal or later one (an approval carries its web session's stamp,
+/// which can be older than the key's own).
 /// Uses a single atomic UPDATE ... WHERE id = ? - one round trip, safe
 /// against concurrent validate/stamp races. Returns the number of rows
 /// affected; if the row vanished between validate and stamp (user deleted
@@ -219,13 +221,18 @@ pub async fn update_pubkey_last_sso_at(
             ..Default::default()
         })
         .filter(entities::PublicKeyCredential::Column::Id.eq(pubkey_id))
+        .filter(
+            sea_orm::Condition::any()
+                .add(entities::PublicKeyCredential::Column::LastSsoAt.is_null())
+                .add(entities::PublicKeyCredential::Column::LastSsoAt.lt(now)),
+        )
         .exec(db)
         .await?;
 
     if result.rows_affected == 0 {
         tracing::debug!(
             %pubkey_id,
-            "update_pubkey_last_sso_at: row vanished between validate and stamp, no-op"
+            "update_pubkey_last_sso_at: row vanished or already as recent, no-op"
         );
     }
     Ok(result.rows_affected)

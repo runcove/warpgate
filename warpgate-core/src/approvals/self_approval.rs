@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use sea_orm::DatabaseConnection;
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 use warpgate_common::auth::{ApprovalKind, AuthCredential, AuthResult, AuthState, CredentialKind};
 use warpgate_common::{NodeId, UserSessionId, WarpgateError};
 use warpgate_db_entities::SessionApprovalRequest;
@@ -72,6 +74,47 @@ pub(crate) async fn try_web_approval_bypass(
         });
     }
     Ok(true)
+}
+
+/// The SSO stamp a decided request vouches for: the deciding web session's,
+/// and only when the decider is the very user the login is for. Anyone else's
+/// stamp, or none, leaves the approval unable to satisfy an SSH step-up.
+pub(super) fn approver_sso_at(row: &SessionApprovalRequest::Model) -> Option<OffsetDateTime> {
+    stamp_if_same_user(row.resolved_by_user_id, row.user_id, row.resolved_sso_at)
+}
+
+fn stamp_if_same_user(
+    resolved_by: Option<Uuid>,
+    login_user: Uuid,
+    stamp: Option<OffsetDateTime>,
+) -> Option<OffsetDateTime> {
+    if resolved_by == Some(login_user) {
+        stamp
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    use super::stamp_if_same_user;
+
+    #[test]
+    fn only_the_logins_own_user_can_vouch_with_a_stamp() {
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+
+        assert_eq!(stamp_if_same_user(Some(alice), alice, Some(at)), Some(at));
+        // another user's fresh session
+        assert_eq!(stamp_if_same_user(Some(bob), alice, Some(at)), None);
+        // decider is not a user (API token) or recorded nothing
+        assert_eq!(stamp_if_same_user(None, alice, Some(at)), None);
+        assert_eq!(stamp_if_same_user(Some(alice), alice, None), None);
+    }
 }
 
 impl Services {
@@ -146,7 +189,7 @@ impl Services {
 
             match decision {
                 ApprovalDecision::Approved(_) => {
-                    state.add_web_user_approval();
+                    state.add_web_user_approval_with_sso_at(approver_sso_at(row));
                 }
                 ApprovalDecision::Rejected => {
                     state.reject();
