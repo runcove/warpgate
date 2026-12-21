@@ -42,6 +42,7 @@ use crate::common::{
 };
 use crate::session::SessionStore;
 use crate::session_storage::{LoginSnapshot, SharedSessionStorage};
+use crate::step_up::StepUpSessionExt;
 pub struct Api;
 
 #[derive(Object)]
@@ -369,14 +370,20 @@ impl Api {
     )]
     async fn api_approve_auth(
         &self,
+        session: &Session,
         ctx: WebSessionUser,
         id: Path<Uuid>,
         body: Json<ApproveAuthRequest>,
     ) -> poem::Result<ApprovalActionResponse> {
+        // The approving session's own SSO stamp travels with the decision: an
+        // SSH step-up is met by it only when it is fresh, so a stale (e.g.
+        // password-only, week-old) session can approve a login but never
+        // vouch for a key.
         resolve_own_approval(
             &ctx,
             UserSessionId(*id),
             ApprovalDecision::Approved(body.scope),
+            session.get_last_sso_at(),
         )
         .await
     }
@@ -391,7 +398,7 @@ impl Api {
         ctx: AuthedSession,
         id: Path<Uuid>,
     ) -> poem::Result<ApprovalActionResponse> {
-        resolve_own_approval(&ctx, UserSessionId(*id), ApprovalDecision::Rejected).await
+        resolve_own_approval(&ctx, UserSessionId(*id), ApprovalDecision::Rejected, None).await
     }
 }
 
@@ -405,6 +412,7 @@ async fn resolve_own_approval(
     ctx: &AuthenticatedRequestContext,
     session_id: UserSessionId,
     decision: ApprovalDecision,
+    approver_sso_at: Option<OffsetDateTime>,
 ) -> poem::Result<ApprovalActionResponse> {
     let Some(user) = ctx.auth.as_full_user() else {
         return Ok(ApprovalActionResponse::NotFound);
@@ -419,7 +427,15 @@ async fn resolve_own_approval(
         return Ok(ApprovalActionResponse::NotFound);
     };
 
-    if !resolve_pending_approval(ctx, Approver::TheUserThemselves, pending, decision).await? {
+    if !resolve_pending_approval(
+        ctx,
+        Approver::TheUserThemselves,
+        pending,
+        decision,
+        approver_sso_at,
+    )
+    .await?
+    {
         return Ok(ApprovalActionResponse::NotFound);
     }
 

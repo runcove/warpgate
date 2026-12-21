@@ -1098,7 +1098,8 @@ missing`), so the database goes back first:
    required: step 3 refuses while any row remains, and a refusal drops
    nothing, on any backend: all three tables stay as they were.
 3. Once, against the shared database, with this release's binary and config:
-   `warpgate --config <config> migrate-database -3 --destructive`. This
+   `warpgate --config <config> migrate-database -4 --destructive`. This
+   first drops the stamp column `m00099_cove_approval_sso_stamp` added, then
    reverts `m00098_cove_statement_keys`, `m00097_cove_http_sso_stamps` and
    `m00096_cove_http_handoffs`, dropping their three tables. They hold only short-lived handoffs,
    sign-in times and the statement signing keys; the previous release uses none of

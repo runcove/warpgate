@@ -79,6 +79,9 @@ pub struct Model {
     /// None when resolver isn't a user (e.g. API token)
     pub resolved_by_user_id: Option<Uuid>,
     pub resolved_at: Option<OffsetDateTime>,
+    /// The deciding web session's own SSO stamp, as it was when it decided
+    /// (None when it had none, or the decider was not a web session).
+    pub resolved_sso_at: Option<OffsetDateTime>,
     /// when the session has acknowledged the decision
     pub consumed_at: Option<OffsetDateTime>,
 }
@@ -197,6 +200,7 @@ impl From<NewRequest> for ActiveModel {
             resolved_by_username: Set(None),
             resolved_by_user_id: Set(None),
             resolved_at: Set(None),
+            resolved_sso_at: Set(None),
             consumed_at: Set(None),
         }
     }
@@ -255,6 +259,7 @@ async fn try_refresh_pending(db: &DatabaseConnection, row: &ActiveModel) -> Resu
         resolved_by_username: NotSet,
         resolved_by_user_id: NotSet,
         resolved_at: NotSet,
+        resolved_sso_at: NotSet,
         consumed_at: NotSet,
         ..row.clone()
     };
@@ -306,6 +311,7 @@ async fn try_reopen_unanswered(
         resolved_by_username: Set(None),
         resolved_by_user_id: Set(None),
         resolved_at: Set(None),
+        resolved_sso_at: Set(None),
         consumed_at: Set(None),
         ..row.clone()
     };
@@ -429,6 +435,9 @@ pub struct ApprovalActor {
     /// None if not a user (admin API token)
     pub username: Option<String>,
     pub user_id: Uuid,
+    /// The deciding web session's SSO stamp; None when it has none.
+    #[serde(default)]
+    pub sso_at: Option<OffsetDateTime>,
 }
 
 pub async fn settle_request(
@@ -444,7 +453,8 @@ pub async fn settle_request(
         StatusTransition::from_pending(status)
             .set(Column::Scope, scope)
             .set(Column::ResolvedByUsername, resolved_by.username.clone())
-            .set(Column::ResolvedByUserId, resolved_by.user_id),
+            .set(Column::ResolvedByUserId, resolved_by.user_id)
+            .set(Column::ResolvedSsoAt, resolved_by.sso_at),
     )
     .await
 }

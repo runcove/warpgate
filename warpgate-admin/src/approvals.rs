@@ -1,4 +1,5 @@
 use sea_orm::EntityTrait;
+use time::OffsetDateTime;
 use warpgate_common::auth::ApprovalKind;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{AdminPermission, UserSessionId, WarpgateError};
@@ -15,6 +16,8 @@ pub fn acting_approver(ctx: &AuthenticatedRequestContext) -> ApprovalActor {
     ApprovalActor {
         username: ctx.auth.username().cloned(),
         user_id,
+        // The caller adds the web session's stamp where it has one.
+        sso_at: None,
     }
 }
 
@@ -124,10 +127,14 @@ pub async fn resolve_pending_approval(
     approver: Approver,
     pending: PendingApproval,
     decision: ApprovalDecision,
+    approver_sso_at: Option<OffsetDateTime>,
 ) -> Result<bool, WarpgateError> {
     check_self_approval(ctx, &approver, &pending, decision).await?;
 
-    let actor = acting_approver(ctx);
+    let actor = ApprovalActor {
+        sso_at: approver_sso_at,
+        ..acting_approver(ctx)
+    };
     let decided = record_decision(
         &ctx.services().db,
         pending.session_id,

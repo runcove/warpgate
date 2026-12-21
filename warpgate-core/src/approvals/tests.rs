@@ -101,6 +101,7 @@ fn admin_actor() -> ApprovalActor {
     ApprovalActor {
         username: Some("admin".into()),
         user_id: Uuid::nil(),
+        sso_at: None,
     }
 }
 
@@ -770,6 +771,7 @@ async fn a_decision_written_later_is_picked_up() {
                 ApprovalActor {
                     username: Some("admin".into()),
                     user_id: Uuid::nil(),
+                    sso_at: None,
                 },
             )
             .await
@@ -1273,6 +1275,7 @@ async fn a_decision_aimed_at_an_earlier_asking_settles_nothing() {
         &ApprovalActor {
             username: Some("admin".into()),
             user_id: Uuid::nil(),
+            sso_at: None,
         },
     )
     .await
@@ -1775,6 +1778,7 @@ pub(crate) mod delivery {
                 ApprovalActor {
                     username: Some(subject.user_info.username.clone()),
                     user_id: subject.user_info.id,
+                    sso_at: None,
                 },
             )
             .await
