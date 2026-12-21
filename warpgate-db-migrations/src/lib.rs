@@ -131,6 +131,8 @@ mod m00096_cove_http_handoffs;
 mod m00097_cove_http_sso_stamps;
 // Keys that sign session statements for HTTP targets with `signed_statement`.
 mod m00098_cove_statement_keys;
+// The SSO stamp of the web session that decided a session approval.
+mod m00099_cove_approval_sso_stamp;
 
 pub(crate) mod helpers;
 
@@ -246,6 +248,7 @@ impl MigratorTrait for Migrator {
             Box::new(m00096_cove_http_handoffs::Migration),
             Box::new(m00097_cove_http_sso_stamps::Migration),
             Box::new(m00098_cove_statement_keys::Migration),
+            Box::new(m00099_cove_approval_sso_stamp::Migration),
         ]
     }
 }
@@ -433,9 +436,9 @@ mod tests {
         opt.max_connections(100);
         let db = Database::connect(opt).await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The statement-key migration comes after these two: set it aside so
-        // the rollback under test starts at m00097.
-        migrate_database_down(&db, 1).await.unwrap();
+        // The statement-key and approval-stamp migrations come after these
+        // two: set them aside so the rollback under test starts at m00097.
+        migrate_database_down(&db, 2).await.unwrap();
 
         let tables = ["cove_http_handoffs", "cove_http_sso_stamps"];
         let versions = ["m00096_cove_http_handoffs", "m00097_cove_http_sso_stamps"];
@@ -487,9 +490,9 @@ mod tests {
         opt.max_connections(100);
         let db = Database::connect(opt).await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The statement-key migration comes after these two: set it aside so
-        // the rollback under test starts at m00097.
-        migrate_database_down(&db, 1).await.unwrap();
+        // The statement-key and approval-stamp migrations come after these
+        // two: set them aside so the rollback under test starts at m00097.
+        migrate_database_down(&db, 2).await.unwrap();
 
         migrate_database_down(&db, 1).await.unwrap();
         assert!(!table_exists(&db, "cove_http_sso_stamps").await);
@@ -535,6 +538,8 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
+        // The approval-stamp migration comes after it: set it aside.
+        migrate_database_down(&db, 1).await.unwrap();
 
         let backend = db.get_database_backend();
         db.execute(Statement::from_string(
@@ -570,7 +575,7 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        migrate_database_down(&db, 1).await.unwrap();
+        migrate_database_down(&db, 2).await.unwrap();
         assert!(
             db.execute_unprepared("SELECT kid FROM cove_statement_keys")
                 .await
@@ -591,5 +596,28 @@ mod tests {
         db.execute(insert("b", "next")).await.unwrap();
         // At most one row per slot.
         assert!(db.execute(insert("c", "active")).await.is_err());
+    }
+
+    /// The approval-stamp migration adds one nullable column to
+    /// `session_approval_requests` and drops it again.
+    #[tokio::test]
+    async fn approval_sso_stamp_column_is_added_and_dropped() {
+        use sea_orm::ConnectionTrait;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        assert!(applied(&db, "m00099_cove_approval_sso_stamp").await);
+        db.execute_unprepared("SELECT resolved_sso_at FROM session_approval_requests")
+            .await
+            .unwrap();
+
+        migrate_database_down(&db, 1).await.unwrap();
+        assert!(!applied(&db, "m00099_cove_approval_sso_stamp").await);
+        assert!(
+            db.execute_unprepared("SELECT resolved_sso_at FROM session_approval_requests")
+                .await
+                .is_err()
+        );
     }
 }

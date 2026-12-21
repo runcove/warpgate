@@ -290,6 +290,13 @@ pub struct AuthState {
     /// forever with no SSO handshake ever happening.
     /// Cleared again by a real `add_web_user_approval`.
     web_approval_from_grace_bypass: bool,
+    /// The SSO stamp of the web session that gave the `WebUserApproval`, when
+    /// that session was the same user's and had one. The SSH step-up gate
+    /// accepts the approval as a fresh SSO handshake only if this is within
+    /// the step-up interval, and stamps the key with this time, never with the
+    /// time of the approval. `None` for an approval from a session without a
+    /// stamp (e.g. a password-only one), however recent.
+    web_approval_sso_at: Option<OffsetDateTime>,
 }
 
 fn generate_identification_string() -> String {
@@ -328,6 +335,7 @@ impl AuthState {
             authenticated_event_emitted: false,
             pending_step_up: false,
             web_approval_from_grace_bypass: false,
+            web_approval_sso_at: None,
         };
         this.maybe_update_verification_state();
         this
@@ -457,12 +465,32 @@ impl AuthState {
     ///
     /// This is the *real* approval path - a human just approved this attempt -
     /// so it also clears the step-up flag and any earlier bypass marking.
+    ///
+    /// Carries no SSO stamp, so it never satisfies a step-up gate on its own;
+    /// see [`Self::add_web_user_approval_with_sso_at`].
     pub fn add_web_user_approval(&mut self) -> AuthResult {
+        self.add_web_user_approval_with_sso_at(None)
+    }
+
+    /// Like [`Self::add_web_user_approval`], for an approval given from a web
+    /// session whose own SSO stamp is `sso_at` (`None` if it has none or is
+    /// another user's).
+    pub fn add_web_user_approval_with_sso_at(
+        &mut self,
+        sso_at: Option<OffsetDateTime>,
+    ) -> AuthResult {
         self.pending_step_up = false;
         self.web_approval_from_grace_bypass = false;
+        self.web_approval_sso_at = sso_at;
         self.valid_credentials
             .push(ValidCredential::WebUserApproval);
         self.maybe_update_verification_state()
+    }
+
+    /// The SSO stamp of the web session that approved this attempt, if any.
+    #[must_use]
+    pub const fn web_approval_sso_at(&self) -> Option<OffsetDateTime> {
+        self.web_approval_sso_at
     }
 
     /// Records a web user approval that came from the grace-period bypass
@@ -474,6 +502,7 @@ impl AuthState {
     /// [`Self::web_approval_from_grace_bypass`].
     pub fn add_web_user_approval_via_grace_bypass(&mut self) -> AuthResult {
         self.web_approval_from_grace_bypass = true;
+        self.web_approval_sso_at = None;
         self.valid_credentials
             .push(ValidCredential::WebUserApproval);
         self.maybe_update_verification_state()
@@ -919,6 +948,26 @@ mod tests {
         assert!(!state.web_approval_from_grace_bypass());
         assert!(state.has_real_web_approval());
         assert!(matches!(state.verify(), AuthResult::Accepted { .. }));
+    }
+
+    /// An approval carries the approving session's SSO stamp, or none; a plain
+    /// approval, a bypass and a later real approval each reset it.
+    #[test]
+    fn unit_web_approval_carries_the_approving_sessions_sso_stamp() {
+        let at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let mut state = make_state(&[CredentialKind::WebUserApproval]);
+        assert_eq!(state.web_approval_sso_at(), None);
+
+        let _ = state.add_web_user_approval_with_sso_at(Some(at));
+        assert_eq!(state.web_approval_sso_at(), Some(at));
+        assert!(state.has_real_web_approval());
+
+        let _ = state.add_web_user_approval();
+        assert_eq!(state.web_approval_sso_at(), None);
+
+        let _ = state.add_web_user_approval_with_sso_at(Some(at));
+        let _ = state.add_web_user_approval_via_grace_bypass();
+        assert_eq!(state.web_approval_sso_at(), None);
     }
 
     /// The gate addresses the exact public-key row that matched, which now

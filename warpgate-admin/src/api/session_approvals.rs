@@ -66,7 +66,7 @@ async fn resolve_inner(
         return Ok(ActionResponse::NotFound);
     };
 
-    if resolve_pending_approval(ctx, Approver::Administrator, pending, decision).await? {
+    if resolve_pending_approval(ctx, Approver::Administrator, pending, decision, None).await? {
         Ok(ActionResponse::Ok)
     } else {
         Ok(ActionResponse::NotFound)

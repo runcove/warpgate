@@ -677,8 +677,29 @@ fn read_failure_closes(
     known_deadline.is_some_and(|d| now > d) || failures >= STEP_UP_MAX_READ_FAILURES
 }
 
-const fn web_approval_proves_step_up(approval_present: bool, approval_was_bypassed: bool) -> bool {
-    approval_present && !approval_was_bypassed
+/// The SSO time a `WebUserApproval` vouches for, if it is evidence that *this*
+/// attempt just completed a step-up SSO handshake: `Some(stamp)` is that time,
+/// `None` means it proves nothing.
+///
+/// The stamp is the approving web session's own SSO stamp, carried with the
+/// decision. It counts only within `interval`: the approve route does not
+/// itself demand a recent SSO, so a week-old password session can approve a
+/// login, but it must not vouch for a key. An approval from a session with no
+/// stamp, or from another user's, carries `None` and proves nothing either, and
+/// so does one injected by the grace-period bypass. The gate lets the approval
+/// through when this is `Some`, and the accept path stamps the key with exactly
+/// that time, never the time of the approval.
+fn web_approval_step_up_stamp(
+    approval_present: bool,
+    approval_was_bypassed: bool,
+    approver_sso_at: Option<OffsetDateTime>,
+    interval: Duration,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    if !approval_present || approval_was_bypassed {
+        return None;
+    }
+    approver_sso_at.filter(|at| is_fresh(Some(*at), interval, now))
 }
 
 /// Whether the sign-in recorded the key the client presented for every key
@@ -773,6 +794,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use russh::{MethodKind, MethodSet};
+    use time::OffsetDateTime;
     use tokio::sync::{Semaphore, broadcast, oneshot};
     use uuid::Uuid;
     use warpgate_common::auth::{AuthResult, AuthStateUserInfo, CredentialKind};
@@ -1457,21 +1479,83 @@ mod tests {
         assert!(!presented_keys_recorded(&[], &[]));
     }
 
+    const INTERVAL: Duration = Duration::from_secs(3600);
+
+    fn at(secs: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(secs).unwrap()
+    }
+
     #[test]
     fn a_bypassed_web_approval_neither_satisfies_step_up_nor_stamps_last_sso_at() {
-        // A real approval collected by this attempt: gate satisfied, stamp taken.
-        assert!(super::web_approval_proves_step_up(true, false));
+        let now = at(1_700_000_000);
+        let fresh = Some(now - time::Duration::seconds(60));
+
+        // A real approval from a fresh session: gate satisfied, stamp offered.
+        assert!(super::web_approval_step_up_stamp(true, false, fresh, INTERVAL, now).is_some());
 
         // The same credential, injected by the grace-period bypass: neither.
-        assert!(
-            !super::web_approval_proves_step_up(true, true),
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, true, fresh, INTERVAL, now),
+            None,
             "a grace-period bypass must not count as a step-up handshake, or \
              last_sso_at is re-stamped on every reconnect inside the window"
         );
 
         // No approval at all: the gate falls through to the freshness read.
-        assert!(!super::web_approval_proves_step_up(false, false));
-        assert!(!super::web_approval_proves_step_up(false, true));
+        assert_eq!(
+            super::web_approval_step_up_stamp(false, false, fresh, INTERVAL, now),
+            None
+        );
+        assert_eq!(
+            super::web_approval_step_up_stamp(false, true, fresh, INTERVAL, now),
+            None
+        );
+    }
+
+    /// A week-old web session may approve a login, but the approval neither
+    /// satisfies the step-up nor stamps the key.
+    #[test]
+    fn an_approval_from_a_stale_web_session_does_not_satisfy_step_up_or_stamp() {
+        let now = at(1_700_000_000);
+        let week_old = Some(now - time::Duration::days(7));
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, false, week_old, INTERVAL, now),
+            None
+        );
+        // Just past the interval is stale; exactly at it is still fresh.
+        let past = Some(now - time::Duration::seconds(3601));
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, false, past, INTERVAL, now),
+            None
+        );
+        let edge = Some(now - time::Duration::seconds(3600));
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, false, edge, INTERVAL, now),
+            edge
+        );
+    }
+
+    /// A session with no SSO stamp (password-only, or another user's whose
+    /// stamp the decision did not carry) proves nothing, however recent.
+    #[test]
+    fn an_approval_from_a_session_without_a_stamp_proves_nothing() {
+        let now = at(1_700_000_000);
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, false, None, INTERVAL, now),
+            None
+        );
+    }
+
+    /// A fresh session satisfies the step-up, and the key is stamped with the
+    /// session's own time, never with the moment of the approval.
+    #[test]
+    fn a_fresh_web_session_stamps_the_key_with_its_own_time_not_now() {
+        let now = at(1_700_000_000);
+        let session_stamp = now - time::Duration::seconds(1800);
+        let stamp =
+            super::web_approval_step_up_stamp(true, false, Some(session_stamp), INTERVAL, now);
+        assert_eq!(stamp, Some(session_stamp));
+        assert_ne!(stamp, Some(now));
     }
 
     #[test]
@@ -8350,6 +8434,7 @@ impl ServerSession {
                         // this attempt did an SSO handshake, so it must not
                         // satisfy the gate or move the clock below.
                         let approval_was_bypassed = state.web_approval_from_grace_bypass();
+                        let approver_sso_at = state.web_approval_sso_at();
                         drop(state);
 
                         let step_up_config = {
@@ -8361,13 +8446,19 @@ impl ServerSession {
                         // decided on, when `step_up_interval.exempt_users`
                         // lets this key sign-in skip the check below.
                         let mut exempt_fingerprints: Option<Vec<String>> = None;
+                        let approval_stamp = step_up_ssh.and_then(|interval| {
+                            web_approval_step_up_stamp(
+                                valid_kinds.contains(&CredentialKind::WebUserApproval),
+                                approval_was_bypassed,
+                                approver_sso_at,
+                                interval,
+                                OffsetDateTime::now_utc(),
+                            )
+                        });
                         if let (Some(interval), Some(step_up_config)) =
                             (step_up_ssh, step_up_config.as_ref())
                         {
-                            let has_stepup = web_approval_proves_step_up(
-                                valid_kinds.contains(&CredentialKind::WebUserApproval),
-                                approval_was_bypassed,
-                            );
+                            let has_stepup = approval_stamp.is_some();
                             let pubkey_used = valid_kinds.contains(&CredentialKind::PublicKey);
                             // The exemption is looked at only for a key
                             // sign-in that would otherwise face the check; it
@@ -8519,19 +8610,11 @@ impl ServerSession {
                         // extended on every reconnect and step-up never fires.
                         // That includes an approval injected by the web-approval
                         // grace period: it was granted for an earlier attempt.
-                        if step_up_ssh.is_some()
-                            && web_approval_proves_step_up(
-                                valid_kinds.contains(&CredentialKind::WebUserApproval),
-                                approval_was_bypassed,
-                            )
-                        {
+                        if let Some(stamp) = approval_stamp {
                             for pubkey_id in &matched_pubkey_ids {
-                                if let Err(error) = update_pubkey_last_sso_at(
-                                    &self.services.db,
-                                    *pubkey_id,
-                                    OffsetDateTime::now_utc(),
-                                )
-                                .await
+                                if let Err(error) =
+                                    update_pubkey_last_sso_at(&self.services.db, *pubkey_id, stamp)
+                                        .await
                                 {
                                     warn!(
                                         %error,
