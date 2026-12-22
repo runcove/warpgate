@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tracing::{Instrument, debug, error, info, info_span, warn};
-use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
 use warpgate_common::{ListenEndpoint, TargetVncOptions};
 use warpgate_core::recordings::DesktopRecorder;
 use warpgate_core::{Services, State, UserSessionStateInit, WarpgateServerHandle};
@@ -63,6 +63,7 @@ pub async fn bind_server(
             "VNC connection",
             listener,
             proxy_protocol,
+            FirstSpeaker::Server,
             move |stream, remote_address| {
                 let tls_config = tls_config.clone();
                 let services = services.clone();

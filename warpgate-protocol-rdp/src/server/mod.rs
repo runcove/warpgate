@@ -26,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
 use tokio::time::{Instant, timeout_at};
 use tracing::{Instrument, debug, error, info, info_span, warn};
-use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
 use warpgate_common::{ListenEndpoint, TargetRdpOptions, WarpgateError};
 use warpgate_core::recordings::DesktopRecorder;
 use warpgate_core::{
@@ -101,6 +101,7 @@ pub async fn bind_server(
             "RDP connection",
             listener,
             proxy_protocol,
+            FirstSpeaker::Client,
             move |stream, remote_address| {
                 let services = services.clone();
                 let cert_pem = cert_pem.clone();

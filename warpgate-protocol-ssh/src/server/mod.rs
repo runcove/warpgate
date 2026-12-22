@@ -26,7 +26,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
 use tracing::*;
 use warpgate_common::ListenEndpoint;
-use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
 use warpgate_common::helpers::unidentified::{
     MAX_UNIDENTIFIED_PER_SOURCE, UnidentifiedGate, global_cap_for_open_file_limit,
     open_file_soft_limit,
@@ -63,6 +63,7 @@ pub async fn bind_server(
             "SSH connection",
             listener,
             proxy_protocol,
+            FirstSpeaker::Client,
             move |stream, remote_address| {
                 let russh_config_init = russh_config_init.clone();
                 let services = services.clone();
