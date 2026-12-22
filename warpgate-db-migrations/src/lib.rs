@@ -681,7 +681,8 @@ mod tests {
             .await
             .unwrap();
 
-        migrate_database_down(&db, 1).await.unwrap();
+        // The target-creator migration sits above it: roll both back.
+        migrate_database_down(&db, 2).await.unwrap();
         assert!(!applied(&db, "m00099_cove_approval_sso_stamp").await);
         assert!(
             db.execute_unprepared("SELECT resolved_sso_at FROM session_approval_requests")
