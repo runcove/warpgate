@@ -26,7 +26,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
 use tracing::*;
 use warpgate_common::ListenEndpoint;
-use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
 use warpgate_common::helpers::unidentified::{
     MAX_UNIDENTIFIED_PER_SOURCE, UnidentifiedGate, global_cap_for_open_file_limit,
     open_file_soft_limit,
@@ -37,6 +37,38 @@ use warpgate_db_entities::Parameters;
 use crate::keys::load_host_keys;
 use crate::server::russh_handler::{IpBlockCheck, PreAuth, PreAuthPhase};
 use crate::server::session_handle::SSHSessionHandle;
+
+/// Key exchanges the server offers. The finite-field Diffie-Hellman groups
+/// (group14 to group18 and group-exchange), which russh offers by default, are
+/// left out: each costs hundreds of milliseconds of CPU per handshake, before
+/// the client has authenticated. Every current client supports one of these.
+const SERVER_KEX_ORDER: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::CURVE25519,
+    russh::kex::CURVE25519_PRE_RFC_8731,
+    russh::kex::ECDH_SHA2_NISTP256,
+    russh::kex::ECDH_SHA2_NISTP384,
+    russh::kex::ECDH_SHA2_NISTP521,
+    russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
+fn server_preferred() -> Preferred {
+    Preferred {
+        kex: Cow::Borrowed(SERVER_KEX_ORDER),
+        key: Cow::Borrowed(&[
+            Algorithm::Ed25519,
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256),
+            },
+            Algorithm::Rsa { hash: None },
+        ]),
+        ..<_>::default()
+    }
+}
 
 #[derive(Clone)]
 struct RusshConfigInit {
@@ -63,6 +95,7 @@ pub async fn bind_server(
             "SSH connection",
             listener,
             proxy_protocol,
+            FirstSpeaker::Client,
             move |stream, remote_address| {
                 let russh_config_init = russh_config_init.clone();
                 let services = services.clone();
@@ -335,19 +368,7 @@ async fn _handle_connection(
             keys: russh_config_init.keys.clone(),
             event_buffer_size: 100,
             nodelay: true,
-            preferred: Preferred {
-                key: Cow::Borrowed(&[
-                    Algorithm::Ed25519,
-                    Algorithm::Rsa {
-                        hash: Some(HashAlg::Sha512),
-                    },
-                    Algorithm::Rsa {
-                        hash: Some(HashAlg::Sha256),
-                    },
-                    Algorithm::Rsa { hash: None },
-                ]),
-                ..<_>::default()
-            },
+            preferred: server_preferred(),
             ..<_>::default()
         }
     };
@@ -998,6 +1019,110 @@ mod tests {
 
     /// A write parked on a peer that never reads must fail once the duplicate
     /// descriptor is shut down; that wake-up is what ends an idle client.
+    #[test]
+    fn the_server_offers_no_finite_field_diffie_hellman_kex() {
+        let kex = super::server_preferred().kex;
+        let offered: Vec<&str> = kex.iter().map(|name| name.as_ref()).collect();
+        assert!(
+            offered
+                .iter()
+                .all(|name| !name.starts_with("diffie-hellman")),
+            "{offered:?}"
+        );
+        for expected in [
+            russh::kex::CURVE25519,
+            russh::kex::MLKEM768X25519_SHA256,
+            russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+        ] {
+            assert!(kex.contains(&expected), "{expected:?} missing: {offered:?}");
+        }
+    }
+
+    struct BareServer;
+
+    impl russh::server::Handler for BareServer {
+        type Error = russh::Error;
+    }
+
+    /// Runs a russh client offering only `kex` against a russh server using the
+    /// server's real `Preferred`; true when the client gets as far as an answered
+    /// `none` authentication request.
+    async fn client_with_only_kex_connects(kex: russh::kex::Name) -> bool {
+        client_with_only_kex(kex).await.0
+    }
+
+    /// As `client_with_only_kex_connects`, plus the server session's error when it
+    /// ended with one within a second of the client finishing.
+    async fn client_with_only_kex(kex: russh::kex::Name) -> (bool, Option<String>) {
+        use russh::keys::{Algorithm, PrivateKey};
+        use warpgate_common::helpers::rng::get_crypto_rng;
+
+        let (server, client_stream) = connected_pair().await;
+        let server_config = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()],
+            preferred: super::server_preferred(),
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let server_task = tokio::spawn(async move {
+            russh::server::run_stream(server_config, server, BareServer)
+                .await?
+                .await
+        });
+        let client_config = russh::client::Config {
+            preferred: russh::Preferred {
+                kex: std::borrow::Cow::Owned(vec![kex]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let connected = tokio::time::timeout(Duration::from_secs(10), async move {
+            let mut client = russh::client::connect_stream(
+                Arc::new(client_config),
+                client_stream,
+                AcceptingClient,
+            )
+            .await
+            .ok()?;
+            client.authenticate_none("user").await.ok()
+        })
+        .await
+        .expect("the handshake neither finished nor failed");
+        let server_error = match tokio::time::timeout(Duration::from_secs(1), server_task).await {
+            Ok(Ok(Err(error))) => Some(error.to_string()),
+            _ => None,
+        };
+        (connected.is_some(), server_error)
+    }
+
+    /// The server's session ends with russh's `NoCommonAlgo` error; in Warpgate,
+    /// `_run_stream` logs it at error level as "Session failed".
+    #[tokio::test]
+    async fn a_client_offering_only_diffie_hellman_group14_is_refused() {
+        for kex in [russh::kex::DH_G14_SHA256, russh::kex::DH_GEX_SHA256] {
+            let (connected, server_error) = client_with_only_kex(kex).await;
+            assert!(!connected, "{kex:?}");
+            let server_error = server_error.unwrap_or_default();
+            println!("server error for {kex:?}: {server_error}");
+            assert!(
+                server_error.starts_with("No common Kex algorithm"),
+                "{server_error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_offering_only_curve25519_mlkem_or_ecdh_connect() {
+        for kex in [
+            russh::kex::MLKEM768X25519_SHA256,
+            russh::kex::CURVE25519,
+            russh::kex::ECDH_SHA2_NISTP256,
+        ] {
+            assert!(client_with_only_kex_connects(kex).await, "{kex:?}");
+        }
+    }
+
     #[tokio::test]
     async fn shutdown_through_duplicate_fd_releases_parked_write() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -17,7 +17,7 @@ use warpgate_db_entities::{LdapServer, Parameters};
 use warpgate_version::warpgate_version;
 
 use crate::api::common::local_logout_disabled;
-use crate::common::{SessionExt, is_user_admin, session_cookie_base_host};
+use crate::common::{SessionExt, session_cookie_base_host};
 
 pub struct Api;
 
@@ -176,6 +176,15 @@ impl Api {
         ctx: Data<&UnauthenticatedRequestContext>,
         auth_ctx: Option<Data<&AuthenticatedRequestContext>>,
     ) -> poem::Result<InstanceInfoResponse> {
+        // The caller's admin permissions are resolved before the config lock is taken:
+        // `admin_permission_set` takes that same lock itself, so calling it while this
+        // handler holds the lock deadlocks the request and every sign-in behind it.
+        let admin_set = match &auth_ctx {
+            Some(ctx) => Some(warpgate_admin::api::admin_permission_set(ctx).await?),
+            None => None,
+        };
+        let user_is_admin = admin_set.is_some_and(AdminPermissionSet::is_admin);
+
         let config = ctx.services().config.lock().await;
         let external_host = construct_external_url(Some(req), &config, None)
             .await
@@ -192,11 +201,6 @@ impl Api {
                 let users = p.list_users().await?;
                 let targets = p.list_targets().await?;
                 (users, targets)
-            };
-            let user_is_admin = if let Some(ctx) = &auth_ctx {
-                is_user_admin(ctx).await?
-            } else {
-                false
             };
             if user_is_admin {
                 let state = SetupState {
@@ -291,12 +295,7 @@ impl Api {
         };
 
         // Admin permissions for the UI, from the one shared loader (only if authenticated).
-        let admin_permissions = match &auth_ctx {
-            Some(ctx) => Some(AdminPermissions::from(
-                warpgate_admin::api::admin_permission_set(ctx).await?,
-            )),
-            None => None,
-        };
+        let admin_permissions = admin_set.map(AdminPermissions::from);
 
         let can_edit_config = admin_permissions.as_ref().is_some_and(|p| p.config_edit);
 
@@ -440,5 +439,92 @@ impl Api {
             .context("updating parameters")?;
 
         Ok(DismissTutorialResponse::Done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use poem::Request;
+    use poem::session::Session;
+    use poem::web::Data;
+    use uuid::Uuid;
+    use warpgate_common_http::auth::UnauthenticatedRequestContext;
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+
+    use super::Api;
+    use crate::test_db::{insert_user, memory_db, services};
+
+    /// `/info` resolves the caller's admin permissions, which takes the config lock.
+    /// Called while the handler held that lock, it deadlocked the request and every
+    /// sign-in queued behind the lock. Each caller kind gets a time limit: a hang
+    /// fails the test instead of stalling it.
+    async fn info_answers_for(auth: RequestAuthorization) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = memory_db().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&db, user_id, "alice").await;
+        let auth = match auth {
+            RequestAuthorization::Session(SessionAuthorization::User { username, .. }) => {
+                RequestAuthorization::Session(SessionAuthorization::User { user_id, username })
+            }
+            RequestAuthorization::UserToken { username, .. } => {
+                RequestAuthorization::UserToken { user_id, username }
+            }
+            other => other,
+        };
+        let services = services(db).await;
+        let unauth = UnauthenticatedRequestContext::new(services.clone()).await;
+        let authed = unauth.to_authenticated(auth);
+        let req = Request::builder().uri_str("/@warpgate/api/info").finish();
+        let session = Session::default();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(20),
+            Api.api_get_info(&req, &session, Data(&unauth), Some(Data(&authed))),
+        )
+        .await;
+        assert!(
+            answered.is_ok(),
+            "/info hung: the config lock is held across the permission check"
+        );
+        assert!(answered.is_ok_and(|r| r.is_ok()), "/info returned an error");
+        // The lock is free again afterwards: a sign-in would not queue behind it.
+        assert!(
+            services.config.try_lock().is_ok(),
+            "/info left the config lock held"
+        );
+    }
+
+    #[tokio::test]
+    async fn info_answers_a_signed_in_browser_session() {
+        info_answers_for(RequestAuthorization::Session(SessionAuthorization::User {
+            user_id: Uuid::nil(),
+            username: "alice".into(),
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn info_answers_a_users_api_token() {
+        info_answers_for(RequestAuthorization::UserToken {
+            user_id: Uuid::nil(),
+            username: "alice".into(),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn info_answers_without_a_sign_in() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let services = services(memory_db().await).await;
+        let unauth = UnauthenticatedRequestContext::new(services).await;
+        let req = Request::builder().uri_str("/@warpgate/api/info").finish();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(20),
+            Api.api_get_info(&req, &Session::default(), Data(&unauth), None),
+        )
+        .await;
+        assert!(answered.is_ok_and(|r| r.is_ok()));
     }
 }
