@@ -15,6 +15,33 @@ use super::proxy_protocol::remote_address;
 /// is assumed to be a port knock / LB test
 const KNOCK_TIMEOUT: Duration = Duration::from_millis(1000);
 
+/// How long a server-first protocol waits for a knock to close: a client of
+/// such a protocol sends nothing until it has the greeting, so every
+/// connection pays this wait in full. A health check that connects and closes
+/// at once has its FIN in by now on a local network.
+const SERVER_FIRST_KNOCK_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// Which side of the protocol sends the first byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstSpeaker {
+    /// The client speaks first (SSH, PostgreSQL, RDP): a real client sends data
+    /// within the knock timeout, so waiting for it costs it nothing.
+    Client,
+    /// The server speaks first (MySQL, VNC): a real client waits for the
+    /// server's greeting, so the knock check only looks for a close that has
+    /// already arrived, within a few milliseconds.
+    Server,
+}
+
+impl FirstSpeaker {
+    const fn knock_timeout(self) -> Duration {
+        match self {
+            FirstSpeaker::Client => KNOCK_TIMEOUT,
+            FirstSpeaker::Server => SERVER_FIRST_KNOCK_TIMEOUT,
+        }
+    }
+}
+
 /// Limit for concurrent connection setup tasks
 pub fn connection_setup_slots() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(4096))
@@ -26,6 +53,7 @@ pub async fn accept_loop<S, F, Fut>(
     tokio_task_name: &str,
     mut listener: S,
     proxy_protocol: bool,
+    first_speaker: FirstSpeaker,
     handler: F,
 ) where
     S: Stream<Item = TcpStream> + Unpin,
@@ -45,7 +73,9 @@ pub async fn accept_loop<S, F, Fut>(
         let spawned = tokio::task::Builder::new()
             .name(tokio_task_name)
             .spawn(async move {
-                let Some(remote_address) = accept_client(&mut stream, proxy_protocol).await else {
+                let Some(remote_address) =
+                    accept_client(&mut stream, proxy_protocol, first_speaker).await
+                else {
                     return;
                 };
                 drop(setup_slot);
@@ -63,10 +93,20 @@ pub async fn accept_loop<S, F, Fut>(
 /// is on, reads the header.
 ///
 /// Returns None if the connection was a port knock
-pub async fn accept_client(stream: &mut TcpStream, proxy_protocol: bool) -> Option<SocketAddr> {
+pub async fn accept_client(
+    stream: &mut TcpStream,
+    proxy_protocol: bool,
+    first_speaker: FirstSpeaker,
+) -> Option<SocketAddr> {
     let _ = stream.set_nodelay(true);
 
-    if is_closed(stream, KNOCK_TIMEOUT).await {
+    // With PROXY protocol on, the proxy speaks first whatever the protocol.
+    let knock_timeout = if proxy_protocol {
+        KNOCK_TIMEOUT
+    } else {
+        first_speaker.knock_timeout()
+    };
+    if is_closed(stream, knock_timeout).await {
         return None;
     }
 
@@ -127,7 +167,7 @@ mod tests {
         });
 
         let (mut stream, _) = listener.accept().await.unwrap();
-        let result = accept_client(&mut stream, true).await;
+        let result = accept_client(&mut stream, true, FirstSpeaker::Client).await;
         client.abort();
         result
     }
@@ -153,5 +193,58 @@ mod tests {
     #[tokio::test]
     async fn bare_connect_and_close_is_a_knock() {
         assert_eq!(accept(b"", false).await, None);
+    }
+
+    /// Runs `accept_client` without PROXY protocol against a client that
+    /// connects, says nothing, and hangs up after `close_after` (never, if
+    /// `None`). Returns the result and how long `accept_client` took.
+    async fn accept_silent(
+        first_speaker: FirstSpeaker,
+        close_after: Option<Duration>,
+    ) -> (Option<SocketAddr>, Duration) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            tokio::time::sleep(close_after.unwrap_or(Duration::from_secs(5))).await;
+            drop(stream);
+        });
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let started = std::time::Instant::now();
+        let result = accept_client(&mut stream, false, first_speaker).await;
+        let took = started.elapsed();
+        client.abort();
+        (result, took)
+    }
+
+    /// A MySQL or VNC client waits for the server's greeting, so the knock
+    /// check must not hold it for the knock timeout first.
+    #[tokio::test]
+    async fn silent_client_of_a_server_first_protocol_is_not_held() {
+        let (result, took) = accept_silent(FirstSpeaker::Server, None).await;
+        assert!(result.is_some());
+        assert!(
+            took < Duration::from_millis(500),
+            "a server-first client waited {took:?} before its greeting"
+        );
+    }
+
+    /// A health check that connects and closes at once is still a knock for a
+    /// server-first protocol.
+    #[tokio::test]
+    async fn connect_and_close_is_a_knock_for_a_server_first_protocol() {
+        let (result, _) = accept_silent(FirstSpeaker::Server, Some(Duration::ZERO)).await;
+        assert_eq!(result, None);
+    }
+
+    /// For a client-first protocol the check still waits: a knock that closes
+    /// after a pause is not taken for a client.
+    #[tokio::test]
+    async fn slow_close_is_a_knock_for_a_client_first_protocol() {
+        let (result, _) =
+            accept_silent(FirstSpeaker::Client, Some(Duration::from_millis(200))).await;
+        assert_eq!(result, None);
     }
 }
