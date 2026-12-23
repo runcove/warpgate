@@ -91,10 +91,20 @@ pub async fn create<C: ConnectionTrait>(
     db: &C,
     data: &TargetDataRequest,
 ) -> Result<Target::Model, ResourceError> {
+    create_for(db, data, None).await
+}
+
+/// [`create`], recording the user (by id) that created the target.
+pub async fn create_for<C: ConnectionTrait>(
+    db: &C,
+    data: &TargetDataRequest,
+    creator_user_id: Option<Uuid>,
+) -> Result<Target::Model, ResourceError> {
     check_name(&data.name)?;
     let mut model = Target::ActiveModel {
         id: Set(Uuid::new_v4()),
         kind: Set((&data.options).into()),
+        creator_user_id: Set(creator_user_id),
         ..Default::default()
     };
     set_data(&mut model, data)?;

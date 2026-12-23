@@ -1892,6 +1892,7 @@ mod tests {
             ticket_require_approval: Set(false),
             ticket_max_uses: Set(None),
             require_approval: Set(false),
+            creator_user_id: Set(None),
         }
         .insert(&db)
         .await

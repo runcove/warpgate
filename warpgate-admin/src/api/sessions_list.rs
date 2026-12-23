@@ -10,8 +10,8 @@ use poem_openapi::{ApiResponse, OpenApi};
 use sea_orm::prelude::Expr;
 use sea_orm::sea_query::Func;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait,
 };
 use warpgate_common::auth::ApprovalKind;
 use warpgate_common::{AdminPermission, WarpgateError};
@@ -24,7 +24,9 @@ use warpgate_db_entities::{Node, SessionApprovalRequest, Target, TargetSession, 
 
 use super::AdminContext;
 use super::pagination::PaginatedResponse;
-use crate::api::common::require_admin_permission;
+use crate::api::common::{
+    limited_caller_user_id, require_admin_permission, require_not_role_limited,
+};
 
 pub struct Api;
 
@@ -75,6 +77,10 @@ impl Api {
             );
         }
 
+        if let Some(caller) = limited_caller_user_id(&admin).await {
+            q = q.filter(own_target_sessions(caller));
+        }
+
         let offset = offset.unwrap_or(0);
         let limit = limit.unwrap_or(100);
         let total = q.clone().count(db).await.map_err(WarpgateError::from)?;
@@ -102,6 +108,7 @@ impl Api {
         session: &Session,
     ) -> poem::Result<CloseAllSessionsResponse> {
         admin.require(AdminPermission::SessionsTerminate)?;
+        require_not_role_limited(&admin, "close all sessions").await?;
 
         admin
             .services()
@@ -113,6 +120,39 @@ impl Api {
 
         Ok(CloseAllSessionsResponse::Ok)
     }
+}
+
+/// The user sessions with at least one target session on a target created by
+/// `creator`. The nil id is no account and matches nothing.
+pub(super) fn own_target_sessions(creator: uuid::Uuid) -> Condition {
+    if creator.is_nil() {
+        return Condition::all().add(Expr::val(1).eq(0));
+    }
+    let own_targets = Target::Entity::find()
+        .select_only()
+        .column(Target::Column::Id)
+        .filter(Target::Column::CreatorUserId.eq(creator))
+        .into_query();
+    let own_targets_again = Target::Entity::find()
+        .select_only()
+        .column(Target::Column::Id)
+        .filter(Target::Column::CreatorUserId.eq(creator))
+        .into_query();
+    let sessions = TargetSession::Entity::find()
+        .select_only()
+        .column(TargetSession::Column::UserSessionId)
+        .filter(TargetSession::Column::TargetId.in_subquery(own_targets))
+        .into_query();
+    // The same rule as closing one: a session that also touches a target the
+    // caller did not create is not shown, so its other targets do not leak.
+    let foreign = TargetSession::Entity::find()
+        .select_only()
+        .column(TargetSession::Column::UserSessionId)
+        .filter(TargetSession::Column::TargetId.not_in_subquery(own_targets_again))
+        .into_query();
+    Condition::all()
+        .add(UserSession::Column::Id.in_subquery(sessions))
+        .add(UserSession::Column::Id.not_in_subquery(foreign))
 }
 
 pub(super) async fn user_session_snapshots(
@@ -284,5 +324,80 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(snapshot.target_sessions.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod own_target_tests {
+    use poem_openapi::types::ToJSON;
+    use uuid::Uuid;
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{
+        admin_as, insert_session_on, insert_ssh_target, services, setup_db, user_token_for,
+    };
+
+    async fn listed(admin: AdminContext) -> (u64, Vec<String>) {
+        let GetSessionsResponse::Ok(body) = Api
+            .api_get_all_sessions(
+                admin,
+                Query(None),
+                Query(None),
+                Query(None),
+                Query(None),
+                Query(None),
+            )
+            .await
+            .unwrap();
+        let json = body.0.to_json().unwrap();
+        let ids = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect();
+        (json["total"].as_u64().unwrap(), ids)
+    }
+
+    #[tokio::test]
+    async fn a_limited_caller_lists_only_sessions_on_its_own_targets() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let own = insert_ssh_target(&db, "own", "h1", None, Some(svc_id)).await;
+        let other = insert_ssh_target(&db, "other", "h2", None, Some(Uuid::new_v4())).await;
+        let on_own = insert_session_on(&db, &[own.id]).await;
+        let _on_other = insert_session_on(&db, &[other.id]).await;
+        let _mixed = insert_session_on(&db, &[own.id, other.id]).await;
+        let _on_none = insert_session_on(&db, &[]).await;
+        // A page smaller than the matches still counts the whole filtered set.
+        let admin = admin_as(&services, user_token_for("svc", svc_id)).await;
+        let (total, ids) = listed(admin).await;
+        assert_eq!(total, 1);
+        assert_eq!(ids, vec![on_own.0.to_string()]);
+
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert_eq!(listed(admin).await.0, 4);
+        let nil = admin_as(&services, user_token_for("svc", Uuid::nil())).await;
+        assert_eq!(listed(nil).await.0, 0);
+    }
+
+    #[tokio::test]
+    async fn close_all_sessions_is_refused_to_a_limited_caller_only() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let admin = admin_as(&services, user_token_for("svc", Uuid::new_v4())).await;
+        assert!(
+            Api.api_close_all_sessions(admin, &Session::default())
+                .await
+                .is_err()
+        );
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(
+            Api.api_close_all_sessions(admin, &Session::default())
+                .await
+                .is_ok()
+        );
     }
 }

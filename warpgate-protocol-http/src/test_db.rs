@@ -111,6 +111,7 @@ pub async fn insert_user(db: &DatabaseConnection, id: Uuid, username: &str) {
         rate_limit_bytes_per_second: Set(None),
         ldap_server_id: Set(None),
         ldap_object_uuid: Set(None),
+        creator_user_id: Set(None),
         allowed_ip_ranges: Set(serde_json::Value::Null),
     }
     .insert(db)

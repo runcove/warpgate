@@ -83,12 +83,38 @@ pub fn user_token(username: &str) -> RequestAuthorization {
     }
 }
 
+/// A user's API token for the user `user_id`.
+pub fn user_token_for(username: &str, user_id: Uuid) -> RequestAuthorization {
+    RequestAuthorization::UserToken {
+        user_id,
+        username: username.to_owned(),
+    }
+}
+
 /// An admin context holding every permission for `auth`.
 pub async fn admin_as(services: &Services, auth: RequestAuthorization) -> AdminContext {
     AdminContext::for_test(context(services, auth).await, AdminPermissionSet::all())
 }
 
+/// An admin context holding exactly `permissions` for `auth`.
+pub async fn admin_with(
+    services: &Services,
+    auth: RequestAuthorization,
+    permissions: AdminPermissionSet,
+) -> AdminContext {
+    AdminContext::for_test(context(services, auth).await, permissions)
+}
+
 pub async fn insert_user(db: &DatabaseConnection, username: &str) -> User::Model {
+    insert_user_by(db, username, None).await
+}
+
+/// A user created by the user `creator`.
+pub async fn insert_user_by(
+    db: &DatabaseConnection,
+    username: &str,
+    creator: Option<Uuid>,
+) -> User::Model {
     User::ActiveModel {
         id: Set(Uuid::new_v4()),
         username: Set(username.into()),
@@ -97,6 +123,7 @@ pub async fn insert_user(db: &DatabaseConnection, username: &str) -> User::Model
         rate_limit_bytes_per_second: Set(None),
         ldap_server_id: Set(None),
         ldap_object_uuid: Set(None),
+        creator_user_id: Set(creator),
         allowed_ip_ranges: Set(serde_json::Value::Null),
     }
     .insert(db)
@@ -116,13 +143,25 @@ pub async fn insert_role(db: &DatabaseConnection, name: &str) -> Role::Model {
     .unwrap()
 }
 
-pub async fn insert_target(db: &DatabaseConnection, name: &str) -> Target::Model {
+/// An SSH target at `host`:`port` (`None` leaves the port out, so it is 22)
+/// created by `creator`.
+pub async fn insert_ssh_target(
+    db: &DatabaseConnection,
+    name: &str,
+    host: &str,
+    port: Option<u16>,
+    creator: Option<Uuid>,
+) -> Target::Model {
+    let mut ssh = serde_json::json!({"host": host});
+    if let Some(port) = port {
+        ssh["port"] = port.into();
+    }
     Target::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(name.into()),
         description: Set(String::new()),
-        kind: Set(Target::TargetKind::Http),
-        options: Set(serde_json::json!({})),
+        kind: Set(Target::TargetKind::Ssh),
+        options: Set(serde_json::json!({ "ssh": ssh })),
         rate_limit_bytes_per_second: Set(None),
         group_id: Set(None),
         ticket_max_duration_seconds: Set(None),
@@ -130,8 +169,69 @@ pub async fn insert_target(db: &DatabaseConnection, name: &str) -> Target::Model
         ticket_require_approval: Set(false),
         ticket_max_uses: Set(None),
         require_approval: Set(false),
+        creator_user_id: Set(creator),
     }
     .insert(db)
     .await
     .unwrap()
+}
+
+pub async fn insert_target(db: &DatabaseConnection, name: &str) -> Target::Model {
+    Target::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set(name.into()),
+        description: Set(String::new()),
+        kind: Set(Target::TargetKind::Http),
+        options: Set(serde_json::json!({"http": {"url": "http://h"}})),
+        rate_limit_bytes_per_second: Set(None),
+        group_id: Set(None),
+        ticket_max_duration_seconds: Set(None),
+        ticket_requests_disabled: Set(false),
+        ticket_require_approval: Set(false),
+        ticket_max_uses: Set(None),
+        require_approval: Set(false),
+        creator_user_id: Set(None),
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+/// A live user session with one target session on each of `target_ids`.
+pub async fn insert_session_on(
+    db: &DatabaseConnection,
+    target_ids: &[Uuid],
+) -> warpgate_common::UserSessionId {
+    let id = warpgate_common::UserSessionId(Uuid::new_v4());
+    let started = time::OffsetDateTime::now_utc();
+    warpgate_db_entities::UserSession::ActiveModel {
+        id: Set(id),
+        username: Set(Some("alice".into())),
+        user_id: Set(Some(Uuid::new_v4())),
+        remote_address: Set("127.0.0.1:22".into()),
+        started: Set(started),
+        ended: Set(None),
+        protocol: Set("SSH".into()),
+        node_id: Set(None),
+        auth_state_node_id: Set(None),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    for target_id in target_ids {
+        warpgate_db_entities::TargetSession::ActiveModel {
+            id: Set(warpgate_common::TargetSessionId(Uuid::new_v4())),
+            user_session_id: Set(id),
+            target_snapshot: Set(r#"{"name":"t"}"#.into()),
+            target_id: Set(*target_id),
+            started: Set(started),
+            ended: Set(None),
+            ticket_id: Set(None),
+            node_id: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+    id
 }

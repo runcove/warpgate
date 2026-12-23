@@ -23,10 +23,12 @@ use warpgate_db_entities::{
     User, UserAdminRoleAssignment, UserRoleAssignment,
 };
 
-use super::{AdminContext, guard_user_mutation, guard_user_role_add};
+use super::{
+    AdminContext, guard_user_delete, guard_user_mutation, guard_user_removal, guard_user_role_add,
+};
 use crate::api::common::{
     caller_prefix, case_insensitive_search, require_access_role_names, require_may_rename_user,
-    require_not_role_limited,
+    require_not_role_limited, warn_role_outside_creator_prefix,
 };
 
 #[derive(Object)]
@@ -132,6 +134,7 @@ impl ListApi {
             rate_limit_bytes_per_second: Set(None),
             ldap_server_id: Set(None),
             ldap_object_uuid: Set(None),
+            creator_user_id: Set(admin.auth.as_full_user().map(|user| user.user_id())),
             allowed_ip_ranges: Set(serde_json::Value::Null),
         };
 
@@ -605,7 +608,7 @@ impl DetailApi {
         path = "/users/:id",
         method = "delete",
         operation_id = "delete_user",
-        transform = "guard_user_mutation"
+        transform = "guard_user_delete"
     )]
     async fn api_delete_user(
         &self,
@@ -954,6 +957,7 @@ impl RolesApi {
 
         let assignment =
             UserRoleAssignment::Entity::idempotent_grant(db, id.0, role_id.0, expires_at).await?;
+        warn_role_outside_creator_prefix(&admin, &grantee, &role.name).await?;
 
         AuditEvent::AccessRoleGranted {
             grantee_id: grantee.id,
@@ -975,7 +979,7 @@ impl RolesApi {
         path = "/users/:id/roles/:role_id",
         method = "delete",
         operation_id = "delete_user_role",
-        transform = "guard_user_mutation"
+        transform = "guard_user_removal"
     )]
     async fn api_delete_user_role(
         &self,
@@ -1033,7 +1037,7 @@ impl RolesApi {
         path = "/users/:id/roles/:role_id",
         method = "put",
         operation_id = "update_user_role",
-        transform = "guard_user_mutation"
+        transform = "guard_user_role_add"
     )]
     async fn api_update_user_role(
         &self,
@@ -1308,6 +1312,7 @@ mod tests {
             rate_limit_bytes_per_second: Set(None),
             ldap_server_id: Set(None),
             ldap_object_uuid: Set(None),
+            creator_user_id: Set(None),
             allowed_ip_ranges: Set(serde_json::Value::Null),
         }
         .insert(db)
@@ -1330,6 +1335,7 @@ mod tests {
             ticket_require_approval: Set(false),
             ticket_max_uses: Set(None),
             require_approval: Set(false),
+            creator_user_id: Set(None),
         }
         .insert(db)
         .await
@@ -2730,6 +2736,102 @@ mod role_prefix_tests {
 }
 
 #[cfg(test)]
+mod user_owner_tests {
+    use poem_openapi::types::ParseFromJSON;
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::common::{UserChange, require_may_change_user};
+    use crate::api::password_credentials::{
+        CreatePasswordCredentialResponse, ListApi as PasswordApi, NewPasswordCredential,
+    };
+    use crate::api::test_support::{admin_as, insert_role, services, setup_db, user_token_for};
+
+    #[tokio::test]
+    async fn a_limited_user_creates_a_user_grants_an_inside_role_and_sets_a_password() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = Uuid::new_v4();
+        let svc = || user_token_for("svc", svc_id);
+        let role = insert_role(&db, "team-a/ops").await;
+
+        let created = ListApi
+            .api_create_user(
+                admin_as(&services, svc()).await,
+                Json(CreateUserRequest {
+                    username: "vm-user".into(),
+                    description: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let CreateUserResponse::Created(Json(user)) = created else {
+            panic!("user not created");
+        };
+        let stored = User::Entity::find_by_id(user.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.creator_user_id, Some(svc_id));
+
+        // The guard every route under /users/:id runs before its handler.
+        let admin = admin_as(&services, svc()).await;
+        require_may_change_user(&admin, "add role", user.id, UserChange::RoleAdd)
+            .await
+            .unwrap();
+        RolesApi
+            .api_add_user_role(admin, Path(user.id), Path(role.id), Json(None))
+            .await
+            .unwrap();
+        assert!(
+            UserRoleAssignment::Entity::find()
+                .filter(UserRoleAssignment::Column::UserId.eq(user.id))
+                .filter(UserRoleAssignment::Column::RoleId.eq(role.id))
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let admin = admin_as(&services, svc()).await;
+        require_may_change_user(&admin, "set password", user.id, UserChange::OwnedOnly)
+            .await
+            .unwrap();
+        let body = NewPasswordCredential::parse_from_json(Some(
+            serde_json::json!({"password": "Correct-Horse-Battery-9!x"}),
+        ))
+        .ok()
+        .unwrap();
+        let result = PasswordApi
+            .api_create(admin, Json(body), Path(user.id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            CreatePasswordCredentialResponse::Created(_)
+        ));
+
+        // The same account is out of reach for another limited caller, and
+        // for a user of the same name recreated with a new id.
+        for other in [Uuid::new_v4(), Uuid::new_v4()] {
+            let admin = admin_as(&services, user_token_for("svc", other)).await;
+            assert!(matches!(
+                require_may_change_user(&admin, "set password", user.id, UserChange::OwnedOnly)
+                    .await,
+                Err(WarpgateError::UserNotOwned)
+            ));
+        }
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(
+            require_may_change_user(&admin, "set password", user.id, UserChange::OwnedOnly)
+                .await
+                .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
 mod default_role_tests {
     use warpgate_common_http::RequestAuthorization;
     use warpgate_db_entities::Role;
@@ -2803,6 +2905,224 @@ mod default_role_tests {
                 role_names_of(&db, name).await,
                 ["team-a/base", "team-b/base"]
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod user_rule_tests {
+    use time::OffsetDateTime;
+    use warpgate_common_http::RequestAuthorization;
+    use warpgate_db_entities::{AdminRole, Role};
+
+    use super::*;
+    use crate::api::common::{UserChange, require_may_change_user};
+    use crate::api::test_support::{
+        admin_as, insert_role, insert_user_by, services, user_token_for,
+    };
+
+    const ALL: [UserChange; 3] = [
+        UserChange::OwnedOnly,
+        UserChange::OwnedOrInPrefix,
+        UserChange::RoleAdd,
+    ];
+
+    struct Fixture {
+        db: DatabaseConnection,
+        services: warpgate_core::Services,
+        svc_id: Uuid,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let db = crate::api::test_support::setup_db().await;
+            let services = services(&db, &[("svc", "team-a/")]).await;
+            Self {
+                db,
+                services,
+                svc_id: Uuid::new_v4(),
+            }
+        }
+
+        async fn user(&self, name: &str, owned: bool) -> User::Model {
+            let creator = if owned { Some(self.svc_id) } else { None };
+            insert_user_by(&self.db, name, creator).await
+        }
+
+        async fn grant(&self, user: &User::Model, role: &str) -> Role::Model {
+            let role = match Role::Entity::find()
+                .filter(Role::Column::Name.eq(role))
+                .one(&self.db)
+                .await
+                .unwrap()
+            {
+                Some(role) => role,
+                None => insert_role(&self.db, role).await,
+            };
+            UserRoleAssignment::Entity::idempotent_grant(&self.db, user.id, role.id, None)
+                .await
+                .unwrap();
+            role
+        }
+
+        async fn revoke(&self, user: &User::Model, role: &Role::Model) {
+            let mut model: UserRoleAssignment::ActiveModel =
+                UserRoleAssignment::Entity::find_by_id((user.id, role.id))
+                    .one(&self.db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into();
+            model.revoked_at = Set(Some(OffsetDateTime::now_utc()));
+            model.update(&self.db).await.unwrap();
+        }
+
+        async fn grant_admin_role(&self, user: &User::Model) {
+            let id = Uuid::new_v4();
+            AdminRole::ActiveModel {
+                id: Set(id),
+                name: Set("adm".into()),
+                description: Set(String::new()),
+                targets_create: Set(false),
+                targets_edit: Set(false),
+                targets_delete: Set(false),
+                users_create: Set(false),
+                users_edit: Set(false),
+                users_delete: Set(false),
+                access_roles_create: Set(false),
+                access_roles_edit: Set(false),
+                access_roles_delete: Set(false),
+                access_roles_assign: Set(false),
+                sessions_view: Set(false),
+                sessions_terminate: Set(false),
+                approve_sessions: Set(false),
+                recordings_view: Set(false),
+                tickets_create: Set(false),
+                tickets_delete: Set(false),
+                config_edit: Set(false),
+                admin_roles_manage: Set(false),
+                ticket_requests_manage: Set(false),
+            }
+            .insert(&self.db)
+            .await
+            .unwrap();
+            warpgate_db_entities::UserAdminRoleAssignment::ActiveModel {
+                user_id: Set(user.id),
+                admin_role_id: Set(id),
+            }
+            .insert(&self.db)
+            .await
+            .unwrap();
+        }
+
+        async fn check(&self, user: &User::Model, change: UserChange) -> Result<(), WarpgateError> {
+            let admin = admin_as(&self.services, user_token_for("svc", self.svc_id)).await;
+            require_may_change_user(&admin, "test", user.id, change).await
+        }
+
+        async fn assert_all(&self, user: &User::Model, expected: [bool; 3]) {
+            for (change, allowed) in ALL.into_iter().zip(expected) {
+                let got = self.check(user, change).await;
+                assert_eq!(got.is_ok(), allowed, "{change:?}: {got:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_user_with_only_in_prefix_roles_that_the_caller_did_not_create() {
+        let f = Fixture::new().await;
+        let user = f.user("stranger", false).await;
+        f.grant(&user, "team-a/ops").await;
+        // Role calls and removals pass the role rule; record and credential
+        // additions stay with the creator.
+        f.assert_all(&user, [false, true, true]).await;
+        assert!(matches!(
+            f.check(&user, UserChange::OwnedOnly).await,
+            Err(WarpgateError::UserNotOwned)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_user_holding_a_role_outside_the_prefix_is_refused_every_change() {
+        let f = Fixture::new().await;
+        // One role inside and one outside: a role add is refused too.
+        let mixed = f.user("mixed", false).await;
+        f.grant(&mixed, "team-a/ops").await;
+        f.grant(&mixed, "team-b/ops").await;
+        f.assert_all(&mixed, [false, false, false]).await;
+        assert!(matches!(
+            f.check(&mixed, UserChange::RoleAdd).await,
+            Err(WarpgateError::AccessRoleOutsidePrefix(_))
+        ));
+
+        let outside = f.user("outside", false).await;
+        f.grant(&outside, "team-b/only").await;
+        f.assert_all(&outside, [false, false, false]).await;
+
+        let admin = f.user("admin", false).await;
+        f.grant(&admin, "team-a/ops").await;
+        f.grant_admin_role(&admin).await;
+        f.assert_all(&admin, [false, false, false]).await;
+
+        // A revoked outside role is not held.
+        let revoked = f.user("revoked-outside", false).await;
+        f.grant(&revoked, "team-a/kept").await;
+        let gone = f.grant(&revoked, "team-b/gone").await;
+        f.revoke(&revoked, &gone).await;
+        f.assert_all(&revoked, [false, true, true]).await;
+    }
+
+    #[tokio::test]
+    async fn only_a_user_that_never_had_a_role_takes_a_first_role_unless_the_caller_created_it() {
+        let f = Fixture::new().await;
+        let fresh = f.user("fresh", false).await;
+        f.assert_all(&fresh, [false, false, true]).await;
+
+        let emptied = f.user("emptied", false).await;
+        let role = f.grant(&emptied, "team-a/ops").await;
+        f.revoke(&emptied, &role).await;
+        f.assert_all(&emptied, [false, false, false]).await;
+
+        // The caller's own user, with every role revoked, may get a role again.
+        let owned = f.user("owned", true).await;
+        let role = f.grant(&owned, "team-a/own").await;
+        f.assert_all(&owned, [true, true, true]).await;
+        f.revoke(&owned, &role).await;
+        f.assert_all(&owned, [false, true, true]).await;
+    }
+
+    #[tokio::test]
+    async fn a_role_can_be_added_again_to_an_owned_user_whose_roles_were_revoked() {
+        let f = Fixture::new().await;
+        let owned = f.user("owned", true).await;
+        let old = f.grant(&owned, "team-a/old").await;
+        f.revoke(&owned, &old).await;
+        let new = insert_role(&f.db, "team-a/new").await;
+        let admin = admin_as(&f.services, user_token_for("svc", f.svc_id)).await;
+        require_may_change_user(&admin, "add role", owned.id, UserChange::RoleAdd)
+            .await
+            .unwrap();
+        RolesApi
+            .api_add_user_role(admin, Path(owned.id), Path(new.id), Json(None))
+            .await
+            .unwrap();
+        // A non-owned user holding an outside role is refused the add.
+        let stranger = f.user("stranger", false).await;
+        f.grant(&stranger, "team-a/in").await;
+        f.grant(&stranger, "team-b/out").await;
+        assert!(f.check(&stranger, UserChange::RoleAdd).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_is_not_limited_is_unchanged() {
+        let f = Fixture::new().await;
+        let user = f.user("stranger", false).await;
+        f.grant(&user, "team-b/out").await;
+        let admin = admin_as(&f.services, RequestAuthorization::AdminToken).await;
+        for change in ALL {
+            require_may_change_user(&admin, "test", user.id, change)
+                .await
+                .unwrap();
         }
     }
 }

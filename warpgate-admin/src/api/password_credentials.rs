@@ -13,13 +13,13 @@ use warpgate_db_entities::{PasswordCredential, User};
 use super::{AdminContext, guard_user_mutation};
 
 #[derive(Object)]
-struct ExistingPasswordCredential {
+pub(crate) struct ExistingPasswordCredential {
     id: Uuid,
 }
 
 #[derive(Object)]
-struct NewPasswordCredential {
-    password: Secret<String>,
+pub(crate) struct NewPasswordCredential {
+    pub(crate) password: Secret<String>,
 }
 
 impl From<PasswordCredential::Model> for ExistingPasswordCredential {
@@ -35,7 +35,7 @@ enum GetPasswordCredentialsResponse {
 }
 
 #[derive(ApiResponse)]
-enum CreatePasswordCredentialResponse {
+pub(crate) enum CreatePasswordCredentialResponse {
     #[oai(status = 201)]
     Created(Json<ExistingPasswordCredential>),
     #[oai(status = 404)]
@@ -78,7 +78,7 @@ impl ListApi {
         operation_id = "create_password_credential",
         transform = "guard_user_mutation"
     )]
-    async fn api_create(
+    pub(crate) async fn api_create(
         &self,
         admin: AdminContext,
         body: Json<NewPasswordCredential>,

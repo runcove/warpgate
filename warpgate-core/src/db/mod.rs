@@ -13,7 +13,8 @@ use warpgate_common::helpers::fs::secure_file;
 use warpgate_common::{GlobalParams, TargetSessionId, UserSessionId, WarpgateConfig};
 use warpgate_db_entities::Parameters::ConfigMigrationValues;
 use warpgate_db_entities::{
-    OtpCredential, PasswordCredential, SsoCredential, TargetSession, User, UserSession,
+    OtpCredential, PasswordCredential, Role, SsoCredential, TargetGroup, TargetSession, User,
+    UserSession,
 };
 use warpgate_db_migrations::{migrate_database, migrate_database_down, migrate_database_up};
 
@@ -1644,6 +1645,7 @@ mod sqlite_pool_tests {
                 rate_limit_bytes_per_second: Set(None),
                 ldap_server_id: Set(None),
                 ldap_object_uuid: Set(None),
+                creator_user_id: Set(None),
                 allowed_ip_ranges: Set(serde_json::Value::Null),
             }
             .insert(&db)
@@ -1812,6 +1814,100 @@ pub async fn report_api_token_service_users(
     Ok(warned)
 }
 
+/// The most names a start-up line lists for one prefix.
+const PREFIX_REPORT_NAME_LIMIT: usize = 20;
+
+/// What already starts with a listed prefix: the access roles and target
+/// groups whose names begin with it. A listed user may change all of them, so
+/// an operator should look at them before listing the account.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrefixClaims {
+    pub prefix: String,
+    pub role_count: usize,
+    pub role_names: Vec<String>,
+    pub group_count: usize,
+    pub group_names: Vec<String>,
+}
+
+/// The access roles and target groups that already carry each listed prefix
+/// (case-sensitive `starts_with`, as the admin API applies it). Each prefix is
+/// reported once, even when several users share it; at most 20 names of each
+/// kind are returned, the counts are complete. Only prefixes with something
+/// under them are returned.
+pub async fn existing_names_under_prefixes(
+    db: &DatabaseConnection,
+    prefixes: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<PrefixClaims>, DbErr> {
+    let distinct: std::collections::BTreeSet<&str> =
+        prefixes.values().map(String::as_str).collect();
+    if distinct.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut roles: Vec<String> = Role::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|role| role.name)
+        .collect();
+    roles.sort();
+    let mut groups: Vec<String> = TargetGroup::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|group| group.name)
+        .collect();
+    groups.sort();
+    let mut claims = vec![];
+    for prefix in distinct {
+        let matching = |names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| name.starts_with(prefix))
+                .cloned()
+                .collect()
+        };
+        let role_names = matching(&roles);
+        let group_names = matching(&groups);
+        if role_names.is_empty() && group_names.is_empty() {
+            continue;
+        }
+        claims.push(PrefixClaims {
+            prefix: prefix.to_owned(),
+            role_count: role_names.len(),
+            group_count: group_names.len(),
+            role_names: role_names
+                .into_iter()
+                .take(PREFIX_REPORT_NAME_LIMIT)
+                .collect(),
+            group_names: group_names
+                .into_iter()
+                .take(PREFIX_REPORT_NAME_LIMIT)
+                .collect(),
+        });
+    }
+    Ok(claims)
+}
+
+/// Start-up warning, once per listed prefix, for the access roles and target
+/// groups that already start with it. Returns how many warnings were logged.
+pub async fn report_names_under_access_role_name_prefixes(
+    db: &DatabaseConnection,
+    prefixes: &std::collections::BTreeMap<String, String>,
+) -> Result<usize, DbErr> {
+    let claims = existing_names_under_prefixes(db, prefixes).await?;
+    for claim in &claims {
+        warn!(
+            prefix = %claim.prefix,
+            access_roles = claim.role_count,
+            access_role_names = ?claim.role_names,
+            target_groups = claim.group_count,
+            target_group_names = ?claim.group_names,
+            "http.access_role_name_prefixes: these existing access roles and target groups already start with the prefix, so a user listed with it may change them; check them before listing the account"
+        );
+    }
+    Ok(claims.len())
+}
+
 #[cfg(all(test, feature = "sqlite"))]
 mod prefix_report_tests {
     use std::collections::BTreeMap;
@@ -1837,6 +1933,7 @@ mod prefix_report_tests {
             rate_limit_bytes_per_second: Set(None),
             ldap_server_id: Set(None),
             ldap_object_uuid: Set(None),
+            creator_user_id: Set(None),
             allowed_ip_ranges: Set(serde_json::Value::Null),
         }
         .insert(&db)
@@ -1858,6 +1955,70 @@ mod prefix_report_tests {
                 .await
                 .unwrap(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_roles_and_groups_under_a_prefix_are_found_once_per_prefix() {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        for index in 0..25 {
+            Role::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                name: Set(format!("a-role-{index:02}")),
+                description: Set(String::new()),
+                is_default: Set(false),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        for name in ["b-role", "A-role"] {
+            Role::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                name: Set(name.into()),
+                description: Set(String::new()),
+                is_default: Set(false),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        TargetGroup::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            name: Set("a-group".into()),
+            description: Set(String::new()),
+            color: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        // Two users sharing a prefix are one report; "z-" has nothing under it.
+        let prefixes = BTreeMap::from([
+            ("one".to_owned(), "a-".to_owned()),
+            ("two".to_owned(), "a-".to_owned()),
+            ("three".to_owned(), "z-".to_owned()),
+        ]);
+        let claims = existing_names_under_prefixes(&db, &prefixes).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].prefix, "a-");
+        assert_eq!(claims[0].role_count, 25);
+        assert_eq!(claims[0].role_names.len(), 20);
+        assert_eq!(claims[0].role_names[0], "a-role-00");
+        assert_eq!(claims[0].group_names, vec!["a-group".to_owned()]);
+        assert_eq!(
+            report_names_under_access_role_name_prefixes(&db, &prefixes)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            existing_names_under_prefixes(&db, &BTreeMap::new())
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

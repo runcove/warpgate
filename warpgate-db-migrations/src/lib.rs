@@ -133,6 +133,8 @@ mod m00097_cove_http_sso_stamps;
 mod m00098_cove_statement_keys;
 // The SSO stamp of the web session that decided a session approval.
 mod m00099_cove_approval_sso_stamp;
+// The user that created each target, which a limited admin user is held to.
+mod m00100_cove_target_creator;
 
 pub(crate) mod helpers;
 
@@ -249,6 +251,7 @@ impl MigratorTrait for Migrator {
             Box::new(m00097_cove_http_sso_stamps::Migration),
             Box::new(m00098_cove_statement_keys::Migration),
             Box::new(m00099_cove_approval_sso_stamp::Migration),
+            Box::new(m00100_cove_target_creator::Migration),
         ]
     }
 }
@@ -436,9 +439,10 @@ mod tests {
         opt.max_connections(100);
         let db = Database::connect(opt).await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The statement-key and approval-stamp migrations come after these
+        // The statement-key, approval-stamp and target-creator migrations come
+        // after these
         // two: set them aside so the rollback under test starts at m00097.
-        migrate_database_down(&db, 2).await.unwrap();
+        migrate_database_down(&db, 3).await.unwrap();
 
         let tables = ["cove_http_handoffs", "cove_http_sso_stamps"];
         let versions = ["m00096_cove_http_handoffs", "m00097_cove_http_sso_stamps"];
@@ -490,9 +494,10 @@ mod tests {
         opt.max_connections(100);
         let db = Database::connect(opt).await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The statement-key and approval-stamp migrations come after these
+        // The statement-key, approval-stamp and target-creator migrations come
+        // after these
         // two: set them aside so the rollback under test starts at m00097.
-        migrate_database_down(&db, 2).await.unwrap();
+        migrate_database_down(&db, 3).await.unwrap();
 
         migrate_database_down(&db, 1).await.unwrap();
         assert!(!table_exists(&db, "cove_http_sso_stamps").await);
@@ -538,8 +543,9 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The approval-stamp migration comes after it: set it aside.
-        migrate_database_down(&db, 1).await.unwrap();
+        // The approval-stamp and target-creator migrations come after it: set
+        // them aside.
+        migrate_database_down(&db, 2).await.unwrap();
 
         let backend = db.get_database_backend();
         db.execute(Statement::from_string(
@@ -575,13 +581,15 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        migrate_database_down(&db, 2).await.unwrap();
+        migrate_database_down(&db, 3).await.unwrap();
         assert!(
             db.execute_unprepared("SELECT kid FROM cove_statement_keys")
                 .await
                 .is_err()
         );
 
+        migrate_database_up(&db, 1).await.unwrap();
+        migrate_database_up(&db, 1).await.unwrap();
         migrate_database_up(&db, 1).await.unwrap();
         let insert = |kid: &str, slot: &str| {
             Statement::from_string(
@@ -598,6 +606,67 @@ mod tests {
         assert!(db.execute(insert("c", "active")).await.is_err());
     }
 
+    /// The creator column comes with the last migration on a database that
+    /// already ran the earlier ones, starts empty on existing rows, and is
+    /// dropped again by the rollback without touching them.
+    #[tokio::test]
+    async fn target_creator_column_applies_and_rolls_back() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        migrate_database_down(&db, 1).await.unwrap();
+        assert!(!applied(&db, "m00100_cove_target_creator").await);
+        for table in ["targets", "users"] {
+            assert!(
+                db.execute_unprepared(&format!("SELECT creator_user_id FROM {table}"))
+                    .await
+                    .is_err()
+            );
+        }
+        db.execute_unprepared(
+            "INSERT INTO targets (id, name, description, kind, options, ticket_requests_disabled, \
+             ticket_require_approval, require_approval) \
+             VALUES ('00000000-0000-0000-0000-000000000001', 'old', '', 'http', '{}', 0, 0, 0)",
+        )
+        .await
+        .unwrap();
+
+        migrate_database_up(&db, 1).await.unwrap();
+        assert!(applied(&db, "m00100_cove_target_creator").await);
+        db.execute_unprepared("SELECT creator_user_id FROM users")
+            .await
+            .unwrap();
+        let row = db
+            .query_one(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT creator_user_id FROM targets WHERE name = 'old'",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_by_index::<Option<String>>(0).unwrap(), None);
+
+        migrate_database_down(&db, 1).await.unwrap();
+        assert!(!applied(&db, "m00100_cove_target_creator").await);
+        for table in ["targets", "users"] {
+            assert!(
+                db.execute_unprepared(&format!("SELECT creator_user_id FROM {table}"))
+                    .await
+                    .is_err()
+            );
+        }
+        let kept = db
+            .query_one(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT name FROM targets",
+            ))
+            .await
+            .unwrap();
+        assert!(kept.is_some());
+    }
+
     /// The approval-stamp migration adds one nullable column to
     /// `session_approval_requests` and drops it again.
     #[tokio::test]
@@ -612,7 +681,8 @@ mod tests {
             .await
             .unwrap();
 
-        migrate_database_down(&db, 1).await.unwrap();
+        // The target-creator migration sits above it: roll both back.
+        migrate_database_down(&db, 2).await.unwrap();
         assert!(!applied(&db, "m00099_cove_approval_sso_stamp").await);
         assert!(
             db.execute_unprepared("SELECT resolved_sso_at FROM session_approval_requests")

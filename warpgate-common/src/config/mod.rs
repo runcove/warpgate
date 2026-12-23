@@ -338,9 +338,9 @@ impl AdminPermissionSet {
 
     /// What a user listed in `http.access_role_name_prefixes` may hold, whatever
     /// its admin roles grant: managing targets, users, access roles and tickets,
-    /// each further limited by the prefix rules. Never configuration, admin
-    /// roles, session approval or termination, ticket requests, or the session
-    /// and recording views.
+    /// each further limited by the prefix rules, and viewing and closing the
+    /// sessions on targets it created. Never configuration, admin roles,
+    /// session approval, ticket requests, or the recording views.
     #[must_use]
     pub const fn limited_subset() -> Self {
         Self(
@@ -355,7 +355,9 @@ impl AdminPermissionSet {
                 | AdminPermission::AccessRolesDelete.bit()
                 | AdminPermission::AccessRolesAssign.bit()
                 | AdminPermission::TicketsCreate.bit()
-                | AdminPermission::TicketsDelete.bit(),
+                | AdminPermission::TicketsDelete.bit()
+                | AdminPermission::SessionsView.bit()
+                | AdminPermission::SessionsTerminate.bit(),
         )
     }
 
@@ -646,34 +648,73 @@ pub struct HttpConfig {
     ///   and add them to or remove them from targets, only when every role the
     ///   request touches (the current and the new name, on a rename) has a name
     ///   that starts with its prefix.
-    /// - It can change or delete another user, or that user's credentials
-    ///   (password, public key, certificate, OTP, SSO), only when the user
-    ///   holds no admin role, holds at least one access role, and every access
-    ///   role the user holds starts with the prefix. Adding an in-prefix role
-    ///   to a user who has no role yet is allowed. Its own account is not
-    ///   covered, except that it cannot rename itself.
+    /// - Revoking another user's access role and deleting a public key
+    ///   credential are allowed when the user passes the role rule (no admin
+    ///   role, at least one access role that is not revoked, and every such
+    ///   role starts with the prefix), or is one it created that holds no
+    ///   admin role and no role outside the prefix that is not revoked.
+    /// - Deleting a user needs a user it created that holds no admin role and
+    ///   no role outside the prefix that is not revoked.
+    /// - Adding an access role to another user, or changing one (its expiry,
+    ///   or clearing its revocation), needs a user that passes the role rule,
+    ///   or a user it created that holds no admin role and no role outside the
+    ///   prefix that is not revoked, or a user that has never had a role row.
+    /// - Setting or replacing a password, adding a public key, OTP, single
+    ///   sign-on or certificate credential, deleting or changing any other
+    ///   credential, editing or renaming a user, and the LDAP link calls need
+    ///   a user it created, and the role rule on top. Its own account is not
+    ///   covered by either rule, except that it cannot rename itself.
     /// - A user it creates, or imports from LDAP, gets only the default roles
     ///   inside its prefix. It cannot make a role a default role or stop it
     ///   being one.
-    /// - It cannot manage admin roles or assign them, create or delete
-    ///   tickets, approve or deny ticket requests, resolve session approvals,
-    ///   or unlock a locked user.
+    /// - It cannot manage admin roles or assign them, or unlock a locked user.
+    /// - It can create, rename and delete target groups, and read them, only
+    ///   when their names start with its prefix; a target's group can be set
+    ///   to such a group or to none.
+    /// - Each target and each user records the user that created it, in a
+    ///   column that is not part of any API payload. Existing rows have no
+    ///   creator and there is no backfill; the admin token and config sync
+    ///   leave it empty. The user may edit, delete, attach roles to, read the
+    ///   host keys of, issue tickets for and resolve ticket requests and
+    ///   session approvals on only the targets it created (a session approval
+    ///   for all targets is refused), and list only those. A target or user
+    ///   with no creator is not owned by any listed user.
+    /// - It can list and read, and close, only the user sessions that have at
+    ///   least one target session and whose target sessions are all on targets
+    ///   it created (other sessions are not found when read and not listed;
+    ///   the total counts the listed ones). Closing all sessions is refused.
+    ///   The sessions change stream carries no data and stays open to it.
+    ///   Recordings are refused.
+    /// - It can add, list and delete SSH known host entries only for a host
+    ///   and port that match an SSH target it created; the rest of the
+    ///   configuration stays refused.
     ///
     /// A start-up error is raised for an empty username or prefix, one with
     /// leading or trailing whitespace, two usernames equal ignoring case, and
     /// two prefixes where one starts with the other (including equal ones).
-    /// A name that matches no user is logged as a warning at start-up.
+    /// A name that matches no user is logged as a warning at start-up, and so
+    /// is each prefix that some existing access roles or target groups already
+    /// start with (with the count and up to 20 names of each), so they can be
+    /// checked before the account is listed.
     ///
     /// Whatever its admin roles grant, a listed user holds at most the target,
-    /// user, access role and ticket permissions. It never holds configuration
-    /// (known hosts, LDAP, parameters, IP unblock), admin roles, session
-    /// approval or termination, ticket requests, or the session and recording
-    /// views.
+    /// user, access role and ticket permissions and the session view and
+    /// terminate permissions. It never holds configuration (known hosts, LDAP,
+    /// parameters, IP unblock), admin roles, session approval, ticket
+    /// requests, or the recording views.
     ///
-    /// Targets are not limited by name: a listed user's token can still add an
-    /// in-prefix role to any target, create a user, give it that role and sign
-    /// in to that target. Do not list an account until a follow-up limits
-    /// listed users to the targets and users they created.
+    /// Do not list an account yet: a listed account can still reach targets
+    /// and users it does not own through ticket users, target addresses, jump
+    /// hosts and secret references, and reads such as users, credentials,
+    /// roles and logs are not filtered.
+    ///
+    /// The rules are checked when a listed user writes. Credentials it set on
+    /// a user it created stay with that user if an unlimited admin later grants
+    /// the user other roles, and roles that single sign-on mappings grant
+    /// follow the same rule, so the user can then sign in with them. A grant
+    /// by any caller of a role outside the prefix to a user created by a
+    /// listed account is not refused but is logged as a warning, naming the
+    /// user, the role and the creating account.
     #[serde(default)]
     pub access_role_name_prefixes: BTreeMap<String, String>,
 
