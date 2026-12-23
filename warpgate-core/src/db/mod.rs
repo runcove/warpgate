@@ -89,6 +89,44 @@ where
     Ok(())
 }
 
+/// Delete the log rows of every target but audit older than `cutoff`, one
+/// target at a time, so each read seeks through the `(target, timestamp)`
+/// index. Selecting `target <> 'audit'` instead reads through the timestamp
+/// index, and every batch then walks all the older audit rows first: audit
+/// retention keeps those longer, so on a large log each batch takes minutes.
+async fn delete_expired_logs_except_audit(
+    db: &DatabaseConnection,
+    cutoff: OffsetDateTime,
+) -> Result<()> {
+    use warpgate_db_entities::LogEntry;
+
+    let mut after: Option<String> = None;
+    loop {
+        // The next target name: one seek in the index, not a read of the log.
+        let mut next = LogEntry::Entity::find()
+            .select_only()
+            .column(LogEntry::Column::Target)
+            .order_by_asc(LogEntry::Column::Target);
+        if let Some(after) = after {
+            next = next.filter(LogEntry::Column::Target.gt(after));
+        }
+        let Some(target) = next.into_tuple::<String>().one(db).await? else {
+            return Ok(());
+        };
+        if target != "audit" {
+            delete_in_batches::<LogEntry::Entity, Uuid>(
+                db,
+                LogEntry::Column::Id,
+                Condition::all()
+                    .add(Expr::col(LogEntry::Column::Target).eq(target.as_str()))
+                    .add(Expr::col(LogEntry::Column::Timestamp).lt(cutoff)),
+            )
+            .await?;
+        }
+        after = Some(target);
+    }
+}
+
 pub fn is_unique_violation(err: &DbErr) -> bool {
     matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
 }
@@ -354,14 +392,7 @@ pub async fn cleanup_db(
     )
     .await?;
 
-    delete_in_batches::<LogEntry::Entity, Uuid>(
-        db,
-        LogEntry::Column::Id,
-        Condition::all()
-            .add(Expr::col(LogEntry::Column::Target).ne("audit"))
-            .add(Expr::col(LogEntry::Column::Timestamp).lt(recording_cutoff)),
-    )
-    .await?;
+    delete_expired_logs_except_audit(db, recording_cutoff).await?;
 
     {
         // A subquery, not a materialised id list: SQLite caps bind variables.
@@ -826,6 +857,114 @@ mod tests {
             );
         }
         assert_eq!(HttpSession::Entity::find().count(&db).await.unwrap(), 0);
+    }
+
+    /// Every read the sweep makes of the log goes through the `(target,
+    /// timestamp)` index. Through the timestamp index, each batch of old
+    /// non-audit rows first walks every older audit row, which audit retention
+    /// keeps longer: on a large log that is minutes per batch.
+    #[tokio::test]
+    async fn cleanup_db_reads_the_log_by_target() {
+        use std::sync::{Arc, Mutex};
+
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, DbBackend, Statement};
+        use warpgate_db_entities::LogEntry;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let root = std::env::temp_dir().join(format!("wg-cleanup-plan-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let now = OffsetDateTime::now_utc();
+        let old = now - time::Duration::days(100);
+        let log = |target: &str, timestamp| LogEntry::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            text: Set("x".into()),
+            target: Set(target.into()),
+            values: Set(serde_json::json!({})),
+            timestamp: Set(timestamp),
+            session_id: Set(None),
+            username: Set(None),
+            related_users: Set(None),
+            related_access_roles: Set(None),
+            related_admin_roles: Set(None),
+        };
+        for (target, timestamp, count) in [
+            ("audit", old, 30),
+            ("audit", now, 2),
+            ("http", old, 3),
+            ("ssh", old, 4),
+            ("ssh", now, 5),
+            ("warpgate", old, 6),
+        ] {
+            for _ in 0..count {
+                log(target, timestamp).insert(&db).await.unwrap();
+            }
+        }
+
+        let seen: Arc<Mutex<Vec<Statement>>> = Arc::default();
+        {
+            let seen = seen.clone();
+            db.set_metric_callback(move |info| {
+                if info.statement.sql.contains("\"log\"") {
+                    seen.lock().unwrap().push(info.statement.clone());
+                }
+            });
+        }
+        let params = GlobalParams::new(root.join("warpgate.yaml"), false).unwrap();
+        let recordings = SessionRecordings::new(db.clone(), &params);
+        let retention = Duration::from_secs(30 * 24 * 3600);
+        let audit_retention = Duration::from_secs(365 * 24 * 3600);
+        cleanup_db(&db, &recordings, &retention, &audit_retention)
+            .await
+            .unwrap();
+        let statements = std::mem::take(&mut *seen.lock().unwrap());
+
+        let mut plans = vec![];
+        for statement in statements
+            .iter()
+            .filter(|s| s.sql.trim_start().starts_with("SELECT"))
+        {
+            let explain = Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!("EXPLAIN QUERY PLAN {}", statement.sql),
+                statement.values.clone().map(|v| v.0).unwrap_or_default(),
+            );
+            for row in db.query_all(explain).await.unwrap() {
+                let detail: String = row.try_get("", "detail").unwrap();
+                plans.push((statement.sql.clone(), detail));
+            }
+        }
+        assert!(!plans.is_empty(), "the sweep read nothing from the log");
+        for (sql, detail) in &plans {
+            assert!(
+                detail.contains("log_target_timestamp"),
+                "the sweep reads the log without the (target, timestamp) index: \
+                 {detail} for {sql}"
+            );
+        }
+
+        let mut left = vec![];
+        for row in db
+            .query_all(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT target, COUNT(*) AS c FROM log GROUP BY target ORDER BY target",
+            ))
+            .await
+            .unwrap()
+        {
+            let target: String = row.try_get("", "target").unwrap();
+            let count: i64 = row.try_get("", "c").unwrap();
+            left.push((target, count));
+        }
+        assert_eq!(
+            left,
+            vec![("audit".to_string(), 32), ("ssh".to_string(), 5)]
+        );
+
+        db.close().await.unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// `delete_in_batches` selects ids, then deletes them in a second statement.
