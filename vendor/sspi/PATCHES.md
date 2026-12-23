@@ -10,4 +10,7 @@ dependency's warnings don't surface in Warpgate's builds. No source is modified.
 The pins also sit inside a `cfg(macos/ios)` target block, which looks unintended — Cargo
 resolves every target into the lockfile, so they applied on Linux too.
 
+`warpgate.patch` also relaxes the main `rsa =0.10.0-rc.18` requirement to `0.10`, the
+released version, which `russh` 0.66.2 and later need through `ssh-key` 0.7.
+
 Drop this fork once sspi publishes a release without the pins.

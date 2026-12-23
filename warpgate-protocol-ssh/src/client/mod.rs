@@ -852,14 +852,13 @@ impl Connector {
         };
 
         let ssh_config = { self.services.config.lock().await.store.ssh.clone() };
-        let mut config = russh::client::Config {
-            preferred: algos,
-            nodelay: true,
-            // Extra time for the "closing due to inactivity" message to be sent
-            inactivity_timeout: Some(ssh_config.inactivity_timeout + Duration::from_secs(10)),
-            keepalive_interval: ssh_config.keepalive_interval,
-            ..Default::default()
-        };
+        // `Config` is `#[non_exhaustive]` from russh 0.66, so set fields on the default.
+        let mut config = russh::client::Config::default();
+        config.preferred = algos;
+        config.nodelay = true;
+        // Extra time for the "closing due to inactivity" message to be sent
+        config.inactivity_timeout = Some(ssh_config.inactivity_timeout + Duration::from_secs(10));
+        config.keepalive_interval = ssh_config.keepalive_interval;
         if ssh_options.allow_insecure_algos
             && let Ok(gex) = russh::client::GexParams::new(2048, 2048, 8192)
         {
@@ -1158,7 +1157,12 @@ impl Connector {
                 let (valid_after, valid_before) =
                     (certificate.valid_after(), certificate.valid_before());
                 let response = session
-                    .authenticate_openssh_cert(username.to_string(), key, certificate)
+                    // The issued key is Ed25519, so there is no RSA hash to pick.
+                    .authenticate_openssh_cert(
+                        username.to_string(),
+                        PrivateKeyWithHashAlg::new(key, None),
+                        certificate,
+                    )
                     .await?;
                 // Not `_handle_auth_result`: its keyboard-interactive fallback
                 // would let a permissive PAM stack accept empty answers after
