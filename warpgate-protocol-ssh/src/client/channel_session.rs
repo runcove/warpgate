@@ -2,7 +2,6 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use anyhow::Result;
-use bytes::Bytes;
 use russh::client::Msg;
 use russh::{Channel, ChannelReadHalf, ChannelWriteHalf};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
@@ -11,7 +10,7 @@ use tracing::*;
 use uuid::Uuid;
 use warpgate_common::UserSessionId;
 
-use super::channel_pump::{TargetWriter, pump};
+use super::channel_pump::{TargetWriter, pump, send_output};
 use super::error::SshClientError;
 use crate::{ChannelOperation, RCEvent};
 
@@ -176,10 +175,7 @@ async fn forward_target_events(
             Some(russh::ChannelMsg::Data { data }) => {
                 let bytes: &[u8] = &data;
                 debug!("channel data: {bytes:?}");
-                events_tx
-                    .send(RCEvent::Output(channel_id, Bytes::from(bytes.to_vec())))
-                    .await
-                    .map_err(|_| SshClientError::MpscError)?;
+                send_output(events_tx, data, |piece| RCEvent::Output(channel_id, piece)).await?;
             }
             Some(russh::ChannelMsg::Close) | None => return Ok(()),
             Some(russh::ChannelMsg::Success) => {
@@ -225,15 +221,12 @@ async fn forward_target_events(
             }
             Some(russh::ChannelMsg::WindowAdjusted { .. } | russh::ChannelMsg::XonXoff { .. }) => {}
             Some(russh::ChannelMsg::ExtendedData { data, ext }) => {
-                let data: &[u8] = &data;
-                events_tx
-                    .send(RCEvent::ExtendedData {
-                        channel: channel_id,
-                        data: Bytes::from(data.to_vec()),
-                        ext,
-                    })
-                    .await
-                    .map_err(|_| SshClientError::MpscError)?;
+                send_output(events_tx, data, |piece| RCEvent::ExtendedData {
+                    channel: channel_id,
+                    data: piece,
+                    ext,
+                })
+                .await?;
             }
             Some(msg) => {
                 warn!("unhandled channel message: {:?}", msg);

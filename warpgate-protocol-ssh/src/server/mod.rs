@@ -127,6 +127,10 @@ const IDENTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// authentication has succeeded.
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Most channels open at once on one client connection: russh sizes its re-key buffer limit
+/// from all open channels' windows, so this bounds that limit.
+const MAX_CHANNELS: usize = 256;
+
 /// Time added to the web-approval waits when the pre-authentication bound is extended to
 /// cover them: the round trips around them and the attempt after the last.
 const WEB_APPROVAL_SLACK: Duration = Duration::from_secs(120);
@@ -368,6 +372,7 @@ async fn _handle_connection(
         russh_config.methods = get_allowed_auth_methods(&services).await?;
         russh_config.keys = russh_config_init.keys.clone();
         russh_config.event_buffer_size = 100;
+        russh_config.max_channels = MAX_CHANNELS;
         russh_config.nodelay = true;
         russh_config.preferred = server_preferred();
         russh_config

@@ -404,6 +404,11 @@ pub struct RemoteClient {
     services: Services,
 }
 
+/// How many events the queue toward the client holds. It counts events, not
+/// bytes: target output is queued in pieces of at most
+/// [`channel_pump::TARGET_OUTPUT_PIECE`] bytes to bound what it holds.
+const EVENT_QUEUE_CAPACITY: usize = 1024;
+
 pub struct RemoteClientHandles {
     pub event_rx: Receiver<RCEvent>,
     pub command_tx: UnboundedSender<(RCCommand, Option<RCCommandReply>)>,
@@ -412,7 +417,7 @@ pub struct RemoteClientHandles {
 
 impl RemoteClient {
     pub fn create(id: UserSessionId, services: Services) -> io::Result<RemoteClientHandles> {
-        let (event_tx, event_rx) = channel(1024);
+        let (event_tx, event_rx) = channel(EVENT_QUEUE_CAPACITY);
         let (command_tx, mut command_rx) = unbounded_channel();
         let (abort_tx, abort_rx) = unbounded_channel();
 
