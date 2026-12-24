@@ -8,7 +8,8 @@ from (see `.cargo_vcs_info.json`): the published package ships none.
 
 `Cargo.toml` additionally sets `[lints.rust] warnings = { level = "allow", priority = 1 }`
 so this vendored path dependency's warnings don't surface in Warpgate's builds. Re-apply it by
-hand on re-vendor. `warpgate.patch` covers `src/` and `tests/` only: the three tests below.
+hand on re-vendor. `warpgate.patch` covers `src/` and `tests/` only: the three tests below, and one upstream test
+taken out.
 
 The dependency requirements are upstream's. Earlier forks pinned `rsa`, `pkcs1` and `ssh-key`
 to the release candidates the rest of the tree used; 0.66.2 and later need the released
@@ -32,6 +33,10 @@ russh fixes the stall in [russh#789][1] itself: `Encrypted::close_from_peer` sen
   `CHANNEL_CLOSE` for a channel with queued output and then data, EOF and window-adjust packets
   for it, and checks no server `Handler` callback fires for that channel. Upstream's
   `peer_close_with_queued_output_ends_channel` covers the exec callback.
+
+`warpgate.patch` also takes out upstream's `dh_exchange_timing` in `src/kex/dh/groups.rs`. It
+is a timing benchmark marked `#[ignore]`, run by hand, and asserts nothing. The vendored-russh
+check refuses any ignored test, so a test it can't run never passes as a green count.
 
 Drop the three tests once russh publishes a release that fixes [russh#806][2], the open
 upstream issue for the close path.
