@@ -144,3 +144,39 @@ diff -ruN orig/src/session.rs base/src/session.rs
      // flush_pending (single-channel path)
  
      #[test]
+diff -ruN orig/src/kex/dh/groups.rs base/src/kex/dh/groups.rs
+--- orig/src/kex/dh/groups.rs
++++ base/src/kex/dh/groups.rs
+@@ -369,32 +369,4 @@
+             assert!(key >= BigUint::from(2u8) && key < BigUint::from(11u8));
+         }
+     }
+-
+-    /// Times the DH work of one `server_dh` call for each group
+-    /// `cargo test -p russh --release dh_exchange_timing -- --ignored --nocapture`
+-    #[test]
+-    #[ignore]
+-    fn dh_exchange_timing() {
+-        for (name, group) in [
+-            ("group14", &DH_GROUP14),
+-            ("group15", &DH_GROUP15),
+-            ("group16", &DH_GROUP16),
+-            ("group17", &DH_GROUP17),
+-            ("group18", &DH_GROUP18),
+-        ] {
+-            let mut peer = DH::new(group);
+-            peer.generate_private_key();
+-            let peer_public = peer.generate_public_key();
+-
+-            let rounds = 5;
+-            let start = std::time::Instant::now();
+-            for _ in 0..rounds {
+-                let mut dh = DH::new(group);
+-                dh.generate_private_key();
+-                dh.generate_public_key();
+-                dh.compute_shared_secret(peer_public.clone());
+-            }
+-            println!("{name}: {:?} per exchange", start.elapsed() / rounds);
+-        }
+-    }
+ }
