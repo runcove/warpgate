@@ -1,40 +1,7 @@
-diff -ruN orig/src/keys/format/mod.rs base/src/keys/format/mod.rs
---- orig/src/keys/format/mod.rs	2026-11-29 17:16:26.315581126 +0000
-+++ base/src/keys/format/mod.rs	2026-11-29 17:16:26.330886378 +0000
-@@ -134,5 +134,5 @@
- 
-     use pkcs1::DecodeRsaPrivateKey;
- 
--    Ok(rsa::PrivateKey::from_pkcs1_der(secret)?.try_into()?)
-+    Ok(rsa::RsaPrivateKey::from_pkcs1_der(secret)?.try_into()?)
- }
-diff -ruN orig/src/keys/format/pkcs8.rs base/src/keys/format/pkcs8.rs
---- orig/src/keys/format/pkcs8.rs	2026-11-29 17:16:26.315581126 +0000
-+++ base/src/keys/format/pkcs8.rs	2026-11-29 17:16:26.330886378 +0000
-@@ -46,8 +46,8 @@
-     // Temporary if {} due to multiple const_oid crate versions
-     #[cfg(feature = "rsa")]
-     if pki.algorithm.oid.as_bytes() == pkcs1::ALGORITHM_OID.as_bytes() {
--        let sk = &pkcs1::RsaPrivateKeyRef::try_from(pki.private_key)?;
--        let pk = rsa::PrivateKey::from_components(
-+        let sk = &pkcs1::RsaPrivateKey::try_from(pki.private_key)?;
-+        let pk = rsa::RsaPrivateKey::from_components(
-             rsa::BoxedUint::from_be_slice_vartime(sk.modulus.as_bytes()),
-             rsa::BoxedUint::from_be_slice_vartime(sk.public_exponent.as_bytes()),
-             rsa::BoxedUint::from_be_slice_vartime(sk.private_exponent.as_bytes()),
-@@ -244,7 +244,7 @@
-         #[cfg(feature = "rsa")]
-         ssh_key::private::KeypairData::Rsa(pair) => {
-             use rsa::pkcs8::EncodePrivateKey;
--            let sk: rsa::PrivateKey = pair.try_into()?;
-+            let sk: rsa::RsaPrivateKey = pair.try_into()?;
-             sk.to_pkcs8_der()?.as_bytes().to_vec()
-         }
-         ssh_key::private::KeypairData::Ecdsa(pair) => match pair {
 diff -ruN orig/src/server/encrypted.rs base/src/server/encrypted.rs
---- orig/src/server/encrypted.rs	2026-11-29 17:16:26.318423238 +0000
-+++ base/src/server/encrypted.rs	2026-11-29 17:16:26.332884510 +0000
-@@ -776,6 +776,92 @@
+--- orig/src/server/encrypted.rs	2006-07-24 01:21:28.000000000 +0000
++++ base/src/server/encrypted.rs	2026-12-23 09:59:59.506330632 +0000
+@@ -778,6 +778,92 @@
          assert!(!handler.exec_called, "exec_request fired after channel_close");
      }
  
@@ -128,10 +95,10 @@ diff -ruN orig/src/server/encrypted.rs base/src/server/encrypted.rs
      struct ChannelCallbackProbe {
          exec_called: bool,
 diff -ruN orig/src/session.rs base/src/session.rs
---- orig/src/session.rs	2026-11-29 17:16:26.318474482 +0000
-+++ base/src/session.rs	2026-11-29 17:16:26.333474482 +0000
-@@ -985,6 +985,46 @@
-         }
+--- orig/src/session.rs	2006-07-24 01:21:28.000000000 +0000
++++ base/src/session.rs	2026-12-23 09:59:59.459899341 +0000
+@@ -1132,6 +1132,46 @@
+         assert!(!enc.data_read(ChannelId(11), Some(1), 1024).unwrap());
      }
  
 +    // close_from_peer (the peer's CHANNEL_CLOSE)

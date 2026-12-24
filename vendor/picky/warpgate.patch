@@ -1,3 +1,5 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
 @@ -135,7 +135,7 @@
  optional = true
  
@@ -49,20 +51,25 @@
  features = ["ecdh"]
  
  [dependencies.pbkdf2]
-@@ -262,9 +256,6 @@
- [dependencies.pkcs1]
- version = "=0.8.0-rc.4"
+@@ -260,10 +254,7 @@
+ ]
  
+ [dependencies.pkcs1]
+-version = "=0.8.0-rc.4"
+-
 -[dependencies.primeorder]
 -version = "=0.14.0-rc.14"
--
++version = "0.8"
+ 
  [dependencies.rand]
  version = "0.10"
+@@ -282,17 +273,11 @@
+ default-features = false
  
-@@ -285,15 +276,6 @@
- version = "=0.10.0-rc.18"
- features = ["std"]
- 
+ [dependencies.rsa]
+-version = "=0.10.0-rc.18"
+-features = ["std"]
+-
 -[dependencies.rustcrypto-ff]
 -version = "=0.14.0-rc.1"
 -
@@ -71,11 +78,15 @@
 -
 -[dependencies.rustcrypto-group]
 -version = "=0.14.0-rc.1"
--
++version = "0.10"
++features = [
++    "std",
++    "pkcs1v15",
++]
+ 
  [dependencies.serde]
  version = "1"
- features = ["derive"]
-@@ -322,7 +304,7 @@
+@@ -322,7 +307,7 @@
  optional = true
  
  [dependencies.x25519-dalek]
@@ -84,7 +95,7 @@
  features = ["static_secrets"]
  
  [dependencies.zeroize]
-@@ -351,3 +333,7 @@
+@@ -351,3 +336,7 @@
  
  [dev-dependencies.tempfile]
  version = "3.22"
@@ -92,3 +103,27 @@
 +[lints.rust]
 +# Vendored code: silence upstream lints so they do not surface in our builds.
 +warnings = "allow"
+--- a/src/key/mod.rs
++++ b/src/key/mod.rs
+@@ -684,7 +684,9 @@
+         let public_exponent = key.e();
+         let private_exponent = key.d();
+ 
+-        Self::from_rsa_components(modulus, public_exponent, private_exponent, key.primes())
++        let primes: Vec<BoxedUint> = key.primes().iter().map(|prime| prime.as_ref().clone()).collect();
++
++        Self::from_rsa_components(modulus, public_exponent, private_exponent, &primes)
+     }
+ 
+     /// Generates new ec key pair with specified supported curve.
+--- a/src/ssh/encode.rs
++++ b/src/ssh/encode.rs
+@@ -271,7 +271,7 @@
+                 stream.write_ssh_mpint(rsa.e())?;
+                 stream.write_ssh_mpint(rsa.d())?;
+ 
+-                let prime = NonZero::new(rsa.primes()[0].clone())
++                let prime = NonZero::new(rsa.primes()[0].as_ref().clone())
+                     .into_option()
+                     .ok_or(SshPrivateKeyError::RsaPrimeIsZero)?;
+                 let iqmp = rsa.primes()[1]

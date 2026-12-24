@@ -2461,8 +2461,10 @@ mod tests {
             }
 
             fn server_channel(n: u32) -> ServerChannelId {
-                use russh::keys::ssh_encoding::Decode;
-                ServerChannelId(ChannelId::decode(&mut &n.to_be_bytes()[..]).unwrap())
+                use russh::keys::ssh_encoding::{Decode, Decoder};
+                let bytes = n.to_be_bytes();
+                let mut decoder = Decoder::from_bytes(&bytes).unwrap();
+                ServerChannelId(ChannelId::decode(&mut decoder).unwrap())
             }
 
             /// A session channel the client has opened.
@@ -3248,12 +3250,9 @@ mod tests {
                 }
                 let (server, mut client) = tokio::io::duplex(1 << 16);
                 client.write_all(b"SSH-2.0-test\r\n").await.unwrap();
-                let config = russh::server::Config {
-                    keys: vec![
-                        PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap(),
-                    ],
-                    ..Default::default()
-                };
+                let mut config = russh::server::Config::default();
+                config.keys =
+                    vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()];
                 let running = russh::server::run_stream(Arc::new(config), server, Client)
                     .await
                     .unwrap();

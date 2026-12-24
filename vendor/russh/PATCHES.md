@@ -1,4 +1,4 @@
-Fork of `russh` 0.65.4.
+Fork of `russh` 0.67.1.
 
 The package is the crates.io release, unmodified apart from the changes below.
 `LICENSE.txt` is the upstream repository's licence file at the commit the crate was published
@@ -8,23 +8,21 @@ from (see `.cargo_vcs_info.json`): the published package ships none.
 
 `Cargo.toml` additionally sets `[lints.rust] warnings = { level = "allow", priority = 1 }`
 so this vendored path dependency's warnings don't surface in Warpgate's builds. Re-apply it by
-hand on re-vendor. `warpgate.patch` covers `src/` and `tests/` only: the key-format compat edit and the three tests below.
+hand on re-vendor. `warpgate.patch` covers `src/` and `tests/` only: the three tests below.
 
-## Source: key-format compat edit and tests
+The dependency requirements are upstream's. Earlier forks pinned `rsa`, `pkcs1` and `ssh-key`
+to the release candidates the rest of the tree used; 0.66.2 and later need the released
+`ssh-key` 0.7 and `ssh-encoding` 0.4, so the tree moved to the released `rsa` 0.10 and `pkcs1`
+0.8 instead (see `vendor/picky` and `vendor/sspi`). That also dropped the key-format compat
+edit in `src/keys/format/`, which only renamed types for the release candidates.
 
-russh 0.65.4 fixes the stall in [russh#789][1] itself: `Encrypted::close_from_peer` sends
+## Source: tests
+
+russh fixes the stall in [russh#789][1] itself: `Encrypted::close_from_peer` sends
 `CHANNEL_CLOSE` and removes the channel with its pending data, and both `CHANNEL_CLOSE` handlers
-(`server/encrypted.rs`, `client/encrypted.rs`) call it. That is the only code path; the fork's
-earlier `close_by_peer` wrapper is gone, and outside the key-format edit below and test modules `src/` is upstream's.
+(`server/encrypted.rs`, `client/encrypted.rs`) call it. Outside test modules `src/` is upstream's.
 
-Key-format compat edit: because of the pins below, `src/keys/format/pkcs8.rs` (three sites) and
-`src/keys/format/mod.rs` (one) use the `rsa 0.10.0-rc.18` / `pkcs1 0.8.0-rc.4` names, exactly as
-0.65.1 wrote them: `pkcs1::RsaPrivateKey` for `pkcs1::RsaPrivateKeyRef`, and
-`rsa::RsaPrivateKey` for `rsa::PrivateKey`. Those two files are byte-identical to 0.65.1's.
-Drop this edit when the tree moves to the released `rsa`.
-
-Besides that edit, `warpgate.patch` carries three regression tests, so a re-vendor that
-loses the fix shows up red:
+`warpgate.patch` carries three regression tests, so a re-vendor that loses the fix shows up red:
 
 - `src/session.rs`: `peer_close_drops_window_blocked_data_and_answers_at_once` and
   `peer_close_releases_a_close_deferred_behind_pending_data`, which call `close_from_peer` on a
@@ -35,26 +33,8 @@ loses the fix shows up red:
   for it, and checks no server `Handler` callback fires for that channel. Upstream's
   `peer_close_with_queued_output_ends_channel` covers the exec callback.
 
-## Dependency pins
-
-Upstream 0.65.4 asks for `rsa 0.10`, `pkcs1 0.8` and `ssh-key =0.7.0-rc.12`. `Cargo.toml` here
-keeps `rsa = "=0.10.0-rc.18"`, `pkcs1 = "=0.8.0-rc.4"` and `ssh-key = "=0.7.0-rc.11"`, the
-versions the rest of the tree uses: `picky`, `sspi` and `warpgate-protocol-mysql` pin
-`rsa =0.10.0-rc.18`, and Cargo cannot satisfy both. Re-apply by hand on re-vendor and revisit
-when those move to the released `rsa`. The lock resolves no new `rsa`, `pkcs1` or `ssh-key`
-version for this bump. RUSTSEC-2023-0071 (rsa, Marvin timing) applies to the `rsa` versions the
-tree already had; this change neither introduces nor fixes it.
-
-What `ssh-key =0.7.0-rc.11` gives up against upstream's `rc.12`: rc.12 refuses an OpenSSH
-certificate used as a CA key, and rc.11 does not. So upstream's
-`deeply_nested_certificate_is_rejected` fails here at `nested_cert(2).is_err()`: under rc.11 a
-certificate nested 2 to 8 deep parses, and from 9 deep it is refused, with no stack overflow at
-any depth. Warpgate does not use OpenSSH certificate authentication, so it never hands russh a
-certificate as a CA key. CI does not run the vendored crate's own tests; this failure shows only
-when they are run by hand.
-
-Drop the three tests once russh publishes a release that fixes [russh#806][3], the open upstream issue for the close path. The key-format edit stays until the tree moves to the released `rsa` (above).
+Drop the three tests once russh publishes a release that fixes [russh#806][2], the open
+upstream issue for the close path.
 
 [1]: https://github.com/Eugeny/russh/issues/789
-[2]: https://github.com/Eugeny/russh/pull/790
-[3]: https://github.com/Eugeny/russh/issues/806
+[2]: https://github.com/Eugeny/russh/issues/806

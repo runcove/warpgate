@@ -127,6 +127,10 @@ const IDENTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// authentication has succeeded.
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Most channels open at once on one client connection: russh sizes its re-key buffer limit
+/// from all open channels' windows, so this bounds that limit.
+const MAX_CHANNELS: usize = 256;
+
 /// Time added to the web-approval waits when the pre-authentication bound is extended to
 /// cover them: the round trips around them and the attempt after the last.
 const WEB_APPROVAL_SLACK: Duration = Duration::from_secs(120);
@@ -352,25 +356,26 @@ async fn _handle_connection(
     let russh_config = {
         let config = services.config.lock().await;
 
-        russh::server::Config {
-            auth_rejection_time: Duration::from_secs(1),
-            auth_rejection_time_initial: Some(Duration::from_secs(0)),
-            inactivity_timeout: Some(
-                config.store.ssh.inactivity_timeout
-                // There is no traffic during admin approval hold that would
-                // reset the inactivity timer, so the timeout needs to be at least that long
-                + services.admin_approval_timeout().await?
-                // Extra time for the "closing due to inactivity" message to be sent
-                + Duration::from_secs(10),
-            ),
-            keepalive_interval: config.store.ssh.keepalive_interval,
-            methods: get_allowed_auth_methods(&services).await?,
-            keys: russh_config_init.keys.clone(),
-            event_buffer_size: 100,
-            nodelay: true,
-            preferred: server_preferred(),
-            ..<_>::default()
-        }
+        // `Config` is `#[non_exhaustive]` from russh 0.66, so set fields on the default.
+        let mut russh_config = russh::server::Config::default();
+        russh_config.auth_rejection_time = Duration::from_secs(1);
+        russh_config.auth_rejection_time_initial = Some(Duration::from_secs(0));
+        russh_config.inactivity_timeout = Some(
+            config.store.ssh.inactivity_timeout
+            // There is no traffic during admin approval hold that would
+            // reset the inactivity timer, so the timeout needs to be at least that long
+            + services.admin_approval_timeout().await?
+            // Extra time for the "closing due to inactivity" message to be sent
+            + Duration::from_secs(10),
+        );
+        russh_config.keepalive_interval = config.store.ssh.keepalive_interval;
+        russh_config.methods = get_allowed_auth_methods(&services).await?;
+        russh_config.keys = russh_config_init.keys.clone();
+        russh_config.event_buffer_size = 100;
+        russh_config.max_channels = MAX_CHANNELS;
+        russh_config.nodelay = true;
+        russh_config.preferred = server_preferred();
+        russh_config
     };
 
     let russh_config = Arc::new(russh_config);
@@ -971,12 +976,12 @@ mod tests {
         });
         let mut probe = phase.clone();
 
-        let server_config = Arc::new(russh::server::Config {
-            keys: vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()],
-            auth_rejection_time: Duration::from_millis(1),
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let mut server_config = russh::server::Config::default();
+        server_config.keys =
+            vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()];
+        server_config.auth_rejection_time = Duration::from_millis(1);
+        server_config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let server_config = Arc::new(server_config);
         let server_task = tokio::spawn(async move {
             let session = identified_within(
                 Duration::from_secs(5),
@@ -1058,23 +1063,21 @@ mod tests {
         use warpgate_common::helpers::rng::get_crypto_rng;
 
         let (server, client_stream) = connected_pair().await;
-        let server_config = Arc::new(russh::server::Config {
-            keys: vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()],
-            preferred: super::server_preferred(),
-            auth_rejection_time: Duration::from_millis(1),
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let mut server_config = russh::server::Config::default();
+        server_config.keys =
+            vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()];
+        server_config.preferred = super::server_preferred();
+        server_config.auth_rejection_time = Duration::from_millis(1);
+        server_config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let server_config = Arc::new(server_config);
         let server_task = tokio::spawn(async move {
             russh::server::run_stream(server_config, server, BareServer)
                 .await?
                 .await
         });
-        let client_config = russh::client::Config {
-            preferred: russh::Preferred {
-                kex: std::borrow::Cow::Owned(vec![kex]),
-                ..Default::default()
-            },
+        let mut client_config = russh::client::Config::default();
+        client_config.preferred = russh::Preferred {
+            kex: std::borrow::Cow::Owned(vec![kex]),
             ..Default::default()
         };
         let connected = tokio::time::timeout(Duration::from_secs(10), async move {

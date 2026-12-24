@@ -1,7 +1,6 @@
 use std::ops::ControlFlow;
 
 use anyhow::Result;
-use bytes::Bytes;
 use russh::client::Msg;
 use russh::{Channel, ChannelReadHalf, ChannelWriteHalf};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
@@ -10,7 +9,7 @@ use tracing::*;
 use uuid::Uuid;
 use warpgate_common::UserSessionId;
 
-use super::channel_pump::{TargetWriter, pump};
+use super::channel_pump::{TargetWriter, pump, send_output};
 use super::channel_session::close_target_side;
 use super::error::SshClientError;
 use crate::{ChannelOperation, RCEvent};
@@ -118,11 +117,7 @@ async fn forward_target_events(
     loop {
         match read_half.wait().await {
             Some(russh::ChannelMsg::Data { data }) => {
-                let bytes: &[u8] = &data;
-                events_tx
-                    .send(RCEvent::Output(channel_id, Bytes::from(bytes.to_vec())))
-                    .await
-                    .map_err(|_| SshClientError::MpscError)?;
+                send_output(events_tx, data, |piece| RCEvent::Output(channel_id, piece)).await?;
             }
             Some(russh::ChannelMsg::Close) | None => return Ok(()),
             Some(russh::ChannelMsg::Success) => {
