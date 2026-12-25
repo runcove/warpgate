@@ -684,6 +684,12 @@ async fn try_auto_sso_redirect(req: &Request) -> poem::Result<Option<Response>> 
     if !matches!(gateway_pages_for(req).await, GatewayPages::Here) {
         return Ok(None);
     }
+    // An unbound host serves no login page and no SSO return (a return URL on
+    // it would 404): its navigations go to the control plane's login page
+    // ([`login_redirect`]).
+    if crate::middleware::is_unbound_host(ctx.0, req).await {
+        return Ok(None);
+    }
 
     let sso_auto_redirect_enabled = ctx
         .parameters()
@@ -1000,10 +1006,17 @@ fn gateway_login_location(path: &str, password_form: bool) -> String {
 /// ([`handoff_redirect`]), which signs it in on the control-plane host if it
 /// is not already; elsewhere it is [`gateway_redirect`]. If the host's binding
 /// cannot be resolved, no control-plane host is configured, or the request
-/// is not an HTTPS navigation, it gets a plain 401.
+/// is not an HTTPS navigation, it gets a plain 401. A host under the cookie's
+/// base host that is neither the control plane nor bound to a target
+/// (`is_unbound_host`) serves no login page: a GET navigation there goes to the
+/// control-plane host's login page ([`unbound_host_login_redirect`]); any other
+/// request on it is answered as on the other hosts.
 pub(crate) async fn login_redirect(req: &Request) -> Response {
     match gateway_pages_for(req).await {
-        GatewayPages::Here => gateway_redirect(req),
+        GatewayPages::Here => match unbound_host_login_redirect(req).await {
+            Some(response) => response,
+            None => gateway_redirect(req),
+        },
         GatewayPages::ControlPlane {
             control_plane,
             binding,
@@ -1014,6 +1027,30 @@ pub(crate) async fn login_redirect(req: &Request) -> Response {
         },
         GatewayPages::Unavailable => StatusCode::UNAUTHORIZED.into_response(),
     }
+}
+
+/// A host under the cookie's base host that is not bound to a target serves
+/// none of Warpgate's pages (`ManagementScopeMiddleware` answers 404), so a
+/// relative login address would dead-end there. An unauthenticated GET
+/// navigation on one goes to the control-plane host's own login page,
+/// without a `next`: a session is host-only and does not carry back to this
+/// host. The address is built from configuration only, never from the
+/// request's host. `None` leaves the usual answer: any other request, any
+/// other host, or no control-plane host configured.
+async fn unbound_host_login_redirect(req: &Request) -> Option<Response> {
+    if req.method() != Method::GET || !is_navigation_request(req) {
+        return None;
+    }
+    let ctx = req.data::<UnauthenticatedRequestContext>()?;
+    if !crate::middleware::is_unbound_host(ctx, req).await {
+        return None;
+    }
+    let control_plane = {
+        let config = ctx.services().config.lock().await;
+        construct_control_plane_url(&config).await.ok()?
+    };
+    let origin = control_plane.origin().ascii_serialization();
+    Some(Redirect::temporary(format!("{origin}/@warpgate#/login")).into_response())
 }
 
 /// Where a navigation on this request's host finds Warpgate's own pages
@@ -1701,6 +1738,88 @@ mod tests {
             Some("warp.example.com".to_owned())
         );
         assert_eq!(super::session_cookie_base_host(&config(None)).await, None);
+    }
+
+    /// With one SSO provider returning to the request's own host and
+    /// `sso_auto_redirect` on, an unbound host's navigation is not sent to
+    /// the identity provider (its return would 404 there): the auto-redirect
+    /// stands down so [`super::login_redirect`] sends it to the control
+    /// plane's login page. The same request on the control-plane host does
+    /// go on to start SSO (here it stops at the missing session extension).
+    #[tokio::test]
+    async fn auto_sso_stands_down_on_an_unbound_host() {
+        use poem::{Endpoint, EndpointExt};
+        use sea_orm::EntityTrait;
+        use sea_orm::sea_query::Expr;
+        use warpgate_common_http::auth::UnauthenticatedRequestContext;
+        use warpgate_db_entities::Parameters;
+
+        let db = crate::test_db::memory_db().await;
+        Parameters::Entity::update_many()
+            .col_expr(Parameters::Column::SsoAutoRedirect, Expr::value(true))
+            .exec(&db)
+            .await
+            .unwrap();
+        let services = crate::test_db::services(db.clone()).await;
+        {
+            let mut config = services.config.lock().await;
+            config.store.external_host = Some("warpgate.example.test".into());
+            config.store.sso_providers = vec![
+                serde_json::from_value(serde_json::json!({
+                    "name": "corp-idp",
+                    "provider": {
+                        "type": "custom",
+                        "client_id": "client",
+                        "client_secret": "unused",
+                        "issuer_url": "http://127.0.0.1:1",
+                        "scopes": [],
+                        "role_mappings": null,
+                        "admin_role_mappings": null,
+                        "roles_claim": null,
+                        "admin_roles_claim": null,
+                    },
+                    "return_domain_whitelist": null,
+                    "return_url_domain": "host_header",
+                }))
+                .unwrap(),
+            ];
+        }
+        let ctx = UnauthenticatedRequestContext::new(services).await;
+        let request = |host: &str| {
+            let mut req = poem::Request::builder()
+                .uri_str("/app")
+                .header("host", host)
+                .header("accept", BROWSER_ACCEPT)
+                .header("sec-fetch-mode", "navigate")
+                .finish();
+            req.extensions_mut().insert(ctx.clone());
+            req
+        };
+
+        let unbound = super::try_auto_sso_redirect(&request("console.warpgate.example.test")).await;
+        assert!(matches!(unbound, Ok(None)));
+        // Positive control: not stopped before the SSO start. That start reads
+        // the session, so it runs behind the session middleware; the
+        // unreachable issuer then makes it fail rather than redirect.
+        let app = poem::endpoint::make(|req: poem::Request| async move {
+            match super::try_auto_sso_redirect(&req).await {
+                Ok(None) => "stood down",
+                Ok(Some(_)) => "redirected",
+                Err(_) => "failed",
+            }
+        })
+        .with(poem::session::ServerSession::new(
+            poem::session::CookieConfig::default(),
+            poem::session::MemoryStorage::new(),
+        ));
+        let outcome = app
+            .get_response(request("warpgate.example.test"))
+            .await
+            .into_body()
+            .into_string()
+            .await
+            .unwrap();
+        assert_ne!(outcome, "stood down");
     }
 
     #[test]

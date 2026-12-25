@@ -199,6 +199,34 @@ async fn host_is_served(
     {
         return Ok(true);
     }
+    host_in_scope(ctx, req).await
+}
+
+/// Whether the request's host is a host under the session cookie base host
+/// that is neither the control plane nor bound to an HTTP target, and so
+/// serves none of Warpgate's pages ([`host_is_served`] answering `false`
+/// for a host that [`request_hostname`] accepts). A request with no usable
+/// Host, a cluster peer's forwarded request, a plain-HTTP loopback
+/// listener's, an IP literal, a name outside the base host, and a host
+/// that cannot be resolved are not.
+pub(crate) async fn is_unbound_host(ctx: &UnauthenticatedRequestContext, req: &Request) -> bool {
+    if is_cluster_peer_request(req) || req.data::<PlainHttpListener>().is_some_and(|l| l.0) {
+        return false;
+    }
+    let Some(host) = ctx.trusted_host_header(req) else {
+        return false;
+    };
+    if request_hostname(&host).is_none() {
+        return false;
+    }
+    host_in_scope(ctx, req).await.is_ok_and(|served| !served)
+}
+
+/// The host part of [`host_is_served`], for any route.
+async fn host_in_scope(
+    ctx: &UnauthenticatedRequestContext,
+    req: &Request,
+) -> Result<bool, WarpgateError> {
     let (base_host, control_plane_hosts) = {
         let config = ctx.services().config.lock().await;
         (
@@ -1038,6 +1066,304 @@ mod tests {
         db.execute_unprepared("DROP TABLE targets").await.unwrap();
         assert_eq!(
             login_redirect_for(&ctx, "/app", &on_target).await,
+            (StatusCode::UNAUTHORIZED, None)
+        );
+    }
+
+    const UNBOUND_HOST: &str = "console.warpgate.example.test";
+    const LOGIN_AT_CONTROL_PLANE: &str = "https://warpgate.example.test:8443/@warpgate#/login";
+
+    async fn unbound_context(
+        trust_x_forwarded: bool,
+    ) -> (UnauthenticatedRequestContext, DatabaseConnection) {
+        let (ctx, _db) = context(trust_x_forwarded).await;
+        {
+            let mut config = ctx.services().config.lock().await;
+            config.store.external_host = Some(MAIN_HOST.into());
+            config.store.http.external_port = Some(8443);
+        }
+        (ctx, _db)
+    }
+
+    /// A navigation on an unbound host under the base host goes to the
+    /// control plane's login page, with no `next` to loop back with.
+    #[tokio::test]
+    async fn unbound_host_navigation_goes_to_the_control_plane_login() {
+        let (ctx, _db) = unbound_context(false).await;
+        let nav = [("host", UNBOUND_HOST), NAVIGATION[0], NAVIGATION[1]];
+        for path in ["/", "/app?a=1"] {
+            let (status, location) = login_redirect_for(&ctx, path, &nav).await;
+            assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(location.as_deref(), Some(LOGIN_AT_CONTROL_PLANE));
+        }
+    }
+
+    /// Fetches and non-GET requests on an unbound host stay a plain 401.
+    #[tokio::test]
+    async fn unbound_host_fetch_and_non_get_stay_401() {
+        let (ctx, _db) = unbound_context(false).await;
+        let fetch = [("host", UNBOUND_HOST)];
+        assert_eq!(
+            login_redirect_for(&ctx, "/app", &fetch).await,
+            (StatusCode::UNAUTHORIZED, None)
+        );
+        let cors = [
+            ("host", UNBOUND_HOST),
+            NAVIGATION[0],
+            ("sec-fetch-mode", "cors"),
+        ];
+        assert_eq!(
+            login_redirect_for(&ctx, "/app", &cors).await,
+            (StatusCode::UNAUTHORIZED, None)
+        );
+        let mut req = scoped_request(
+            &Method::POST,
+            "/app",
+            &[("host", UNBOUND_HOST), NAVIGATION[0], NAVIGATION[1]],
+        );
+        req.extensions_mut().insert(ctx.clone());
+        let response = crate::common::login_redirect(&req).await;
+        // As before: no absolute control-plane address for a POST.
+        assert_eq!(
+            response
+                .headers()
+                .get(poem::http::header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("/@warpgate#/login?next=%2Fapp"),
+        );
+    }
+
+    /// The control-plane host, a bound target host, and hosts outside the
+    /// base host keep the relative login address (or the handoff).
+    #[tokio::test]
+    async fn other_hosts_keep_their_login_redirect() {
+        let (ctx, _db) = unbound_context(false).await;
+        let on_main = [("host", MAIN_HOST), NAVIGATION[0], NAVIGATION[1]];
+        let (status, location) = login_redirect_for(&ctx, "/app", &on_main).await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(location.as_deref(), Some("/@warpgate#/login?next=%2Fapp"));
+
+        let outside = [("host", "elsewhere.test"), NAVIGATION[0], NAVIGATION[1]];
+        let (_, location) = login_redirect_for(&ctx, "/app", &outside).await;
+        assert_eq!(location.as_deref(), Some("/@warpgate#/login?next=%2Fapp"));
+
+        let on_target = [("host", TARGET_HOST), NAVIGATION[0], NAVIGATION[1]];
+        let (status, location) = login_redirect_for(&ctx, "/app", &on_target).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(
+            location
+                .unwrap()
+                .starts_with("https://warpgate.example.test:8443/@warpgate/handoff/start?"),
+        );
+    }
+
+    /// With no control-plane host configured there is no base host, so
+    /// nothing is unbound and the answer is as before.
+    #[tokio::test]
+    async fn unbound_host_without_a_control_plane_is_unchanged() {
+        let (ctx, _db) = context(false).await;
+        let nav = [("host", UNBOUND_HOST), NAVIGATION[0], NAVIGATION[1]];
+        let (status, location) = login_redirect_for(&ctx, "/app", &nav).await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(location.as_deref(), Some("/@warpgate#/login?next=%2Fapp"));
+    }
+
+    /// The Host the request claims never chooses the redirect's target: an
+    /// untrusted X-Forwarded-Host is ignored, a trusted one only decides
+    /// which host the request is on, and a Host that is not a plain
+    /// `host[:port]` places it nowhere.
+    #[tokio::test]
+    async fn forged_hosts_cannot_steer_the_unbound_redirect() {
+        let (ctx, _db) = unbound_context(false).await;
+        let forged = [
+            ("host", UNBOUND_HOST),
+            ("x-forwarded-host", "evil.example"),
+            NAVIGATION[0],
+            NAVIGATION[1],
+        ];
+        let (_, location) = login_redirect_for(&ctx, "/app", &forged).await;
+        assert_eq!(location.as_deref(), Some(LOGIN_AT_CONTROL_PLANE));
+
+        let (ctx, _db) = unbound_context(true).await;
+        let forwarded = [
+            ("host", "evil.example"),
+            ("x-forwarded-host", UNBOUND_HOST),
+            NAVIGATION[0],
+            NAVIGATION[1],
+        ];
+        let (_, location) = login_redirect_for(&ctx, "/app", &forwarded).await;
+        assert_eq!(location.as_deref(), Some(LOGIN_AT_CONTROL_PLANE));
+
+        for host in [
+            "evil.example@console.warpgate.example.test",
+            "console.warpgate.example.test:80/x",
+            "console.warpgate.example.test.evil.example",
+        ] {
+            let nav = [("host", host), NAVIGATION[0], NAVIGATION[1]];
+            let (_, location) = login_redirect_for(&ctx, "/app", &nav).await;
+            let location = location.unwrap_or_default();
+            assert!(!location.contains("evil"), "{host}: {location}");
+            assert_ne!(location, LOGIN_AT_CONTROL_PLANE, "{host}");
+        }
+    }
+
+    const RELATIVE_LOGIN: &str = "/@warpgate#/login?next=%2Fapp";
+
+    /// The login redirect for an already-built request, as
+    /// [`login_redirect_for`] answers for one it builds.
+    async fn login_redirect_on(
+        ctx: &UnauthenticatedRequestContext,
+        mut req: Request,
+    ) -> (StatusCode, Option<String>) {
+        req.extensions_mut().insert(ctx.clone());
+        let response = crate::common::login_redirect(&req).await;
+        let location = response
+            .headers()
+            .get(poem::http::header::LOCATION)
+            .map(|value| value.to_str().unwrap().to_owned());
+        (response.status(), location)
+    }
+
+    /// Nothing in the path or query reaches the redirect's address.
+    #[tokio::test]
+    async fn unbound_redirect_ignores_the_path_and_query() {
+        let (ctx, _db) = unbound_context(false).await;
+        let nav = [("host", UNBOUND_HOST), NAVIGATION[0], NAVIGATION[1]];
+        for path in [
+            "//evil.example/x",
+            "/%5Cevil.example",
+            "/\\evil.example",
+            "/?next=https://evil.example",
+            "/app?next=//evil.example&redirect=https://evil.example",
+        ] {
+            let (status, location) = login_redirect_for(&ctx, path, &nav).await;
+            assert_eq!(status, StatusCode::TEMPORARY_REDIRECT, "{path}");
+            assert_eq!(location.as_deref(), Some(LOGIN_AT_CONTROL_PLANE), "{path}");
+        }
+        // A fragment is never sent in a request target, so none is tested.
+    }
+
+    /// Which host the request is on is decided by the Host header, and by
+    /// X-Forwarded-Host only when it is trusted.
+    #[tokio::test]
+    async fn forwarded_host_decides_the_unbound_redirect_only_when_trusted() {
+        // Untrusted: Host is the control plane, so the forwarded unbound
+        // host is ignored and the redirect stays relative.
+        let (ctx, _db) = unbound_context(false).await;
+        let headers = [
+            ("host", MAIN_HOST),
+            ("x-forwarded-host", UNBOUND_HOST),
+            NAVIGATION[0],
+            NAVIGATION[1],
+        ];
+        let (status, location) = login_redirect_for(&ctx, "/app", &headers).await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(location.as_deref(), Some(RELATIVE_LOGIN));
+
+        // Trusted: the forwarded host is the control plane, so the request
+        // is on it whatever Host says, and the redirect stays relative.
+        let (ctx, _db) = unbound_context(true).await;
+        let headers = [
+            ("host", UNBOUND_HOST),
+            ("x-forwarded-host", MAIN_HOST),
+            NAVIGATION[0],
+            NAVIGATION[1],
+        ];
+        let (status, location) = login_redirect_for(&ctx, "/app", &headers).await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(location.as_deref(), Some(RELATIVE_LOGIN));
+    }
+
+    /// The address is built by `construct_control_plane_url`: with
+    /// `http.external_host` set (host and port), it names that, not
+    /// `external_host`; and that host is itself served, so it keeps the
+    /// relative redirect.
+    #[tokio::test]
+    async fn unbound_redirect_names_the_http_external_host() {
+        let (ctx, _db) = unbound_context(false).await;
+        ctx.services().config.lock().await.store.http.external_host =
+            Some("ctl.warpgate.example.test:9443".into());
+        let nav = [("host", UNBOUND_HOST), NAVIGATION[0], NAVIGATION[1]];
+        let (_, location) = login_redirect_for(&ctx, "/app", &nav).await;
+        assert_eq!(
+            location.as_deref(),
+            Some("https://ctl.warpgate.example.test:9443/@warpgate#/login"),
+        );
+
+        let on_control_plane = [
+            ("host", "ctl.warpgate.example.test:9443"),
+            NAVIGATION[0],
+            NAVIGATION[1],
+        ];
+        let (_, location) = login_redirect_for(&ctx, "/app", &on_control_plane).await;
+        assert_eq!(location.as_deref(), Some(RELATIVE_LOGIN));
+    }
+
+    /// Only a navigation is redirected: a websocket upgrade and a no-cors
+    /// fetch, though they accept HTML, get the 401.
+    #[tokio::test]
+    async fn unbound_host_other_fetch_modes_get_401() {
+        let (ctx, _db) = unbound_context(false).await;
+        for mode in ["websocket", "no-cors", "same-origin"] {
+            let headers = [
+                ("host", UNBOUND_HOST),
+                NAVIGATION[0],
+                ("sec-fetch-mode", mode),
+            ];
+            assert_eq!(
+                login_redirect_for(&ctx, "/app", &headers).await,
+                (StatusCode::UNAUTHORIZED, None),
+                "{mode}"
+            );
+        }
+    }
+
+    /// A cluster peer's forwarded request, a plain-HTTP loopback
+    /// listener's, an IP-literal Host and a failed target lookup are not on
+    /// an unbound host: each keeps the answer it had.
+    #[tokio::test]
+    async fn requests_outside_an_unbound_host_keep_the_old_answer() {
+        let (ctx, db) = unbound_context(false).await;
+        let nav = |host: &'static str| [("host", host), NAVIGATION[0], NAVIGATION[1]];
+        let request = |host: &'static str| scoped_request(&Method::GET, "/app", &nav(host));
+
+        let mut peer = request(UNBOUND_HOST);
+        peer.extensions_mut().insert(ClusterPeer {
+            node_id: NodeId(Uuid::new_v4()),
+        });
+        assert!(!is_unbound_host(&ctx, &peer).await);
+        assert_eq!(
+            login_redirect_on(&ctx, peer).await,
+            (StatusCode::TEMPORARY_REDIRECT, Some(RELATIVE_LOGIN.into()))
+        );
+
+        let mut plain = request(UNBOUND_HOST);
+        plain.extensions_mut().insert(PlainHttpListener(true));
+        assert!(!is_unbound_host(&ctx, &plain).await);
+        assert_eq!(
+            login_redirect_on(&ctx, plain).await,
+            (StatusCode::TEMPORARY_REDIRECT, Some(RELATIVE_LOGIN.into()))
+        );
+
+        for host in ["192.0.2.1:8443", "[2001:db8::1]:8443", "127.0.0.1"] {
+            assert!(!is_unbound_host(&ctx, &request(host)).await, "{host}");
+            assert_eq!(
+                login_redirect_on(&ctx, request(host)).await,
+                (StatusCode::TEMPORARY_REDIRECT, Some(RELATIVE_LOGIN.into())),
+                "{host}"
+            );
+        }
+
+        // Positive control: the same request on the unbound host is
+        // redirected to the control plane.
+        assert!(is_unbound_host(&ctx, &request(UNBOUND_HOST)).await);
+
+        // With the target lookup failing, nothing is known about the host:
+        // not unbound, and the login redirect is the plain 401.
+        db.execute_unprepared("DROP TABLE targets").await.unwrap();
+        assert!(!is_unbound_host(&ctx, &request(UNBOUND_HOST)).await);
+        assert_eq!(
+            login_redirect_on(&ctx, request(UNBOUND_HOST)).await,
             (StatusCode::UNAUTHORIZED, None)
         );
     }

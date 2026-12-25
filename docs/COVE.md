@@ -827,12 +827,29 @@ placed outside `external_host`. A cluster peer's forwarded request is not
 refused.
 
 With `http.serve_unbound_http_targets: true`, an unbound target on such a
-subdomain can no longer be signed into there.
+subdomain is served there, but it cannot be signed into there: the sign-in
+routes answer 404 on that host.
+
+What an unauthenticated request on such a host gets depends on how it is made:
+
+- A page navigation (GET) is redirected to
+  `https://<control-plane>/@warpgate#/login`, with no `next`. The address is
+  built from `http.external_host` (or `external_host`), never from the
+  request's Host.
+- A POST gets the relative redirect, `/@warpgate#/login?next=...`, which
+  answers 404 there.
+- A fetch or XHR gets 401.
+
+The session cookie is host-only (a `__Host-` cookie) and never reaches the
+unbound host, so after signing in the user lands on the control plane, not
+back on the unbound host. Anyone who needs to be signed in on such a host
+needs it bound to a target.
 
 A deployment whose cove web UI is served on a host under `external_host` that
 is not cove's registered (bound) target, with `warpgate_public_url` unset,
-would start sign-in on a host that answers 404. Bind that host to the target
-or set `warpgate_public_url`.
+sends a sign-in there to the control plane's login page, and the user does not
+come back to the cove web UI. Bind that host to the target or set
+`warpgate_public_url`.
 
 "Under" means `external_host` itself or a subdomain of it, on whole DNS
 labels (`session_cookie_base_host`); nothing is derived from a parent domain.
