@@ -40,6 +40,9 @@
         "patch",
         "pin"
       ],
+      "matchPackageNames": [
+        "!/^openssl/"
+      ],
       "groupName": "Rust patch updates",
       "description": "One weekly bundle per ecosystem and update type: patch bundles can be merged on green CI, minor bundles wait for review."
     },
@@ -123,10 +126,26 @@
         "patch",
         "pin"
       ],
+      "matchPackageNames": [
+        "!/^openssl/"
+      ],
       "minimumReleaseAge": "3 days",
       "addLabels": [
         "patch-bundle"
       ],
+      "automerge": false,
+      "minimumReleaseAgeBehaviour": "timestamp-required"
+    },
+    {
+      "description": "A patch of the openssl crates can bring a new major OpenSSL (openssl-sys 0.9.119 takes openssl-src from 300.x to 400.x), so they get their own PR without the patch-bundle label: a person reviews it, and tries RDP's legacy TLS profiles.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "/^openssl/"
+      ],
+      "groupName": "OpenSSL",
+      "minimumReleaseAge": "3 days",
       "automerge": false,
       "minimumReleaseAgeBehaviour": "timestamp-required"
     },
