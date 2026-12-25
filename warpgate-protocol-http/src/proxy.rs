@@ -1904,7 +1904,7 @@ mod tests {
             description: Set(String::new()),
             target_id: Set(target_id),
             uses_left: Set(Some(2)),
-            self_service: Set(false),
+            origin: Set(Ticket::TicketOrigin::AdminIssued),
             expiry: Set(None),
             created: Set(time::OffsetDateTime::now_utc()),
         }

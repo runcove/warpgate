@@ -1086,7 +1086,7 @@ pub(crate) async fn seed_ticket(
         description: Set(String::new()),
         target_id: Set(target_id),
         uses_left: Set(uses_left),
-        self_service: Set(false),
+        origin: Set(Ticket::TicketOrigin::AdminIssued),
         expiry: Set(expiry),
         created: Set(OffsetDateTime::now_utc()),
     })
@@ -2384,10 +2384,44 @@ mod ticket_deletion {
         session_id: UserSessionId,
         ticket_id: Uuid,
     ) -> Result<(), WarpgateError> {
+        open_under_ticket_as(db, session_id, ticket_id, Uuid::new_v4(), Uuid::new_v4()).await
+    }
+
+    /// [`open_under_ticket`] for a given user and target, which a role-access
+    /// ticket's check of the user's roles needs.
+    async fn open_under_ticket_as(
+        db: &DatabaseConnection,
+        session_id: UserSessionId,
+        ticket_id: Uuid,
+        user_id: Uuid,
+        target_id: Uuid,
+    ) -> Result<(), WarpgateError> {
+        open_as(db, session_id, Some(ticket_id), false, user_id, target_id).await
+    }
+
+    /// Registers a target session with no ticket, admitted on the user's role
+    /// access to the target.
+    async fn open_on_role_access_as(
+        db: &DatabaseConnection,
+        session_id: UserSessionId,
+        user_id: Uuid,
+        target_id: Uuid,
+    ) -> Result<(), WarpgateError> {
+        open_as(db, session_id, None, true, user_id, target_id).await
+    }
+
+    async fn open_as(
+        db: &DatabaseConnection,
+        session_id: UserSessionId,
+        ticket_id: Option<Uuid>,
+        role_access: bool,
+        user_id: Uuid,
+        target_id: Uuid,
+    ) -> Result<(), WarpgateError> {
         use warpgate_common::{Target, TargetHTTPOptions, TargetOptions, TargetSessionId, Tls};
 
         let target = Target {
-            id: Uuid::new_v4(),
+            id: target_id,
             name: "web".into(),
             description: String::new(),
             allow_roles: vec![],
@@ -2417,14 +2451,80 @@ mod ticket_deletion {
             session_id,
             &target,
             None,
-            Some(ticket_id),
+            ticket_id,
+            role_access,
             &AuthStateUserInfo {
-                id: Uuid::new_v4(),
+                id: user_id,
                 username: "alice".into(),
             },
         )
         .await
         .map(|_| ())
+    }
+
+    /// A seeded ticket of the given origin, with a role that grants its target
+    /// held by its user. Returns the ticket, the user, the target and the role.
+    async fn ticket_with_the_users_role(
+        db: &DatabaseConnection,
+        origin: Ticket::TicketOrigin,
+    ) -> (Uuid, Uuid, Uuid, Uuid) {
+        use warpgate_db_entities::{Role, TargetRoleAssignment, UserRoleAssignment};
+
+        let ticket_id = seed_ticket(db, None, None).await;
+        let ticket = Ticket::Entity::find_by_id(ticket_id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        Ticket::ActiveModel {
+            id: Set(ticket_id),
+            origin: Set(origin),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+
+        let role_id = Uuid::new_v4();
+        Role::ActiveModel {
+            id: Set(role_id),
+            name: Set(format!("role-{role_id}")),
+            description: Set(String::new()),
+            is_default: Set(false),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(ticket.target_id),
+            role_id: Set(role_id),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        UserRoleAssignment::ActiveModel {
+            user_id: Set(ticket.user_id),
+            role_id: Set(role_id),
+            granted_at: Set(Some(OffsetDateTime::now_utc())),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        (ticket_id, ticket.user_id, ticket.target_id, role_id)
+    }
+
+    async fn set_role_revoked(db: &DatabaseConnection, user_id: Uuid, role_id: Uuid, on: bool) {
+        warpgate_db_entities::UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            revoked_at: Set(on.then(OffsetDateTime::now_utc)),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
     }
 
     async fn target_session_rows(db: &DatabaseConnection, id: UserSessionId) -> usize {
@@ -2459,6 +2559,222 @@ mod ticket_deletion {
             "{opened:?}",
         );
         assert_eq!(target_session_rows(&db, session).await, 0);
+    }
+
+    /// A session under a role-access ticket is refused, and leaves no target
+    /// session, once the user's role that grants the target is revoked; it is
+    /// admitted while the role is held. An admin-approved or admin-issued
+    /// ticket is not tied to the role and is admitted either way.
+    #[tokio::test]
+    async fn a_role_access_ticket_opens_a_session_only_while_the_user_holds_the_role() {
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        let db = migrated_db().await;
+
+        for (origin, needs_role) in [
+            (TicketOrigin::RoleAccess, true),
+            (TicketOrigin::AdminApproved, false),
+            (TicketOrigin::AdminIssued, false),
+        ] {
+            let (ticket_id, user_id, target_id, role_id) =
+                ticket_with_the_users_role(&db, origin).await;
+            let session = bare_user_session(&db).await;
+
+            set_role_revoked(&db, user_id, role_id, true).await;
+            let revoked = open_under_ticket_as(&db, session, ticket_id, user_id, target_id).await;
+            if needs_role {
+                assert!(
+                    matches!(revoked, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+                    "{origin:?}: {revoked:?}",
+                );
+                assert_eq!(target_session_rows(&db, session).await, 0, "{origin:?}");
+
+                set_role_revoked(&db, user_id, role_id, false).await;
+                open_under_ticket_as(&db, session, ticket_id, user_id, target_id)
+                    .await
+                    .unwrap();
+            } else {
+                revoked.unwrap();
+            }
+            assert_eq!(target_session_rows(&db, session).await, 1, "{origin:?}");
+        }
+    }
+
+    /// Removing the role from the target, not only revoking it from the user,
+    /// refuses the open: for a role-access ticket and for a session admitted
+    /// on role access with no ticket. Putting the role back admits it again.
+    #[tokio::test]
+    async fn a_session_is_refused_once_the_role_is_removed_from_the_target() {
+        use warpgate_db_entities::TargetRoleAssignment;
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        let db = migrated_db().await;
+        let (ticket_id, user_id, target_id, role_id) =
+            ticket_with_the_users_role(&db, TicketOrigin::RoleAccess).await;
+        let ticket_session = bare_user_session(&db).await;
+        let ticketless_session = bare_user_session(&db).await;
+
+        TargetRoleAssignment::Entity::delete_many()
+            .filter(TargetRoleAssignment::Column::TargetId.eq(target_id))
+            .filter(TargetRoleAssignment::Column::RoleId.eq(role_id))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        let by_ticket =
+            open_under_ticket_as(&db, ticket_session, ticket_id, user_id, target_id).await;
+        assert!(
+            matches!(by_ticket, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+            "{by_ticket:?}",
+        );
+        let by_role = open_on_role_access_as(&db, ticketless_session, user_id, target_id).await;
+        assert!(
+            matches!(by_role, Err(WarpgateError::InvalidTarget)),
+            "{by_role:?}",
+        );
+        assert_eq!(target_session_rows(&db, ticket_session).await, 0);
+        assert_eq!(target_session_rows(&db, ticketless_session).await, 0);
+
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(target_id),
+            role_id: Set(role_id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        open_under_ticket_as(&db, ticket_session, ticket_id, user_id, target_id)
+            .await
+            .unwrap();
+        open_on_role_access_as(&db, ticketless_session, user_id, target_id)
+            .await
+            .unwrap();
+    }
+
+    /// A session admitted on role access with no ticket is refused, and
+    /// leaves no target session, once the role is revoked; it is admitted
+    /// while the role is held.
+    #[tokio::test]
+    async fn a_role_access_session_without_a_ticket_opens_only_while_the_user_holds_the_role() {
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        let db = migrated_db().await;
+        let (_, user_id, target_id, role_id) =
+            ticket_with_the_users_role(&db, TicketOrigin::RoleAccess).await;
+        let session = bare_user_session(&db).await;
+
+        set_role_revoked(&db, user_id, role_id, true).await;
+        let revoked = open_on_role_access_as(&db, session, user_id, target_id).await;
+        assert!(
+            matches!(revoked, Err(WarpgateError::InvalidTarget)),
+            "{revoked:?}",
+        );
+        assert_eq!(target_session_rows(&db, session).await, 0);
+
+        set_role_revoked(&db, user_id, role_id, false).await;
+        open_on_role_access_as(&db, session, user_id, target_id)
+            .await
+            .unwrap();
+        assert_eq!(target_session_rows(&db, session).await, 1);
+    }
+
+    async fn set_role_expiry(
+        db: &DatabaseConnection,
+        user_id: Uuid,
+        role_id: Uuid,
+        expires_at: Option<OffsetDateTime>,
+    ) {
+        warpgate_db_entities::UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            expires_at: Set(expires_at),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+    }
+
+    /// A role that has just expired is refused, for a role-access ticket and
+    /// for role access with no ticket; one expiring later is admitted.
+    #[tokio::test]
+    async fn a_session_is_refused_once_the_role_has_expired() {
+        use time::Duration;
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        let db = migrated_db().await;
+        let (ticket_id, user_id, target_id, role_id) =
+            ticket_with_the_users_role(&db, TicketOrigin::RoleAccess).await;
+        let session = bare_user_session(&db).await;
+
+        set_role_expiry(
+            &db,
+            user_id,
+            role_id,
+            Some(OffsetDateTime::now_utc() - Duration::milliseconds(1)),
+        )
+        .await;
+        let by_ticket = open_under_ticket_as(&db, session, ticket_id, user_id, target_id).await;
+        assert!(
+            matches!(by_ticket, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+            "{by_ticket:?}",
+        );
+        let by_role = open_on_role_access_as(&db, session, user_id, target_id).await;
+        assert!(
+            matches!(by_role, Err(WarpgateError::InvalidTarget)),
+            "{by_role:?}",
+        );
+        assert_eq!(target_session_rows(&db, session).await, 0);
+
+        set_role_expiry(
+            &db,
+            user_id,
+            role_id,
+            Some(OffsetDateTime::now_utc() + Duration::hours(1)),
+        )
+        .await;
+        open_on_role_access_as(&db, session, user_id, target_id)
+            .await
+            .unwrap();
+    }
+
+    /// The expiry is compared with the time the clock given to
+    /// `has_active_access_locked_at` reads: a clock reading before the expiry
+    /// admits, and one reading at the expiry or after it refuses (expired at
+    /// its instant, as the sweep counts it). This does not show that the
+    /// clock is read after the row lock is taken; the real-backend test in
+    /// `tests/test_ticket_row_lock.py` covers that.
+    #[tokio::test]
+    async fn the_locked_access_check_compares_expiry_with_the_clock_it_is_given() {
+        use sea_orm::TransactionTrait;
+        use time::Duration;
+        use warpgate_db_entities::Ticket::TicketOrigin;
+        use warpgate_db_entities::UserRoleAssignment;
+
+        let db = migrated_db().await;
+        let (_, user_id, target_id, role_id) =
+            ticket_with_the_users_role(&db, TicketOrigin::RoleAccess).await;
+        let expires_at = OffsetDateTime::now_utc() + Duration::hours(1);
+        set_role_expiry(&db, user_id, role_id, Some(expires_at)).await;
+
+        let held_at = |clock_reads: OffsetDateTime| {
+            let db = db.clone();
+            async move {
+                let transaction = db.begin().await.unwrap();
+                let held = UserRoleAssignment::Entity::has_active_access_locked_at(
+                    &transaction,
+                    user_id,
+                    target_id,
+                    || clock_reads,
+                )
+                .await
+                .unwrap();
+                transaction.rollback().await.unwrap();
+                held
+            }
+        };
+        assert!(held_at(expires_at - Duration::nanoseconds(1)).await);
+        assert!(!held_at(expires_at).await);
+        assert!(!held_at(expires_at + Duration::seconds(50)).await);
     }
 
     /// The other order: the open committed first, so the delete finds the

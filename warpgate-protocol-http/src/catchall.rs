@@ -123,7 +123,9 @@ pub async fn catchall_endpoint(
     // is still running (a websocket, a streamed body) without closing the
     // browser session. A request admitted by the public bypass (a ticket with
     // no ticket id, anonymous or logged in) is watched too, and ends when the
-    // target stops being public. A real ticket, a token or a peer has no role
+    // target stops being public. A real ticket auto-approved on the user's
+    // role access is watched like a role-based request and ends when that
+    // access is removed; an admin-issued ticket, a token or a peer has no role
     // or public rule: it is held to the target's host binding alone.
     let close_rx = watch_admitted_live_stream(
         ctx.services(),
@@ -731,8 +733,9 @@ async fn get_target_for_request(
 
 /// Registers the request for revocation by the rule that admitted it: a
 /// logged-in user is role-based, a ticket session with no ticket id came
-/// through the public bypass (anonymous or logged in) and is public, and
-/// anything else (a real ticket, a token, a peer) has no role or public rule
+/// through the public bypass (anonymous or logged in) and is public, a real ticket
+/// auto-approved on role access follows the role, and anything
+/// else (any other ticket, a token, a peer) has no role or public rule
 /// and is registered binding-only, so that only a change of the target's host
 /// binding ends it (deleting the ticket or token is what cuts it otherwise).
 /// `opened_binding` is the target's host binding the request was admitted
@@ -755,6 +758,13 @@ async fn watch_admitted_live_stream(
         }) => {
             watch_public_live_stream(services, close_rx, *user_id, target_id, opened_binding).await
         }
+        RequestAuthorization::Session(SessionAuthorization::Ticket {
+            user_id,
+            ticket_id: Some(ticket_id),
+            ..
+        }) if ticket_follows_role_access(services, *ticket_id).await? => {
+            watch_live_stream(services, close_rx, *user_id, target_id, opened_binding).await
+        }
         RequestAuthorization::Session(SessionAuthorization::Ticket { user_id, .. })
         | RequestAuthorization::UserToken { user_id, .. } => {
             watch_binding_only_live_stream(services, close_rx, *user_id, target_id, opened_binding)
@@ -772,6 +782,24 @@ async fn watch_admitted_live_stream(
                 opened_binding,
             )
             .await
+        }
+    }
+}
+
+/// Whether the ticket was auto-approved on the user's role access, so that a
+/// request it admitted ends with that access like a role-admitted one. A
+/// ticket that is gone refuses the request with 403, as a ticket session's
+/// next request would. Fails closed: a lookup that errors refuses the request.
+async fn ticket_follows_role_access(services: &Services, ticket_id: Uuid) -> poem::Result<bool> {
+    match warpgate_db_entities::Ticket::origin_by_id(&services.db, ticket_id).await {
+        Ok(Some(origin)) => Ok(origin == warpgate_db_entities::Ticket::TicketOrigin::RoleAccess),
+        Ok(None) => {
+            warn!(%ticket_id, "The ticket of a request is gone; refusing");
+            Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
+        }
+        Err(error) => {
+            warn!(%error, %ticket_id, "Could not read the origin of the ticket; refusing");
+            Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
         }
     }
 }
@@ -877,19 +905,22 @@ mod live_stream_tests {
     //! checked again, and refused if that check fails or errors.
 
     use sea_orm::ActiveValue::Set;
-    use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection};
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait};
     use uuid::Uuid;
     use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
     use warpgate_core::ConfigProvider;
     use warpgate_core::live_streams::LiveStreamKind;
     use warpgate_db_entities::Target::TargetKind;
-    use warpgate_db_entities::{Role, Target, TargetRoleAssignment, User, UserRoleAssignment};
+    use warpgate_db_entities::Ticket::TicketOrigin;
+    use warpgate_db_entities::{
+        Role, Target, TargetRoleAssignment, Ticket, User, UserRoleAssignment,
+    };
 
     use super::{
         ticket_session_bound_host, ticket_target_served_on_host, unbound_targets_served_on_host,
         watch_admitted_live_stream, watch_live_stream, watch_public_live_stream,
     };
-    use crate::test_db::{memory_db, services};
+    use crate::test_db::{insert_user, memory_db, services};
 
     async fn deregistered(services: &warpgate_core::Services) -> bool {
         for _ in 0..100 {
@@ -1296,6 +1327,29 @@ mod live_stream_tests {
         assert!(deregistered(&services).await);
     }
 
+    /// An admin-issued ticket row for `user_id` (created if need be) on
+    /// `target_id`: the ticket a request's session is admitted by must exist,
+    /// or the request is refused.
+    async fn admin_ticket(db: &DatabaseConnection, user_id: Uuid, target_id: Uuid) -> Uuid {
+        insert_user(db, user_id, &format!("user-{user_id}")).await;
+        let ticket_id = Uuid::new_v4();
+        Ticket::ActiveModel {
+            id: Set(ticket_id),
+            secret_hash: Set(format!("hash-{ticket_id}")),
+            user_id: Set(user_id),
+            description: Set(String::new()),
+            target_id: Set(target_id),
+            uses_left: Set(None),
+            origin: Set(TicketOrigin::AdminIssued),
+            expiry: Set(None),
+            created: Set(time::OffsetDateTime::now_utc()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        ticket_id
+    }
+
     /// A request a real ticket admitted is registered binding-only, under its
     /// own user and the binding it opened against.
     #[tokio::test]
@@ -1303,11 +1357,12 @@ mod live_stream_tests {
         let db = memory_db().await;
         let services = services(db.clone()).await;
         let target_id = public_target(&db).await;
+        let ticket_id = admin_ticket(&db, TICKET_USER, target_id).await;
         let (_session, close_rx) = tokio::sync::broadcast::channel(1);
 
         let watched = watch_admitted_live_stream(
             &services,
-            &ticket(TICKET_USER, Some(Uuid::new_v4()), target_id),
+            &ticket(TICKET_USER, Some(ticket_id), target_id),
             close_rx,
             target_id,
             None,
@@ -1323,6 +1378,135 @@ mod live_stream_tests {
                 LiveStreamKind::BindingOnly,
                 None
             )])
+        );
+    }
+
+    /// A request whose ticket no longer exists is refused with 403 and
+    /// registers nothing: it is not watched by its host binding alone.
+    #[tokio::test]
+    async fn a_ticket_session_whose_ticket_is_gone_is_refused() {
+        let db = memory_db().await;
+        let services = services(db.clone()).await;
+        let target_id = public_target(&db).await;
+        let (_session, close_rx) = tokio::sync::broadcast::channel(1);
+
+        let watched = watch_admitted_live_stream(
+            &services,
+            &ticket(TICKET_USER, Some(Uuid::new_v4()), target_id),
+            close_rx,
+            target_id,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            watched.err().map(|e| e.status()),
+            Some(poem::http::StatusCode::FORBIDDEN)
+        );
+        assert!(deregistered(&services).await);
+    }
+
+    /// A request a ticket auto-approved on role access admitted is watched by
+    /// role: removing the role ends it, where an admin-issued ticket's stays.
+    #[tokio::test]
+    async fn a_role_access_ticket_stream_ends_when_the_role_is_removed() {
+        let db = memory_db().await;
+        let services = services(db.clone()).await;
+        let target_id = public_target(&db).await;
+        let user_id = Uuid::new_v4();
+        User::ActiveModel {
+            id: Set(user_id),
+            username: Set(format!("user-{user_id}")),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::Value::Null),
+            rate_limit_bytes_per_second: Set(None),
+            ldap_server_id: Set(None),
+            ldap_object_uuid: Set(None),
+            allowed_ip_ranges: Set(serde_json::Value::Null),
+            creator_user_id: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let role_id = Uuid::new_v4();
+        Role::ActiveModel {
+            id: Set(role_id),
+            name: Set(format!("role-{role_id}")),
+            description: Set(String::new()),
+            is_default: Set(false),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            granted_at: Set(Some(time::OffsetDateTime::now_utc())),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(target_id),
+            role_id: Set(role_id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let mut closers = Vec::new();
+        let mut tickets = Vec::new();
+        for origin in [TicketOrigin::RoleAccess, TicketOrigin::AdminIssued] {
+            let ticket_id = Uuid::new_v4();
+            Ticket::ActiveModel {
+                id: Set(ticket_id),
+                secret_hash: Set(format!("hash-{ticket_id}")),
+                user_id: Set(user_id),
+                description: Set(String::new()),
+                target_id: Set(target_id),
+                uses_left: Set(None),
+                origin: Set(origin),
+                expiry: Set(None),
+                created: Set(time::OffsetDateTime::now_utc()),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            tickets.push(ticket_id);
+        }
+        // The browser sessions stay open for the whole test: dropping one's
+        // sender would end its stream whatever the roles say.
+        let mut sessions = Vec::new();
+        for ticket_id in tickets {
+            let (session, close_rx) = tokio::sync::broadcast::channel(1);
+            sessions.push(session);
+            let watched = watch_admitted_live_stream(
+                &services,
+                &ticket(user_id, Some(ticket_id), target_id),
+                close_rx,
+                target_id,
+                None,
+            )
+            .await
+            .unwrap();
+            closers.push(watched);
+        }
+        let [mut role_access_rx, mut admin_rx] = <[_; 2]>::try_from(closers).ok().unwrap();
+
+        UserRoleAssignment::Entity::delete_by_id((user_id, role_id))
+            .exec(&db)
+            .await
+            .unwrap();
+        services.reauthorize_live_streams().await.unwrap();
+
+        let ended =
+            tokio::time::timeout(std::time::Duration::from_secs(5), role_access_rx.recv()).await;
+        assert!(matches!(ended, Ok(Ok(()))), "the role-access stream stayed");
+        assert_eq!(
+            admin_rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty),
+            "the admin-issued ticket's stream was ended"
         );
     }
 
@@ -1368,11 +1552,12 @@ mod live_stream_tests {
         let db = memory_db().await;
         let services = services(db.clone()).await;
         let target_id = public_target(&db).await;
+        let ticket_id = admin_ticket(&db, TICKET_USER, target_id).await;
         let (_session, close_rx) = tokio::sync::broadcast::channel(1);
 
         let watched = watch_admitted_live_stream(
             &services,
-            &ticket(TICKET_USER, Some(Uuid::new_v4()), target_id),
+            &ticket(TICKET_USER, Some(ticket_id), target_id),
             close_rx,
             target_id,
             Some("old.example".into()),

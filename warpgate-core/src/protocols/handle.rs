@@ -212,8 +212,25 @@ impl WarpgateServerHandle {
         &self,
         approved: ApprovedTarget<O>,
     ) -> Result<AdmittedTarget<O>, WarpgateError> {
+        // The approval can take as long as an administrator does, so the
+        // grant a ticket gave, or the user's role access, when the session
+        // started may be gone. They are re-checked inside the transaction
+        // that records the session (`TargetSession::open_or_lookup`), not
+        // before it, so a change cannot slip in between. Revoking a role and
+        // removing it from a target are ordered by the row lock that check
+        // takes; a role's expiry is not, and is caught by comparing its
+        // expiry with a time read after that lock is held.
         self.stamp_target_session_identity(&approved).await?;
-        let id = self.open_target_session_row(&approved).await?;
+        let id = self
+            .open_target_session_row(&approved)
+            .await
+            .inspect_err(|error| {
+                if let (Some(ticket_id), WarpgateError::InvalidTicket(_) | WarpgateError::TicketExpired(_)) =
+                    (approved.ticket_id(), error)
+                {
+                    warn!(%ticket_id, "Approved session refused: its ticket no longer grants the target");
+                }
+            })?;
         Ok(AdmittedTarget { id, approved })
     }
 
@@ -263,9 +280,23 @@ impl WarpgateServerHandle {
             authorization.target(),
             self.node_owned.then_some(self.node_id),
             authorization.ticket_id(),
+            authorization.role_access(),
             authorization.user_info(),
         )
-        .await?;
+        .await
+        .inspect_err(|error| {
+            if let (None, true, WarpgateError::InvalidTarget) = (
+                authorization.ticket_id(),
+                authorization.role_access(),
+                error,
+            ) {
+                warn!(
+                    user_id = %authorization.user_info().id,
+                    target_id = %authorization.target().id,
+                    "Session refused: the user no longer holds a role that grants the target"
+                );
+            }
+        })?;
 
         let target_session = match outcome {
             TargetSessionOpenOutcome::Created(model) => {
@@ -700,6 +731,126 @@ mod sign_in_completion_tests {
                 Protocol::Ssh,
             ))
             .await
+    }
+
+    /// Stores `target` and grants `user` access to it through a role.
+    async fn grant_role_access(db: &DatabaseConnection, user_id: Uuid, target: &Target) -> Uuid {
+        use warpgate_db_entities::Target::TargetKind;
+        use warpgate_db_entities::{Role, TargetRoleAssignment, UserRoleAssignment};
+
+        warpgate_db_entities::Target::Entity::insert(warpgate_db_entities::Target::ActiveModel {
+            id: Set(target.id),
+            name: Set(target.name.clone()),
+            description: Set(String::new()),
+            kind: Set(TargetKind::Http),
+            options: Set(serde_json::Value::Null),
+            rate_limit_bytes_per_second: Set(None),
+            group_id: Set(None),
+            ticket_max_duration_seconds: Set(None),
+            ticket_requests_disabled: Set(false),
+            ticket_require_approval: Set(false),
+            ticket_max_uses: Set(None),
+            require_approval: Set(false),
+            creator_user_id: Set(None),
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        let role_id = Uuid::new_v4();
+        Role::ActiveModel {
+            id: Set(role_id),
+            name: Set(format!("role-{role_id}")),
+            description: Set(String::new()),
+            is_default: Set(false),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(target.id),
+            role_id: Set(role_id),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            granted_at: Set(Some(time::OffsetDateTime::now_utc())),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        role_id
+    }
+
+    async fn start_on_role_access(
+        handle: &Arc<Mutex<WarpgateServerHandle>>,
+        user: &AuthStateUserInfo,
+        target: &Target,
+    ) -> Result<crate::TargetSessionStart<warpgate_common::TargetOptions>, WarpgateError> {
+        handle
+            .lock()
+            .await
+            .start_target_session(crate::TargetAuthorization::for_test_role_access(
+                user.clone(),
+                target.clone(),
+                Protocol::Ssh,
+            ))
+            .await
+    }
+
+    /// A session authorized on the user's role access (no ticket) is recorded
+    /// while the role is held. Once the role is revoked, a new session for the
+    /// target is refused with no row written, while the session that already
+    /// has its row is looked up as before.
+    #[tokio::test]
+    async fn a_role_access_session_is_not_created_once_the_role_is_revoked() {
+        let f = fixture().await;
+        let target = http_target(false, false);
+        let role_id = grant_role_access(&f.db, f.user.id, &target).await;
+        let (first, _) = f.sign_in_from(INSIDE).await;
+        let (second, _) = f.sign_in_from(INSIDE).await;
+
+        let started = start_on_role_access(&first, &f.user, &target).await;
+        assert!(
+            matches!(started, Ok(crate::TargetSessionStart::Started(_))),
+            "{}",
+            started.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+
+        warpgate_db_entities::UserRoleAssignment::ActiveModel {
+            user_id: Set(f.user.id),
+            role_id: Set(role_id),
+            revoked_at: Set(Some(time::OffsetDateTime::now_utc())),
+            ..Default::default()
+        }
+        .update(&f.db)
+        .await
+        .unwrap();
+
+        let refused = start_on_role_access(&second, &f.user, &target).await;
+        assert!(
+            matches!(refused, Err(WarpgateError::InvalidTarget)),
+            "{}",
+            refused.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+        let second_id = second.lock().await.user_session_id();
+        assert!(
+            !TargetSession::is_open(&f.db, second_id, target.id)
+                .await
+                .unwrap()
+        );
+
+        // The row that already exists is only looked up.
+        let again = start_on_role_access(&first, &f.user, &target).await;
+        assert!(
+            matches!(again, Ok(crate::TargetSessionStart::Started(_))),
+            "{}",
+            again.err().map(|e| e.to_string()).unwrap_or_default()
+        );
     }
 
     /// An anonymous visitor of a public target names no user, so there is

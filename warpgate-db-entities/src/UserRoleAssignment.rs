@@ -1,8 +1,8 @@
 use poem_openapi::Object;
 use sea_orm::ActiveValue::Set;
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::IntoIden;
-use sea_orm::Condition;
+use sea_orm::sea_query::{IntoIden, Query, SelectStatement};
+use sea_orm::{Condition, ConnectionTrait, DatabaseBackend, DatabaseTransaction};
 use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -51,6 +51,104 @@ impl Entity {
         Self::find().filter(Self::active_condition(Entity.into_iden()))
     }
 
+    /// Whether `user_id` holds an active role that grants `target_id`, read
+    /// with a row lock held until `transaction` completes.
+    ///
+    /// On PostgreSQL/MySQL/MariaDB the lock makes a concurrent revoke (an
+    /// update of the `user_roles` row) or removal of the role from the target
+    /// (a delete of the `target_roles` row) wait for `transaction`, so
+    /// whatever it triggers afterwards finds what `transaction` wrote.
+    ///
+    /// Expiry is the exception: no write marks it, so the lock does not
+    /// order it. The select leaves expiry out and the time is read only once
+    /// the lock is held (the wait can last as long as the backend's lock
+    /// timeout, 50 s on MySQL, longer than the expiry sweep's window); a
+    /// grant is active while `expires_at` is unset or after that time, as in
+    /// [`Self::active_condition`].
+    ///
+    /// The lock is shared (`FOR SHARE`) on PostgreSQL. It is exclusive
+    /// (`FOR UPDATE`) on MySQL and MariaDB: sea-query prints a shared lock as
+    /// `FOR SHARE` for both, which MariaDB does not accept, while `FOR UPDATE`
+    /// is valid on both. The lock also covers the `target_roles` row, which
+    /// every user opening that target through that role locks, so on MySQL
+    /// and MariaDB those opens wait for each other until commit; the cost is
+    /// throughput on a busy shared target, not correctness.
+    ///
+    /// SQLite has no row locks and sea-query drops the clause; there the
+    /// caller must already hold the database write lock (a prior write in
+    /// `transaction`), which keeps every other writer out until commit.
+    pub async fn has_active_access_locked(
+        transaction: &DatabaseTransaction,
+        user_id: Uuid,
+        target_id: Uuid,
+    ) -> Result<bool, DbErr> {
+        Self::has_active_access_locked_at(transaction, user_id, target_id, OffsetDateTime::now_utc)
+            .await
+    }
+
+    /// [`Self::has_active_access_locked`] with the clock given, called once
+    /// the locked select has returned. A test uses it to put the time after
+    /// an expiry the select could not have seen.
+    pub async fn has_active_access_locked_at(
+        transaction: &DatabaseTransaction,
+        user_id: Uuid,
+        target_id: Uuid,
+        clock: impl FnOnce() -> OffsetDateTime,
+    ) -> Result<bool, DbErr> {
+        let backend = transaction.get_database_backend();
+        let query = Self::active_access_locked_statement(backend, user_id, target_id);
+        let rows = transaction.query_all(backend.build(&query)).await?;
+        let expiries = rows
+            .iter()
+            .map(|row| row.try_get_by_index::<Option<OffsetDateTime>>(0))
+            .collect::<Result<Vec<_>, _>>()?;
+        // After the select: see above.
+        Ok(any_unexpired(expiries, clock()))
+    }
+
+    /// The select behind [`Self::has_active_access_locked`], with the row-lock
+    /// clause `backend` needs. It returns each unrevoked grant's `expires_at`;
+    /// expiry is judged by the caller against a time read after the lock.
+    fn active_access_locked_statement(
+        backend: DatabaseBackend,
+        user_id: Uuid,
+        target_id: Uuid,
+    ) -> SelectStatement {
+        use crate::TargetRoleAssignment;
+
+        let mut query = Query::select();
+        query
+            .column((Entity, Column::ExpiresAt))
+            .from(Entity)
+            .inner_join(
+                TargetRoleAssignment::Entity,
+                Expr::col((Entity, Column::RoleId)).equals((
+                    TargetRoleAssignment::Entity,
+                    TargetRoleAssignment::Column::RoleId,
+                )),
+            )
+            .and_where(Expr::col((Entity, Column::RevokedAt)).is_null())
+            .and_where(Expr::col((Entity, Column::UserId)).eq(user_id))
+            .and_where(
+                Expr::col((
+                    TargetRoleAssignment::Entity,
+                    TargetRoleAssignment::Column::TargetId,
+                ))
+                .eq(target_id),
+            );
+        match backend {
+            DatabaseBackend::Postgres => {
+                query.lock_shared();
+            }
+            DatabaseBackend::MySql => {
+                query.lock_exclusive();
+            }
+            // No row locks: sea-query leaves the clause out.
+            DatabaseBackend::Sqlite => {}
+        }
+        query
+    }
+
     pub async fn idempotent_grant(
         db: &DatabaseConnection,
         user_id: Uuid,
@@ -88,6 +186,18 @@ impl Entity {
     }
 }
 
+/// Whether any of the grants with these expiries is unexpired at `now`: one
+/// with no expiry, or one expiring after `now` (a grant is expired at its
+/// expiry instant, as in [`Model::expired`]).
+fn any_unexpired(
+    expiries: impl IntoIterator<Item = Option<OffsetDateTime>>,
+    now: OffsetDateTime,
+) -> bool {
+    expiries
+        .into_iter()
+        .any(|expires_at| expires_at.is_none_or(|expires_at| expires_at > now))
+}
+
 #[derive(Copy, Clone, Debug, EnumIter)]
 pub enum Relation {
     User,
@@ -114,6 +224,10 @@ impl ActiveModelBehavior for ActiveModel {}
 #[cfg(test)]
 mod tests {
     use sea_orm::{DbBackend, QueryTrait, Related};
+    use time::{Duration, OffsetDateTime};
+    use uuid::Uuid;
+
+    use super::{Entity, any_unexpired};
 
     /// Traversing users <-> roles must not surface revoked or expired grants,
     /// or the admin UI would disagree with what authorization allows.
@@ -128,8 +242,53 @@ mod tests {
                 .to_string(),
         ];
         for sql in queries {
-            assert!(sql.contains(r#""user_roles"."revoked_at" IS NULL"#), "{sql}");
-            assert!(sql.contains(r#""user_roles"."expires_at" IS NULL"#), "{sql}");
+            assert!(
+                sql.contains(r#""user_roles"."revoked_at" IS NULL"#),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(r#""user_roles"."expires_at" IS NULL"#),
+                "{sql}"
+            );
         }
+    }
+
+    /// The row lock must be the one each backend accepts: shared on
+    /// PostgreSQL, exclusive on MySQL/MariaDB (which reject sea-query's
+    /// `FOR SHARE`), none on SQLite.
+    #[test]
+    fn locked_access_statement_uses_each_backends_lock() {
+        let user_id = Uuid::nil();
+        let target_id = Uuid::nil();
+        let sql = |backend: DbBackend| {
+            let stmt = Entity::active_access_locked_statement(backend, user_id, target_id);
+            backend.build(&stmt).to_string()
+        };
+
+        let mysql = sql(DbBackend::MySql);
+        assert!(mysql.contains("FOR UPDATE"), "{mysql}");
+        assert!(!mysql.contains("FOR SHARE"), "{mysql}");
+
+        let postgres = sql(DbBackend::Postgres);
+        assert!(postgres.contains("FOR SHARE"), "{postgres}");
+        assert!(!postgres.contains("FOR UPDATE"), "{postgres}");
+
+        let sqlite = sql(DbBackend::Sqlite);
+        assert!(!sqlite.contains("FOR SHARE"), "{sqlite}");
+        assert!(!sqlite.contains("FOR UPDATE"), "{sqlite}");
+    }
+
+    /// A grant is expired at its expiry instant, not after it; one with no
+    /// expiry never is.
+    #[test]
+    fn a_grant_expires_at_its_expiry_instant() {
+        let now = OffsetDateTime::now_utc();
+        let second = Duration::seconds(1);
+        assert!(any_unexpired([None], now));
+        assert!(any_unexpired([Some(now + second)], now));
+        assert!(!any_unexpired([Some(now)], now));
+        assert!(!any_unexpired([Some(now - second)], now));
+        assert!(!any_unexpired([], now));
+        assert!(any_unexpired([Some(now - second), None], now));
     }
 }

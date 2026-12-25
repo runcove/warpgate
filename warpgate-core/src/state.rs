@@ -447,11 +447,17 @@ mod tests {
 
     /// A user that exists, as a completing sign-in requires.
     async fn existing_user(db: &DatabaseConnection) -> AuthStateUserInfo {
+        named_existing_user(db, "alice").await
+    }
+
+    /// [`existing_user`] under another username, for a test that needs more
+    /// than one user (the username is unique).
+    async fn named_existing_user(db: &DatabaseConnection, username: &str) -> AuthStateUserInfo {
         use sea_orm::ActiveValue::Set;
         let id = Uuid::new_v4();
         warpgate_db_entities::User::ActiveModel {
             id: Set(id),
-            username: Set("alice".into()),
+            username: Set(username.into()),
             description: Set(String::new()),
             credential_policy: Set(serde_json::Value::Null),
             rate_limit_bytes_per_second: Set(None),
@@ -465,14 +471,19 @@ mod tests {
         .unwrap();
         AuthStateUserInfo {
             id,
-            username: "alice".into(),
+            username: username.into(),
         }
     }
 
     fn target() -> Target {
+        named_target("web")
+    }
+
+    /// [`target`] under another name (the name is unique).
+    fn named_target(name: &str) -> Target {
         Target {
             id: Uuid::new_v4(),
-            name: "web".into(),
+            name: name.into(),
             description: String::new(),
             allow_roles: vec![],
             options: TargetOptions::Http(TargetHTTPOptions {
@@ -579,6 +590,7 @@ mod tests {
             &access_target,
             None,
             None,
+            false,
             &user_info,
         );
         let ending = UserSession::mark_ended_including_target_sessions(&db, parent_id);
@@ -1082,6 +1094,174 @@ mod tests {
 
         assert_eq!(sessions[0].2.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(sessions[1].2.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A target, a role granting it, a user holding the role, and a ticket of
+    /// the given origin for that user and target, all in the database.
+    /// `suffix` goes on the user, target and role names, which are unique, so
+    /// the fixture can be built more than once in one database.
+    /// Returns the user, the target, the role and the ticket.
+    async fn role_ticket_fixture(
+        db: &DatabaseConnection,
+        origin: warpgate_db_entities::Ticket::TicketOrigin,
+        suffix: &str,
+    ) -> (AuthStateUserInfo, Target, Uuid, Uuid) {
+        use sea_orm::ActiveValue::Set;
+        use warpgate_db_entities::{Role, TargetRoleAssignment, Ticket, UserRoleAssignment};
+
+        let user_info = named_existing_user(db, &format!("alice-{suffix}")).await;
+        let target = named_target(&format!("web-{suffix}"));
+        warpgate_db_entities::Target::ActiveModel {
+            id: Set(target.id),
+            name: Set(target.name.clone()),
+            description: Set(String::new()),
+            kind: Set(warpgate_db_entities::Target::TargetKind::Http),
+            options: Set(serde_json::json!({})),
+            rate_limit_bytes_per_second: Set(None),
+            group_id: Set(None),
+            ticket_max_duration_seconds: Set(None),
+            ticket_requests_disabled: Set(false),
+            ticket_require_approval: Set(false),
+            ticket_max_uses: Set(None),
+            require_approval: Set(false),
+            creator_user_id: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let role_id = Uuid::new_v4();
+        Role::ActiveModel {
+            id: Set(role_id),
+            name: Set(format!("granting-{suffix}")),
+            description: Set(String::new()),
+            is_default: Set(false),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(target.id),
+            role_id: Set(role_id),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        UserRoleAssignment::ActiveModel {
+            user_id: Set(user_info.id),
+            role_id: Set(role_id),
+            granted_at: Set(Some(OffsetDateTime::now_utc())),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let ticket_id = Uuid::new_v4();
+        Ticket::ActiveModel {
+            id: Set(ticket_id),
+            secret_hash: Set(String::new()),
+            user_id: Set(user_info.id),
+            description: Set(String::new()),
+            target_id: Set(target.id),
+            uses_left: Set(None),
+            origin: Set(origin),
+            expiry: Set(None),
+            created: Set(OffsetDateTime::now_utc()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        (user_info, target, role_id, ticket_id)
+    }
+
+    async fn set_role_revoked(db: &DatabaseConnection, user_id: Uuid, role_id: Uuid, on: bool) {
+        use sea_orm::ActiveValue::Set;
+        warpgate_db_entities::UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            revoked_at: Set(on.then(OffsetDateTime::now_utc)),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+    }
+
+    /// An approved session of a role-access ticket is refused at registration
+    /// once the user's role is revoked, leaves no target session, and is
+    /// admitted again when the role is back. An admin-issued ticket is not
+    /// tied to the role.
+    #[tokio::test]
+    async fn registering_an_approved_role_access_ticket_session_needs_the_role() {
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()));
+
+        for (origin, needs_role) in [
+            (TicketOrigin::RoleAccess, true),
+            (TicketOrigin::AdminIssued, false),
+        ] {
+            let (user_info, target, role_id, ticket_id) =
+                role_ticket_fixture(&db, origin, &format!("{origin:?}")).await;
+            let parent = State::register_nonlocal_user_session(
+                &state,
+                Protocol::Http,
+                UserSessionStateInit {
+                    remote_address: None,
+                    handle: Box::new(TestHandle),
+                },
+            )
+            .await
+            .unwrap();
+            let parent_id = parent.lock().await.user_session_id();
+            let approved = || {
+                crate::ApprovedTarget::new(
+                    crate::TargetAuthorization::for_ticket_session(
+                        user_info.clone(),
+                        target.clone(),
+                        Some(ticket_id),
+                        Protocol::Http,
+                    )
+                    .unwrap(),
+                )
+            };
+            let open_rows = || async {
+                TargetSession::Entity::find()
+                    .filter(TargetSession::Column::UserSessionId.eq(parent_id))
+                    .count(&db)
+                    .await
+                    .unwrap()
+            };
+
+            set_role_revoked(&db, user_info.id, role_id, true).await;
+            let result = parent
+                .lock()
+                .await
+                .register_approved_target_session(approved())
+                .await;
+            if needs_role {
+                assert!(
+                    matches!(result, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+                    "{origin:?}: {:?}",
+                    result.map(|_| ())
+                );
+                assert_eq!(open_rows().await, 0);
+                set_role_revoked(&db, user_info.id, role_id, false).await;
+                parent
+                    .lock()
+                    .await
+                    .register_approved_target_session(approved())
+                    .await
+                    .unwrap();
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(open_rows().await, 1, "{origin:?}");
+        }
     }
 
     /// A live session whose row another node's reaper ended is closed by the

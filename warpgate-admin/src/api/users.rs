@@ -1352,7 +1352,7 @@ mod tests {
             description: Set(String::new()),
             target_id: Set(target_id),
             uses_left: Set(None),
-            self_service: Set(true),
+            origin: Set(Ticket::TicketOrigin::AdminApproved),
             expiry: Set(None),
             created: Set(OffsetDateTime::now_utc()),
         }

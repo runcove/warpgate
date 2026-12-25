@@ -135,6 +135,10 @@ mod m00098_cove_statement_keys;
 mod m00099_cove_approval_sso_stamp;
 // The user that created each target, which a limited admin user is held to.
 mod m00100_cove_target_creator;
+// Replaces `tickets.self_service` with `origin`, so a ticket issued by auto-approval
+// stops working once its user loses role access. Upstream's own name and number,
+// so a later rebase onto upstream sees it as the same migration.
+mod m00104_ticket_origin;
 
 pub(crate) mod helpers;
 
@@ -252,6 +256,7 @@ impl MigratorTrait for Migrator {
             Box::new(m00098_cove_statement_keys::Migration),
             Box::new(m00099_cove_approval_sso_stamp::Migration),
             Box::new(m00100_cove_target_creator::Migration),
+            Box::new(m00104_ticket_origin::Migration),
         ]
     }
 }
@@ -423,6 +428,62 @@ mod tests {
         .is_some()
     }
 
+    /// Rolls back every applied migration after `version` in the migrator's
+    /// list, so a test of the migrations up to `version` starts from the right
+    /// place however many later migrations the chain gains. sea-orm reverts
+    /// the last applied migrations of that list, in list order, so the count
+    /// is taken from the list's tail, never from sorting the names.
+    async fn roll_back_newer_than(db: &sea_orm::DatabaseConnection, version: &str) {
+        let newer = applied_in_list_tail(db, version, 1).await;
+        if newer > 0 {
+            migrate_database_down(db, newer).await.unwrap();
+        }
+    }
+
+    /// Rolls back `version` and every applied migration after it in the
+    /// migrator's list.
+    async fn roll_back_from(db: &sea_orm::DatabaseConnection, version: &str) {
+        let from = applied_in_list_tail(db, version, 0).await;
+        assert!(from > 0, "{version} is not applied");
+        migrate_database_down(db, from).await.unwrap();
+    }
+
+    /// How many applied migrations sit in the migrator's list from `skip`
+    /// entries after `version` onward (`skip` 0 includes `version` itself).
+    async fn applied_in_list_tail(
+        db: &sea_orm::DatabaseConnection,
+        version: &str,
+        skip: usize,
+    ) -> u32 {
+        use sea_orm::{ConnectionTrait, Statement};
+        use sea_orm_migration::prelude::{MigrationName, MigratorTrait};
+        let rows = db
+            .query_all(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT version FROM seaql_migrations",
+            ))
+            .await
+            .unwrap();
+        let applied: std::collections::HashSet<String> = rows
+            .iter()
+            .map(|row| row.try_get::<String>("", "version").unwrap())
+            .collect();
+        let names: Vec<String> = super::Migrator::migrations()
+            .iter()
+            .map(|migration| migration.name().to_string())
+            .collect();
+        let position = names
+            .iter()
+            .position(|name| name == version)
+            .unwrap_or_else(|| panic!("{version} is not in the migrator's list"));
+        let count = names
+            .iter()
+            .skip(position + skip)
+            .filter(|name| applied.contains(*name))
+            .count();
+        count.try_into().unwrap()
+    }
+
     /// Rolling back the two cove HTTP handoff migrations refuses while any
     /// `http_sessions` row remains, and the refusal leaves both tables and
     /// their `seaql_migrations` rows in place. With the rows gone it succeeds.
@@ -439,10 +500,9 @@ mod tests {
         opt.max_connections(100);
         let db = Database::connect(opt).await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The statement-key, approval-stamp and target-creator migrations come
-        // after these
-        // two: set them aside so the rollback under test starts at m00097.
-        migrate_database_down(&db, 3).await.unwrap();
+        // Later migrations come after these two: set them aside so the
+        // rollback under test starts at m00097.
+        roll_back_newer_than(&db, "m00097_cove_http_sso_stamps").await;
 
         let tables = ["cove_http_handoffs", "cove_http_sso_stamps"];
         let versions = ["m00096_cove_http_handoffs", "m00097_cove_http_sso_stamps"];
@@ -494,10 +554,9 @@ mod tests {
         opt.max_connections(100);
         let db = Database::connect(opt).await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The statement-key, approval-stamp and target-creator migrations come
-        // after these
-        // two: set them aside so the rollback under test starts at m00097.
-        migrate_database_down(&db, 3).await.unwrap();
+        // Later migrations come after these two: set them aside so the
+        // rollback under test starts at m00097.
+        roll_back_newer_than(&db, "m00097_cove_http_sso_stamps").await;
 
         migrate_database_down(&db, 1).await.unwrap();
         assert!(!table_exists(&db, "cove_http_sso_stamps").await);
@@ -543,9 +602,9 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        // The approval-stamp and target-creator migrations come after it: set
-        // them aside.
-        migrate_database_down(&db, 2).await.unwrap();
+        // Later migrations come after the statement keys: set them aside so
+        // the rollback under test starts at m00098.
+        roll_back_newer_than(&db, "m00098_cove_statement_keys").await;
 
         let backend = db.get_database_backend();
         db.execute(Statement::from_string(
@@ -572,7 +631,7 @@ mod tests {
         assert!(!applied(&db, "m00098_cove_statement_keys").await);
     }
 
-    /// The statement-key table comes with the last migration, on a database
+    /// The statement-key table comes with its own migration, on a database
     /// that already ran the earlier ones, and keeps one row per slot.
     #[tokio::test]
     async fn statement_keys_table_applies_to_an_existing_database() {
@@ -581,7 +640,7 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        migrate_database_down(&db, 3).await.unwrap();
+        roll_back_from(&db, "m00098_cove_statement_keys").await;
         assert!(
             db.execute_unprepared("SELECT kid FROM cove_statement_keys")
                 .await
@@ -606,7 +665,7 @@ mod tests {
         assert!(db.execute(insert("c", "active")).await.is_err());
     }
 
-    /// The creator column comes with the last migration on a database that
+    /// The creator column comes with its migration on a database that
     /// already ran the earlier ones, starts empty on existing rows, and is
     /// dropped again by the rollback without touching them.
     #[tokio::test]
@@ -616,7 +675,7 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        migrate_database_down(&db, 1).await.unwrap();
+        roll_back_from(&db, "m00100_cove_target_creator").await;
         assert!(!applied(&db, "m00100_cove_target_creator").await);
         for table in ["targets", "users"] {
             assert!(
@@ -681,8 +740,7 @@ mod tests {
             .await
             .unwrap();
 
-        // The target-creator migration sits above it: roll both back.
-        migrate_database_down(&db, 2).await.unwrap();
+        roll_back_from(&db, "m00099_cove_approval_sso_stamp").await;
         assert!(!applied(&db, "m00099_cove_approval_sso_stamp").await);
         assert!(
             db.execute_unprepared("SELECT resolved_sso_at FROM session_approval_requests")

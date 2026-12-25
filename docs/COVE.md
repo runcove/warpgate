@@ -884,6 +884,35 @@ ticket and then rejected the cookie.
   nothing separates Warpgate's listener from another program on the same
   hostname at a different port.
 
+## Self-service tickets approved without a user become role access
+
+A ticket from a self-service request is now stored with an origin, in place of
+the old `self_service` flag: `admin_issued`, `admin_approved` or
+`role_access`. A `role_access` ticket works only while its user still has
+access to the ticket's target through a role, and a session it started ends
+when the role is removed.
+
+- **What operators do on upgrade:** nothing is required; migration
+  `m00104_ticket_origin` converts the tickets. Check the live self-service
+  tickets that were approved with the admin token, which records no resolving
+  user, and tell their holders.
+- **What changes for existing tickets:** a self-service ticket whose request
+  has no resolving user becomes `role_access`. That is a ticket approved
+  automatically, and also one approved with the admin token. A user without
+  the role that grants the target can no longer use such a ticket: it is
+  refused, and a session it holds ends. Every other self-service ticket
+  becomes `admin_approved`, and an ordinary ticket becomes `admin_issued`;
+  both work as before.
+- **New tickets:** an auto-approved request issues a `role_access` ticket; an
+  admin's approval issues an `admin_approved` one. Approval with the admin
+  token still issues `admin_approved`, so only tickets that exist at upgrade
+  change this way.
+- **Going back:** reverting the migration (see "Rolling back to the previous
+  release") makes every non-`admin_issued` ticket self-service again. After a
+  `-1` rollback and a fresh upgrade, every ticket whose request has no
+  resolving user, that is every ticket approved with the admin token whenever
+  it was approved (before the rollback too), comes back as `role_access`.
+
 ## A step-up ends older target-host sessions
 
 A browser gets a session on a target's own hostname through a one-time
@@ -1104,7 +1133,38 @@ Each step of a handoff is rate-limited per client address, on each node.
 ## Rolling back to the previous release
 
 The way back from this release is to deploy the previous release,
-v0.30.2-cove.31. That release refuses to start on a database this release
+v0.30.2-cove.49. Its migration list ends at `m00100_cove_target_creator`.
+This release adds `m00104_ticket_origin` after it.
+`migrate-database -<count> --destructive` reverts the last `<count>` applied
+migrations, newest first, so the count depends on the release you go back
+to:
+
+- **v0.30.2-cove.49: `-1`.** It reverts only `m00104_ticket_origin`.
+- **v0.30.2-cove.46 to v0.30.2-cove.48: `-2`.** It also reverts
+  `m00100_cove_target_creator`, which drops `creator_user_id` from `targets`
+  and `users`.
+- **v0.30.2-cove.32 to v0.30.2-cove.45: `-3`.** It also reverts
+  `m00099_cove_approval_sso_stamp`, which drops the approval stamp column.
+- **v0.30.2-cove.31: `-6`.** It also reverts `m00098_cove_statement_keys`,
+  `m00097_cove_http_sso_stamps` and `m00096_cove_http_handoffs`, in that
+  order. A smaller count leaves one of them applied, and v0.30.2-cove.31
+  then refuses to start (`Migration file of version '...' is missing`).
+
+### Back to v0.30.2-cove.32 to v0.30.2-cove.49
+
+1. Stop every Warpgate node, and keep them all stopped until step 3.
+2. Once, against the shared database, with this release's binary and config:
+   `warpgate --config <config> migrate-database -<count> --destructive`,
+   with the count from the list above. Reverting `m00104_ticket_origin`
+   removes `tickets.origin` and brings back `tickets.self_service`, true for
+   every ticket that is not `admin_issued`. A ticket the migration made
+   `role_access` is `self_service` again, as it was before the upgrade.
+   Nothing is dropped from `http_sessions`, and no user is signed out.
+3. Deploy the previous release.
+
+### Back to v0.30.2-cove.31
+
+That release refuses to start on a database this release
 has migrated (`Migration file of version 'm00097_cove_http_sso_stamps' is
 missing`), so the database goes back first:
 
@@ -1115,12 +1175,14 @@ missing`), so the database goes back first:
    required: step 3 refuses while any row remains, and a refusal drops
    nothing, on any backend: all three tables stay as they were.
 3. Once, against the shared database, with this release's binary and config:
-   `warpgate --config <config> migrate-database -4 --destructive`. This
-   first drops the stamp column `m00099_cove_approval_sso_stamp` added, then
-   reverts `m00098_cove_statement_keys`, `m00097_cove_http_sso_stamps` and
+   `warpgate --config <config> migrate-database -6 --destructive`. This
+   reverts `m00104_ticket_origin` and `m00100_cove_target_creator` (see
+   above), drops the stamp column `m00099_cove_approval_sso_stamp` added,
+   then reverts
+   `m00098_cove_statement_keys`, `m00097_cove_http_sso_stamps` and
    `m00096_cove_http_handoffs`, dropping their three tables. They hold only short-lived handoffs,
    sign-in times and the statement signing keys; the previous release uses none of
-   them. Each of the three reverts checks `http_sessions` before it drops
+   them. Each of the three table reverts checks `http_sessions` before it drops
    anything, so a refused rollback drops nothing on any backend, MySQL
    included.
 4. Deploy the previous release.
@@ -1130,17 +1192,21 @@ session while the rollback runs. On PostgreSQL the rollback also locks
 `http_sessions` against new rows until it finishes. On MySQL (and SQLite)
 there is no equivalent lock, so the row count is advisory only: it is right
 when taken, and only step 1 keeps it right until the tables are dropped.
-On MySQL each table drop commits on its own, so a session written between
-the migrations leaves the rollback part done: only
+On MySQL each migration commits on its own, so a session written between
+the migrations leaves the rollback part done: `m00104_ticket_origin`,
+`m00100_cove_target_creator` and `m00099_cove_approval_sso_stamp` reverted,
+with `m00098_cove_statement_keys` refusing; or those and
 `m00098_cove_statement_keys` reverted, with `m00097_cove_http_sso_stamps`
-refusing, or both of those reverted, with `m00096_cove_http_handoffs`
+refusing; or all three of those reverted, with `m00096_cove_http_handoffs`
 refusing. To finish, stop whatever wrote it, delete the rows again, count
-the three migrations still listed in `seaql_migrations` and run
-`migrate-database -<that count> --destructive` (`-2` or `-1`), so all three
-are reverted before the previous release starts; it refuses to start while
-any of them is still applied.
+the migrations among `m00096_cove_http_handoffs`, `m00097_cove_http_sso_stamps`
+and `m00098_cove_statement_keys` still listed in `seaql_migrations` and run
+`migrate-database -<that count> --destructive` (`-3`, `-2` or `-1`), so all
+three are reverted before the previous release starts; it refuses to start
+while any of them is still applied. On PostgreSQL and SQLite a refusal
+reverts nothing, the three newer migrations included.
 
-What users see afterwards:
+What users see after going back to v0.30.2-cove.31:
 
 - Every browser is signed out, on the control-plane host and on target
   hosts, and signs in again on the control plane. The previous release reads

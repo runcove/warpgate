@@ -8,6 +8,9 @@ while they hold it:
 
 * registering a session under a ticket (`TargetSession::open_or_lookup`) must
   wait for the row, then be refused if the ticket was deleted meanwhile;
+* registering a session on the user's role access, with no ticket, must wait
+  for the user's role row and judge the role's expiry with a time read after
+  the wait;
 * deleting a ticket (`Services::delete_ticket_closing_sessions`) or a target
   (`resources::targets::delete`) must wait for the row, and then collect the
   sessions that were registered while it waited, so that they get closed.
@@ -201,13 +204,15 @@ def create_user_session(db: SqlSession):
 
 
 def begin_open_under_ticket(db: SqlSession, seeded: Seeded, session_id) -> None:
-    """The locking half of `TargetSession::open_or_lookup` (warpgate-db-entities),
-    statement for statement and in its order: the user session's row first
-    (`UserSession::lock_for_update`: a no-op update, then a read), then the
-    ticket's (`Ticket::lock_for_update`, likewise). A real open takes these
-    two locks in this order, so a delete that locks the ticket (and then looks
-    for the sessions admitted by it) is raced against the real sequence. The
-    transaction is left open."""
+    """The ticket-locking half of `TargetSession::open_or_lookup`
+    (warpgate-db-entities), statement for statement and in its order, for a
+    ticket that needs no role check (a role-access ticket takes a third lock,
+    on the user's role rows, which this does not take): the user session's
+    row first (`UserSession::lock_for_update`: a no-op update, then a read),
+    then the ticket's (`Ticket::lock_for_update`, likewise). A real open takes
+    these two locks in this order, so a delete that locks the ticket (and then
+    looks for the sessions admitted by it) is raced against the real sequence.
+    The transaction is left open."""
     db.run(
         "BEGIN;\n"
         f"UPDATE user_sessions SET started = started WHERE id = {db.uuid(session_id)};"
@@ -362,3 +367,70 @@ def test_deleting_a_user_closes_a_login_that_lands_before_the_delete_commits(
         "SELECT COUNT(*) FROM user_sessions "
         f"WHERE id = {reader.uuid(session_id)} AND ended IS NOT NULL;"
     ) == 1
+
+
+def test_opening_on_role_access_judges_expiry_after_waiting_for_the_role_row(
+    db_wg, sql, echo_server_port
+):
+    """A request with no ticket, admitted on the user's role, registers its
+    session under a lock on the role's rows. From outside, set the role to
+    expire shortly and hold its row past that instant before committing: the
+    open waits, and once the row is released the role is already expired, so
+    the open is refused and writes no target session. Comparing the expiry
+    with a time read before the wait would admit it (the expiry was still
+    ahead then). The row is released by a commit, not a rollback: a rollback
+    would restore a role that never expires, which must be admitted."""
+    _, _, wg = db_wg
+    url = f"https://localhost:{wg.http_port}"
+    seeded = seed(url, echo_server_port)
+    holder = sql()
+    reader = sql()
+
+    with admin_client(url) as api:
+        api.create_password_credential(
+            seeded.user.id, sdk.NewPasswordCredential(password="123")
+        )
+    web = requests.Session()
+    web.verify = False
+    login = web.post(
+        f"{url}/@warpgate/api/auth/login",
+        json={"username": seeded.user.username, "password": "123"},
+    )
+    assert login.status_code == 201, login.status_code
+
+    if holder.kind == "postgres":
+        in_two_seconds = "now() + interval '2 seconds'"
+    else:
+        in_two_seconds = "UTC_TIMESTAMP(6) + INTERVAL 2 SECOND"
+    holder.run(
+        "BEGIN;\n"
+        "UPDATE user_roles SET granted_at = granted_at, "
+        f"expires_at = {in_two_seconds} "
+        f"WHERE user_id = {holder.uuid(seeded.user.id)};"
+    )
+    try:
+        def open_session():
+            return web.get(
+                f"{url}/some/path?warpgate-target={seeded.target.name}",
+                allow_redirects=False,
+                timeout=60,
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            opening = pool.submit(open_session)
+            time.sleep(HOLD_SECONDS)
+            assert not opening.done(), (
+                "the open did not wait for the role row "
+                f"(answered {opening.result().status_code})"
+            )
+            # The role's expiry (two seconds in) has passed by now.
+            holder.run("COMMIT;")
+            response = opening.result(timeout=60)
+    finally:
+        holder.run("ROLLBACK;")
+
+    assert response.status_code // 100 != 2, response.status_code
+    assert reader.scalar(
+        "SELECT COUNT(*) FROM target_sessions "
+        f"WHERE target_id = {reader.uuid(seeded.target.id)};"
+    ) == 0

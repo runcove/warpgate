@@ -5,13 +5,16 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
+};
 use time::OffsetDateTime;
 use tracing::{info, warn};
 use uuid::Uuid;
 use warpgate_common::{Protocol, Target, TargetOptions, UserSessionId, WarpgateError};
 use warpgate_db_entities::{
-    PendingSessionClose, PendingUserClose, TargetSession, User, UserRoleAssignment, UserSession,
+    PendingSessionClose, PendingUserClose, TargetSession, Ticket, User, UserRoleAssignment,
+    UserSession,
 };
 use warpgate_sso::{SsoLoginResponse, SsoProviderConfig};
 
@@ -224,11 +227,15 @@ impl Services {
     /// the database row ends and every node drops its live handle.
     ///
     /// Left alone:
-    /// - Sessions a ticket admitted: a ticket grants its one target whatever
+    /// - Sessions a ticket admitted, unless it was auto-approved on the user's
+    ///   role access (`TicketOrigin::RoleAccess`; those are checked like
+    ///   role-admitted ones): any other ticket grants its one target whatever
     ///   the user's roles, and deleting the ticket is what cuts them.
-    /// - HTTP browser sessions: the proxy re-authorizes every request
-    ///   (`catchall::get_target_for_request` calls `authorize_for_target`), so
-    ///   a revoked target is refused on the next request, and one browser
+    /// - HTTP browser sessions: each request is checked against the target
+    ///   (`catchall::get_target_for_request` calls `authorize_for_target`) for
+    ///   a logged-in user, and a session a ticket started is re-checked on
+    ///   every request by [`crate::ticket_session_still_grants`], which also
+    ///   follows the user's role access for a `RoleAccess` ticket. One browser
     ///   session spans several targets, which cutting it would take away too.
     ///   Requests still running to a revoked target (websockets, streamed
     ///   bodies) are ended instead, on every node, through
@@ -398,8 +405,13 @@ impl Services {
     ) -> Result<(), WarpgateError> {
         let mut query = TargetSession::Entity::find()
             .inner_join(UserSession::Entity)
+            .join(JoinType::LeftJoin, TargetSession::Relation::Ticket.def())
             .filter(TargetSession::Column::Ended.is_null())
-            .filter(TargetSession::Column::TicketId.is_null())
+            .filter(
+                Condition::any()
+                    .add(TargetSession::Column::TicketId.is_null())
+                    .add(Ticket::Column::Origin.eq(Ticket::TicketOrigin::RoleAccess)),
+            )
             .filter(UserSession::Column::Ended.is_null())
             .filter(UserSession::Column::UserId.is_not_null())
             .filter(UserSession::Column::Protocol.ne(Protocol::Http.name()));
@@ -516,9 +528,11 @@ impl Services {
     /// browser session that carries them, and its requests to other targets,
     /// stay. A pair whose check errors or takes longer than
     /// [`LIVE_STREAM_LOOKUP_TIMEOUT`] is ended too (fail closed). A request
-    /// admitted by a ticket, a token or a peer has no role or public rule to
-    /// re-check and is held to the host binding alone. Fails if the registry
-    /// of live requests cannot be read.
+    /// admitted by a ticket auto-approved on the user's role access
+    /// (`TicketOrigin::RoleAccess`) is re-checked like a role-based one; one
+    /// admitted by any other ticket, a token or a peer has no role or public
+    /// rule to re-check and is held to the host binding alone. Fails if the
+    /// registry of live requests cannot be read.
     pub async fn reauthorize_live_streams(&self) -> Result<(), WarpgateError> {
         // One lookup per target in a pass, however many visitors share it.
         let mut shared: std::collections::HashMap<Uuid, bool> = std::collections::HashMap::new();
@@ -625,10 +639,12 @@ mod tests {
     use time::OffsetDateTime;
     use warpgate_common::TargetSessionId;
     use warpgate_db_entities::Target::TargetKind;
+    use warpgate_db_entities::Ticket::TicketOrigin;
     use warpgate_db_entities::{Role, Target, TargetRoleAssignment, UserRoleAssignment};
 
     use super::*;
     use crate::approvals::tests::delivery::test_services;
+    use crate::ticket_session_still_grants;
 
     async fn migrated_db() -> DatabaseConnection {
         warpgate_db_entities::Parameters::set_config_migration_values(
@@ -748,6 +764,41 @@ mod tests {
         .insert(db)
         .await
         .unwrap();
+        id
+    }
+
+    /// Like [`session`], admitted by a ticket of the given origin.
+    async fn ticket_session(
+        db: &DatabaseConnection,
+        user_id: Uuid,
+        target_id: Uuid,
+        origin: TicketOrigin,
+    ) -> UserSessionId {
+        let id = session(db, user_id, target_id).await;
+        let ticket_id = Uuid::new_v4();
+        Ticket::ActiveModel {
+            id: Set(ticket_id),
+            secret_hash: Set(String::new()),
+            user_id: Set(user_id),
+            description: Set(String::new()),
+            target_id: Set(target_id),
+            uses_left: Set(None),
+            origin: Set(origin),
+            expiry: Set(None),
+            created: Set(OffsetDateTime::now_utc()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        TargetSession::Entity::update_many()
+            .col_expr(
+                TargetSession::Column::TicketId,
+                sea_orm::sea_query::Expr::value(ticket_id),
+            )
+            .filter(TargetSession::Column::UserSessionId.eq(id))
+            .exec(db)
+            .await
+            .unwrap();
         id
     }
 
@@ -1019,6 +1070,222 @@ mod tests {
         assert!(!ended(&db, alice_kept).await);
         // Still granted through her own role.
         assert!(!ended(&db, carol_lost).await);
+    }
+
+    /// A session admitted by a ticket auto-approved on the user's role access
+    /// ends when that access is removed; one admitted by an admin-issued
+    /// ticket stays, since that ticket grants its target whatever the roles.
+    #[tokio::test]
+    async fn removing_role_access_ends_only_sessions_of_role_access_tickets() {
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        let (alice, role_id) = (user(&db).await, role(&db).await);
+        let granted = target(&db).await;
+        grant_user(&db, alice, role_id).await;
+        grant_target(&db, granted, role_id).await;
+        let by_role_ticket = ticket_session(&db, alice, granted, TicketOrigin::RoleAccess).await;
+        let by_admin_ticket = ticket_session(&db, alice, granted, TicketOrigin::AdminIssued).await;
+
+        // Access is intact: the sweep closes neither.
+        services
+            .close_sessions_no_longer_authorised(AccessChange::Users(vec![alice]))
+            .await
+            .unwrap();
+        assert!(!ended(&db, by_role_ticket).await);
+        assert!(!ended(&db, by_admin_ticket).await);
+
+        revoke_user_role(&db, alice, role_id).await;
+        services
+            .close_sessions_no_longer_authorised(AccessChange::Users(vec![alice]))
+            .await
+            .unwrap();
+
+        assert!(ended(&db, by_role_ticket).await);
+        assert!(!ended(&db, by_admin_ticket).await);
+    }
+
+    /// A ticket row for `user_id` on `target_id`, with the given origin and
+    /// expiry.
+    async fn ticket_row(
+        db: &DatabaseConnection,
+        user_id: Uuid,
+        target_id: Uuid,
+        origin: TicketOrigin,
+        expiry: Option<OffsetDateTime>,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        Ticket::ActiveModel {
+            id: Set(id),
+            secret_hash: Set(String::new()),
+            user_id: Set(user_id),
+            description: Set(String::new()),
+            target_id: Set(target_id),
+            uses_left: Set(None),
+            origin: Set(origin),
+            expiry: Set(expiry),
+            created: Set(OffsetDateTime::now_utc()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// A ticket session keeps its grant while the ticket exists and has not
+    /// expired, whatever its origin; only a ticket auto-approved on the user's
+    /// role access also needs the user's role access to stand. A mutation that
+    /// applied the role check to every origin fails the admin-issued case.
+    #[tokio::test]
+    async fn ticket_session_grant_covers_every_ticket_origin_and_state() {
+        let db = migrated_db().await;
+        let (alice, role_id) = (user(&db).await, role(&db).await);
+        let granted = target(&db).await;
+        let now = OffsetDateTime::now_utc();
+        let hour = time::Duration::hours(1);
+
+        // A ticket that is gone or never existed grants nothing.
+        let deleted = ticket_row(&db, alice, granted, TicketOrigin::AdminIssued, None).await;
+        Ticket::Entity::delete_by_id(deleted)
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(
+            !ticket_session_still_grants(&db, deleted, alice)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !ticket_session_still_grants(&db, Uuid::new_v4(), alice)
+                .await
+                .unwrap()
+        );
+
+        // Expiry: past ends it, future and none keep it. Alice has no role, so
+        // these admin-issued tickets stand on their own.
+        let expired = ticket_row(
+            &db,
+            alice,
+            granted,
+            TicketOrigin::AdminIssued,
+            Some(now - hour),
+        )
+        .await;
+        let unexpired = ticket_row(
+            &db,
+            alice,
+            granted,
+            TicketOrigin::AdminIssued,
+            Some(now + hour),
+        )
+        .await;
+        let unlimited = ticket_row(&db, alice, granted, TicketOrigin::AdminIssued, None).await;
+        assert!(
+            !ticket_session_still_grants(&db, expired, alice)
+                .await
+                .unwrap()
+        );
+        assert!(
+            ticket_session_still_grants(&db, unexpired, alice)
+                .await
+                .unwrap()
+        );
+        assert!(
+            ticket_session_still_grants(&db, unlimited, alice)
+                .await
+                .unwrap()
+        );
+
+        // A role-access ticket follows the user's role access to its target.
+        let by_role = ticket_row(&db, alice, granted, TicketOrigin::RoleAccess, None).await;
+        assert!(
+            !ticket_session_still_grants(&db, by_role, alice)
+                .await
+                .unwrap()
+        );
+        grant_user(&db, alice, role_id).await;
+        grant_target(&db, granted, role_id).await;
+        assert!(
+            ticket_session_still_grants(&db, by_role, alice)
+                .await
+                .unwrap()
+        );
+        assert!(
+            ticket_session_still_grants(&db, unlimited, alice)
+                .await
+                .unwrap()
+        );
+        revoke_user_role(&db, alice, role_id).await;
+        assert!(
+            !ticket_session_still_grants(&db, by_role, alice)
+                .await
+                .unwrap()
+        );
+        // The admin-issued ticket never depended on the role.
+        assert!(
+            ticket_session_still_grants(&db, unlimited, alice)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A ticket an administrator approved from a self-service request is not
+    /// tied to role access: a user with no role, or whose role is revoked,
+    /// keeps its session until the ticket is deleted or expires. A mutation
+    /// that applied the role check to every self-service origin
+    /// (`origin.is_self_service()` in place of `== TicketOrigin::RoleAccess`
+    /// in `ticket_session_still_grants`) fails the first assertion.
+    #[tokio::test]
+    async fn ticket_session_grant_of_an_admin_approved_ticket_ignores_role_access() {
+        let db = migrated_db().await;
+        let (alice, role_id) = (user(&db).await, role(&db).await);
+        let granted = target(&db).await;
+        let now = OffsetDateTime::now_utc();
+        let hour = time::Duration::hours(1);
+
+        let approved = ticket_row(&db, alice, granted, TicketOrigin::AdminApproved, None).await;
+        assert!(
+            ticket_session_still_grants(&db, approved, alice)
+                .await
+                .unwrap(),
+            "an admin-approved ticket held by a user with no role"
+        );
+        grant_user(&db, alice, role_id).await;
+        grant_target(&db, granted, role_id).await;
+        assert!(
+            ticket_session_still_grants(&db, approved, alice)
+                .await
+                .unwrap()
+        );
+        revoke_user_role(&db, alice, role_id).await;
+        assert!(
+            ticket_session_still_grants(&db, approved, alice)
+                .await
+                .unwrap(),
+            "an admin-approved ticket after the user's role was revoked"
+        );
+
+        let expired = ticket_row(
+            &db,
+            alice,
+            granted,
+            TicketOrigin::AdminApproved,
+            Some(now - hour),
+        )
+        .await;
+        assert!(
+            !ticket_session_still_grants(&db, expired, alice)
+                .await
+                .unwrap()
+        );
+        Ticket::Entity::delete_by_id(approved)
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(
+            !ticket_session_still_grants(&db, approved, alice)
+                .await
+                .unwrap()
+        );
     }
 
     /// HTTP browser sessions are re-authorized per request instead; the SSH

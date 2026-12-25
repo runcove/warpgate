@@ -6,7 +6,6 @@ use poem::session::{Session, SessionStatus};
 use poem::web::{Data, FromRequest};
 use poem::{Endpoint, IntoResponse, Middleware, Request, Response};
 use serde::Deserialize;
-use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tracing::warn;
 use uuid::Uuid;
@@ -16,7 +15,9 @@ use warpgate_common_http::auth::{UnauthenticatedRequestContext, clear_session_au
 use warpgate_common_http::logging::get_client_ip;
 use warpgate_common_http::ticket_query::without_ticket_query_param;
 use warpgate_common_http::{SessionAuthorization, authorization_token};
-use warpgate_core::{ValidatedTicket, session_user_still_admitted, validate_ticket};
+use warpgate_core::{
+    ValidatedTicket, session_user_still_admitted, ticket_session_still_grants, validate_ticket,
+};
 use warpgate_db_entities::Ticket;
 
 use crate::api::common::end_login;
@@ -191,23 +192,6 @@ fn session_to_recheck(auth: &SessionAuthorization) -> SessionRecheck {
     }
 }
 
-/// True when a ticket session may keep serving requests: its ticket still
-/// exists and has not expired. `ticket_expiry` is `None` for a ticket that is
-/// gone, `Some(None)` for one that never expires.
-///
-/// Uses left do not matter here: a use is spent when the ticket starts the
-/// session, and the session then carries on after the last one is spent.
-fn ticket_session_is_current(
-    ticket_expiry: Option<Option<OffsetDateTime>>,
-    now: OffsetDateTime,
-) -> bool {
-    match ticket_expiry {
-        None => false,
-        Some(None) => true,
-        Some(Some(expiry)) => expiry >= now,
-    }
-}
-
 /// True when a sign-in that is still under way on the session (for example a
 /// password accepted and a second factor awaited) is for someone other than
 /// the user the ticket was issued to. Such a session has no authorization yet,
@@ -314,8 +298,9 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
                 }
                 SessionRecheck::NoTicketId => true,
                 SessionRecheck::Check { ticket_id, user_id } => {
-                    let expiry = Ticket::expiry_by_id(&ctx.services().db, ticket_id).await?;
-                    if ticket_session_is_current(expiry, OffsetDateTime::now_utc()) {
+                    let granting =
+                        ticket_session_still_grants(&ctx.services().db, ticket_id, user_id).await?;
+                    if granting {
                         // Only for a ticket that is still current: the user
                         // is judged by the rules the session started under.
                         let client_ip = get_client_ip(&req, ctx.services())
@@ -525,6 +510,8 @@ async fn apply_session_rotation(rotation: Option<SessionRotation>, session: &Ses
 
 #[cfg(test)]
 mod tests {
+    use time::OffsetDateTime;
+
     use super::*;
 
     fn user_auth(user_id: Uuid) -> SessionAuthorization {
@@ -574,19 +561,6 @@ mod tests {
             Some(&ticket_auth(Uuid::nil())),
             me
         ));
-    }
-
-    /// A ticket session goes on while its ticket exists and has not expired,
-    /// and ends when the ticket is gone or past its expiry.
-    #[test]
-    fn a_ticket_session_follows_its_ticket() {
-        let now = OffsetDateTime::now_utc();
-        let hour = time::Duration::hours(1);
-        assert!(ticket_session_is_current(Some(None), now));
-        assert!(ticket_session_is_current(Some(Some(now + hour)), now));
-        assert!(ticket_session_is_current(Some(Some(now)), now));
-        assert!(!ticket_session_is_current(Some(Some(now - hour)), now));
-        assert!(!ticket_session_is_current(None, now));
     }
 
     /// A ticket session that names a user is re-checked against its ticket
@@ -919,7 +893,7 @@ mod tests {
                 description: Set(String::new()),
                 target_id: Set(target_id),
                 uses_left: Set(Some(2)),
-                self_service: Set(false),
+                origin: Set(Ticket::TicketOrigin::AdminIssued),
                 expiry: Set(None),
                 created: Set(OffsetDateTime::now_utc()),
             }
@@ -1060,6 +1034,10 @@ mod tests {
             /// The control plane's own browser session instead, which backs
             /// the user session too.
             control_plane: Option<bool>,
+            /// A ticket session with no target-host binding, as a ticket
+            /// presented with `?warpgate-ticket=` starts: it carries the
+            /// ticket authorization only.
+            ticket_only: Option<bool>,
         }
 
         #[handler]
@@ -1069,6 +1047,15 @@ mod tests {
                 session.set_auth(SessionAuthorization::User {
                     user_id: seed.user,
                     username: "alice".into(),
+                });
+                return;
+            }
+            if seed.ticket_only == Some(true) {
+                session.set_auth(SessionAuthorization::Ticket {
+                    user_id: seed.user,
+                    username: "alice".into(),
+                    target_id: seed.target,
+                    ticket_id: seed.ticket,
                 });
                 return;
             }
@@ -1128,7 +1115,7 @@ mod tests {
                 description: Set(String::new()),
                 target_id: Set(target_id),
                 uses_left: Set(Some(2)),
-                self_service: Set(false),
+                origin: Set(Ticket::TicketOrigin::AdminIssued),
                 expiry: Set(expiry),
                 created: Set(OffsetDateTime::now_utc()),
             }
@@ -1201,6 +1188,24 @@ mod tests {
             if let Some(ticket) = ticket {
                 query.push_str(&format!("&ticket={ticket}"));
             }
+            let resp = cli.get(query).header("host", HOST).send().await;
+            resp.assert_status_is_ok();
+            session_cookie(&resp)
+        }
+
+        /// A ticket session with no target-host binding for `user` under the
+        /// open user session `user_session`; returns its cookie.
+        async fn seed_ticket_session(
+            cli: &TestClient<impl Endpoint>,
+            user: Uuid,
+            user_session: UserSessionId,
+            target: Uuid,
+            ticket: Uuid,
+        ) -> String {
+            let query = format!(
+                "/seed?user={user}&user_session={}&target={target}&ticket={ticket}&ticket_only=true",
+                user_session.0
+            );
             let resp = cli.get(query).header("host", HOST).send().await;
             resp.assert_status_is_ok();
             session_cookie(&resp)
@@ -1368,6 +1373,157 @@ mod tests {
                 "the shared sign-in was ended"
             );
             assert!(browser_session_stored(&db, &control_plane).await);
+        }
+
+        /// A target-host session a ticket auto-approved on role access
+        /// started ends alone when the user's role is revoked, and goes on
+        /// while the role stands.
+        #[tokio::test]
+        async fn a_role_access_ticket_session_ends_when_the_role_is_revoked() {
+            use warpgate_db_entities::{Role, TargetRoleAssignment, UserRoleAssignment};
+
+            let db = memory_db().await;
+            let alice = Uuid::new_v4();
+            insert_user(&db, alice, "alice").await;
+            let target = bound_target(&db).await;
+            let ticket = insert_ticket(&db, alice, target, B_SECRET, None).await;
+            Ticket::ActiveModel {
+                id: Set(ticket),
+                origin: Set(Ticket::TicketOrigin::RoleAccess),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+            let role_id = Uuid::new_v4();
+            Role::ActiveModel {
+                id: Set(role_id),
+                name: Set("role".into()),
+                description: Set(String::new()),
+                is_default: Set(false),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            UserRoleAssignment::ActiveModel {
+                user_id: Set(alice),
+                role_id: Set(role_id),
+                granted_at: Set(Some(OffsetDateTime::now_utc())),
+                expires_at: Set(None),
+                revoked_at: Set(None),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            TargetRoleAssignment::ActiveModel {
+                target_id: Set(target),
+                role_id: Set(role_id),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            let user_session = insert_open_user_session(&db, alice).await;
+            let cli = client(&db).await;
+            let cookie = seed_bound(&cli, alice, user_session, target, Some(ticket)).await;
+
+            assert_eq!(page(&cli, &cookie, None).await, format!("auth:{alice}"));
+
+            UserRoleAssignment::ActiveModel {
+                user_id: Set(alice),
+                role_id: Set(role_id),
+                revoked_at: Set(Some(OffsetDateTime::now_utc())),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+
+            assert_eq!(page(&cli, &cookie, None).await, "nobody");
+            assert!(!browser_session_stored(&db, &cookie).await);
+        }
+
+        /// A ticket session with no target-host binding (what a ticket
+        /// presented with `?warpgate-ticket=` starts) is a login of its own:
+        /// when the role behind a role-access ticket is revoked, the login
+        /// ends, as at logout, and not only the browser session. The request
+        /// carries on anonymous. The user session also has a control-plane
+        /// browser session behind it, so that purging this browser session
+        /// alone would not be the login's last backing going away (a purge
+        /// ends the login only then): a mutation that sent this shape down
+        /// the purge branch leaves the user session open and the
+        /// control-plane session stored, and fails the last assertions.
+        #[tokio::test]
+        async fn a_role_access_ticket_login_ends_when_the_role_is_revoked() {
+            use warpgate_db_entities::{Role, TargetRoleAssignment, UserRoleAssignment};
+
+            let db = memory_db().await;
+            let alice = Uuid::new_v4();
+            insert_user(&db, alice, "alice").await;
+            let target = bound_target(&db).await;
+            let ticket = insert_ticket(&db, alice, target, B_SECRET, None).await;
+            Ticket::ActiveModel {
+                id: Set(ticket),
+                origin: Set(Ticket::TicketOrigin::RoleAccess),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+            let role_id = Uuid::new_v4();
+            Role::ActiveModel {
+                id: Set(role_id),
+                name: Set("role".into()),
+                description: Set(String::new()),
+                is_default: Set(false),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            UserRoleAssignment::ActiveModel {
+                user_id: Set(alice),
+                role_id: Set(role_id),
+                granted_at: Set(Some(OffsetDateTime::now_utc())),
+                expires_at: Set(None),
+                revoked_at: Set(None),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            TargetRoleAssignment::ActiveModel {
+                target_id: Set(target),
+                role_id: Set(role_id),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            let user_session = insert_open_user_session(&db, alice).await;
+            let cli = client(&db).await;
+            let control_plane = seed_control_plane(&cli, alice, user_session).await;
+            let cookie = seed_ticket_session(&cli, alice, user_session, target, ticket).await;
+
+            assert_eq!(page(&cli, &cookie, None).await, format!("auth:{alice}"));
+            assert!(user_session_open(&db, user_session).await);
+            assert!(browser_session_stored(&db, &control_plane).await);
+
+            UserRoleAssignment::ActiveModel {
+                user_id: Set(alice),
+                role_id: Set(role_id),
+                revoked_at: Set(Some(OffsetDateTime::now_utc())),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+
+            assert_eq!(page(&cli, &cookie, None).await, "nobody");
+            assert!(
+                !user_session_open(&db, user_session).await,
+                "the login was not ended"
+            );
+            assert!(
+                !browser_session_stored(&db, &control_plane).await,
+                "the login's other browser session was kept"
+            );
         }
 
         /// Signing out of such a session ends only that session too.

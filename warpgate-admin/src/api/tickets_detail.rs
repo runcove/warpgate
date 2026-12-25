@@ -104,7 +104,7 @@ mod target_owner_tests {
             expiry: Set(None),
             uses_left: Set(None),
             description: Set(String::new()),
-            self_service: Set(false),
+            origin: Set(warpgate_db_entities::Ticket::TicketOrigin::AdminIssued),
         }
         .insert(db)
         .await
