@@ -22,7 +22,6 @@ clap = { version = "4.0", features = [
 data-encoding.workspace = true
 delegate.workspace = true
 futures.workspace = true
-git-version = { version = "0.3.9", default-features = false }
 governor.workspace = true
 humantime-serde = { version = "1.1", default-features = false }
 ipnet.workspace = true
@@ -65,5 +64,13 @@ warpgate-tls = { path = "../warpgate-tls" }
 webpki = { version = "0.22", default-features = false }
 x509-parser = { version = "0.18.1", default-features = false }
 
+[dev-dependencies]
+serde_yaml = { version = "0.9", default-features = false }
+tempfile = "3"
+
+[features]
+# `PreAuth::for_test`, for other crates' tests. Enabled only from dev-dependencies.
+test-util = []
+
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["resource", "user"] }
+nix = { version = "0.31", features = ["fs", "resource", "user"] }

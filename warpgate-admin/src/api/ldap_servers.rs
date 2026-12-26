@@ -7,11 +7,15 @@ use sea_orm::{
     QueryOrder, Set,
 };
 use uuid::Uuid;
-use warpgate_common::{AdminPermission, PostQuantumService, Secret, UserId, WarpgateError};
+use warpgate_common::{
+    AdminPermission, PostQuantumService, Secret, UserId, UserRequireCredentialsPolicy,
+    WarpgateError,
+};
 use warpgate_common_http::errors::bad_request;
+use warpgate_core::login_protection::LoginProtectionService;
 use warpgate_core::resources::audit::{self, Audited, ComparableValues, RowKind, Subject};
-use warpgate_db_entities::{LdapServer, Parameters};
-use warpgate_ldap::{LdapTls, LdapUsernameAttribute};
+use warpgate_db_entities::{LdapServer, Parameters, User};
+use warpgate_ldap::{LdapTls, LdapUser, LdapUsernameAttribute};
 use warpgate_tls::{TlsCryptoLevel, TlsMode};
 
 use super::AdminContext;
@@ -94,37 +98,48 @@ impl ImportApi {
         };
         let ldap_config = server.ldap_config(ldap_crypto_level(&admin).await?)?;
         let all_users = warpgate_ldap::list_users(&ldap_config).await?;
+        let role_prefix = super::common::caller_prefix(&admin).await;
         let mut imported = Vec::new();
         for dn in &body.dns {
             if let Some(user) = all_users.iter().find(|u| &u.dn == dn) {
-                let existing = warpgate_db_entities::User::Entity::find()
-                    .filter(warpgate_db_entities::User::Entity::username_eq_ci(
-                        &user.username,
-                    ))
-                    .one(db)
-                    .await?;
-                if existing.is_none() {
-                    let values = warpgate_db_entities::User::ActiveModel {
-                        id: Set(UserId(Uuid::new_v4())),
-                        username: Set(user.username.clone()),
-                        credential_policy: Set(serde_json::to_value(
-                            parameters.default_credential_policy()?,
-                        )?),
-                        description: Set(user.display_name.clone().unwrap_or_default()),
-                        rate_limit_bytes_per_second: Set(None),
-                        ldap_object_uuid: Set(Some(user.object_uuid)),
-                        ldap_server_id: Set(Some(server.id)),
-                        allowed_ip_ranges: Set(serde_json::Value::Null),
-                        ..Default::default()
-                    };
-                    let created = values.insert(db).await?;
-                    super::users::on_user_created(db, &created, admin.auth.user_id()).await?;
+                let policy = parameters.default_credential_policy()?;
+                if import_ldap_user(&admin, &server, user, policy, role_prefix.as_deref()).await? {
                     imported.push(user.username.clone());
                 }
             }
         }
         Ok(ImportLdapUsersResponse::Ok(Json(imported)))
     }
+}
+
+/// Creates the account of one directory user. `false`, with nothing created,
+/// if its username is taken.
+async fn import_ldap_user(
+    admin: &AdminContext,
+    server: &LdapServer::Model,
+    user: &LdapUser,
+    credential_policy: UserRequireCredentialsPolicy,
+    role_prefix: Option<&str>,
+) -> Result<bool, WarpgateError> {
+    let db = &admin.services().db;
+    if User::Entity::username_taken(db, &user.username, None).await? {
+        return Ok(false);
+    }
+    let values = User::ActiveModel {
+        id: Set(UserId(Uuid::new_v4())),
+        username: Set(user.username.clone()),
+        credential_policy: Set(serde_json::to_value(credential_policy)?),
+        description: Set(user.display_name.clone().unwrap_or_default()),
+        rate_limit_bytes_per_second: Set(None),
+        ldap_object_uuid: Set(Some(user.object_uuid)),
+        creator_user_id: Set(admin.auth.as_full_user().map(|user| user.user_id())),
+        ldap_server_id: Set(Some(server.id)),
+        allowed_ip_ranges: Set(serde_json::Value::Null),
+        ..Default::default()
+    };
+    let created = LoginProtectionService::insert_new_user(db, values).await?;
+    super::users::on_user_created(db, &created, admin.auth.user_id(), role_prefix).await?;
+    Ok(true)
 }
 
 /// The audit log compares the fields of `LdapServerResponse`, plus
@@ -760,5 +775,194 @@ impl QueryApi {
         let mut users = users.into_iter().map(Into::into).collect::<Vec<_>>();
         users.sort_by_key(|u: &LdapUserResponse| u.username.clone());
         Ok(GetLdapUsersResponse::Ok(Json(users)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::IntoActiveModel;
+    use serde_json::json;
+
+    use super::*;
+
+    fn stored(tls_mode: &str, tls_verify: bool) -> LdapServer::Model {
+        LdapServer::Model {
+            id: Uuid::nil(),
+            name: "ldap".into(),
+            host: "ldap.example.com".into(),
+            port: 636,
+            bind_dn: "cn=admin,dc=example,dc=com".into(),
+            bind_password: "stored-password".into(),
+            user_filter: "(objectClass=person)".into(),
+            base_dns: json!(["dc=example,dc=com"]),
+            tls_mode: tls_mode.into(),
+            tls_verify,
+            enabled: true,
+            auto_link_sso_users: false,
+            description: String::new(),
+            username_attribute: "cn".into(),
+            ssh_key_attribute: "sshPublicKey".into(),
+            uuid_attribute: String::new(),
+        }
+    }
+
+    fn unchanged_request(server: &LdapServer::Model) -> UpdateLdapServerRequest {
+        UpdateLdapServerRequest {
+            name: server.name.clone(),
+            host: server.host.clone(),
+            port: server.port,
+            bind_dn: server.bind_dn.clone(),
+            bind_password: None,
+            user_filter: server.user_filter.clone(),
+            tls_mode: TlsMode::from(server.tls_mode.as_str()),
+            tls_verify: server.tls_verify,
+            enabled: server.enabled,
+            auto_link_sso_users: server.auto_link_sso_users,
+            description: None,
+            username_attribute: LdapUsernameAttribute::Cn,
+            ssh_key_attribute: server.ssh_key_attribute.clone(),
+            uuid_attribute: server.uuid_attribute.clone(),
+        }
+    }
+
+    #[test]
+    fn bind_destination_unchanged() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        assert!(!bind_destination_changed(&server, &body));
+
+        // Fields that do not decide where the password goes
+        body.name = "renamed".into();
+        body.user_filter = "(uid=*)".into();
+        body.enabled = false;
+        body.auto_link_sso_users = true;
+        body.description = Some("changed".into());
+        body.ssh_key_attribute = "other".into();
+        body.uuid_attribute = "entryUUID".into();
+        assert!(!bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_host_change() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        body.host = "attacker.example.net".into();
+        assert!(bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_port_change() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        body.port = 389;
+        assert!(bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_bind_dn_change() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        body.bind_dn = "cn=other,dc=example,dc=com".into();
+        assert!(bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_tls_downgrade() {
+        let server = stored("Required", true);
+        for weaker in [TlsMode::Preferred, TlsMode::Disabled] {
+            let mut body = unchanged_request(&server);
+            body.tls_mode = weaker;
+            assert!(bind_destination_changed(&server, &body), "{weaker:?}");
+        }
+
+        let server = stored("Preferred", true);
+        let mut body = unchanged_request(&server);
+        body.tls_mode = TlsMode::Disabled;
+        assert!(bind_destination_changed(&server, &body));
+    }
+
+    #[test]
+    fn bind_destination_tls_upgrade_is_not_a_change() {
+        let server = stored("Disabled", true);
+        for stronger in [TlsMode::Preferred, TlsMode::Required] {
+            let mut body = unchanged_request(&server);
+            body.tls_mode = stronger;
+            assert!(!bind_destination_changed(&server, &body), "{stronger:?}");
+        }
+    }
+
+    #[test]
+    fn bind_destination_tls_verify_disabled() {
+        let server = stored("Required", true);
+        let mut body = unchanged_request(&server);
+        body.tls_verify = false;
+        assert!(bind_destination_changed(&server, &body));
+
+        // Turning verification on never sends the password anywhere new
+        let server = stored("Required", false);
+        let mut body = unchanged_request(&server);
+        body.tls_verify = true;
+        assert!(!bind_destination_changed(&server, &body));
+    }
+
+    #[tokio::test]
+    async fn import_skips_a_name_taken_in_another_case() {
+        use sea_orm::PaginatorTrait;
+        use warpgate_common_http::RequestAuthorization;
+        use warpgate_db_entities::FailedLoginAttempt;
+
+        use crate::api::test_support::{admin_as, insert_user, services, setup_db};
+
+        for (existing, imported) in [
+            ("alice", "Alice"),
+            ("Alice", "alice"),
+            ("émile", "Émile"),
+            ("Émile", "émile"),
+        ] {
+            let db = setup_db().await;
+            let services = services(&db, &[]).await;
+            let server = stored("Required", true)
+                .into_active_model()
+                .insert(&db)
+                .await
+                .unwrap();
+            insert_user(&db, existing).await;
+            let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+            let import = async |username: &str| {
+                let user = LdapUser {
+                    username: username.into(),
+                    email: None,
+                    display_name: None,
+                    dn: format!("cn={username},dc=example,dc=com"),
+                    object_uuid: Uuid::new_v4(),
+                    ssh_public_keys: vec![],
+                };
+                import_ldap_user(&admin, &server, &user, Default::default(), None)
+                    .await
+                    .unwrap()
+            };
+
+            assert!(
+                !import(imported).await,
+                "imported {imported:?} next to {existing:?}"
+            );
+            assert_eq!(User::Entity::find().count(&db).await.unwrap(), 1);
+            // What was counted under a name before does not meet its new user.
+            FailedLoginAttempt::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                username: Set("carol".into()),
+                remote_ip: Set("192.0.2.1".into()),
+                protocol: Set("HTTP".into()),
+                credential_type: Set("password".into()),
+                timestamp: Set(time::OffsetDateTime::now_utc()),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            assert!(import("carol").await);
+            assert_eq!(User::Entity::find().count(&db).await.unwrap(), 2);
+            let attempts = FailedLoginAttempt::Entity::find();
+            assert_eq!(attempts.count(&db).await.unwrap(), 0);
+        }
     }
 }

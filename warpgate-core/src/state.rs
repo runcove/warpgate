@@ -5,12 +5,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
+    QuerySelect,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, broadcast};
-use tracing::error;
+use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::helpers::net::PreAuth;
@@ -21,6 +22,9 @@ use warpgate_db_entities::{SessionApprovalRequest, TargetSession, UserSession};
 
 use crate::rate_limiting::{RateLimiterRegistry, RateLimiterStackHandle};
 use crate::{CachedParameter, SessionHandle, WarpgateServerHandle};
+
+/// Session ids per query in [`State::close_local_sessions_ended_in_db`].
+const RECONCILE_CHUNK: usize = 1000;
 
 pub struct State {
     pub user_sessions: HashMap<UserSessionId, Arc<Mutex<UserSessionState>>>,
@@ -80,7 +84,13 @@ impl State {
         state: UserSessionStateInit,
         pre_auth: Option<PreAuth>,
     ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
-        let mut self_ = this.lock().await;
+        // The global state lock is held only to read what the insert needs and
+        // then to install the session, never across the database write; see
+        // `remove_session`.
+        let (db, node_id, change_sender) = {
+            let self_ = this.lock().await;
+            (self_.db.clone(), self_.node_id, self_.change_sender.clone())
+        };
         let id = UserSessionId(Uuid::new_v4());
 
         // Read before the state is shared: locking a `UserSessionState` while
@@ -92,7 +102,7 @@ impl State {
             .map_or_else(String::new, |address| address.to_string());
         let state = Arc::new(Mutex::new(UserSessionState::new(
             state,
-            self_.change_sender.clone(),
+            change_sender,
             pre_auth,
         )));
 
@@ -106,19 +116,21 @@ impl State {
                 protocol: Set(protocol.to_string()),
                 // An unowned session is served by any node; recording an owner
                 // would make the reaper end it when this node goes away.
-                node_id: Set(node_owned.then_some(self_.node_id)),
+                node_id: Set(node_owned.then_some(node_id)),
                 ..Default::default()
             };
 
-            let db = &self_.db;
             values
-                .insert(db)
+                .insert(&db)
                 .await
                 .context("Error inserting session")
                 .map_err(WarpgateError::from)?;
         }
 
-        Ok(self_.install_user_session(this, id, state, protocol, node_owned))
+        Ok(this
+            .lock()
+            .await
+            .install_user_session(this, id, state, protocol, node_owned))
     }
 
     /// Registers a user session and wraps its raw connection stream with the
@@ -126,7 +138,7 @@ impl State {
     /// an unlimited stream by forgetting the wrap.
     ///
     /// `pre_auth` is the connection's unauthenticated phase. It ends when the
-    /// session accepts a credential or gets an identity.
+    /// login is finished and the session gets its user.
     ///
     /// The session is necessarily connection-bound: it is this socket, and it
     /// ends with it — which is also every raw-TCP protocol's default.
@@ -211,6 +223,53 @@ impl State {
         }
     }
 
+    /// Closes every live session of this node whose database row is ended.
+    ///
+    /// Another node's reaper ends the rows of a node it believes dead, which
+    /// this node may merely have been cut off from the database for longer
+    /// than the heartbeat timeout. The sessions here keep running while their
+    /// rows read as ended, and ticket revocation only looks at open rows, so
+    /// nothing else would close them. One query per 1000 of this node's own
+    /// live session ids, reading only the id column. A row that does not exist
+    /// (yet) is left alone: a session being registered inserts its row before
+    /// it enters the map, and a deleted provisional session leaves the map
+    /// itself, so only an existing row with `ended` set proves the session
+    /// was revoked.
+    ///
+    /// Closes through [`Self::close_local_sessions`], the path a remote close
+    /// takes. Returns the ids closed.
+    pub async fn close_local_sessions_ended_in_db(
+        this: &Arc<Mutex<Self>>,
+    ) -> Result<Vec<UserSessionId>, WarpgateError> {
+        let (db, live) = {
+            let this = this.lock().await;
+            (
+                this.db.clone(),
+                this.user_sessions.keys().copied().collect::<Vec<_>>(),
+            )
+        };
+        let mut ended: Vec<UserSessionId> = vec![];
+        for chunk in live.chunks(RECONCILE_CHUNK) {
+            let rows: Vec<UserSessionId> = UserSession::Entity::find()
+                .select_only()
+                .column(UserSession::Column::Id)
+                .filter(UserSession::Column::Id.is_in(chunk.iter().copied()))
+                .filter(UserSession::Column::Ended.is_not_null())
+                .into_tuple()
+                .all(&db)
+                .await?;
+            ended.extend(rows);
+        }
+        if ended.is_empty() {
+            return Ok(ended);
+        }
+        for id in &ended {
+            warn!(session_id = %id, "Closing a live session whose database row is ended");
+        }
+        Self::close_local_sessions(this, &SessionsFilter::Sessions { ids: ended.clone() }).await;
+        Ok(ended)
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
         self.change_sender.subscribe()
     }
@@ -220,23 +279,30 @@ impl State {
     /// [`WarpgateServerHandle::mark_provisional`]. Target sessions started
     /// while still provisional (Kubernetes confirms only after admission) are
     /// part of the attempt and are discarded with it.
-    pub async fn discard_session(&mut self, id: UserSessionId) {
-        self.user_sessions.remove(&id);
+    ///
+    /// The global state lock is held only to take the entry out of the map,
+    /// never across the database writes: see [`Self::remove_session`].
+    pub async fn discard_session(this: &Arc<Mutex<Self>>, id: UserSessionId) {
+        let (db, change_sender) = {
+            let mut this = this.lock().await;
+            this.user_sessions.remove(&id);
+            (this.db.clone(), this.change_sender.clone())
+        };
 
         if let Err(error) = TargetSession::Entity::delete_many()
             .filter(TargetSession::Column::UserSessionId.eq(id))
-            .exec(&self.db)
+            .exec(&db)
             .await
         {
             error!(%error, %id, "Could not delete the session's target sessions from the DB");
         }
-        if let Err(error) = UserSession::Entity::delete_by_id(id).exec(&self.db).await {
+        if let Err(error) = UserSession::Entity::delete_by_id(id).exec(&db).await {
             error!(%error, %id, "Could not delete user session from the DB");
         }
 
-        self.abandon_session_approvals(id).await;
+        abandon_session_approvals(&db, id).await;
 
-        let _ = self.change_sender.send(());
+        let _ = change_sender.send(());
     }
 
     pub fn detach_user_session(
@@ -253,26 +319,37 @@ impl State {
         }
     }
 
-    async fn abandon_session_approvals(&self, id: UserSessionId) {
-        if let Err(error) = SessionApprovalRequest::abandon_requests_for_session(&self.db, id).await
-        {
-            error!(%error, %id, "Could not close the session's approval requests");
-        }
-    }
-
-    pub async fn remove_session(&mut self, id: UserSessionId) {
+    /// Ends a session: takes it out of this node's map and marks its row and
+    /// its target sessions ended.
+    ///
+    /// The global state lock is held only to take the entry out of the map.
+    /// Holding it across the database writes serialized every session's
+    /// teardown and registration behind the slowest write: at a few sessions a
+    /// second the teardown tasks queued without bound, each keeping its session
+    /// state alive, and memory climbed until the process was killed.
+    pub async fn remove_session(this: &Arc<Mutex<Self>>, id: UserSessionId) {
         // The row is ended whether or not this node still holds the state: a
         // handle dropped just before this call detaches the entry without
         // ending anything, and ending the row is the whole point of the call.
-        self.user_sessions.remove(&id);
+        let (db, change_sender) = {
+            let mut this = this.lock().await;
+            this.user_sessions.remove(&id);
+            (this.db.clone(), this.change_sender.clone())
+        };
 
         if let Err(error) =
-            crate::user_sessions::mark_ended_including_target_sessions(&self.db, id).await
+            crate::user_sessions::mark_ended_including_target_sessions(&db, id).await
         {
             error!(%error, %id, "Could not end user session in the DB");
         }
 
-        let _ = self.change_sender.send(());
+        let _ = change_sender.send(());
+    }
+}
+
+async fn abandon_session_approvals(db: &DatabaseConnection, id: UserSessionId) {
+    if let Err(error) = SessionApprovalRequest::abandon_requests_for_session(db, id).await {
+        error!(%error, %id, "Could not close the session's approval requests");
     }
 }
 
@@ -409,6 +486,12 @@ mod tests {
                 tls: Tls::default(),
                 headers: Default::default(),
                 external_host: None,
+                single_websocket: false,
+                path_allowlist: None,
+                websocket_paths: None,
+                signed_statement: false,
+                public: false,
+                unix_socket: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
@@ -419,6 +502,29 @@ mod tests {
             ticket_max_uses: None,
             provider: None,
         }
+    }
+
+    /// A user that exists, as a completing sign-in requires
+    async fn existing_user(db: &DatabaseConnection) -> AuthStateUserInfo {
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+
+        let user_info = AuthStateUserInfo {
+            id: UserId(Uuid::new_v4()),
+            username: "alice".into(),
+        };
+        warpgate_db_entities::User::ActiveModel {
+            id: Set(user_info.id),
+            username: Set(user_info.username.clone()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::Value::Null),
+            allowed_ip_ranges: Set(serde_json::Value::Null),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        user_info
     }
 
     async fn kubernetes_session(state: &Arc<Mutex<State>>) -> Arc<Mutex<WarpgateServerHandle>> {
@@ -477,10 +583,7 @@ mod tests {
         .await
         .unwrap();
         let authorization = crate::TargetAuthorization::new(
-            AuthStateUserInfo {
-                id: UserId(Uuid::new_v4()),
-                username: "alice".into(),
-            },
+            existing_user(&db).await,
             target(),
             Protocol::Http,
             None,
@@ -529,10 +632,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
+        let user_info = existing_user(&db).await;
         parent
             .lock()
             .await
@@ -559,6 +659,161 @@ mod tests {
         assert!(matches!(refused, Err(WarpgateError::UserSessionEnded)));
     }
 
+    /// The target, a user holding a role that grants it, the role, and a
+    /// ticket of the given origin for them.
+    async fn role_and_ticket(
+        db: &DatabaseConnection,
+        origin: warpgate_db_entities::Ticket::TicketOrigin,
+    ) -> (Target, AuthStateUserInfo, warpgate_common::RoleId, Uuid) {
+        let (ticket_id, user_id, target_id, role_id) =
+            crate::approvals::tests::ticket_with_the_users_role(db, origin).await;
+        let target = Target {
+            id: target_id,
+            ..target()
+        };
+        let user_info = AuthStateUserInfo {
+            id: user_id,
+            username: format!("user-{user_id}"),
+        };
+        (target, user_info, role_id, ticket_id)
+    }
+
+    async fn http_session(state: &Arc<Mutex<State>>) -> Arc<Mutex<WarpgateServerHandle>> {
+        State::register_nonlocal_user_session(
+            state,
+            Protocol::Http,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(TestHandle),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn target_session_rows(db: &DatabaseConnection, id: UserSessionId) -> u64 {
+        TargetSession::Entity::find()
+            .filter(TargetSession::Column::UserSessionId.eq(id))
+            .count(db)
+            .await
+            .unwrap()
+    }
+
+    /// An approved session of a role-access ticket is refused at registration
+    /// once the user's role is revoked, leaves no target session, and is
+    /// admitted again when the role is back. An admin-issued ticket is not
+    /// tied to the role.
+    #[tokio::test]
+    async fn registering_an_approved_role_access_ticket_session_needs_the_role() {
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        use crate::approvals::tests::set_role_revoked;
+
+        let db = test_db().await;
+        let state = test_state(&db);
+
+        for (origin, needs_role) in [
+            (TicketOrigin::RoleAccess, true),
+            (TicketOrigin::AdminIssued, false),
+        ] {
+            let (target, user_info, role_id, ticket_id) = role_and_ticket(&db, origin).await;
+            let user_id = user_info.id;
+            let parent = http_session(&state).await;
+            let parent_id = parent.lock().await.user_session_id();
+            let approved = || {
+                crate::ApprovedTarget::new(crate::TargetAuthorization::new(
+                    user_info.clone(),
+                    target.clone(),
+                    Protocol::Http,
+                    Some(ticket_id),
+                ))
+            };
+
+            set_role_revoked(&db, user_id, role_id, true).await;
+            let result = parent
+                .lock()
+                .await
+                .register_approved_target_session(approved())
+                .await;
+            if needs_role {
+                assert!(
+                    matches!(result, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+                    "{origin:?}: {:?}",
+                    result.map(|_| ())
+                );
+                assert_eq!(target_session_rows(&db, parent_id).await, 0);
+                set_role_revoked(&db, user_id, role_id, false).await;
+                parent
+                    .lock()
+                    .await
+                    .register_approved_target_session(approved())
+                    .await
+                    .unwrap();
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(target_session_rows(&db, parent_id).await, 1, "{origin:?}");
+        }
+    }
+
+    /// A session authorized on the user's role access (no ticket) is recorded
+    /// while the role is held. If the role is revoked after the authorization,
+    /// a new session is refused with no row written, while one that already
+    /// has its row is looked up as before.
+    #[tokio::test]
+    async fn a_role_access_session_is_not_created_once_the_role_is_revoked() {
+        let db = test_db().await;
+        let state = test_state(&db);
+        let (target, user_info, role_id, _) =
+            role_and_ticket(&db, warpgate_db_entities::Ticket::TicketOrigin::AdminIssued).await;
+        let user_id = user_info.id;
+        let provider = crate::DatabaseConfigProvider::without_policy(&db);
+        let identity =
+            crate::AuthorizedIdentity::for_authenticated_session(user_info, Protocol::Http);
+        let mut authorizations = vec![];
+        for _ in 0..3 {
+            authorizations.push(
+                crate::authorize_for_target(&provider, &identity, target.clone())
+                    .await
+                    .unwrap()
+                    .expect("the user holds the role"),
+            );
+        }
+        let first = http_session(&state).await;
+        let second = http_session(&state).await;
+
+        first
+            .lock()
+            .await
+            .start_target_session(authorizations.pop().unwrap())
+            .await
+            .map(|_| ())
+            .unwrap();
+
+        crate::approvals::tests::set_role_revoked(&db, user_id, role_id, true).await;
+
+        let refused = second
+            .lock()
+            .await
+            .start_target_session(authorizations.pop().unwrap())
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(refused, Err(WarpgateError::InvalidTarget)),
+            "{refused:?}"
+        );
+        let second_id = second.lock().await.user_session_id();
+        assert_eq!(target_session_rows(&db, second_id).await, 0);
+
+        first
+            .lock()
+            .await
+            .start_target_session(authorizations.pop().unwrap())
+            .await
+            .map(|_| ())
+            .unwrap();
+    }
+
     /// Whichever of opening a target session and ending its user session wins,
     /// no target session is left open under the ended user session.
     #[tokio::test]
@@ -575,10 +830,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
+        let user_info = existing_user(&db).await;
         parent
             .lock()
             .await
@@ -593,6 +845,7 @@ mod tests {
             warpgate_common::TargetSessionId(Uuid::new_v4()),
             parent_id,
             &access_target,
+            None,
             None,
             None,
         );
@@ -629,10 +882,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
+        let user_info = existing_user(&db).await;
         parent
             .lock()
             .await
@@ -686,10 +936,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
+        let user_info = existing_user(&db).await;
         parent
             .lock()
             .await
@@ -778,10 +1025,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
+        let user_info = existing_user(&db).await;
         let parent_id: UserSessionId = parent.lock().await.user_session_id();
         let target = target();
 
@@ -954,10 +1198,7 @@ mod tests {
         let db = test_db().await;
         let opener_node = test_state(&db);
         let joining_node = test_state(&db);
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
+        let user_info = existing_user(&db).await;
         let target = target();
         let authorization = || {
             crate::TargetAuthorization::new(
@@ -1043,10 +1284,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
+        let user_info = existing_user(&db).await;
         first_parent
             .lock()
             .await
@@ -1158,10 +1396,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
+        let user_info = existing_user(&db).await;
         parent
             .lock()
             .await
@@ -1241,5 +1476,208 @@ mod tests {
             .started()
             .id();
         assert_eq!(again_id, target_session_id);
+    }
+
+    /// A migrated on-disk database in WAL mode, as in production, with a busy
+    /// timeout far longer than any wait in these tests. In-memory SQLite has
+    /// no write lock to contend for.
+    async fn file_db(dir: &tempfile::TempDir) -> DatabaseConnection {
+        use sea_orm::SqlxSqliteConnector;
+        use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("db.sqlite3"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(30));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+        migrate_database(&db).await.unwrap();
+        db
+    }
+
+    /// Takes the database's write lock on one pooled connection.
+    async fn hold_write_lock(
+        db: &DatabaseConnection,
+    ) -> sea_orm::sqlx::pool::PoolConnection<sea_orm::sqlx::Sqlite> {
+        let mut holder = db.get_sqlite_connection_pool().acquire().await.unwrap();
+        sea_orm::sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        holder
+    }
+
+    async fn release_write_lock(
+        mut holder: sea_orm::sqlx::pool::PoolConnection<sea_orm::sqlx::Sqlite>,
+    ) {
+        sea_orm::sqlx::query("COMMIT")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+    }
+
+    /// While a session's insert waits for the database's write lock, the
+    /// state's mutex is free: other sessions can start and end.
+    #[tokio::test]
+    async fn registering_a_session_does_not_hold_the_state_lock_across_the_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_db(&dir).await;
+        let state = test_state(&db);
+
+        let holder = hold_write_lock(&db).await;
+        let registering = tokio::spawn({
+            let state = state.clone();
+            async move { kubernetes_session(&state).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !registering.is_finished(),
+            "the insert must wait for the write lock"
+        );
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), state.lock())
+            .await
+            .expect("the state lock was held across the insert");
+
+        release_write_lock(holder).await;
+        let _handle = registering.await.unwrap();
+    }
+
+    /// Ending and discarding a session wait for the write lock outside the
+    /// state's mutex too.
+    #[tokio::test]
+    async fn ending_a_session_does_not_hold_the_state_lock_across_the_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_db(&dir).await;
+        let state = test_state(&db);
+        let ended = kubernetes_session(&state).await;
+        let discarded = kubernetes_session(&state).await;
+        let ended_id = ended.lock().await.user_session_id();
+        let discarded_id = discarded.lock().await.user_session_id();
+
+        let holder = hold_write_lock(&db).await;
+        let ending = tokio::spawn({
+            let state = state.clone();
+            async move { State::remove_session(&state, ended_id).await }
+        });
+        let discarding = tokio::spawn({
+            let state = state.clone();
+            async move { State::discard_session(&state, discarded_id).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!ending.is_finished() && !discarding.is_finished());
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), state.lock())
+            .await
+            .expect("the state lock was held across the writes");
+
+        release_write_lock(holder).await;
+        ending.await.unwrap();
+        discarding.await.unwrap();
+        // The handles are dropped last: their teardown would end the rows again.
+        drop((ended, discarded));
+    }
+
+    struct CountingHandle(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl SessionHandle for CountingHandle {
+        fn close(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    async fn counted_session(
+        state: &Arc<Mutex<State>>,
+    ) -> (
+        Arc<Mutex<WarpgateServerHandle>>,
+        UserSessionId,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handle = State::register_node_local_user_session(
+            state,
+            Protocol::Ssh,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(CountingHandle(closed.clone())),
+            },
+        )
+        .await
+        .unwrap();
+        let id = handle.lock().await.user_session_id();
+        (handle, id, closed)
+    }
+
+    /// Closing by id reaches exactly the listed sessions' live handles, and an
+    /// id this node holds no handle for is skipped rather than an error.
+    #[tokio::test]
+    async fn closing_by_ids_closes_only_the_listed_sessions() {
+        let db = test_db().await;
+        let state = test_state(&db);
+        let first = counted_session(&state).await;
+        let second = counted_session(&state).await;
+
+        let elsewhere = UserSessionId(Uuid::new_v4());
+        State::close_local_sessions(
+            &state,
+            &SessionsFilter::Sessions {
+                ids: vec![first.1, elsewhere],
+            },
+        )
+        .await;
+
+        assert_eq!(first.2.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second.2.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A live session whose row another node's reaper ended is closed by the
+    /// reconcile; one with an open row, or with no row yet, is left alone.
+    #[tokio::test]
+    async fn reconcile_closes_live_sessions_whose_row_is_ended() {
+        let db = test_db().await;
+        let state = test_state(&db);
+        let first = counted_session(&state).await;
+        let second = counted_session(&state).await;
+
+        // A session in the map whose row is not committed yet
+        let uncommitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _uncommitted_handle = State::adopt_user_session(
+            &state,
+            UserSessionId(Uuid::new_v4()),
+            Protocol::Http,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(CountingHandle(uncommitted.clone())),
+            },
+        )
+        .await;
+
+        // Nothing ended: nothing closes
+        assert!(
+            State::close_local_sessions_ended_in_db(&state)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // What the reaper of another node does to the first session's row
+        SessionsFilter::Sessions { ids: vec![first.1] }
+            .revoke(&db)
+            .await
+            .unwrap();
+
+        let closed = State::close_local_sessions_ended_in_db(&state)
+            .await
+            .unwrap();
+        assert_eq!(closed, vec![first.1]);
+        assert_eq!(first.2.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second.2.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(uncommitted.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

@@ -1,7 +1,7 @@
 use sea_orm::EntityTrait;
+use time::OffsetDateTime;
 use warpgate_common::auth::ApprovalKind;
-use warpgate_common::helpers::username::username_eq_ci;
-use warpgate_common::{AdminPermission, UserSessionId, WarpgateError};
+use warpgate_common::{AdminPermission, UserId, UserSessionId, WarpgateError};
 use warpgate_common_http::AuthenticatedRequestContext;
 use warpgate_core::approvals::{ApprovalDecision, record_decision};
 use warpgate_core::cluster::ClusterNotification;
@@ -15,6 +15,8 @@ pub fn acting_approver(ctx: &AuthenticatedRequestContext) -> ApprovalActor {
     ApprovalActor {
         username: ctx.auth.username().cloned(),
         user_id,
+        // The caller adds the web session's stamp where it has one.
+        sso_at: None,
     }
 }
 
@@ -22,7 +24,7 @@ pub fn acting_approver(ctx: &AuthenticatedRequestContext) -> ApprovalActor {
 pub struct PendingApproval {
     session_id: UserSessionId,
     kind: ApprovalKind,
-    username: String,
+    user_id: UserId,
     target: String,
 }
 
@@ -57,7 +59,7 @@ impl PendingApproval {
         Ok(Some(Self {
             session_id: row.session_id,
             kind: row.kind,
-            username: row.username,
+            user_id: row.user_id,
             target: row.target,
         }))
     }
@@ -103,12 +105,8 @@ async fn check_self_approval(
         return Ok(());
     }
 
-    let Some(username) = ctx.auth.username() else {
-        // somehow, admin API token -> there is no "own session"
-        return Ok(());
-    };
-
-    if !username_eq_ci(&pending.username, username)
+    // An admin API token has the nil id -> there is no "own session"
+    if pending.user_id != ctx.auth.user_id()
         || has_admin_permission(ctx, Some(AdminPermission::TargetsEdit)).await?
     {
         return Ok(());
@@ -124,10 +122,14 @@ pub async fn resolve_pending_approval(
     approver: Approver,
     pending: PendingApproval,
     decision: ApprovalDecision,
+    approver_sso_at: Option<OffsetDateTime>,
 ) -> Result<bool, WarpgateError> {
     check_self_approval(ctx, &approver, &pending, decision).await?;
 
-    let actor = acting_approver(ctx);
+    let actor = ApprovalActor {
+        sso_at: approver_sso_at,
+        ..acting_approver(ctx)
+    };
     let decided = record_decision(
         &ctx.services().db,
         pending.session_id,
@@ -143,4 +145,51 @@ pub async fn resolve_pending_approval(
             .notify_global(ClusterNotification::SessionApprovalsChanged);
     }
     Ok(decided)
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+
+    use super::*;
+    use crate::api::test_support::{context, insert_user, services, setup_db};
+
+    /// Whose session a request is for goes by account: one's own stays one's
+    /// own after a rename, and another account's is not one's own by name.
+    #[tokio::test]
+    async fn a_self_approval_is_recognised_by_account() {
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let alice = insert_user(&db, "alice").await;
+        let ctx = context(
+            &services,
+            RequestAuthorization::Session(SessionAuthorization::User {
+                user_id: alice.id,
+                username: "alice".into(),
+            }),
+        )
+        .await;
+        let check = async |user_id| {
+            let pending = PendingApproval {
+                session_id: UserSessionId(Uuid::new_v4()),
+                kind: ApprovalKind::Admin,
+                user_id,
+                target: "web".into(),
+            };
+            check_self_approval(
+                &ctx,
+                &Approver::Administrator,
+                &pending,
+                ApprovalDecision::Approved(warpgate_core::approvals::ApprovalScope::Once),
+            )
+            .await
+        };
+
+        assert!(matches!(
+            check(alice.id).await,
+            Err(WarpgateError::NoAdminPermission(_))
+        ));
+        assert!(check(UserId(Uuid::new_v4())).await.is_ok());
+    }
 }

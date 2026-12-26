@@ -40,6 +40,15 @@ pub struct Model {
     pub created: OffsetDateTime,
 }
 
+impl Model {
+    /// Whether the ticket has expired at `now`. A ticket is still valid at
+    /// the instant of its expiry and expired after it, which is the line the
+    /// expiry sweep draws too (`expiry < now`).
+    pub fn expired_at(&self, now: OffsetDateTime) -> bool {
+        self.expiry.is_some_and(|expiry| expiry < now)
+    }
+}
+
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(has_many = "super::TargetSession::Entity")]
@@ -71,6 +80,56 @@ impl Related<super::Target::Entity> for Entity {
 }
 
 impl ActiveModelBehavior for ActiveModel {}
+
+/// Locks a ticket row for the rest of the transaction and returns it, or
+/// `None` when it is gone. Deleting a ticket and registering a session that
+/// the ticket admitted both take this lock, so one sees the other's result.
+///
+/// The no-op update is deliberate, as in [`super::UserSession::lock_for_update`]:
+/// PostgreSQL/MySQL take a row lock, while SQLite takes the transaction's
+/// write lock.
+pub async fn lock_for_update<C: ConnectionTrait>(
+    transaction: &C,
+    id: Uuid,
+) -> Result<Option<Model>, WarpgateError> {
+    Entity::update_many()
+        .col_expr(Column::Created, Expr::col(Column::Created))
+        .filter(Column::Id.eq(id))
+        .exec(transaction)
+        .await?;
+    Ok(Entity::find_by_id(id).one(transaction).await?)
+}
+
+/// [`lock_for_update`] for every ticket of a target, for deleting the target.
+/// Take it before anything else in the transaction, so that it and a single
+/// ticket delete lock in the same order.
+pub async fn lock_all_for_target<C: ConnectionTrait>(
+    transaction: &C,
+    target_id: TargetId,
+) -> Result<(), WarpgateError> {
+    Entity::update_many()
+        .col_expr(Column::Created, Expr::col(Column::Created))
+        .filter(Column::TargetId.eq(target_id))
+        .exec(transaction)
+        .await?;
+    Ok(())
+}
+
+/// [`lock_for_update`] for every ticket of a user, for deleting the user.
+/// Take it right after the user's own row is locked
+/// ([`super::User::lock_for_update`]) and before anything else in the
+/// transaction, as for a target delete.
+pub async fn lock_all_for_user<C: ConnectionTrait>(
+    transaction: &C,
+    user_id: UserId,
+) -> Result<(), WarpgateError> {
+    Entity::update_many()
+        .col_expr(Column::Created, Expr::col(Column::Created))
+        .filter(Column::UserId.eq(user_id))
+        .exec(transaction)
+        .await?;
+    Ok(())
+}
 
 /// Atomic use spend
 ///
@@ -105,13 +164,60 @@ pub async fn refund_use(db: &DatabaseConnection, ticket_id: Uuid) -> Result<(), 
     Ok(())
 }
 
-pub async fn for_secret(
+/// The id of the ticket with this secret and the user it was issued to. Spends
+/// no use.
+pub async fn owner_for_secret(
     db: &DatabaseConnection,
     secret: &Secret<String>,
-) -> Result<Option<Uuid>, WarpgateError> {
+) -> Result<Option<(Uuid, UserId)>, WarpgateError> {
     Ok(Entity::find()
         .filter(Column::SecretHash.eq(hash_secret(secret.expose_secret())))
         .one(db)
         .await?
-        .map(|ticket| ticket.id))
+        .map(|ticket| (ticket.id, ticket.user_id)))
+}
+
+/// The origin of the ticket with this id, `None` when there is no such ticket
+/// any more. Spends no use.
+pub async fn origin_by_id(
+    db: &DatabaseConnection,
+    ticket_id: Uuid,
+) -> Result<Option<TicketOrigin>, WarpgateError> {
+    Ok(Entity::find_by_id(ticket_id)
+        .one(db)
+        .await?
+        .map(|ticket| ticket.origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use time::Duration;
+
+    use super::*;
+
+    fn ticket(expiry: Option<OffsetDateTime>) -> Model {
+        Model {
+            id: Uuid::new_v4(),
+            secret_hash: String::new(),
+            user_id: UserId(Uuid::new_v4()),
+            description: String::new(),
+            target_id: TargetId(Uuid::new_v4()),
+            uses_left: None,
+            origin: TicketOrigin::AdminIssued,
+            expiry,
+            created: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    /// A ticket is valid up to and at its expiry instant and expired after
+    /// it, as in the expiry sweep; one without an expiry never expires.
+    #[test]
+    fn a_ticket_is_valid_at_its_expiry_instant() {
+        let now = OffsetDateTime::now_utc();
+        let second = Duration::seconds(1);
+        assert!(!ticket(None).expired_at(now));
+        assert!(!ticket(Some(now + second)).expired_at(now));
+        assert!(!ticket(Some(now)).expired_at(now));
+        assert!(ticket(Some(now - second)).expired_at(now));
+    }
 }

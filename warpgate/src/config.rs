@@ -42,10 +42,25 @@ pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig
         ));
     }
 
-    let config = WarpgateConfig { store };
+    store.http.check_access_role_name_prefixes()?;
+    store.http.check_app_domain()?;
+    store.http.check_listen_ports()?;
+    store.http.check_plain_http_on_loopback()?;
+
+    let mut config = WarpgateConfig { store };
 
     info!("Using config: {:?}", params.config_path());
+    // `validate` may correct values that parse but cannot take effect (see
+    // `MAX_WEB_AUTH_WAIT_TIMEOUT`), so it runs before the config is handed out.
     config.validate();
+    if let Some(warning) = config.store.http.serve_unbound_http_targets_warning() {
+        emit_config_warning(warning);
+    }
+    // An error, not a warning: refused at start-up, and a reload that sets it
+    // keeps the running config.
+    if let Some(step_up) = &config.store.step_up_interval {
+        step_up.check_exempt_max_session()?;
+    }
     Ok(config)
 }
 
@@ -195,9 +210,138 @@ mod tests {
 
     use super::*;
 
+    /// The recordings flag must not reach the config file: still exactly 0600.
+    #[cfg(unix)]
+    #[test]
+    fn config_file_is_secured_exactly_even_with_the_recordings_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _loading = LOADING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warpgate.yaml");
+        std::fs::write(&path, "external_host: bastion.example\n").unwrap();
+        for mode in [0o644, 0o666, 0o640] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let params = GlobalParams::new(path.clone(), true)
+                .unwrap()
+                .with_recordings_keep_group_read(true);
+            load_config(&params, true).unwrap();
+            let got = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(got, 0o600, "from {mode:o}");
+        }
+    }
+
     fn parse(yaml: &str) -> (WarpgateConfigStore, Vec<String>) {
         let value: yaml_serde::Value = yaml_serde::from_str(yaml).unwrap();
         deserialize_store_collecting_ignored(value).unwrap()
+    }
+
+    /// `load_config` clears the process-wide config warnings, so the tests
+    /// that load a config take turns.
+    static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn write_config(dir: &tempfile::TempDir, step_up: &str) -> GlobalParams {
+        let path = dir.path().join("warpgate.yaml");
+        std::fs::write(&path, format!("step_up_interval:\n  ssh: 12h\n{step_up}")).unwrap();
+        GlobalParams::new(path, false).unwrap()
+    }
+
+    #[test]
+    fn exempt_max_session_is_checked_when_the_config_loads() {
+        let _loading = LOADING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        for (value, ok) in [
+            ("0s", false),
+            ("24h", true),
+            ("24h 1s", false),
+            ("4h", true),
+        ] {
+            let params = write_config(&dir, &format!("  exempt_max_session: {value}\n"));
+            assert_eq!(load_config(&params, false).is_ok(), ok, "{value}");
+        }
+    }
+
+    /// The reload watcher keeps the running config when `load_config` fails,
+    /// so a refused value never replaces a good config.
+    #[test]
+    fn a_refused_reload_leaves_the_previous_config_in_force() {
+        let _loading = LOADING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let params = write_config(&dir, "  exempt_max_session: 2h\n");
+        let mut running = load_config(&params, false).unwrap();
+        let before = running
+            .store
+            .step_up_interval
+            .clone()
+            .unwrap()
+            .exempt_max_session;
+
+        write_config(&dir, "  exempt_max_session: 25h\n");
+        // Same step the watcher takes: replace only on Ok.
+        if let Ok(new_config) = load_config(&params, false) {
+            running = new_config;
+        }
+        assert_eq!(
+            running.store.step_up_interval.unwrap().exempt_max_session,
+            before
+        );
+        assert_eq!(before, Duration::from_secs(7200));
+    }
+
+    /// `http.serve_unbound_http_targets: true` in the config file is warned
+    /// about when the config loads, into the warnings the admin info API
+    /// returns (`config_warnings`).
+    #[test]
+    fn serving_unbound_targets_is_warned_about_at_load() {
+        let _loading = LOADING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warpgate.yaml");
+        std::fs::write(&path, "http:\n  serve_unbound_http_targets: true\n").unwrap();
+        let params = GlobalParams::new(path, false).unwrap();
+        let config = load_config(&params, false).unwrap();
+        assert!(config.store.http.serve_unbound_http_targets);
+        assert!(
+            warpgate_common::warnings()
+                .iter()
+                .any(|warning| warning.contains("serve_unbound_http_targets")),
+            "no start-up warning"
+        );
+    }
+
+    /// A wrong `http.app_domain` stops the start. Read as "not set", it would
+    /// quietly show again which apps exist.
+    #[test]
+    fn a_wrong_app_domain_stops_the_start() {
+        let _loading = LOADING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warpgate.yaml");
+        let load = |http: &str| {
+            std::fs::write(&path, format!("http:\n  {http}\n")).unwrap();
+            load_config(&GlobalParams::new(path.clone(), false).unwrap(), false)
+        };
+        for (line, loaded) in [
+            ("sni_certificates: []", Some("")),
+            ("app_domain: \"\"", Some("")),
+            ("app_domain: apps.example.com", Some("apps.example.com")),
+            ("app_domain:", None),
+            ("app_domain: apps.example.com:8443", None),
+            ("app_domain: https://apps.example.com", None),
+            ("app_domain: \"*.apps.example.com\"", None),
+            ("app_domain: 192.0.2.1", None),
+        ] {
+            let got = load(line).ok().map(|config| config.store.http.app_domain);
+            assert_eq!(got.as_deref(), loaded, "{line}");
+        }
     }
 
     #[test]

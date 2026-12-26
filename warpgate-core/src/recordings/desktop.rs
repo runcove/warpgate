@@ -4,7 +4,6 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tracing::error;
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Recording::RecordingKind;
 
@@ -218,6 +217,21 @@ pub struct DesktopRecorder {
 }
 
 impl DesktopRecorder {
+    /// Reports this recording's failure (`cause`, typically the error a write
+    /// returned) with the pinned [`crate::recordings::log_text::SESSION_RECORDING_FAILED`]
+    /// line, unless it was already reported. Returns whether the session must now be
+    /// closed (`--recordings-refuse-unrecorded-sessions`).
+    pub fn write_failed(&self, cause: &dyn std::fmt::Display) -> bool {
+        self.data_writer.write_failed(cause)
+    }
+
+    /// As [`super::TerminalRecorder::write_header`].
+    pub async fn write_header(&self) -> Result<()> {
+        self.index_writer.write_empty_line().await?;
+        self.index_writer.flush().await?;
+        self.data_writer.flush().await
+    }
+
     pub fn track_logon_state(&self, state: LogonState) {
         let _ = self.sign_in.set(state);
     }
@@ -599,19 +613,28 @@ impl Drop for DesktopRecorder {
             let mut rgba = std::mem::take(&mut state.rgba_scratch);
             if let Some(r) = take_dirty_region(&mut state, &mut rgba) {
                 let mut out = std::mem::take(&mut state.png_out);
-                if encode_png_rgba(r.width, r.height, &rgba, &mut out).is_ok() {
-                    let item = DesktopRecordingItem::PngImage {
-                        time,
-                        rect: RecordingRect {
-                            x: r.x as u16,
-                            y: r.y as u16,
-                            width: r.width as u16,
-                            height: r.height as u16,
-                        },
-                        keyframe: false,
-                        data: Bytes::copy_from_slice(&out),
-                    };
-                    let _ = data_writer.write_json_line(&item).await;
+                // Failures are reported as a live frame's are; the session is already
+                // ending, so there is nothing left to close.
+                match encode_png_rgba(r.width, r.height, &rgba, &mut out) {
+                    Ok(()) => {
+                        let item = DesktopRecordingItem::PngImage {
+                            time,
+                            rect: RecordingRect {
+                                x: r.x as u16,
+                                y: r.y as u16,
+                                width: r.width as u16,
+                                height: r.height as u16,
+                            },
+                            keyframe: false,
+                            data: Bytes::copy_from_slice(&out),
+                        };
+                        if let Err(error) = data_writer.write_json_line(&item).await {
+                            data_writer.write_failed(&error);
+                        }
+                    }
+                    Err(error) => {
+                        data_writer.write_failed(&Error::PngEncode(error));
+                    }
                 }
                 state.png_out = out;
             }
@@ -621,7 +644,7 @@ impl Drop for DesktopRecorder {
                 time: state.duration,
             };
             if let Err(error) = index_writer.write_json_line(&entry).await {
-                error!(%error, "Failed to write the recording index footer");
+                index_writer.write_failed(&error);
             }
         });
     }

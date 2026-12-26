@@ -95,6 +95,7 @@ pub struct TargetSSHOptions {
     pub crypto_level: SshCryptoLevel,
     pub auth: SSHTargetAuth,
     pub jump_host: Option<TargetId>,
+    pub env: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, Enum, JsonSchema)]
@@ -129,8 +130,14 @@ struct SerializedTargetSSHOptions {
     username: String,
     /// Deprecated, to be removed in v0.32: use `crypto_level`. Ignored when
     /// `crypto_level` is set.
-    #[serde(default)]
-    #[oai(deprecated)]
+    //
+    // Clients built before it became a plain boolean send it as null or leave
+    // it out, and rows written then may hold a null: both mean false. The admin
+    // API parses with poem-openapi and everything else with serde, so each gets
+    // the rule. Parsing only: the schema still lists the field as required, as
+    // every response carries it (`#[oai(default)]` would make it optional there).
+    #[serde(default, deserialize_with = "deserialize_absent_or_null_as_false")]
+    #[oai(deprecated, deserialize_with = "parse_absent_or_null_as_false")]
     #[schemars(extend("deprecated" = true))]
     allow_insecure_algos: bool,
     // No doc comment: a description wraps the enum reference in allOf, which
@@ -142,6 +149,25 @@ struct SerializedTargetSSHOptions {
     #[serde(default)]
     #[schemars(with = "Option<String>")]
     jump_host: Option<TargetId>,
+    /// Custom environment variables to inject into downstream SSH sessions
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
+}
+
+/// An absent or null boolean parses as false (poem-openapi).
+fn parse_absent_or_null_as_false(value: Option<serde_json::Value>) -> ParseResult<bool> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        value => bool::parse_from_json(value),
+    }
+}
+
+/// A null boolean deserializes as false (serde; an absent one takes the field's
+/// `#[serde(default)]`).
+fn deserialize_absent_or_null_as_false<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 
 impl From<SerializedTargetSSHOptions> for TargetSSHOptions {
@@ -158,6 +184,7 @@ impl From<SerializedTargetSSHOptions> for TargetSSHOptions {
             crypto_level: serialized.crypto_level.unwrap_or(from_boolean),
             auth: serialized.auth,
             jump_host: serialized.jump_host,
+            env: serialized.env,
         }
     }
 }
@@ -172,6 +199,7 @@ impl From<TargetSSHOptions> for SerializedTargetSSHOptions {
             crypto_level: Some(options.crypto_level),
             auth: options.auth,
             jump_host: options.jump_host,
+            env: options.env,
         }
     }
 }
@@ -246,6 +274,25 @@ impl Default for SSHTargetAuth {
     }
 }
 
+/// Why a target's `path_allowlist` refuses a request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AllowlistRefusal {
+    /// The path is not listed: 403.
+    Path,
+    /// The path is listed but the method is not GET or HEAD: 405.
+    Method,
+}
+
+/// A `path_allowlist` or `websocket_paths` entry that no request could match,
+/// or that a reader would take to match more than it does.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("entry {entry:?} must start with `/` and hold no `?`, `#`, `%` or `//`")]
+pub struct InvalidPathEntry {
+    /// The option that holds the entry.
+    pub option: &'static str,
+    pub entry: String,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
 pub struct TargetHTTPOptions {
     #[serde(default = "_default_empty_string")]
@@ -259,6 +306,182 @@ pub struct TargetHTTPOptions {
 
     #[serde(default)]
     pub external_host: Option<String>,
+
+    /// When `true`, the target is served on its own host (`external_host`)
+    /// without a Warpgate login. An anonymous visitor is proxied with no
+    /// identity headers, on a session that is never stored; an API or admin
+    /// token is refused with 401. A target that requires admin approval is not
+    /// served this way, and neither is one with no host of its own. Turning
+    /// this off ends the requests it let through. Default `false`.
+    // `#[oai(default)]` so that the OpenAPI schema does not make it required.
+    #[serde(default)]
+    #[oai(default)]
+    pub public: bool,
+
+    /// When `true`, one WebSocket at a time is served on this target,
+    /// whatever its path: a second signed-in user is refused with 409, and
+    /// the same user opening another socket replaces the first.
+    #[serde(default)]
+    #[oai(default)]
+    pub single_websocket: bool,
+
+    /// When set, the proxy forwards a request to this target only if its
+    /// path equals one of these entries exactly, byte for byte: nothing is
+    /// decoded or normalised, so any other spelling is refused with 403. The
+    /// match is on the path alone; the query string is ignored. Only GET and
+    /// HEAD are forwarded (a WebSocket upgrade is a GET); any other method is
+    /// refused with 405. Each entry starts with `/` and holds no `?`, `#`,
+    /// `%` or `//`. Default unset: every path and method is forwarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_allowlist: Option<Vec<String>>,
+
+    /// The only paths a WebSocket upgrade is served on, matched exactly as
+    /// `path_allowlist` is. When `path_allowlist` is set and this is unset, no
+    /// upgrade is served at all, so a route the upstream adds later is refused
+    /// without anyone listing it. A path here needs no `path_allowlist` entry;
+    /// a plain request to it still does. Same entry rules. Default unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_paths: Option<Vec<String>>,
+
+    /// When `true`, every request Warpgate proxies to this target on a signed-in
+    /// session carries a short-lived signed statement of who the session is and
+    /// when it last did single sign-on (header `x-warpgate-session-freshness`).
+    /// Two cases get none: a target bound to a host (`external_host` set)
+    /// outside Warpgate's own host and its subdomains (where the session
+    /// cookie is sent), and a ticket session (a ticket is a credential for one
+    /// target, not a sign-in).
+    /// The keys that verify it are published at `/@warpgate/api/statement-keys`.
+    /// Default `false`.
+    // `#[oai(default)]` so that the OpenAPI schema does not make it required.
+    #[serde(default)]
+    #[oai(default)]
+    pub signed_statement: bool,
+
+    /// Absolute path of a Unix socket to reach the target through, in place
+    /// of a TCP connection to the host in `url`, which still gives the `Host`
+    /// header and the scheme. Only served when `http.plain_http_on_loopback`
+    /// is on. At each connection the socket and its directory must be owned
+    /// by the account Warpgate runs as, the directory must not be accessible
+    /// to group or others (mode 0700), and neither may be a symlink. Every
+    /// directory above it must be a real directory (the path may not go
+    /// through a symlink) owned by root or that account, and writable by
+    /// group or others only when root-owned and sticky, as `/tmp` is. For
+    /// WebSocket requests the process serving the socket must also run as
+    /// that account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_socket: Option<String>,
+}
+
+impl TargetHTTPOptions {
+    /// Whether a request may be forwarded. An upgrade must be on a
+    /// `websocket_paths` entry when that is set, or when `path_allowlist` is
+    /// set (then an unset `websocket_paths` serves no upgrade). With a
+    /// `path_allowlist`, any other request must be on one of its entries.
+    /// With a `path_allowlist`, only GET and HEAD are forwarded (an upgrade is
+    /// a GET). Matches are exact on the path alone (no query, no decoding).
+    pub fn check_request(
+        &self,
+        method: &str,
+        path: &str,
+        is_upgrade: bool,
+    ) -> Result<(), AllowlistRefusal> {
+        let listed = |entries: Option<&Vec<String>>| {
+            entries.is_some_and(|e| e.iter().any(|entry| entry == path))
+        };
+        if is_upgrade {
+            if (self.websocket_paths.is_some() || self.path_allowlist.is_some())
+                && !listed(self.websocket_paths.as_ref())
+            {
+                return Err(AllowlistRefusal::Path);
+            }
+        } else if self.path_allowlist.is_some() && !listed(self.path_allowlist.as_ref()) {
+            return Err(AllowlistRefusal::Path);
+        }
+        if self.path_allowlist.is_some() && method != "GET" && method != "HEAD" {
+            return Err(AllowlistRefusal::Method);
+        }
+        Ok(())
+    }
+
+    /// Whether a configured header is in the `x-warpgate-` family, which is
+    /// Warpgate's own (identity headers, the session statement), in any letter
+    /// case.
+    pub fn sets_reserved_header(&self) -> bool {
+        self.headers
+            .keys()
+            .any(|name| name.trim().to_ascii_lowercase().starts_with("x-warpgate-"))
+    }
+
+    /// Refuses a `path_allowlist` or `websocket_paths` entry that does not
+    /// start with `/` or holds `?`, `#`, `%` or `//`.
+    pub fn check_path_allowlist(&self) -> Result<(), InvalidPathEntry> {
+        for (option, list) in [
+            ("path_allowlist", &self.path_allowlist),
+            ("websocket_paths", &self.websocket_paths),
+        ] {
+            for entry in list.iter().flatten() {
+                if !entry.starts_with('/')
+                    || entry.contains(['?', '#', '%'])
+                    || entry.contains("//")
+                {
+                    return Err(InvalidPathEntry {
+                        option,
+                        entry: entry.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The longest Unix socket path the platform can connect to, in bytes:
+/// `sockaddr_un.sun_path` (104 on macOS and the BSDs, 108 on Linux) less its
+/// terminating NUL.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub const UNIX_SOCKET_PATH_MAX: usize = 103;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+pub const UNIX_SOCKET_PATH_MAX: usize = 107;
+
+/// A Unix socket path must be absolute and free of `..`, so the directory
+/// that is checked is the one the socket is reached through, and short
+/// enough to connect to ([`UNIX_SOCKET_PATH_MAX`]), so an over-long path is
+/// refused when the target is saved rather than at each connection.
+pub fn check_unix_socket_path(path: &str) -> Result<(), String> {
+    if path.len() > UNIX_SOCKET_PATH_MAX {
+        return Err(format!(
+            "`unix_socket` is {} bytes; socket paths here may be at most {UNIX_SOCKET_PATH_MAX}",
+            path.len()
+        ));
+    }
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() {
+        return Err("`unix_socket` must be an absolute path".into());
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("`unix_socket` must not contain `..`".into());
+    }
+    if path.file_name().is_none() {
+        return Err("`unix_socket` must name a socket file".into());
+    }
+    Ok(())
 }
 
 // `#[serde(default)]` sits on the container, not on each field, so that
@@ -756,6 +979,15 @@ impl TargetSecrets for TargetSSHOptions {
     }
 }
 
+impl TargetSSHOptions {
+    fn redact_credentials(&mut self) {
+        // the injected environment can carry secrets/tokens, as HTTP headers can
+        if let Some(env) = &mut self.env {
+            env.values_mut().for_each(String::clear);
+        }
+    }
+}
+
 impl TargetSecrets for TargetHTTPOptions {
     fn secrets_mut(&mut self) -> Vec<&mut MaybeSecretRef> {
         vec![]
@@ -763,6 +995,21 @@ impl TargetSecrets for TargetHTTPOptions {
 }
 
 impl TargetHTTPOptions {
+    /// Refuses a `unix_socket` that cannot be served: when the HTTP listener
+    /// is not in loopback mode, or when the path is not absolute or has `..`
+    /// in it. The socket file itself is checked at each connection.
+    pub fn check_unix_socket(&self, plain_http_on_loopback: bool) -> Result<(), String> {
+        let Some(path) = &self.unix_socket else {
+            return Ok(());
+        };
+        if !plain_http_on_loopback {
+            return Err(
+                "`unix_socket` is only served when `http.plain_http_on_loopback` is on".into(),
+            );
+        }
+        check_unix_socket_path(path)
+    }
+
     fn redact_credentials(&mut self) {
         // redact secrets/tokens that might be passed via headers
         self.headers.values_mut().for_each(String::clear);
@@ -862,8 +1109,10 @@ impl StoredSecrets for TargetOptions {
         for secret in self.stored_secrets_mut() {
             *secret = StoredSecret::default();
         }
-        if let Self::Http(options) = self {
-            options.redact_credentials();
+        match self {
+            Self::Ssh(options) => options.redact_credentials(),
+            Self::Http(options) => options.redact_credentials(),
+            _ => {}
         }
     }
 }
@@ -875,6 +1124,218 @@ impl StoredSecrets for Target {
 
     fn redact(&mut self) {
         self.options.redact();
+    }
+}
+
+#[cfg(test)]
+mod reserved_header_tests {
+    use super::*;
+
+    #[test]
+    fn x_warpgate_header_names_are_reserved_in_any_letter_case() {
+        let sets_reserved = |headers: &[&str]| {
+            let headers: HashMap<_, _> = headers.iter().map(|name| (*name, "v")).collect();
+            serde_json::from_value::<TargetHTTPOptions>(
+                serde_json::json!({"url": "http://h", "headers": headers}),
+            )
+            .unwrap()
+            .sets_reserved_header()
+        };
+        for name in [
+            "x-warpgate-session-freshness",
+            "X-Warpgate-Session-Freshness",
+            "X-WARPGATE-USERNAME",
+            "x-warpgate-anything",
+        ] {
+            assert!(sets_reserved(&[name, "X-Other"]), "{name}");
+        }
+        for name in ["x-warpgated", "authorization", "x-backend-token"] {
+            assert!(!sets_reserved(&[name]), "{name}");
+        }
+        assert!(!sets_reserved(&[]));
+    }
+}
+
+#[cfg(test)]
+mod path_allowlist_tests {
+    use super::*;
+
+    fn options(entries: Option<&[&str]>) -> TargetHTTPOptions {
+        serde_json::from_value(serde_json::json!({
+            "url": "http://app.local",
+            "path_allowlist": entries,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_an_exact_entry_is_allowed() {
+        let allowed = options(Some(&["/ws"]));
+        assert_eq!(allowed.check_request("GET", "/ws", false), Ok(()));
+        for path in ["//ws", "/ws/", "/%77s", "/ws;x", "/screenshot", "/WS", ""] {
+            assert_eq!(
+                allowed.check_request("GET", path, false),
+                Err(AllowlistRefusal::Path),
+                "{path}"
+            );
+        }
+        // No allowlist: everything passes. An empty one: nothing does.
+        assert_eq!(
+            options(None).check_request("POST", "/screenshot", false),
+            Ok(())
+        );
+        assert_eq!(
+            options(Some(&[])).check_request("GET", "/ws", false),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    /// The match is on the path alone: a request's query never reaches it.
+    #[test]
+    fn the_query_is_ignored() {
+        let allowed = options(Some(&["/client.js"]));
+        let uri: poem::http::Uri = "/client.js?v=1".parse().unwrap();
+        assert_eq!(allowed.check_request("GET", uri.path(), false), Ok(()));
+        let uri: poem::http::Uri = "/screenshot?x=/client.js".parse().unwrap();
+        assert_eq!(
+            allowed.check_request("GET", uri.path(), false),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    #[test]
+    fn only_get_and_head_are_forwarded() {
+        let allowed = options(Some(&["/ws"]));
+        assert_eq!(allowed.check_request("HEAD", "/ws", false), Ok(()));
+        for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            assert_eq!(
+                allowed.check_request(method, "/ws", false),
+                Err(AllowlistRefusal::Method),
+                "{method}"
+            );
+        }
+        // An unlisted path is refused as a path whatever the method.
+        assert_eq!(
+            allowed.check_request("POST", "/other", false),
+            Err(AllowlistRefusal::Path)
+        );
+    }
+
+    fn ws_options(allow: Option<&[&str]>, ws: Option<&[&str]>) -> TargetHTTPOptions {
+        serde_json::from_value(serde_json::json!({
+            "url": "http://app.local",
+            "path_allowlist": allow,
+            "websocket_paths": ws,
+        }))
+        .unwrap()
+    }
+
+    /// An upgrade is served only on a `websocket_paths` entry once either
+    /// list is set; a listed static path does not admit an upgrade.
+    #[test]
+    fn an_upgrade_is_served_only_on_a_websocket_path() {
+        let desktop = ws_options(Some(&["/", "/client.js"]), Some(&["/ws"]));
+        assert_eq!(desktop.check_request("GET", "/ws", true), Ok(()));
+        for path in ["/", "/client.js", "//ws", "/ws/", "/%77s", "/other"] {
+            assert_eq!(
+                desktop.check_request("GET", path, true),
+                Err(AllowlistRefusal::Path),
+                "{path}"
+            );
+        }
+        // A plain request to the socket path needs its own allowlist entry.
+        assert_eq!(
+            desktop.check_request("GET", "/ws", false),
+            Err(AllowlistRefusal::Path)
+        );
+        // An allowlist with no websocket_paths serves no upgrade at all.
+        let no_ws = ws_options(Some(&["/ws"]), None);
+        assert_eq!(
+            no_ws.check_request("GET", "/ws", true),
+            Err(AllowlistRefusal::Path)
+        );
+        // websocket_paths alone restricts upgrades and nothing else.
+        let ws_only = ws_options(None, Some(&["/ws"]));
+        assert_eq!(ws_only.check_request("GET", "/ws", true), Ok(()));
+        assert_eq!(
+            ws_only.check_request("GET", "/other", true),
+            Err(AllowlistRefusal::Path)
+        );
+        assert_eq!(ws_only.check_request("POST", "/other", false), Ok(()));
+        // Neither set: upgrades anywhere, as before.
+        assert_eq!(
+            ws_options(None, None).check_request("GET", "/any", true),
+            Ok(())
+        );
+        // The method rule holds for an upgrade too.
+        assert_eq!(
+            desktop.check_request("POST", "/ws", true),
+            Err(AllowlistRefusal::Method)
+        );
+        assert!(
+            ws_options(None, Some(&["//ws"]))
+                .check_path_allowlist()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bad_entries_are_refused() {
+        assert!(
+            options(Some(&["/ws", "/a/b"]))
+                .check_path_allowlist()
+                .is_ok()
+        );
+        assert!(options(None).check_path_allowlist().is_ok());
+        for entry in ["ws", "", "/ws?x", "/ws#x", "/%77s", "//ws", "/a//b"] {
+            assert!(
+                options(Some(&[entry])).check_path_allowlist().is_err(),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_to_unset_and_round_trips() {
+        let plain: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert_eq!(plain.path_allowlist, None);
+        let json = serde_json::to_value(options(Some(&["/ws"]))).unwrap();
+        assert_eq!(json["path_allowlist"], serde_json::json!(["/ws"]));
+    }
+}
+
+#[cfg(test)]
+mod single_websocket_tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_public_default_false() {
+        let options: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert!(!options.public);
+    }
+
+    #[test]
+    fn deserializes_public_explicit_true() {
+        let options: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local", "public": true}))
+                .unwrap();
+        assert!(options.public);
+    }
+
+    #[test]
+    fn single_websocket_defaults_to_off_and_round_trips() {
+        let plain: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert!(!plain.single_websocket);
+
+        let on: TargetHTTPOptions = serde_json::from_value(
+            serde_json::json!({"url": "http://app.local", "single_websocket": true}),
+        )
+        .unwrap();
+        assert!(on.single_websocket);
+        assert_eq!(serde_json::to_value(&on).unwrap()["single_websocket"], true);
     }
 }
 
@@ -997,6 +1458,74 @@ mod tests {
         assert_eq!(postgres.auth, empty_password);
     }
 
+    /// Registering an SSH target through the admin API: `allow_insecure_algos`
+    /// absent or null is accepted and means false (it was an `Option<bool>`
+    /// before 0.29.1), and true still means true.
+    #[test]
+    fn ssh_allow_insecure_algos_absent_or_null_registers_as_false() {
+        use poem_openapi::types::ParseFromJSON;
+
+        let register = |allow_insecure_algos: Option<serde_json::Value>| {
+            let mut body = json!({
+                "kind": "Ssh",
+                "host": "h",
+                "port": 22,
+                "username": "u",
+                "auth": {"kind": "PublicKey"},
+            });
+            if let Some(value) = allow_insecure_algos {
+                body["allow_insecure_algos"] = value;
+            }
+            let parsed = TargetOptions::parse_from_json(Some(body))
+                .unwrap_or_else(|error| panic!("refused: {}", error.message()));
+            let TargetOptions::Ssh(ssh) = parsed else {
+                panic!("not an SSH target: {parsed:?}");
+            };
+            ssh.crypto_level
+        };
+
+        assert_eq!(register(None), SshCryptoLevel::Modern);
+        assert_eq!(register(Some(json!(null))), SshCryptoLevel::Modern);
+        assert_eq!(register(Some(json!(false))), SshCryptoLevel::Modern);
+        assert_eq!(register(Some(json!(true))), SshCryptoLevel::AllowLegacy);
+    }
+
+    /// The same rule through serde, which reads the options column and the
+    /// config file.
+    #[test]
+    fn ssh_allow_insecure_algos_absent_or_null_deserializes_as_false() {
+        for (options, expected) in [
+            (json!({"host": "h"}), SshCryptoLevel::Modern),
+            (
+                json!({"host": "h", "allow_insecure_algos": null}),
+                SshCryptoLevel::Modern,
+            ),
+            (
+                json!({"host": "h", "allow_insecure_algos": false}),
+                SshCryptoLevel::Modern,
+            ),
+            (
+                json!({"host": "h", "allow_insecure_algos": true}),
+                SshCryptoLevel::AllowLegacy,
+            ),
+        ] {
+            assert_eq!(
+                ssh_from(options.clone()).crypto_level,
+                expected,
+                "{options}"
+            );
+
+            // A stored row: the options under their kind.
+            let row = json!({ "ssh": options });
+            let stored: TargetOptions = serde_json::from_value(row.clone())
+                .unwrap_or_else(|error| panic!("{row} refused: {error}"));
+            let TargetOptions::Ssh(ssh) = stored else {
+                panic!("not an SSH target: {stored:?}");
+            };
+            assert_eq!(ssh.crypto_level, expected, "{row}");
+        }
+    }
+
     fn ssh_from(json: serde_json::Value) -> TargetSSHOptions {
         serde_json::from_value(json).unwrap()
     }
@@ -1046,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn the_api_requires_the_boolean_and_lets_the_level_override_it() {
+    fn the_api_reads_the_boolean_as_optional_and_lets_the_level_override_it() {
         use poem_openapi::types::{ParseFromJSON, ToJSON};
         let parse = |json| TargetSSHOptions::parse_from_json(Some(json));
         let auth = json!({"kind": "PublicKey"});
@@ -1060,8 +1589,16 @@ mod tests {
             request
         };
 
-        assert!(parse(base.clone()).is_err());
-        assert!(parse(with(json!({"crypto_level": "PostQuantumOnly"}))).is_err());
+        assert_eq!(
+            parse(base.clone()).unwrap().crypto_level,
+            SshCryptoLevel::Modern
+        );
+        assert_eq!(
+            parse(with(json!({"crypto_level": "PostQuantumOnly"})))
+                .unwrap()
+                .crypto_level,
+            SshCryptoLevel::PostQuantumOnly
+        );
 
         let legacy = parse(with(json!({"allow_insecure_algos": true}))).unwrap();
         assert_eq!(legacy.crypto_level, SshCryptoLevel::AllowLegacy);
@@ -1207,6 +1744,15 @@ mod tests {
         }
     }
 
+    /// Turning verification off has to stay possible — it just has to be said.
+    #[test]
+    fn verification_can_still_be_opted_out_of() {
+        let off: TargetHTTPOptions =
+            serde_json::from_str(r#"{"url":"http://t","tls":{"verify":false}}"#).unwrap();
+
+        assert!(!off.tls.verify);
+    }
+
     /// Fails when a protocol gains a credential field that `secrets_mut` does not
     /// list: every sentinel string in the serialized options must be a slot.
     #[test]
@@ -1338,6 +1884,25 @@ mod tests {
         }
     }
 
+    /// An SSH target's `env` is injected into its sessions and can carry
+    /// tokens like an HTTP header: its values are blanked, its names kept.
+    #[test]
+    fn redaction_blanks_ssh_env_values() {
+        let options: TargetSSHOptions = serde_json::from_value(serde_json::json!({
+            "host": "h",
+            "env": {"API_TOKEN": "s3cr3t-env", "REGION": "eu"},
+        }))
+        .unwrap();
+        let stored = serde_json::to_value(TargetOptions::Ssh(options.clone())).unwrap();
+        assert_eq!(stored["ssh"]["env"]["API_TOKEN"], "s3cr3t-env");
+
+        let snapshot = serde_json::to_value(TargetOptions::Ssh(options).redacted()).unwrap();
+        let ssh = snapshot.get("ssh").unwrap();
+        assert_eq!(ssh["env"]["API_TOKEN"], "", "{snapshot}");
+        assert_eq!(ssh["env"]["REGION"], "", "{snapshot}");
+        assert!(!snapshot.to_string().contains("s3cr3t-env"), "{snapshot}");
+    }
+
     #[test]
     fn url_redaction_only_touches_userinfo() {
         for (url, redacted) in [
@@ -1359,5 +1924,94 @@ mod tests {
     #[test]
     fn malformed_reference_is_a_stored_secret() {
         assert_eq!(malformed_options().stored_secrets_mut().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod signed_statement_tests {
+    use super::*;
+
+    /// Off unless set; an older stored row without the field reads as off; it
+    /// round-trips and appears in the JSON the admin API returns.
+    #[test]
+    fn signed_statement_defaults_to_off_and_round_trips() {
+        let plain: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert!(!plain.signed_statement);
+
+        let on: TargetHTTPOptions = serde_json::from_value(
+            serde_json::json!({"url": "http://app.local", "signed_statement": true}),
+        )
+        .unwrap();
+        assert!(on.signed_statement);
+        let json = serde_json::to_value(&on).unwrap();
+        assert_eq!(json["signed_statement"], true);
+        let back: TargetHTTPOptions = serde_json::from_value(json).unwrap();
+        assert_eq!(back, on);
+    }
+}
+
+#[cfg(test)]
+mod unix_socket_tests {
+    use super::*;
+
+    fn options(unix_socket: Option<&str>) -> TargetHTTPOptions {
+        let mut json = serde_json::json!({"url": "http://app.local"});
+        if let Some(path) = unix_socket {
+            json["unix_socket"] = path.into();
+        }
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn unix_socket_defaults_to_none_and_round_trips() {
+        assert_eq!(options(None).unix_socket, None);
+        let serialized = serde_json::to_value(options(None)).unwrap();
+        assert!(serialized.get("unix_socket").is_none());
+
+        let with_socket = options(Some("/run/app/app.sock"));
+        let round_tripped: TargetHTTPOptions =
+            serde_json::from_value(serde_json::to_value(&with_socket).unwrap()).unwrap();
+        assert_eq!(round_tripped, with_socket);
+        assert_eq!(
+            round_tripped.unix_socket.as_deref(),
+            Some("/run/app/app.sock")
+        );
+    }
+
+    #[test]
+    fn unix_socket_is_refused_outside_loopback_mode() {
+        let with_socket = options(Some("/run/app/app.sock"));
+        assert!(with_socket.check_unix_socket(true).is_ok());
+        let error = with_socket.check_unix_socket(false).unwrap_err();
+        assert!(error.contains("plain_http_on_loopback"), "{error}");
+        // Without a socket, nothing to refuse.
+        assert!(options(None).check_unix_socket(false).is_ok());
+    }
+
+    #[test]
+    fn unix_socket_path_must_be_absolute_without_parent_components() {
+        for path in ["/run/app/app.sock", "/tmp/a b/x.sock"] {
+            assert!(check_unix_socket_path(path).is_ok(), "{path}");
+        }
+        for path in [
+            "",
+            "app.sock",
+            "./app.sock",
+            "run/app.sock",
+            "/run/../tmp/app.sock",
+            "/",
+        ] {
+            assert!(check_unix_socket_path(path).is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn unix_socket_path_must_fit_the_platform_socket_address() {
+        let longest = format!("/{}", "a".repeat(UNIX_SOCKET_PATH_MAX - 1));
+        assert_eq!(longest.len(), UNIX_SOCKET_PATH_MAX);
+        assert!(check_unix_socket_path(&longest).is_ok());
+        let error = check_unix_socket_path(&format!("{longest}a")).unwrap_err();
+        assert!(error.contains("at most"), "{error}");
     }
 }

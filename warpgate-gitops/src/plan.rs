@@ -976,6 +976,33 @@ mod tests {
     }
 
     #[test]
+    fn ssh_env_values_are_never_in_the_plan() {
+        let with = |token: &str| {
+            manifest(
+                "Target",
+                "box",
+                json!({"options": {"ssh": {"host": "box", "env": {"API_TOKEN": token}}}}),
+            )
+        };
+        let before = with("old-secret");
+        let live = current(&[(&before, Some(GITOPS))]);
+        let plan_ = plan(GITOPS, &[with("new-secret")], &live, Prune::Off);
+        assert_eq!(
+            fields(&plan_, "box")
+                .iter()
+                .map(|f| f.path.to_string())
+                .collect::<Vec<_>>(),
+            ["spec.options.ssh.env.API_TOKEN"]
+        );
+        let rendered = format!(
+            "{}{}",
+            format_plan(&plan_),
+            serde_json::to_string(&SyncPlan::from(&plan_)).unwrap()
+        );
+        assert!(!rendered.contains("secret"), "{rendered}");
+    }
+
+    #[test]
     fn a_url_without_credentials_is_shown() {
         let at = |url: &str| manifest("Target", "web", json!({"options": {"http": {"url": url}}}));
         let before = at("https://web");

@@ -42,6 +42,9 @@ pub struct ListenerParams {
     pub proxy_protocol: bool,
     /// TLS pairs the listener serves (main + SNI). Empty for non-TLS protocols.
     pub tls: Vec<TlsPathPair>,
+    /// A TLS protocol serving without TLS: HTTP with `plain_http_on_loopback`.
+    /// Part of the params so that switching it restarts the listener.
+    pub plaintext: bool,
 }
 
 /// Builds the protocol server on the given endpoint, handed the pre-loaded and
@@ -103,7 +106,7 @@ impl<C: Send + 'static> ListenerSupervisor<C> {
             ListenerStatus {
                 name: self.name.to_string(),
                 state,
-                address: endpoint.address().to_string(),
+                address: address_text(endpoint),
                 error,
                 certificates,
             },
@@ -375,6 +378,15 @@ pub async fn validate_tls(
     Ok(loaded)
 }
 
+/// Every address of `endpoint`, comma-separated, for the listener status.
+fn address_text(endpoint: &ListenEndpoint) -> String {
+    endpoint
+        .addresses()
+        .map(|address| address.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -394,12 +406,24 @@ mod tests {
         ListenEndpoint::from(SocketAddr::from(([127, 0, 0, 1], port)))
     }
 
+    #[test]
+    fn status_address_shows_every_listen_address() {
+        assert_eq!(address_text(&endpoint(8888)), "127.0.0.1:8888");
+        let many = ListenEndpoint::from_addresses([
+            SocketAddr::from(([127, 0, 0, 1], 8888)),
+            "[::1]:8888".parse::<SocketAddr>().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(address_text(&many), "127.0.0.1:8888, [::1]:8888");
+    }
+
     fn params(port: u16, enabled: bool) -> ListenerParams {
         ListenerParams {
             enabled,
             endpoint: endpoint(port),
             proxy_protocol: false,
             tls: vec![],
+            plaintext: false,
         }
     }
 
@@ -600,6 +624,7 @@ mod tests {
                 certificate: "/etc/warpgate/tls.crt".into(),
                 key: "/etc/warpgate/tls.key".into(),
             }],
+            plaintext: false,
         };
 
         let hit = notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))

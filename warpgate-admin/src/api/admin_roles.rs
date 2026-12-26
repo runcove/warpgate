@@ -9,7 +9,7 @@ use warpgate_core::resources::audit;
 use warpgate_db_entities::{AdminRole, User};
 
 use super::AdminContext;
-use crate::api::common::{case_insensitive_search, is_unique_violation};
+use crate::api::common::{case_insensitive_search, is_unique_violation, require_not_role_limited};
 
 #[derive(Object)]
 struct AdminRoleDataRequest {
@@ -177,6 +177,7 @@ impl ListApi {
         body: Json<AdminRoleDataRequest>,
     ) -> Result<CreateAdminRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AdminRolesManage)?;
+        require_not_role_limited(&admin, "manage admin roles").await?;
 
         if body.name.is_empty() {
             return Ok(CreateAdminRoleResponse::BadRequest(invalid_field(
@@ -242,6 +243,7 @@ impl DetailApi {
         id: Path<Uuid>,
     ) -> Result<UpdateAdminRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AdminRolesManage)?;
+        require_not_role_limited(&admin, "manage admin roles").await?;
 
         if body.name.is_empty() {
             return Ok(UpdateAdminRoleResponse::BadRequest(invalid_field(
@@ -283,6 +285,7 @@ impl DetailApi {
         id: Path<Uuid>,
     ) -> Result<DeleteAdminRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AdminRolesManage)?;
+        require_not_role_limited(&admin, "manage admin roles").await?;
 
         let db = &admin.services().db;
         let Some(role) = AdminRole::Entity::find_by_id(id.0).one(db).await? else {
@@ -324,5 +327,87 @@ impl DetailApi {
             .map(TryInto::try_into)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(GetAdminRoleUsersResponse::Ok(Json(users)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token};
+
+    fn data(name: &str) -> Json<AdminRoleDataRequest> {
+        Json(AdminRoleDataRequest {
+            name: name.into(),
+            description: None,
+            targets_create: false,
+            targets_edit: false,
+            targets_delete: false,
+            users_create: false,
+            users_edit: false,
+            users_delete: false,
+            access_roles_create: false,
+            access_roles_edit: false,
+            access_roles_delete: false,
+            access_roles_assign: false,
+            sessions_view: false,
+            sessions_terminate: false,
+            approve_sessions: false,
+            recordings_view: false,
+            tickets_create: false,
+            tickets_delete: false,
+            config_edit: false,
+            admin_roles_manage: false,
+            ticket_requests_manage: false,
+            gitops_manage: None,
+            ssh_keys_create: None,
+            ssh_keys_edit: None,
+            ssh_keys_delete: None,
+        })
+    }
+
+    fn limited_action<T>(result: &Result<T, WarpgateError>) -> bool {
+        matches!(result, Err(WarpgateError::AccessRolePrefixLimited))
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_manage_admin_roles_whatever_their_name() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let id = Uuid::new_v4();
+
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(limited_action(
+            &ListApi
+                .api_create_admin_role(limited, data("team-a/admins"))
+                .await
+        ));
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(limited_action(
+            &DetailApi
+                .api_update_admin_role(limited, data("team-a/admins"), Path(id))
+                .await
+        ));
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(limited_action(
+            &DetailApi.api_delete_admin_role(limited, Path(id)).await
+        ));
+
+        // The admin token and an unlisted user are not limited.
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(
+            ListApi
+                .api_create_admin_role(admin, data("ops"))
+                .await
+                .is_ok()
+        );
+        let other = admin_as(&services, user_token("someone-else")).await;
+        assert!(
+            ListApi
+                .api_create_admin_role(other, data("ops2"))
+                .await
+                .is_ok()
+        );
     }
 }

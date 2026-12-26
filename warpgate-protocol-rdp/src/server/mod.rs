@@ -24,7 +24,7 @@ use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
 use tracing::{Instrument, debug, error, info, info_span, warn};
-use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
 use warpgate_common::{ListenEndpoint, Protocol, TargetRdpOptions, WarpgateError};
 use warpgate_core::recordings::DesktopRecorder;
 use warpgate_core::{
@@ -101,6 +101,7 @@ pub async fn bind_server(
             "RDP connection",
             listener,
             proxy_protocol,
+            FirstSpeaker::Client,
             services.login_protection.clone(),
             move |stream, remote_address, pre_auth| {
                 let services = services.clone();
@@ -301,6 +302,7 @@ async fn control_loop(
                             Ok(Some(identity)) => {
                                 match finalize_user_auth::<TargetRdpOptions>(
                                     &services,
+                                    &interactive.state_id,
                                     &identity,
                                     &interactive.target_name,
                                 )
@@ -451,10 +453,14 @@ async fn control_loop(
         let Some(backend) = &backend else {
             continue;
         };
+        // A failed write is reported once by the recorder; when unrecorded sessions
+        // are refused the session ends before the input reaches the target.
         if let Some(recorder) = &backend.recorder
             && let Err(error) = recorder.write_input(&input).await
+            && recorder.write_failed(&error)
         {
-            warn!(%error, "Failed to record RDP viewer input");
+            warn!("Closing the RDP session: its recording failed");
+            break;
         }
         if backend.input_tx.send(input).await.is_err() {
             break;

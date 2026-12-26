@@ -43,6 +43,7 @@ use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::{debug, warn};
+use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::{RdpTargetAuth, RdpTargetCompression, SecretResolver, TargetRdpOptions};
 use warpgate_core::{
     DESKTOP_CONNECT_TIMEOUT, DESKTOP_HANDSHAKE_TIMEOUT, DesktopConnectionError, DesktopEvent,
@@ -426,7 +427,7 @@ async fn send_clipboard(
         ClipboardMessage::SendFormatData(data) => cliprdr.submit_format_data(data),
         // file transfer not supported
         other => {
-            warn!(?other, "unsupported clipboard operation");
+            warn!(operation = %variant_name(&other), "unsupported clipboard operation");
             return Ok(());
         }
     };
@@ -933,7 +934,9 @@ impl GraphicsPipelineHandler for GraphicsPipelineOutput {
                 surface_id = update.surface_id,
                 "target sent graphics in a codec the client cannot decode; those regions stay unpainted"
             ),
-            other => warn!(pdu = ?other, "ignoring an unhandled graphics pipeline PDU"),
+            other => {
+                warn!(pdu = %variant_name(other), "ignoring an unhandled graphics pipeline PDU")
+            }
         }
     }
 }

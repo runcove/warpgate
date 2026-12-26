@@ -1,14 +1,14 @@
-use warpgate_common::UserId;
 use std::str::FromStr;
 
 use ipnet::IpNet;
 use poem_openapi::Object;
-use sea_orm::Set;
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::{Func, IntoCondition};
+use sea_orm::{QueryOrder, QuerySelect, Set};
 use serde::Serialize;
+use tracing::warn;
 use uuid::Uuid;
-use warpgate_common::{ProviderId, User, UserDetails, WarpgateError};
+use warpgate_common::helpers::username::username_eq_ci;
+use warpgate_common::{ProviderId, User, UserDetails, UserId, WarpgateError};
 
 use crate::{
     CertificateCredential, OtpCredential, PasswordCredential, PublicKeyCredential, Role,
@@ -33,6 +33,11 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub allowed_ip_ranges: serde_json::Value,
     pub provider: Option<ProviderId>,
+    /// The user that created this account through the admin API, by id.
+    /// Not part of any API payload.
+    #[serde(skip)]
+    #[oai(skip)]
+    pub creator_user_id: Option<UserId>,
 }
 
 impl Related<super::Role::Entity> for Entity {
@@ -148,17 +153,100 @@ impl RelationTrait for Relation {
 impl ActiveModelBehavior for ActiveModel {}
 
 impl Entity {
-    pub fn username_eq_ci(username: &str) -> impl IntoCondition {
-        // Imported here because `ExprTrait::is_null` shadows `serde_json::Value::is_null`.
-        use sea_orm::sea_query::ExprTrait;
-        Expr::expr(Func::lower(Expr::col(Column::Username))).eq(username.to_lowercase())
+    /// Every account `username` fits, whatever the case of its letters
+    /// ([`username_eq_ci`]).
+    pub async fn find_by_username<C: ConnectionTrait>(
+        db: &C,
+        username: &str,
+    ) -> Result<Vec<Model>, DbErr> {
+        let ids: Vec<UserId> = Self::find()
+            .select_only()
+            .column(Column::Id)
+            .column(Column::Username)
+            .into_tuple::<(UserId, String)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .filter(|(_, name)| username_eq_ci(name, username))
+            .map(|(id, _)| id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        Self::find()
+            .filter(Column::Id.is_in(ids))
+            .order_by_asc(Column::Username)
+            .all(db)
+            .await
     }
+
+    /// The one account `username` stands for. When several accounts fit it,
+    /// none is chosen, not even one spelled exactly so: the result is `None`,
+    /// as for a name nobody has, and the log says why.
+    pub async fn resolve_username<C: ConnectionTrait>(
+        db: &C,
+        username: &str,
+    ) -> Result<Option<Model>, DbErr> {
+        let mut found = Self::find_by_username(db, username).await?;
+        if found.len() > 1 {
+            let accounts: Vec<_> = found.iter().map(|user| &user.username).collect();
+            warn!(
+                %username,
+                ?accounts,
+                "Username refused: it fits several accounts, which differ only in upper and lower case. Rename all but one of them"
+            );
+            return Ok(None);
+        }
+        Ok(found.pop())
+    }
+
+    /// Whether an account already uses this username, in any case.
+    /// `excluding` skips one account so a rename can keep, or re-case, its own
+    /// name. A name the database's own unique index would refuse counts too.
+    pub async fn username_taken<C: ConnectionTrait>(
+        db: &C,
+        username: &str,
+        excluding: Option<UserId>,
+    ) -> Result<bool, DbErr> {
+        let equal_in_db = Self::find()
+            .filter(Column::Username.eq(username))
+            .all(db)
+            .await?;
+        Ok(Self::find_by_username(db, username)
+            .await?
+            .iter()
+            .chain(&equal_in_db)
+            .any(|user| Some(user.id) != excluding))
+    }
+}
+
+/// Locks a user row until `transaction` completes, as the user's own edit does
+/// by writing it. A change that records a follow-up for the user (a delete)
+/// takes this first, before any statement that reads: a plain read fixes the
+/// transaction's snapshot on MySQL (REPEATABLE READ), and a snapshot taken
+/// before the wait for another change's lock on the row would not see that
+/// change's records once the wait ends.
+///
+/// The no-op update is deliberate, as in [`super::Ticket::lock_for_update`]:
+/// PostgreSQL/MySQL take a row lock, while SQLite takes the transaction's
+/// write lock. A row that is gone is not an error here.
+pub async fn lock_for_update<C: ConnectionTrait>(
+    transaction: &C,
+    id: UserId,
+) -> Result<(), WarpgateError> {
+    Entity::update_many()
+        .col_expr(Column::Username, Expr::col(Column::Username))
+        .filter(Column::Id.eq(id))
+        .exec(transaction)
+        .await?;
+    Ok(())
 }
 
 /// Parse a user's allowed source ranges.
 ///
-/// The column is read on every login (through `list_users`), so one entry that does not parse
-/// fails authentication for everyone. Every writer has to validate through this before storing.
+/// The column is read on every login of the user (and for everyone through `list_users`), so an
+/// entry that does not parse fails their authentication. Every writer has to validate through this
+/// before storing.
 pub fn parse_allowed_ip_ranges(ranges: Vec<String>) -> Result<Vec<IpNet>, WarpgateError> {
     ranges
         .into_iter()

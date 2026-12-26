@@ -10,7 +10,7 @@ mod sso_user;
 pub use db::DatabaseConfigProvider;
 use enum_dispatch::enum_dispatch;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
-pub use sso_user::resolve_and_map_sso_user;
+pub(crate) use sso_user::{apply_sso_mappings, resolve_sso_user};
 use time::OffsetDateTime;
 use tracing::warn;
 use uuid::Uuid;
@@ -38,6 +38,12 @@ pub enum ConfigProviderEnum {
 pub trait ConfigProvider {
     async fn list_users(&self) -> Result<Vec<User>, WarpgateError>;
 
+    /// The one account `username` stands for, whatever the case of its
+    /// letters; `None` if there is none or if several fit it. A sign-in
+    /// resolves its account once, here or in [`Self::user_for_sso_credential`],
+    /// and goes by the account's id from then on.
+    async fn resolve_user(&self, username: &str) -> Result<Option<User>, WarpgateError>;
+
     async fn list_targets(&self) -> Result<Vec<Target>, WarpgateError>;
 
     async fn get_target_by_name(&self, name: &str) -> Result<Option<Target>, WarpgateError>;
@@ -49,46 +55,46 @@ pub trait ConfigProvider {
 
     async fn validate_credential(
         &self,
-        username: &str,
+        user_id: UserId,
         client_credential: &AuthCredential,
     ) -> Result<Option<StoredCredential>, WarpgateError>;
 
     async fn validate_public_key_offer(
         &self,
-        username: &str,
+        user_id: UserId,
         kind: &russh::keys::Algorithm,
         public_key_bytes: &[u8],
     ) -> Result<bool, WarpgateError>;
 
-    async fn username_for_sso_credential(
+    /// `None` also if the credential's account has a name that fits several.
+    async fn user_for_sso_credential(
         &self,
         client_credential: &AuthCredential,
         preferred_username: Option<String>,
         sso_config: SsoProviderConfig,
-    ) -> Result<Option<String>, WarpgateError>;
+    ) -> Result<Option<AuthStateUserInfo>, WarpgateError>;
 
+    /// Returns whether a role was taken away.
     async fn apply_sso_role_mappings(
         &self,
-        username: &str,
+        user: &AuthStateUserInfo,
         managed_role_names: Option<Vec<String>>,
         active_role_names: Vec<String>,
-    ) -> Result<(), WarpgateError>;
+    ) -> Result<bool, WarpgateError>;
 
     /// Similar to `apply_sso_role_mappings` but operates on *admin* roles.
     async fn apply_sso_admin_role_mappings(
         &self,
-        username: &str,
+        user: &AuthStateUserInfo,
         managed_admin_role_names: Option<Vec<String>>,
         active_admin_role_names: Vec<String>,
     ) -> Result<(), WarpgateError>;
 
     async fn get_credential_policy(
         &self,
-        username: &str,
+        user_id: UserId,
         supported_credential_types: &[CredentialKind],
     ) -> Result<Option<Box<dyn CredentialPolicy + Sync + Send>>, WarpgateError>;
-
-    async fn authorize_target(&self, username: &str, target: &str) -> Result<bool, WarpgateError>;
 
     async fn authorize_target_by_id(
         &self,
@@ -192,6 +198,9 @@ pub struct TargetAuthorization<O = TargetOptions> {
     target: SpecificTarget<O>,
     protocol: Protocol,
     ticket_id: Option<Uuid>,
+    /// Set when the user's role access to the target is what authorized this
+    /// (no ticket): the session is then only recorded while the role is held.
+    role_access: bool,
 }
 
 impl TargetAuthorization {
@@ -206,6 +215,7 @@ impl TargetAuthorization {
             target: SpecificTarget::new(target),
             protocol,
             ticket_id,
+            role_access: false,
         }
     }
 
@@ -218,6 +228,7 @@ impl TargetAuthorization {
             target: self.target.narrow()?,
             protocol: self.protocol,
             ticket_id: self.ticket_id,
+            role_access: self.role_access,
         })
     }
 }
@@ -249,6 +260,11 @@ impl<O> TargetAuthorization<O> {
     /// The ticket this authorization came from, if any.
     pub const fn ticket_id(&self) -> Option<Uuid> {
         self.ticket_id
+    }
+
+    /// The user, if their role access is what authorized this (no ticket).
+    pub(crate) fn role_access_of(&self) -> Option<UserId> {
+        self.role_access.then_some(self.user_info.id)
     }
 }
 
@@ -314,8 +330,9 @@ pub async fn authorize_for_target<C: ConfigProvider + ?Sized>(
     Ok(config_provider
         .authorize_target_by_id(identity.user_info.id, target.id)
         .await?
-        .then(|| {
-            TargetAuthorization::new(identity.user_info.clone(), target, identity.protocol, None)
+        .then(|| TargetAuthorization {
+            role_access: true,
+            ..TargetAuthorization::new(identity.user_info.clone(), target, identity.protocol, None)
         }))
 }
 
@@ -331,6 +348,59 @@ pub async fn authorize_for_target_by_name<C: ConfigProvider + ?Sized>(
         Some(target) => authorize_for_target(config_provider, identity, target).await,
         None => Ok(None),
     }
+}
+
+/// Whether the user of a session is still admitted: the user exists and their
+/// allowed IP ranges admit `remote_ip`, whether a ticket or a sign-in started
+/// the session. Judged where a sign-in completes, on every protocol
+/// ([`crate::WarpgateServerHandle::set_user_info`]), and on every later
+/// request of a web session. Only these administrator-controlled rules
+/// are judged on later requests of a signed-in session; an automatic lockout
+/// or address block stops new sign-ins and ticket use (see
+/// [`authorize_and_spend_ticket`]) but does not end a live session. A user that cannot
+/// be loaded is not admitted.
+pub async fn session_user_still_admitted(
+    db: &DatabaseConnection,
+    user_id: UserId,
+    remote_ip: Option<IpAddr>,
+) -> Result<bool, WarpgateError> {
+    Ok(admitted_user(db, user_id, remote_ip).await?.is_some())
+}
+
+/// Whether a sign-in may still complete: the rule of
+/// [`session_user_still_admitted`], and the account still has the name the
+/// sign-in started with. A rename ends the account's sign-ins in progress, on
+/// every node, as it ends its sessions.
+pub(crate) async fn sign_in_still_admitted(
+    db: &DatabaseConnection,
+    user_info: &AuthStateUserInfo,
+    remote_ip: Option<IpAddr>,
+) -> Result<bool, WarpgateError> {
+    Ok(admitted_user(db, user_info.id, remote_ip)
+        .await?
+        .is_some_and(|user| user.username == user_info.username))
+}
+
+async fn admitted_user(
+    db: &DatabaseConnection,
+    user_id: UserId,
+    remote_ip: Option<IpAddr>,
+) -> Result<Option<User>, WarpgateError> {
+    let Some(user) = e::User::Entity::find_by_id(user_id).one(db).await? else {
+        warn!(%user_id, "User of a session not found");
+        return Ok(None);
+    };
+    let Ok(user) = User::try_from(user) else {
+        warn!(%user_id, "User of a session could not be loaded");
+        return Ok(None);
+    };
+    let admitted = crate::auth_state_store::check_ip_allowed(
+        user.allowed_ip_ranges.as_ref(),
+        remote_ip,
+        &user.username,
+    )
+    .is_ok();
+    Ok(admitted.then_some(user))
 }
 
 pub async fn authorize_and_spend_ticket(
@@ -389,6 +459,29 @@ impl ValidatedTicket {
     }
 }
 
+/// Whether a browser session started from a ticket may keep serving requests
+/// on that ticket: the ticket still exists, has not expired, and, when it was
+/// auto-approved on the user's role access ([`e::Ticket::TicketOrigin::RoleAccess`]),
+/// the user still has an active role granting its target. Any other ticket
+/// grants its target whatever the roles. Uses left do not matter: a use is
+/// spent when the ticket starts the session.
+pub async fn ticket_session_still_grants(
+    db: &DatabaseConnection,
+    ticket_id: Uuid,
+    user_id: UserId,
+) -> Result<bool, WarpgateError> {
+    let Some(ticket) = e::Ticket::Entity::find_by_id(ticket_id).one(db).await? else {
+        return Ok(false);
+    };
+    if ticket.expired_at(OffsetDateTime::now_utc()) {
+        return Ok(false);
+    }
+    if ticket.origin == e::Ticket::TicketOrigin::RoleAccess {
+        return db::has_role_access(db, user_id, ticket.target_id).await;
+    }
+    Ok(true)
+}
+
 pub async fn validate_ticket(
     db: &DatabaseConnection,
     login_protection: &LoginProtectionService,
@@ -413,9 +506,7 @@ pub async fn validate_ticket(
             .await?
     };
     if let Some(ticket) = ticket {
-        if let Some(datetime) = ticket.expiry
-            && datetime < OffsetDateTime::now_utc()
-        {
+        if ticket.expired_at(OffsetDateTime::now_utc()) {
             warn!("Ticket has expired: {}", &ticket.id);
             return Ok(None);
         }
@@ -501,6 +592,12 @@ mod tests {
                 tls: Tls::default(),
                 headers: Default::default(),
                 external_host: None,
+                single_websocket: false,
+                path_allowlist: None,
+                websocket_paths: None,
+                signed_statement: false,
+                public: false,
+                unix_socket: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
@@ -617,6 +714,56 @@ mod tests {
         )
     }
 
+    /// The user of a web session is judged by the rules the session started
+    /// under: gone, or outside their allowed IP ranges, ends it.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_web_sessions_user_is_vetted_again() {
+        use sea_orm::ActiveValue::Set;
+        use sea_orm::{ActiveModelTrait, IntoActiveModel};
+
+        let (db, _login_protection, _target, ticket_id, _secret) =
+            ticket_fixture(false, None).await;
+        let ticket = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let user_id = ticket.user_id;
+        let inside: Option<IpAddr> = Some("10.1.2.3".parse().unwrap());
+        let outside: Option<IpAddr> = Some("192.0.2.1".parse().unwrap());
+        let admitted = |ip| session_user_still_admitted(&db, user_id, ip);
+
+        // No ranges set: admitted from anywhere.
+        assert!(admitted(inside).await.unwrap());
+        assert!(admitted(outside).await.unwrap());
+        assert!(admitted(None).await.unwrap());
+
+        let mut user = e::User::Entity::find_by_id(user_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        user.allowed_ip_ranges = Set(serde_json::json!(["10.0.0.0/8"]));
+        user.update(&db).await.unwrap();
+
+        assert!(admitted(inside).await.unwrap());
+        assert!(!admitted(outside).await.unwrap());
+
+        // A user that is gone (or never was), or a nil id, is not admitted.
+        assert!(
+            !session_user_still_admitted(&db, UserId(Uuid::nil()), inside)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !session_user_still_admitted(&db, UserId(Uuid::new_v4()), inside)
+                .await
+                .unwrap()
+        );
+    }
+
     /// A ticket's spend is atomic with its authorization, gated target or not:
     /// an exhausted ticket establishes nothing, and a live one is down a use
     /// the moment the session exists — the administrator gate refunds through
@@ -731,6 +878,70 @@ mod tests {
                 .uses_left,
             Some(0)
         );
+    }
+
+    /// A session keeps its ticket's grant while the ticket exists and has not
+    /// expired. The role matters only to a ticket approved on role access, and
+    /// spent uses matter to none.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_ticket_session_keeps_its_grant_only_while_the_ticket_does() {
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        use crate::approvals::tests::{set_role_revoked, ticket_with_the_users_role};
+
+        let (db, ..) = ticket_fixture(false, None).await;
+        for origin in [
+            TicketOrigin::AdminIssued,
+            TicketOrigin::AdminApproved,
+            TicketOrigin::RoleAccess,
+        ] {
+            let (ticket_id, user_id, _, role_id) = ticket_with_the_users_role(&db, origin).await;
+            let grants = || async {
+                ticket_session_still_grants(&db, ticket_id, user_id)
+                    .await
+                    .unwrap()
+            };
+            let set = |uses_left, expiry| {
+                e::Ticket::ActiveModel {
+                    id: Set(ticket_id),
+                    uses_left: Set(uses_left),
+                    expiry: Set(expiry),
+                    ..Default::default()
+                }
+                .update(&db)
+            };
+            let hour = time::Duration::hours(1);
+
+            set(Some(0), Some(OffsetDateTime::now_utc() + hour))
+                .await
+                .unwrap();
+            assert!(grants().await, "{origin:?}: spent uses");
+
+            set_role_revoked(&db, user_id, role_id, true).await;
+            assert_eq!(
+                grants().await,
+                origin != TicketOrigin::RoleAccess,
+                "{origin:?}: role revoked"
+            );
+            set_role_revoked(&db, user_id, role_id, false).await;
+            assert!(grants().await, "{origin:?}: role back");
+
+            set(None, Some(OffsetDateTime::now_utc() - hour))
+                .await
+                .unwrap();
+            assert!(!grants().await, "{origin:?}: expired");
+
+            set(None, None).await.unwrap();
+            assert!(grants().await, "{origin:?}: no expiry");
+            e::Ticket::Entity::delete_by_id(ticket_id)
+                .exec(&db)
+                .await
+                .unwrap();
+            assert!(!grants().await, "{origin:?}: deleted");
+        }
     }
 
     /// An auto-approved ticket works only while an active role assignment

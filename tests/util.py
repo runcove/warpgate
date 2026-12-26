@@ -11,6 +11,7 @@ import ssl
 import subprocess
 import threading
 import time
+import uuid
 
 import yaml
 
@@ -25,6 +26,82 @@ last_port = 1234 + _worker * 3000
 # Process listening on each allocated port, so that wait_port fails as soon as
 # that process exits instead of waiting out its timeout.
 port_owners: dict = {}
+
+
+def _prestarted_targets():
+    """CI's pre-started targets (WARPGATE_E2E_TARGETS=prestarted): {kind: (host, port)}.
+
+    A CI job without docker starts an sshd, a MySQL and a Postgres before the tests and
+    names them in WARPGATE_E2E_<KIND>_HOST and _PORT (KIND mysql_notls and
+    postgres_cleartext are optional). In that mode every other one must be set: there is
+    no fallback to localhost. Unset, nothing changes."""
+    mode = os.getenv("WARPGATE_E2E_TARGETS", "")
+    if mode == "":
+        return {}
+    if mode != "prestarted":
+        raise RuntimeError(f"WARPGATE_E2E_TARGETS is {mode!r}; the only mode is 'prestarted'")
+    out = {}
+    for kind in ("ssh", "mysql", "postgres"):
+        host = os.getenv(f"WARPGATE_E2E_{kind.upper()}_HOST", "")
+        port = os.getenv(f"WARPGATE_E2E_{kind.upper()}_PORT", "")
+        if not host or not port.isdigit() or not 0 < int(port) < 65536:
+            raise RuntimeError(
+                f"WARPGATE_E2E_TARGETS=prestarted, but WARPGATE_E2E_{kind.upper()}_HOST and _PORT "
+                f"are {host!r} and {port!r}, not a host and a port; there is no fallback to localhost"
+            )
+        out[kind] = (host, int(port))
+    # Two more targets the job may also start, each its own way: a MySQL with no TLS
+    # and a Postgres with cleartext password auth (the TLS-downgrade tests). Optional:
+    # a job without them leaves the keys out, and conftest says so when a test asks.
+    for kind in ("mysql_notls", "postgres_cleartext"):
+        host = os.getenv(f"WARPGATE_E2E_{kind.upper()}_HOST", "")
+        port = os.getenv(f"WARPGATE_E2E_{kind.upper()}_PORT", "")
+        if not host and not port:
+            continue
+        if not host or not port.isdigit() or not 0 < int(port) < 65536:
+            raise RuntimeError(
+                f"WARPGATE_E2E_{kind.upper()}_HOST and _PORT are {host!r} and {port!r}: "
+                "set both to a host and a port, or neither"
+            )
+        out[kind] = (host, int(port))
+    if len({p for _, p in out.values()}) != len(out):
+        raise RuntimeError("WARPGATE_E2E_TARGETS=prestarted, but two targets share a port")
+    return out
+
+
+prestarted_targets = _prestarted_targets()
+# The pre-started targets' hosts by port. alloc_port never hands these ports out,
+# so a port here is always a pre-started target's, never one of ours.
+target_hosts = {port: host for host, port in prestarted_targets.values()}
+
+
+def target_host(port, default="localhost"):
+    """The host a test reaches a target on: the pre-started target's for its
+    port, otherwise `default`, the address the test always used."""
+    return target_hosts.get(port, default)
+
+
+def own_database_url(kind, port):
+    """The URL of a database for a Warpgate of its own (`database_url`), on the
+    Postgres (kind "postgres") or MySQL (kind "mysql") server at `port`.
+
+    Started by the test itself, the server is that Warpgate's alone and the URL
+    names its `db` on localhost, as it always did. A pre-started server is shared
+    and is reached on its own host, so each call makes an empty database there
+    with the same clients the tests use, and Warpgate gets that one."""
+    user = {"postgres": "user", "mysql": "root"}[kind]
+    if port not in target_hosts:
+        return f"{kind}://{user}:123@localhost:{port}/db"
+    host = target_hosts[port]
+    name = f"wg_{uuid.uuid4().hex}"
+    if kind == "postgres":
+        cmd = ["psql", "-h", host, "-p", str(port), "-U", user, "-d", "db", "-v", "ON_ERROR_STOP=1", "-c", f"CREATE DATABASE {name}"]
+        env = {**os.environ, "PGPASSWORD": "123"}
+    else:
+        cmd = ["mysql", f"--user={user}", "--password=123", f"--host={host}", f"--port={port}", f"--execute=CREATE DATABASE {name}"]
+        env = os.environ
+    subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL)
+    return f"{kind}://{user}:123@{host}:{port}/{name}"
 
 mysql_client_ssl_opt = "--ssl"
 mysql_client_opts = []
@@ -61,7 +138,7 @@ def alloc_port():
     # keeps this process from racing itself, nothing guards other processes.
     global last_port
     last_port += 1
-    while not _port_is_free(last_port):
+    while last_port in target_hosts or not _port_is_free(last_port):
         last_port += 1
     return last_port
 
@@ -106,7 +183,7 @@ def wait_port(port, recv=True, timeout=60, for_process: subprocess.Popen = None,
     def wait():
         while True:
             try:
-                s = socket.create_connection(("localhost", port), timeout=connect_timeout)
+                s = socket.create_connection((target_host(port), port), timeout=connect_timeout)
                 try:
                     if recv:
                         s.settimeout(read_timeout)
@@ -148,7 +225,7 @@ def wait_mysql_port(port):
         while True:
             try:
                 subprocess.check_call(
-                    f'mysql --user=root --password=123 --host=127.0.0.1 --port={port} --execute="show schemas;"',
+                    f'mysql --user=root --password=123 --host={target_host(port, "127.0.0.1")} --port={port} --execute="show schemas;"',
                     shell=True,
                 )
                 logging.debug(f"Port {port} is up")

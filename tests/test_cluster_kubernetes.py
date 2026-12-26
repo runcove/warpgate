@@ -23,13 +23,14 @@ from .test_kubernetes_user_auth_ticket import (
 )
 from .util import poll, wait_port
 
-# Nodes correlate requests by client IP, which behind a load balancer comes
-# from X-Forwarded-For.
-CLIENT_IP = "203.0.113.7"
+# Nodes correlate requests by the client's address, which is the connection's:
+# X-Forwarded-For is never read for it. `localhost` can be ::1 on one node and
+# 127.0.0.1 on the other, so every request goes to the same address.
+NODE_HOST = "127.0.0.1"
 
 
 def start_nodes(processes, **peer_args):
-    node = processes.start_wg(config_patch={"http": {"trust_x_forwarded_headers": True}})
+    node = processes.start_wg()
     wait_port(node.http_port, for_process=node.process, recv=False)
     wait_port(node.kubernetes_port, for_process=node.process, recv=False)
     peer = processes.start_wg(share_with=node, **peer_args)
@@ -45,8 +46,8 @@ def nodes(processes):
 
 def kubernetes_request(wg, bearer, path="/api", timeout=60):
     return requests.get(
-        f"https://localhost:{wg.kubernetes_port}{path}",
-        headers={"Authorization": f"Bearer {bearer}", "X-Forwarded-For": CLIENT_IP},
+        f"https://{NODE_HOST}:{wg.kubernetes_port}{path}",
+        headers={"Authorization": f"Bearer {bearer}"},
         verify=False,
         timeout=timeout,
     )

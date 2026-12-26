@@ -33,6 +33,9 @@ macro_rules! with_every_table_in_order {
             LogEntry,
             CertificateRevocation,
             ProviderSync,
+            // The fork's own tables, which reference nothing
+            HttpSsoStamp,
+            StatementKey,
             // Referencing the tables above
             Ticket,
             UserSession,

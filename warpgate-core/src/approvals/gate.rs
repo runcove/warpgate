@@ -164,19 +164,18 @@ impl Services {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(), E>>,
     {
+        // A target authorization exists only for a finished login (every
+        // required factor, or a spent ticket). The database protocols come
+        // here before the session gets its user, and the wait below can be
+        // longer than the login deadline
+        self.login_finished(&session_id).await;
+
         let subject = connection.subject_for(session_id, &authorization);
         if !authorization.target().require_approval {
             return Ok(GateOutcome::Approved(ApprovedTarget::new(authorization)));
         }
 
         let session_id = subject.session_id;
-
-        // A target authorization means the user has authenticated, but a login
-        // without an auth state (a ticket) is still in its unauthenticated
-        // phase, whose deadline is shorter than the wait
-        if let Some(pre_auth) = self.pre_auth(&session_id).await {
-            pre_auth.credential_accepted();
-        }
 
         if self.admin_approval_is_remembered(&subject).await? {
             subject.emit_bypassed_event();

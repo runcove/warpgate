@@ -6,6 +6,7 @@ deny = [
     "clippy::indexing_slicing",
     "clippy::dbg_macro",
     "clippy::disallowed_methods",
+    "clippy::await_holding_invalid_type",
 ]
 
 warn = ["clippy::pedantic", "clippy::nursery"]

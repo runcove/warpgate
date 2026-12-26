@@ -15,7 +15,7 @@ use warpgate_core::ticket_requests::{
 use warpgate_db_entities::{Target, Ticket, TicketRequest};
 
 use super::common::get_user;
-use crate::api::auth_scheme::{AuthedSession, FullUser};
+use crate::api::auth_scheme::{FullUser, WebSessionUser};
 
 const fn is_ticket_session(ctx: &AuthenticatedRequestContext) -> bool {
     matches!(
@@ -168,7 +168,7 @@ impl Api {
     )]
     async fn api_create_ticket_request(
         &self,
-        ctx: AuthedSession,
+        ctx: WebSessionUser,
         body: Json<CreateTicketRequestBody>,
     ) -> Result<CreateTicketRequestResponse, WarpgateError> {
         if is_ticket_session(&ctx) {
@@ -295,7 +295,7 @@ impl Api {
     )]
     async fn api_activate_ticket_request(
         &self,
-        ctx: FullUser,
+        ctx: WebSessionUser,
         id: Path<Uuid>,
     ) -> Result<ActivateTicketRequestResponse, WarpgateError> {
         match activate_ticket_request(&ctx.services().db, id.0, ctx.user.id).await {
@@ -386,5 +386,47 @@ impl Api {
             .delete_ticket_closing_sessions(ticket.id)
             .await?;
         Ok(DeleteMyTicketResponse::Deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use poem_openapi::OpenApiService;
+
+    use super::Api;
+
+    /// The security schemes an operation accepts, by name.
+    fn schemes(spec: &serde_json::Value, path: &str) -> Vec<String> {
+        let security = spec["paths"][path]["post"]["security"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{path} declares no security schemes"));
+        security
+            .iter()
+            .flat_map(|requirement| requirement.as_object().unwrap().keys().cloned())
+            .collect()
+    }
+
+    /// Creating a ticket request and activating one act for a signed-in user
+    /// and are open to a web session only. A user API token must not reach
+    /// them, so neither operation may list the token scheme.
+    #[test]
+    fn create_and_activate_take_a_web_session_only() {
+        let spec: serde_json::Value =
+            serde_json::from_str(&OpenApiService::new(Api, "test", "1.0").spec()).unwrap();
+        for path in ["/ticket-requests", "/ticket-requests/{id}/activate"] {
+            let accepted = schemes(&spec, path);
+            assert!(
+                !accepted.is_empty(),
+                "{path} must declare its security schemes"
+            );
+            assert!(
+                !accepted.iter().any(|name| name == "TokenSecurityScheme"),
+                "{path} accepts a user API token: {accepted:?}"
+            );
+            assert!(
+                accepted.iter().any(|name| name == "CookieSecurityScheme"),
+                "{path} must accept a web session: {accepted:?}"
+            );
+        }
     }
 }

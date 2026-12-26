@@ -6,6 +6,7 @@ use warpgate_core::ticket_requests::list_ticket_requests;
 use warpgate_db_entities::TicketRequest::TicketRequestStatus;
 
 use super::AdminContext;
+use crate::api::common::limited_caller_target_ids;
 use crate::api::ticket_request_details::{
     TicketRequestDetails, batch_resolve_ticket_request_names,
 };
@@ -32,7 +33,10 @@ impl Api {
     ) -> Result<GetTicketRequestsResponse, WarpgateError> {
         admin.require(AdminPermission::TicketRequestsManage)?;
 
-        let requests = list_ticket_requests(&admin.services().db, status.0).await?;
+        let mut requests = list_ticket_requests(&admin.services().db, status.0).await?;
+        if let Some(own) = limited_caller_target_ids(&admin).await? {
+            requests.retain(|request| own.contains(&request.target_id));
+        }
         let requests = batch_resolve_ticket_request_names(&admin.services().db, requests).await?;
         Ok(GetTicketRequestsResponse::Ok(Json(requests)))
     }

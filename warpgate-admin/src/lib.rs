@@ -5,9 +5,9 @@ use poem::http::header::CONTENT_SECURITY_POLICY;
 use poem::middleware::SetHeader;
 use poem::{EndpointExt, IntoEndpoint, Route};
 use poem_openapi::OpenApiService;
-use warpgate_common::version::warpgate_version;
 use warpgate_common_http::WARPGATE_PLAYGROUND_CSP;
-use warpgate_core::cluster::{CLOSE_SESSIONS_ROUTE, NOTIFICATIONS_ROUTE};
+use warpgate_core::cluster::{CLOSE_SESSIONS_ROUTE, LIVE_STREAMS_ROUTE, NOTIFICATIONS_ROUTE};
+use warpgate_version::warpgate_version;
 
 pub fn admin_api_app() -> impl IntoEndpoint {
     let api_service =
@@ -57,4 +57,23 @@ pub fn admin_api_app() -> impl IntoEndpoint {
             CLOSE_SESSIONS_ROUTE,
             crate::api::cluster_notifications::api_post_cluster_close_sessions,
         )
+        .at(
+            LIVE_STREAMS_ROUTE,
+            crate::api::cluster_notifications::api_post_cluster_live_streams,
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use poem_openapi::OpenApiService;
+
+    /// `http.serve_unbound_http_targets` is read from the config file only:
+    /// no admin API operation or schema names it, so the admin API and UI
+    /// cannot change it.
+    #[test]
+    fn the_admin_api_cannot_set_serve_unbound_http_targets() {
+        let spec = OpenApiService::new(crate::api::get(), "test", "0").spec();
+        assert!(spec.contains("\"paths\""), "not an OpenAPI document");
+        assert!(!spec.contains("serve_unbound"));
+    }
 }

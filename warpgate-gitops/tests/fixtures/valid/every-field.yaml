@@ -60,6 +60,8 @@ spec:
       allow_insecure_algos: false
       crypto_level: post_quantum_only
       jump_host: ssh-iam
+      env:
+        REGION: eu
       auth:
         kind: password
         password: secret://vault/kv/ssh#password

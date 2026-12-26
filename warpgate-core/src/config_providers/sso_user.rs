@@ -1,18 +1,18 @@
 use tracing::debug;
 use warpgate_common::WarpgateError;
-use warpgate_common::auth::{AuthCredential, SsoIdentity, SsoIdentityError};
+use warpgate_common::auth::{AuthCredential, AuthStateUserInfo, SsoIdentity, SsoIdentityError};
 use warpgate_sso::{RoleMapping, SsoLoginResponse, SsoProviderConfig};
 
 use crate::ConfigProvider;
 
-/// Resolve the Warpgate username for a verified SSO response (creating the user
-/// if `auto_create_users` is set), then apply role and admin-role mappings.
-/// Returns `None` when no user matches and auto-create is disabled.
-pub async fn resolve_and_map_sso_user<C: ConfigProvider + Send + ?Sized>(
+/// Resolve the Warpgate user for a verified SSO response (creating the user
+/// if `auto_create_users` is set). Returns `None` when no user matches and
+/// auto-create is disabled, or when the user's name fits several accounts.
+pub(crate) async fn resolve_sso_user<C: ConfigProvider + Send + ?Sized>(
     cp: &C,
     provider_config: &SsoProviderConfig,
     response: &SsoLoginResponse,
-) -> Result<Option<String>, WarpgateError> {
+) -> Result<Option<AuthStateUserInfo>, WarpgateError> {
     let identity = match SsoIdentity::from_sso_response(provider_config.match_by, response) {
         Ok(identity) => identity,
         Err(SsoIdentityError::EmailNotVerified) => {
@@ -26,16 +26,24 @@ pub async fn resolve_and_map_sso_user<C: ConfigProvider + Send + ?Sized>(
         identity,
     };
 
-    let Some(username) = cp
-        .username_for_sso_credential(
-            &cred,
-            response.preferred_username.clone(),
-            provider_config.clone(),
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
+    cp.user_for_sso_credential(
+        &cred,
+        response.preferred_username.clone(),
+        provider_config.clone(),
+    )
+    .await
+}
+
+/// Apply the role and admin-role mappings of a verified SSO response to
+/// `user`. Returns whether an access role was taken away.
+pub(crate) async fn apply_sso_mappings<C: ConfigProvider + Send + ?Sized>(
+    cp: &C,
+    provider_config: &SsoProviderConfig,
+    response: &SsoLoginResponse,
+    user: &AuthStateUserInfo,
+) -> Result<bool, WarpgateError> {
+    let username = &user.username;
+    let mut role_removed = false;
 
     let mappings = provider_config.provider.role_mappings();
     if let Some(remote_groups) = response.access_roles.clone() {
@@ -64,7 +72,8 @@ pub async fn resolve_and_map_sso_user<C: ConfigProvider + Send + ?Sized>(
         debug!(
             "SSO role mappings for {username}: active={active_role_names:?}, managed={managed_role_names:?}"
         );
-        cp.apply_sso_role_mappings(&username, managed_role_names, active_role_names)
+        role_removed = cp
+            .apply_sso_role_mappings(user, managed_role_names, active_role_names)
             .await?;
     }
 
@@ -92,9 +101,9 @@ pub async fn resolve_and_map_sso_user<C: ConfigProvider + Send + ?Sized>(
         debug!(
             "SSO admin role mappings for {username}: active={active_admin_names:?}, managed={managed_admin_names:?}"
         );
-        cp.apply_sso_admin_role_mappings(&username, managed_admin_names, active_admin_names)
+        cp.apply_sso_admin_role_mappings(user, managed_admin_names, active_admin_names)
             .await?;
     }
 
-    Ok(Some(username))
+    Ok(role_removed)
 }

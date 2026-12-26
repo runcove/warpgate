@@ -13,7 +13,6 @@ use sea_orm::{
 use tracing::{error, info};
 use uuid::Uuid;
 use warpgate_common::helpers::fs::{secure_directory, secure_file};
-use warpgate_common::version::{repository_file_url, warpgate_version};
 use warpgate_common::{
     GlobalParams, HttpConfig, KubernetesConfig, ListenEndpoint, MySqlConfig, PostgresConfig,
     RdpConfig, RoleId, Secret, SshConfig, SshHostKeyVerificationMode, VncConfig, WarpgateConfig,
@@ -23,6 +22,7 @@ use warpgate_core::consts::{BUILTIN_ADMIN_ROLE_NAME, BUILTIN_ADMIN_USERNAME};
 use warpgate_core::db::{connect_to_db_and_migrate, sqlite_url};
 use warpgate_db_entities::Parameters::{RecordingsDiskConfig, RecordingsStorageConfig};
 use warpgate_db_entities::{Parameters, Role, User, UserRoleAssignment};
+use warpgate_version::{repository_file_url, warpgate_version};
 
 use crate::commands::common::{assert_interactive_terminal, is_docker};
 use crate::config::load_config;
@@ -412,9 +412,7 @@ async fn bootstrap_database(
     .await?;
 
     #[allow(clippy::expect_used)]
-    let user = User::Entity::find()
-        .filter(User::Entity::username_eq_ci(BUILTIN_ADMIN_USERNAME))
-        .one(db)
+    let user = User::Entity::resolve_username(db, BUILTIN_ADMIN_USERNAME)
         .await?
         .expect("Admin user should exist");
 
@@ -614,6 +612,32 @@ mod tests {
     use clap::Parser;
 
     use crate::{Cli, Commands};
+
+    /// The recordings flag must not reach the TLS certificate or key: still exactly 0600.
+    #[cfg(unix)]
+    #[test]
+    fn tls_files_are_secured_exactly_even_with_the_recordings_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use warpgate_common::{GlobalParams, WarpgateConfig, WarpgateConfigStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let params = GlobalParams::new(dir.path().join("warpgate.yaml"), true)
+            .unwrap()
+            .with_recordings_keep_group_read(true);
+        let mut store = WarpgateConfigStore::default();
+        store.http.certificate = "tls.certificate.pem".into();
+        store.http.key = "tls.key.pem".into();
+        let config = WarpgateConfig { store };
+
+        super::install_tls(&params, &config, None).unwrap();
+
+        for file in [&config.store.http.certificate, &config.store.http.key] {
+            let path = dir.path().join(file);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "{}", path.display());
+        }
+    }
 
     /// The data path has a space, a non-ASCII character and a `#`. The
     /// database URL that setup writes must still open it

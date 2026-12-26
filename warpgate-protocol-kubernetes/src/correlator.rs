@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use poem::Request;
@@ -12,9 +13,9 @@ use warpgate_common::{
     SpecificTarget, Target, TargetId, TargetKubernetesOptions, TargetSessionId, UserId,
     UserSessionId, WarpgateError,
 };
-use warpgate_common_http::logging::get_client_ip;
+use warpgate_common_http::logging::{get_client_ip, get_client_socket_addr};
 use warpgate_core::approvals::{Admission, GatedConnection, admit_target_session};
-use warpgate_core::recordings::SessionRecordings;
+use warpgate_core::recordings::{RecordingOwner, SessionRecordings};
 use warpgate_core::{
     AdmittedTarget, AuthStateStore, Services, State, TargetAuthorization, TargetSessionStart,
     UserSessionStateInit, WarpgateServerHandle,
@@ -45,10 +46,18 @@ impl CorrelationKey {
         services: &Services,
         target_id: TargetId,
     ) -> Self {
+        Self::from_identity(identity, get_client_ip(request, services).await, target_id)
+    }
+
+    fn from_identity(
+        identity: &KubernetesIdentity,
+        ip: Option<String>,
+        target_id: TargetId,
+    ) -> Self {
         Self {
             user_id: identity.user_info().id,
             target_id,
-            ip: get_client_ip(request, services).await,
+            ip,
             credential: identity.credential(),
         }
     }
@@ -89,7 +98,7 @@ pub struct KubernetesTargetSession {
     admitted: AdmittedTarget<TargetKubernetesOptions>,
     /// Ends when the last [`AdmittedSession`] is dropped. Each node has its own
     /// recording because the files take a single writer
-    api_recording: Mutex<ApiRecording>,
+    api_recording: SessionApiRecording,
 }
 
 /// The target as the current request resolved it, checked to be the one the
@@ -109,6 +118,8 @@ impl std::ops::Deref for SessionTarget {
 struct ApiRecording {
     /// `None` while recording is disabled or failed to start
     recorder: Option<Arc<KubernetesRecorder>>,
+    /// The last start failed (logged and counted by `start_for`)
+    start_failed: bool,
     /// `None` before the first check and after the writer closed
     checked: Option<Instant>,
 }
@@ -116,27 +127,132 @@ struct ApiRecording {
 impl ApiRecording {
     /// The next state. A recording continues while recording is still
     /// enabled. Without one, a new one is started
-    async fn checked(&self, id: &TargetSessionId, recordings: &SessionRecordings) -> Self {
-        let recorder = match &self.recorder {
-            Some(recorder) => recordings
-                .enabled()
+    async fn checked(
+        &self,
+        owner: &RecordingOwner,
+        id: &TargetSessionId,
+        recordings: &SessionRecordings,
+    ) -> Self {
+        let (recorder, start_failed) = match &self.recorder {
+            Some(recorder) => (
+                recordings
+                    .enabled()
+                    .await
+                    .inspect_err(|error| warn!("Failed to read the recording settings: {error}"))
+                    // A failed read does not stop the recording
+                    .unwrap_or(true)
+                    .then(|| recorder.clone()),
+                false,
+            ),
+            None => match recordings
+                .start_for::<KubernetesRecorder, _>(owner, id, SessionRecordingMetadata::Api)
                 .await
-                .inspect_err(|error| warn!("Failed to read the recording settings: {error}"))
-                // A failed read does not stop the recording
-                .unwrap_or(true)
-                .then(|| recorder.clone()),
-            None => recordings
-                .start::<KubernetesRecorder, _>(id, SessionRecordingMetadata::Api)
-                .await
-                .inspect_err(|error| warn!("Failed to start recording: {error}"))
-                .ok()
-                .flatten()
-                .map(Arc::new),
+            {
+                Ok(recorder) => (recorder.map(Arc::new), false),
+                Err(_) => (None, true),
+            },
         };
         Self {
             recorder,
+            start_failed,
             checked: Some(Instant::now()),
         }
+    }
+}
+
+/// A correlated session's API recording on this node, shared by its requests
+#[derive(Default)]
+pub struct SessionApiRecording {
+    recording: Mutex<ApiRecording>,
+    /// A write failed while unrecorded sessions are refused. Kept apart from
+    /// `recording`, which the recheck replaces: every later request of the
+    /// session is refused, even once a fresh recording could start
+    write_failed: AtomicBool,
+}
+
+impl SessionApiRecording {
+    /// The recording a request is written to, started (or rechecked every
+    /// [`RECORDER_CHECK_INTERVAL`]) before the request is forwarded. `Ok(None)`
+    /// while recording is disabled, or could not start and unrecorded sessions
+    /// are allowed (the default). A recording that could not start is
+    /// [`WarpgateError::SessionNotRecorded`] when unrecorded sessions are refused,
+    /// so the request never reaches the cluster. Once a write has failed while
+    /// they are refused, every request is [`WarpgateError::SessionRecordingFailed`]
+    pub async fn recorder(
+        &self,
+        owner: &RecordingOwner,
+        id: &TargetSessionId,
+        recordings: &SessionRecordings,
+    ) -> Result<Option<Arc<KubernetesRecorder>>, WarpgateError> {
+        if self.write_failed.load(Ordering::SeqCst) {
+            return Err(WarpgateError::SessionRecordingFailed);
+        }
+        // The lock is held across the start, so concurrent requests share one
+        // recording
+        let mut recording = self.recording.lock().await;
+        if recording
+            .checked
+            .is_none_or(|at| at.elapsed() >= RECORDER_CHECK_INTERVAL)
+        {
+            let checked = recording.checked(owner, id, recordings).await;
+            *recording = checked;
+        }
+        if recording.start_failed && recordings.refuses_unrecorded_sessions() {
+            return Err(WarpgateError::SessionNotRecorded);
+        }
+        Ok(recording.recorder.clone())
+    }
+
+    /// Runs `write` on `recorder`, the request's recording. With `required`
+    /// (unrecorded sessions are refused) the write is then flushed and waited for.
+    /// A failure is logged and counted once per recording; when required it is
+    /// [`WarpgateError::SessionRecordingFailed`], and every later request of the
+    /// session is refused (see [`Self::recorder`]). The caller decides what a
+    /// failure costs the current request: a record written before the request is
+    /// sent refuses it, while a response still goes out, since its request has
+    /// already reached the cluster and failing it would hide whether it was
+    /// applied. Once the writer has closed, the next request starts a fresh
+    /// recording, and is refused if that fails and unrecorded sessions are refused
+    pub async fn record(
+        &self,
+        recorder: Arc<KubernetesRecorder>,
+        required: bool,
+        write: impl AsyncFnOnce(&KubernetesRecorder) -> warpgate_core::recordings::Result<()>,
+    ) -> Result<(), WarpgateError> {
+        // The lock is released before the write, so the session's requests
+        // do not queue behind each other's writes
+        let written = async {
+            write(&recorder).await?;
+            if required {
+                recorder.flush().await?;
+            }
+            Ok(())
+        }
+        .await;
+        let Err(error) = written else {
+            return Ok(());
+        };
+        let refused = recorder.write_failed(&error);
+        if refused {
+            self.write_failed.store(true, Ordering::SeqCst);
+        }
+        // Other errors lose only this exchange
+        if matches!(error, warpgate_core::recordings::Error::Closed) {
+            // A closed writer cannot be reopened, so the next call starts a
+            // new recording unless a concurrent request already did
+            let mut recording = self.recording.lock().await;
+            if recording
+                .recorder
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &recorder))
+            {
+                *recording = ApiRecording::default();
+            }
+        }
+        if refused {
+            return Err(WarpgateError::SessionRecordingFailed);
+        }
+        Ok(())
     }
 }
 
@@ -144,7 +260,7 @@ impl KubernetesTargetSession {
     fn new(admitted: AdmittedTarget<TargetKubernetesOptions>) -> AdmittedSession {
         Arc::new(Self {
             admitted,
-            api_recording: Mutex::default(),
+            api_recording: SessionApiRecording::default(),
         })
     }
 
@@ -165,54 +281,31 @@ impl KubernetesTargetSession {
         SpecificTarget::try_new(current).map(SessionTarget)
     }
 
-    /// Runs `write` on the session's API recording, starting one if needed.
-    /// Does nothing while recording is unavailable
-    pub async fn record_api(
-        &self,
-        recordings: &SessionRecordings,
-        write: impl AsyncFnOnce(&KubernetesRecorder) -> warpgate_core::recordings::Result<()>,
-    ) {
-        let Some(recorder) = self.api_recorder(recordings).await else {
-            return;
-        };
-        // The lock is released before the write, so the session's requests
-        // do not queue behind each other's writes
-        if let Err(error) = write(&recorder).await {
-            warn!("Failed to record Kubernetes response: {error}");
-            // Other errors lose only this exchange
-            if !matches!(error, warpgate_core::recordings::Error::Closed) {
-                return;
-            }
-            // A closed writer cannot be reopened, so the next call starts a
-            // new recording unless a concurrent request already did
-            let mut recording = self.api_recording.lock().await;
-            if recording
-                .recorder
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &recorder))
-            {
-                *recording = ApiRecording::default();
-            }
+    /// Who this session's recordings belong to, carried on a failed
+    /// recording's alert line
+    pub fn recording_owner(&self) -> RecordingOwner {
+        RecordingOwner {
+            protocol: "kubernetes",
+            user: self.admitted.user_info().username.clone(),
+            target: self.admitted.target().name.clone(),
         }
     }
 
-    /// `None` if recording is disabled or could not start. The answer is
-    /// rechecked every [`RECORDER_CHECK_INTERVAL`]
-    async fn api_recorder(
+    /// The session's API recording for one request, before it is forwarded.
+    /// See [`SessionApiRecording::recorder`]
+    pub async fn api_recorder(
         &self,
         recordings: &SessionRecordings,
-    ) -> Option<Arc<KubernetesRecorder>> {
-        // The lock is held across the start, so concurrent requests share one
-        // recording
-        let mut recording = self.api_recording.lock().await;
-        if recording
-            .checked
-            .is_none_or(|at| at.elapsed() >= RECORDER_CHECK_INTERVAL)
-        {
-            let checked = recording.checked(&self.admitted.id(), recordings).await;
-            *recording = checked;
-        }
-        recording.recorder.clone()
+    ) -> Result<Option<Arc<KubernetesRecorder>>, WarpgateError> {
+        self.api_recording
+            .recorder(&self.recording_owner(), &self.admitted.id(), recordings)
+            .await
+    }
+
+    /// The session's API recording, which [`Self::api_recorder`] starts and
+    /// [`SessionApiRecording::record`] writes to
+    pub const fn api_recording(&self) -> &SessionApiRecording {
+        &self.api_recording
     }
 }
 
@@ -821,11 +914,11 @@ async fn session_init(
     request: &Request,
     services: &Services,
 ) -> (UserSessionStateInit, CancellationToken) {
-    let ip = get_client_ip(request, services).await;
+    let remote_address = get_client_socket_addr(request, services).await;
     let (session_handle, closed) = KubernetesSessionHandle::new();
     (
         UserSessionStateInit {
-            remote_address: ip.and_then(|x| x.parse().ok()),
+            remote_address,
             handle: Box::new(session_handle),
         },
         closed,
@@ -990,10 +1083,220 @@ mod tests {
         ));
     }
 
+    fn user(id: UserId) -> warpgate_common::User {
+        warpgate_common::User {
+            id,
+            username: "u".into(),
+            description: String::new(),
+            credential_policy: None,
+            rate_limit_bytes_per_second: None,
+            ldap_server_id: None,
+            allowed_ip_ranges: None,
+        }
+    }
+
+    /// One user, one target, one address: only the presented credential differs
+    fn key_for(credential: TransportCredential) -> CorrelationKey {
+        let identity = KubernetesIdentity::User {
+            user: user(UserId(uuid::Uuid::from_u128(1))),
+            credential,
+        };
+        CorrelationKey::from_identity(
+            &identity,
+            Some("10.0.0.1".into()),
+            TargetId(uuid::Uuid::from_u128(2)),
+        )
+    }
+
+    #[test]
+    fn keys_separate_credentials_of_one_user() {
+        let id_a = uuid::Uuid::from_u128(10);
+        let id_b = uuid::Uuid::from_u128(11);
+        let oidc = |subject: &str| TransportCredential::OidcToken {
+            provider: "idp".into(),
+            subject: subject.into(),
+        };
+        let keys = [
+            key_for(TransportCredential::ApiToken(id_a)),
+            key_for(TransportCredential::ApiToken(id_b)),
+            key_for(TransportCredential::ClientCertificate(id_a)),
+            key_for(TransportCredential::Ticket(id_a)),
+            key_for(oidc("alice")),
+            key_for(oidc("bob")),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate() {
+                assert_eq!(i == j, a == b, "{a:?} vs {b:?}");
+                assert_eq!(i == j, a.db_key() == b.db_key(), "{a:?} vs {b:?}");
+            }
+        }
+        // The same credential presented again joins its own session.
+        assert_eq!(
+            key_for(TransportCredential::ApiToken(id_a)),
+            key_for(TransportCredential::ApiToken(id_a))
+        );
+    }
+
     #[test]
     fn an_aged_out_entry_is_not_live() {
         let closed = CancellationToken::new();
         let created = OffsetDateTime::now_utc() - Duration::from_secs(120);
         assert!(!entry_is_live(created, &closed, Duration::from_secs(60)));
+    }
+
+    /// A session's API recording, which every request starts (or reuses) before it
+    /// is forwarded.
+    mod api_recording {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use warpgate_common::WarpgateError;
+
+        use super::super::SessionApiRecording;
+        use crate::recording::KubernetesRecorder;
+        use crate::recording::tests::{TestRecordings, owner, test_recordings};
+
+        async fn record_get(
+            api: &SessionApiRecording,
+            recorder: std::sync::Arc<KubernetesRecorder>,
+            required: bool,
+        ) -> Result<(), WarpgateError> {
+            api.record(recorder, required, async |recorder| {
+                recorder
+                    .record_response("GET", "/api/v1/pods", HashMap::new(), b"", 200, b"{}")
+                    .await
+            })
+            .await
+        }
+
+        async fn recorder(
+            api: &SessionApiRecording,
+            r: &TestRecordings,
+        ) -> Result<Option<std::sync::Arc<KubernetesRecorder>>, WarpgateError> {
+            api.recorder(&owner(), &r.id, &r.recordings).await
+        }
+
+        /// Required: a request whose recording cannot start is refused, so it never
+        /// reaches the cluster; so are the session's next requests while the failure
+        /// stands. Logged and counted once, against the session's owner.
+        #[tokio::test]
+        async fn a_request_whose_recording_cannot_start_is_refused_when_required() {
+            let r = test_recordings(true, true).await;
+            let api = SessionApiRecording::default();
+            assert!(matches!(
+                recorder(&api, &r).await,
+                Err(WarpgateError::SessionNotRecorded)
+            ));
+            assert!(matches!(
+                recorder(&api, &r).await,
+                Err(WarpgateError::SessionNotRecorded)
+            ));
+            r.assert_one_failure_line("start", true);
+        }
+
+        /// Not required (the default): the request goes on unrecorded.
+        #[tokio::test]
+        async fn with_refusal_off_a_request_whose_recording_cannot_start_goes_on() {
+            let r = test_recordings(false, true).await;
+            let api = SessionApiRecording::default();
+            assert!(matches!(recorder(&api, &r).await, Ok(None)));
+            r.assert_one_failure_line("start", false);
+        }
+
+        /// Required, and the recording starts: the request is allowed and recorded.
+        #[tokio::test]
+        async fn a_request_is_allowed_and_recorded_when_its_recording_starts() {
+            let r = test_recordings(true, false).await;
+            let api = SessionApiRecording::default();
+            let started = recorder(&api, &r)
+                .await
+                .unwrap()
+                .expect("recording started");
+            record_get(&api, started, true).await.unwrap();
+            assert!(r.recorded("/api/v1/pods").await, "the request was recorded");
+            assert_eq!(r.recordings.failed_recordings(), 0);
+        }
+
+        /// A recording that fails mid-session is logged and counted once, required
+        /// or not; the request's response still goes out (`record` returns), since
+        /// the request has already reached the cluster.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_recording_failing_mid_session_is_logged_once_either_way() {
+            for required in [true, false] {
+                let r = test_recordings(required, false).await;
+                let api = SessionApiRecording::default();
+                let started = recorder(&api, &r)
+                    .await
+                    .unwrap()
+                    .expect("recording started");
+                r.fail();
+                for _ in 0..1000 {
+                    let _recorded = record_get(&api, started.clone(), required).await;
+                    if r.recordings.failed_recordings() > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                for _ in 0..3 {
+                    let _recorded = record_get(&api, started.clone(), required).await;
+                }
+                r.assert_one_failure_line("write", required);
+            }
+        }
+
+        /// Required: a single write that fails (it is flushed and waited for) is
+        /// reported to the caller, and every later request of the session is
+        /// refused before it is forwarded, even past the recheck that could start a
+        /// fresh recording. Not required: the failure is reported once and later
+        /// requests go on with the recording.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn after_a_failed_write_later_requests_follow_the_setting() {
+            for required in [true, false] {
+                let r = test_recordings(required, false).await;
+                let api = SessionApiRecording::default();
+                let started = recorder(&api, &r)
+                    .await
+                    .unwrap()
+                    .expect("recording started");
+                r.fail();
+                if required {
+                    assert!(matches!(
+                        record_get(&api, started.clone(), true).await,
+                        Err(WarpgateError::SessionRecordingFailed)
+                    ));
+                    for _ in 0..2 {
+                        assert!(
+                            matches!(
+                                recorder(&api, &r).await,
+                                Err(WarpgateError::SessionRecordingFailed)
+                            ),
+                            "the session's next request is refused"
+                        );
+                    }
+                    // The recheck replaces the recording state; the refusal stays
+                    api.recording.lock().await.checked = None;
+                    assert!(matches!(
+                        recorder(&api, &r).await,
+                        Err(WarpgateError::SessionRecordingFailed)
+                    ));
+                } else {
+                    // Not waited for: the failure shows at a later write
+                    for _ in 0..1000 {
+                        assert!(record_get(&api, started.clone(), false).await.is_ok());
+                        if r.recordings.failed_recordings() > 0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        matches!(recorder(&api, &r).await, Ok(Some(_))),
+                        "the session goes on"
+                    );
+                }
+                r.assert_one_failure_line("write", required);
+            }
+        }
     }
 }

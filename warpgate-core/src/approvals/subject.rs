@@ -51,7 +51,7 @@ impl ApprovalSubject {
                 self.kind,
                 ip,
                 self.protocol,
-                &self.user_info.username,
+                &self.user_info,
                 &self.target_name,
                 &self.remember_by,
             )

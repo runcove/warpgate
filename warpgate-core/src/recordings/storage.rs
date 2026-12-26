@@ -9,6 +9,8 @@ use tracing::error;
 use warpgate_aws::{S3MultipartUpload, S3Storage};
 use warpgate_azure::{AzureBlobStorage, AzureBlockUpload};
 use warpgate_common::helpers::fs::secure_file;
+#[cfg(unix)]
+use warpgate_common::helpers::recordings_fs::open_recording_file;
 use warpgate_common::{GlobalParams, PostQuantumService, TargetSessionId};
 use warpgate_db_entities::Parameters::RecordingsStorageConfig;
 use warpgate_db_entities::{Parameters, Recording};
@@ -95,6 +97,14 @@ impl RemoteUpload {
         }
     }
 
+    /// The storage's name in the log.
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::S3(_) => "S3",
+            Self::Azure(_) => "Azure",
+        }
+    }
+
     async fn push(&mut self, data: &[u8]) -> Result<()> {
         match self {
             Self::S3(upload) => upload.push(data).await?,
@@ -127,30 +137,44 @@ pub enum FileAccess {
 /// On remote storage, the scratch file is removed once the recording is marked ended
 #[allow(clippy::large_enum_variant)]
 pub enum RecordingSink {
-    Disk(File),
+    Disk {
+        file: File,
+        #[cfg(any(test, feature = "test-util"))]
+        fault: super::test_support::WriteFault,
+    },
     Remote {
         scratch: File,
         scratch_path: PathBuf,
         upload: Option<RemoteUpload>,
+        #[cfg(any(test, feature = "test-util"))]
+        fault: super::test_support::WriteFault,
     },
 }
 
 impl RecordingSink {
     const fn file(&mut self) -> &mut File {
         match self {
-            Self::Disk(file) => file,
+            Self::Disk { file, .. } => file,
             Self::Remote { scratch, .. } => scratch,
         }
     }
 
+    /// Writes to the local file and, on remote storage, streams to the upload. A failed push is
+    /// [`super::Error::RemotePush`]: the local file has the bytes, so the writer decides
+    /// whether to go on.
     pub async fn write_all(&mut self, bytes: &Bytes) -> Result<()> {
+        #[cfg(any(test, feature = "test-util"))]
+        match self {
+            Self::Disk { fault, .. } | Self::Remote { fault, .. } => fault.check()?,
+        }
         self.file().write_all(bytes).await?;
 
         if let Self::Remote { upload, .. } = self
             && let Some(upload) = upload
             && let Err(error) = upload.push(bytes).await
         {
-            error!(%error, path=%upload.key(), "Failed to stream recording to remote storage");
+            error!(%error, path=%upload.key(), "Failed to stream recording to {}", upload.name());
+            return Err(super::Error::RemotePush(Box::new(error)));
         }
 
         Ok(())
@@ -269,9 +293,47 @@ impl Storage {
         })
     }
 
+    /// Local root of all recordings (final location on disk, scratch when remote).
+    #[cfg(unix)]
+    pub(crate) fn local_root(&self) -> &Path {
+        &self.local_root
+    }
+
     /// Local folder holding a recording's files (final on disk, scratch on S3).
     pub(crate) fn recording_folder(&self, session_id: &TargetSessionId, name: &str) -> PathBuf {
         self.local_root.join(session_id.to_string()).join(name)
+    }
+
+    /// Opens the local file a recording file is written to. With
+    /// `--recordings-keep-group-read` it is created new, relative to the checked
+    /// directories, never through a symlink, and tightened (bits are only removed).
+    async fn open_local_file(
+        &self,
+        local_path: &Path,
+        recording: &Recording::Model,
+        file: RecordingFile,
+        params: &GlobalParams,
+    ) -> Result<File> {
+        #[cfg(unix)]
+        if params.should_secure_files() && params.recordings_keep_group_read() {
+            let root = self.local_root.clone();
+            let relative = relative_path(recording, file);
+            let opened =
+                super::blocking_io(move || open_recording_file(&root, Path::new(&relative)))
+                    .await?;
+            return Ok(File::from_std(opened));
+        }
+        #[cfg(not(unix))]
+        let _ = (recording, file);
+        let local_file = File::options()
+            .append(true)
+            .create(true)
+            .open(local_path)
+            .await?;
+        if params.should_secure_files() {
+            secure_file(local_path)?;
+        }
+        Ok(local_file)
     }
 
     /// Open the write destination for one recording file. On S3 this also starts
@@ -284,16 +346,12 @@ impl Storage {
     ) -> Result<RecordingSink> {
         let local_path = local_path_in(&self.local_root, recording, file);
 
-        let local_file = File::options()
-            .append(true)
-            .create(true)
-            .open(&local_path)
+        let local_file = self
+            .open_local_file(&local_path, recording, file, params)
             .await?;
 
-        if params.should_secure_files() {
-            secure_file(&local_path)?;
-        }
-
+        #[cfg(any(test, feature = "test-util"))]
+        let fault = super::test_support::WriteFault::register(&local_path);
         Ok(match &self.backend {
             Backend::Remote(storage) => RecordingSink::Remote {
                 scratch: local_file,
@@ -303,8 +361,14 @@ impl Storage {
                         .start_upload(&relative_path(recording, file))
                         .await?,
                 ),
+                #[cfg(any(test, feature = "test-util"))]
+                fault,
             },
-            Backend::Disk => RecordingSink::Disk(local_file),
+            Backend::Disk => RecordingSink::Disk {
+                file: local_file,
+                #[cfg(any(test, feature = "test-util"))]
+                fault,
+            },
         })
     }
 

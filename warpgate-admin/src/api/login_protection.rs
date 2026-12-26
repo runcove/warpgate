@@ -8,6 +8,7 @@ use tracing::warn;
 use warpgate_common::{AdminPermission, WarpgateError};
 
 use super::AdminContext;
+use crate::api::common::require_not_role_limited;
 
 pub struct Api;
 
@@ -18,6 +19,10 @@ struct BlockedIpInfo {
     expires_at: OffsetDateTime,
     block_count: i32,
     reason: String,
+    /// True when this address is currently on the exempt list, in which
+    /// case the block is NOT enforced (a stale row can outlive the address
+    /// being exempted, or the exempt list changing after it was written).
+    is_exempt: bool,
 }
 
 #[derive(Object)]
@@ -89,12 +94,13 @@ impl Api {
         let blocked_ips = admin.services().login_protection.list_blocked_ips().await?;
         let result: Vec<BlockedIpInfo> = blocked_ips
             .into_iter()
-            .map(|info| BlockedIpInfo {
-                ip_address: info.ip_address.to_string(),
-                blocked_at: info.blocked_at,
-                expires_at: info.expires_at,
-                block_count: info.block_count,
-                reason: info.reason,
+            .map(|entry| BlockedIpInfo {
+                ip_address: entry.info.ip_address.to_string(),
+                blocked_at: entry.info.blocked_at,
+                expires_at: entry.info.expires_at,
+                block_count: entry.info.block_count,
+                reason: entry.info.reason,
+                is_exempt: entry.is_exempt,
             })
             .collect();
         Ok(ListBlockedIpsResponse::Ok(Json(result)))
@@ -166,6 +172,7 @@ impl Api {
         username: Path<String>,
     ) -> Result<UnlockUserResponse, WarpgateError> {
         admin.require(AdminPermission::ConfigEdit)?;
+        require_not_role_limited(&admin, "unlock user").await?;
         admin
             .services()
             .login_protection
@@ -195,5 +202,24 @@ impl Api {
             failed_attempts_last_hour: status.failed_attempts_last_hour,
             failed_attempts_last_24h: status.failed_attempts_last_24h,
         })))
+    }
+}
+
+#[cfg(test)]
+mod role_limit_tests {
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token};
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_unlock_a_user() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let limited = admin_as(&services, user_token("svc")).await;
+        assert!(matches!(
+            Api.unlock_user(limited, Path("alice".into())).await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        let other = admin_as(&services, user_token("other")).await;
+        assert!(Api.unlock_user(other, Path("alice".into())).await.is_ok());
     }
 }

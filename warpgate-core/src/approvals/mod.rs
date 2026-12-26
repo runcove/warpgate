@@ -69,6 +69,7 @@ pub(crate) async fn approval_is_remembered(
         .add(Column::Scope.eq(ApprovalScope::AllTargets));
 
     let rows = SessionApprovalRequest::Entity::find()
+        .filter(Column::UserId.eq(key.user_id()))
         .filter(Column::Kind.eq(key.identity().kind()))
         .filter(Column::Status.eq(ApprovalRequestStatus::Approved))
         .filter(Column::ResolvedAt.gte(cutoff))

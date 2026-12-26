@@ -40,6 +40,13 @@ pub enum SsoError {
         "the OIDC provider advertised a {endpoint} of `{url}`: only http and https endpoints are accepted"
     )]
     UnsupportedEndpointScheme { endpoint: String, url: String },
+    /// The provider names a `username_claim` and the ID token does not carry
+    /// it as a non-empty string. The sign-in is refused rather than falling
+    /// back to `preferred_username` or `email`, which the IdP user may control.
+    #[error(
+        "the ID token does not carry the configured username claim {claim:?} as a non-empty string"
+    )]
+    UsernameClaimMissing { claim: String },
 }
 
 impl SsoError {

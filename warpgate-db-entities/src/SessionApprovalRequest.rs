@@ -3,12 +3,11 @@ use std::ops::Deref;
 use poem_openapi::Enum;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{ExprTrait, IntoCondition, SimpleExpr};
-use sea_orm::{Condition, NotSet, QueryFilter, Set, SqlErr};
+use sea_orm::{Condition, NotSet, QueryFilter, QuerySelect, Set, SqlErr};
 use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::auth::{ApprovalKind, ApprovalScope};
-use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{NodeId, UserId, UserSessionId, WarpgateError};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Enum, EnumIter, DeriveActiveEnum, Serialize)]
@@ -79,6 +78,9 @@ pub struct Model {
     /// None when resolver isn't a user (e.g. API token)
     pub resolved_by_user_id: Option<UserId>,
     pub resolved_at: Option<OffsetDateTime>,
+    /// The deciding web session's own SSO stamp, as it was when it decided
+    /// (None when it had none, or the decider was not a web session).
+    pub resolved_sso_at: Option<OffsetDateTime>,
     /// when the session has acknowledged the decision
     pub consumed_at: Option<OffsetDateTime>,
 }
@@ -193,6 +195,7 @@ impl From<NewRequest> for ActiveModel {
             resolved_by_username: Set(None),
             resolved_by_user_id: Set(None),
             resolved_at: Set(None),
+            resolved_sso_at: Set(None),
             consumed_at: Set(None),
         }
     }
@@ -230,16 +233,16 @@ impl Deref for Key {
 
 pub async fn find_user_approval(
     db: &DatabaseConnection,
-    username: &str,
+    user_id: UserId,
     session_id: UserSessionId,
 ) -> Result<Option<Model>, WarpgateError> {
-    let row = Entity::find()
+    Ok(Entity::find()
         .filter(Column::SessionId.eq(session_id))
+        .filter(Column::UserId.eq(user_id))
         .filter(Column::Kind.eq(ApprovalKind::User))
         .filter(Column::Status.eq(ApprovalRequestStatus::Pending))
         .one(db)
-        .await?;
-    Ok(row.filter(|row| username_eq_ci(&row.username, username)))
+        .await?)
 }
 
 /// Refreshes a live request's facts
@@ -251,6 +254,7 @@ async fn try_refresh_pending(db: &DatabaseConnection, row: &ActiveModel) -> Resu
         resolved_by_username: NotSet,
         resolved_by_user_id: NotSet,
         resolved_at: NotSet,
+        resolved_sso_at: NotSet,
         consumed_at: NotSet,
         ..row.clone()
     };
@@ -303,6 +307,7 @@ async fn try_reopen_unanswered(
         resolved_by_username: Set(None),
         resolved_by_user_id: Set(None),
         resolved_at: Set(None),
+        resolved_sso_at: Set(None),
         consumed_at: Set(None),
         ..row.clone()
     };
@@ -428,6 +433,9 @@ pub struct ApprovalActor {
     /// None if not a user (admin API token)
     pub username: Option<String>,
     pub user_id: UserId,
+    /// The deciding web session's SSO stamp; None when it has none.
+    #[serde(default)]
+    pub sso_at: Option<OffsetDateTime>,
 }
 
 pub async fn settle_request(
@@ -443,7 +451,8 @@ pub async fn settle_request(
         StatusTransition::from_pending(status)
             .set(Column::Scope, scope)
             .set(Column::ResolvedByUsername, resolved_by.username.clone())
-            .set(Column::ResolvedByUserId, resolved_by.user_id),
+            .set(Column::ResolvedByUserId, resolved_by.user_id)
+            .set(Column::ResolvedSsoAt, resolved_by.sso_at),
     )
     .await
 }
@@ -527,14 +536,62 @@ pub async fn delete_all_before(
     db: &DatabaseConnection,
     cutoff: OffsetDateTime,
 ) -> Result<(), WarpgateError> {
-    let inactive = Column::Status
-        .is_in(ApprovalRequestStatus::UNANSWERED)
-        .or(Column::ConsumedAt.is_not_null());
-
-    Entity::delete_many()
-        .filter(Column::Started.lt(cutoff))
-        .filter(inactive)
-        .exec(db)
-        .await?;
+    while delete_batch_before(db, cutoff, 500).await? > 0 {}
     Ok(())
+}
+
+/// Requests started before `cutoff` that nothing is waiting on any more. The
+/// one definition of "expired": the batch is selected with it and deleted with
+/// it, so the two cannot drift.
+fn inactive_started_before(cutoff: OffsetDateTime) -> Condition {
+    Condition::all().add(Column::Started.lt(cutoff)).add(
+        Column::Status
+            .is_in(ApprovalRequestStatus::UNANSWERED)
+            .or(Column::ConsumedAt.is_not_null()),
+    )
+}
+
+/// Delete at most `limit` inactive requests started before `cutoff`, as one
+/// short statement; returns how many went. The primary key is composite, so
+/// the batch is read first and removed by key.
+pub async fn delete_batch_before(
+    db: &DatabaseConnection,
+    cutoff: OffsetDateTime,
+    limit: u64,
+) -> Result<u64, WarpgateError> {
+    let batch = Entity::find()
+        .filter(inactive_started_before(cutoff))
+        .limit(limit)
+        .all(db)
+        .await?;
+    delete_selected_before(db, &batch, cutoff).await
+}
+
+/// Delete the already-selected `batch` of requests, by key, but only those that
+/// still match [`inactive_started_before`]: a request reopened since the
+/// select is live again and must stay. Returns how many went.
+pub async fn delete_selected_before(
+    db: &DatabaseConnection,
+    batch: &[Model],
+    cutoff: OffsetDateTime,
+) -> Result<u64, WarpgateError> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    // One OR of key triples per row. SQLite's expression-depth limit is 1000,
+    // so the batch size (500 at the callers) must not be raised without checking.
+    let mut keys = Condition::any();
+    for row in batch {
+        keys = keys.add(Condition::from(Key::new(
+            row.session_id,
+            row.kind,
+            &row.target,
+        )));
+    }
+    Ok(Entity::delete_many()
+        .filter(keys)
+        .filter(inactive_started_before(cutoff))
+        .exec(db)
+        .await?
+        .rows_affected)
 }

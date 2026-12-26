@@ -59,6 +59,14 @@ pub struct ConnectionRecorder {
 }
 
 impl ConnectionRecorder {
+    /// Reports this recording's failure (`cause`, typically the error a write
+    /// returned) with the pinned [`crate::recordings::log_text::SESSION_RECORDING_FAILED`]
+    /// line, unless it was already reported. Returns whether the session must now be
+    /// closed (`--recordings-refuse-unrecorded-sessions`).
+    pub fn write_failed(&self, cause: &dyn std::fmt::Display) -> bool {
+        self.recording.writer.write_failed(cause)
+    }
+
     fn new(params: TrafficConnectionParams, recording: Arc<TrafficRecorder>) -> Self {
         Self {
             params,
@@ -66,6 +74,11 @@ impl ConnectionRecorder {
             seq_rx: rand::rng().random(),
             seq_tx: rand::rng().random(),
         }
+    }
+
+    /// Waits until everything written so far has reached the file.
+    pub async fn flush(&self) -> Result<()> {
+        self.recording.writer.flush().await
     }
 
     pub async fn write_connection_setup(&mut self) -> anyhow::Result<()> {
@@ -99,7 +112,7 @@ impl ConnectionRecorder {
     }
 
     pub async fn write_rx(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        debug!("connection {:?} data rx {:?}", self.params, data);
+        debug!("connection {:?} data rx: {} bytes", self.params, data.len());
         let seq_rx = self.seq_rx;
         self.seq_rx = self.seq_rx.wrapping_add(data.len() as u32);
         self.write_packet(
@@ -118,7 +131,7 @@ impl ConnectionRecorder {
     }
 
     pub async fn write_tx(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        debug!("connection {:?} data tx {:?}", self.params, data);
+        debug!("connection {:?} data tx: {} bytes", self.params, data.len());
         let seq_tx = self.seq_tx;
         self.seq_tx = self.seq_tx.wrapping_add(data.len() as u32);
         self.write_packet(

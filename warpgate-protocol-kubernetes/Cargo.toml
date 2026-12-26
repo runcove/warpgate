@@ -48,3 +48,9 @@ warpgate-tls = { path = "../warpgate-tls", default-features = false }
 
 [dev-dependencies]
 rcgen.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["rt", "macros"] }
+# `recordings::test_support` for the recording tests; dev-dependencies only, so
+# normal builds are unchanged.
+warpgate-core = { path = "../warpgate-core", default-features = false, features = ["test-util"] }
+warpgate-db-migrations = { path = "../warpgate-db-migrations", features = ["sqlite"] }

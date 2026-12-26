@@ -458,10 +458,15 @@ impl<S: ManagedSession> ClientManager<S> {
     }
 }
 
+/// Pumps `session` to and from the browser's `socket` until either closes.
+/// At `session_ends_at`, when the browser session the socket was opened from
+/// ends (a fixed time after its sign-in), the web client session is ended
+/// too, closing its connection to the target, and the socket is closed.
 pub async fn run_stream_loop<S, M, Fut>(
     session: &Arc<S>,
     registry: ClientManager<S>,
     socket: WebSocketStream,
+    session_ends_at: Option<std::time::SystemTime>,
     encode: impl Fn(&M) -> Message,
     mut decode_and_handle: impl FnMut(String) -> Fut,
 ) where
@@ -474,6 +479,9 @@ pub async fn run_stream_loop<S, M, Fut>(
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await; // consume the immediate first tick
+
+    let session_ended = warpgate_common_http::session_ended_at(session_ends_at);
+    tokio::pin!(session_ended);
 
     loop {
         let notified = session.wait_buffer();
@@ -512,6 +520,12 @@ pub async fn run_stream_loop<S, M, Fut>(
                 if sink.send(Message::Ping(vec![])).await.is_err() {
                     break;
                 }
+            }
+
+            () = session_ended.as_mut() => {
+                session.abort();
+                let _ = sink.send(Message::Close(None)).await;
+                break;
             }
         }
     }

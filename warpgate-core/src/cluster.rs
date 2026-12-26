@@ -1,7 +1,8 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures::future::join_all;
@@ -10,7 +11,10 @@ use poem::IntoResponse;
 use poem::web::websocket::{Message, WebSocket};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition, OnConflict};
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QuerySelect,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, broadcast};
@@ -24,14 +28,139 @@ use warpgate_db_entities::{HttpSession, Node, Parameters, TargetSession, UserSes
 use warpgate_tls::configure_cluster_tls_connector;
 
 use crate::SessionsFilter;
+use crate::live_streams::LiveStreamsQuery;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A node reaps only if its own last heartbeat succeeded this recently. A
+/// heartbeat that hangs instead of failing never breaks the streak, so the
+/// streak alone would let a node that can no longer write its row go on
+/// judging its peers dead. Two intervals allow one slow write.
+const REAP_NEEDS_HEARTBEAT_WITHIN: Duration = Duration::from_secs(2 * HEARTBEAT_INTERVAL.as_secs());
+
+/// A node whose last successful heartbeat is older than this can no longer
+/// write its own database. The liveness endpoint reports it as stale, so the
+/// orchestrator restarts the node instead of leaving it serving errors. A
+/// node with no successful heartbeat yet counts its age from startup, which
+/// makes this the startup grace too.
+pub const HEARTBEAT_STALE_AFTER: Duration = Duration::from_secs(90);
+
+/// The age of this node's last successful heartbeat, read from memory only:
+/// a database that is locked must not make the liveness check hang.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeartbeatHealth {
+    pub age_seconds: u64,
+    pub stale: bool,
+}
+
+pub(crate) fn heartbeat_health_at(
+    last_success: Option<Instant>,
+    started: Instant,
+    now: Instant,
+) -> HeartbeatHealth {
+    let age = now.saturating_duration_since(last_success.unwrap_or(started));
+    HeartbeatHealth {
+        age_seconds: age.as_secs(),
+        stale: age > HEARTBEAT_STALE_AFTER,
+    }
+}
+
+/// A node may reap its peers only after its own heartbeat has been succeeding
+/// without a break for a full [`HEARTBEAT_TIMEOUT`]. After a database outage
+/// that hit every node, the first node back would otherwise find every peer's
+/// row stale and reap it before the peer could heartbeat again, ending
+/// sessions of healthy nodes. The wait gives each peer a full timeout window
+/// to write its row. The last success must also be recent (see
+/// [`REAP_NEEDS_HEARTBEAT_WITHIN`]): a hung heartbeat keeps its streak.
+pub(crate) fn may_reap_at(
+    streak_start: Option<Instant>,
+    last_success: Option<Instant>,
+    now: Instant,
+) -> bool {
+    streak_start.is_some_and(|start| now.saturating_duration_since(start) >= HEARTBEAT_TIMEOUT)
+        && last_success
+            .is_some_and(|last| now.saturating_duration_since(last) <= REAP_NEEDS_HEARTBEAT_WITHIN)
+}
+
+/// An interval for a periodic database task. A run that overruns its period
+/// delays the next one instead of triggering a burst of catch-up runs: with
+/// tokio's default, a task slower than its period runs back to back and can
+/// hold SQLite's write lock almost continuously.
+pub(crate) fn db_task_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+/// When this node last wrote its heartbeat, kept in an atomic so the
+/// liveness check never waits on a lock or the database.
+pub(crate) struct HeartbeatClock {
+    started: Instant,
+    /// Milliseconds after `started` of the last success, or `NEVER`.
+    last_success_ms: AtomicU64,
+    /// Milliseconds after `started` of the first success after the last
+    /// failure, or `NEVER`: when the current unbroken run of successes began.
+    streak_start_ms: AtomicU64,
+}
+
+impl HeartbeatClock {
+    const NEVER: u64 = u64::MAX;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_success_ms: AtomicU64::new(Self::NEVER),
+            streak_start_ms: AtomicU64::new(Self::NEVER),
+        }
+    }
+
+    fn instant_of(&self, ms: &AtomicU64) -> Option<Instant> {
+        match ms.load(Ordering::Relaxed) {
+            Self::NEVER => None,
+            ms => Some(self.started + Duration::from_millis(ms)),
+        }
+    }
+
+    pub(crate) fn record_success(&self) {
+        let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(Self::NEVER - 1);
+        self.last_success_ms.store(ms, Ordering::Relaxed);
+        // Later successes keep the start of the current streak
+        let _ = self.streak_start_ms.compare_exchange(
+            Self::NEVER,
+            ms,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn record_failure(&self) {
+        self.streak_start_ms.store(Self::NEVER, Ordering::Relaxed);
+    }
+
+    /// Whether this node's own heartbeat has been unbroken long enough, and
+    /// is recent enough, for it to judge its peers dead: see [`may_reap_at`].
+    pub(crate) fn may_reap(&self) -> bool {
+        may_reap_at(
+            self.instant_of(&self.streak_start_ms),
+            self.instant_of(&self.last_success_ms),
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn health(&self) -> HeartbeatHealth {
+        heartbeat_health_at(
+            self.instant_of(&self.last_success_ms),
+            self.started,
+            Instant::now(),
+        )
+    }
+}
 
 pub const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const NOTIFICATIONS_ROUTE: &str = "/cluster/notifications";
 pub const CLOSE_SESSIONS_ROUTE: &str = "/cluster/close-sessions";
+pub const LIVE_STREAMS_ROUTE: &str = "/cluster/live-streams";
 
 /// A refresh notification sent between nodes, used to feed UI update websockets
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +168,9 @@ pub const CLOSE_SESSIONS_ROUTE: &str = "/cluster/close-sessions";
 pub enum ClusterNotification {
     SessionsChanged,
     SessionApprovalsChanged,
+    /// Access may have been taken away: re-check the live proxied HTTP requests
+    /// ([`crate::Services::reauthorize_live_streams`]).
+    LiveStreamsReauthorize,
     WebAuthRequested {
         session_id: UserSessionId,
         user_id: UserId,
@@ -89,6 +221,7 @@ pub struct Cluster {
     /// Held across every write of this node's row. A heartbeat racing
     /// `shutdown` would otherwise re-register the node after its row is deleted
     deregistered: Mutex<bool>,
+    heartbeat_clock: HeartbeatClock,
 }
 
 impl Cluster {
@@ -105,6 +238,7 @@ impl Cluster {
             ca_certificate_pem: params.ca_certificate_pem,
             notifications: broadcast::channel(256).0,
             deregistered: Mutex::new(false),
+            heartbeat_clock: HeartbeatClock::new(),
             db,
         })
     }
@@ -129,6 +263,41 @@ impl Cluster {
     pub async fn close_sessions_on_peers(&self, scope: &SessionsFilter) {
         self.for_each_peer(|peer| self.post_to_peer(peer.into(), CLOSE_SESSIONS_ROUTE, scope))
             .await;
+    }
+
+    /// Whether another node runs a live proxied request matching `query`. Every
+    /// registered node has to say no: one that is unreachable, too old to know
+    /// the question or not reaped yet counts as running one.
+    pub(crate) async fn live_streams_on_peers(
+        &self,
+        query: &LiveStreamsQuery,
+    ) -> Result<bool, WarpgateError> {
+        let peers = Node::Entity::find()
+            .filter(Node::Column::Id.ne(self.node_id))
+            .count(&self.db)
+            .await?;
+        if peers == 0 {
+            return Ok(false);
+        }
+        let answers = self
+            .for_each_peer(|peer| async move {
+                let running = self
+                    .peer_request(
+                        &peer.into(),
+                        reqwest::Method::POST,
+                        &format!("/@warpgate/admin/api{LIVE_STREAMS_ROUTE}"),
+                    )
+                    .await?
+                    .json(query)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<bool>()
+                    .await?;
+                Ok::<_, WarpgateError>(running)
+            })
+            .await;
+        Ok((answers.len() as u64) < peers || answers.iter().any(|(_, running)| *running))
     }
 
     // TODO: client pool
@@ -283,14 +452,14 @@ impl Cluster {
         tokio::spawn({
             let this = Arc::clone(self);
             async move {
-                // The first beat was sent above, so skip the interval's immediate tick.
-                let mut interval = tokio::time::interval_at(
-                    tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
-                    HEARTBEAT_INTERVAL,
-                );
+                let mut interval = db_task_interval(HEARTBEAT_INTERVAL);
+                // The first beat was sent above, so the interval's first tick
+                // comes a period from now.
+                interval.reset();
                 loop {
                     interval.tick().await;
                     if let Err(error) = this.heartbeat().await {
+                        this.heartbeat_clock.record_failure();
                         warn!(%error, "Node heartbeat failed");
                     }
                 }
@@ -333,7 +502,21 @@ impl Cluster {
             )
             .exec_without_returning(&self.db)
             .await?;
+        self.heartbeat_clock.record_success();
         Ok(())
+    }
+
+    /// How long ago this node last wrote its heartbeat. Lock-free and
+    /// database-free, for the liveness endpoint.
+    pub fn heartbeat_health(&self) -> HeartbeatHealth {
+        self.heartbeat_clock.health()
+    }
+
+    /// Whether this node may judge its peers dead and reap them: only after
+    /// its own heartbeat has succeeded without a break for a full heartbeat
+    /// timeout, and recently (see [`may_reap_at`]).
+    pub fn may_reap(&self) -> bool {
+        self.heartbeat_clock.may_reap()
     }
 
     /// Graceful shutdown: end this node's still-open sessions and drop its row, so
@@ -353,13 +536,29 @@ impl Cluster {
 }
 
 /// Websocket that serves refresh notifications for a page from a cluster notification stream
+///
+/// The socket is closed at `session_ends_at`, when the browser session it was
+/// opened from ends (a fixed time after its sign-in).
 pub fn refresh_notification_stream(
     ws: WebSocket,
     mut rx: broadcast::Receiver<ClusterNotification>,
+    session_ends_at: Option<std::time::SystemTime>,
     mut filter_map: impl FnMut(ClusterNotification) -> Option<String> + Send + Sync + 'static,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| async move {
         let (mut sink, mut source) = socket.split();
+        let session_ended = async move {
+            match session_ends_at {
+                Some(ends_at) => {
+                    let remaining = ends_at
+                        .duration_since(std::time::SystemTime::now())
+                        .unwrap_or_default();
+                    tokio::time::sleep(remaining).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(session_ended);
         loop {
             tokio::select! {
                 received = rx.recv() => match received {
@@ -381,6 +580,10 @@ pub fn refresh_notification_stream(
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 },
+                () = session_ended.as_mut() => {
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                }
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -397,13 +600,16 @@ async fn end_connection_bound_sessions(
     db: &DatabaseConnection,
     node_filter: impl IntoCondition,
 ) -> Result<Vec<UserSessionId>, WarpgateError> {
-    crate::user_sessions::revoke_open_matching(
-        db,
-        Condition::all()
-            .add(node_filter.into_condition())
-            .add(UserSession::Column::NodeId.is_not_null()),
-    )
-    .await
+    crate::user_sessions::revoke_open_matching(db, connection_bound_sessions_condition(node_filter))
+        .await
+}
+
+/// Which open sessions [`end_connection_bound_sessions`] ends, shared with
+/// the query-plan test.
+fn connection_bound_sessions_condition(node_filter: impl IntoCondition) -> Condition {
+    Condition::all()
+        .add(node_filter.into_condition())
+        .add(UserSession::Column::NodeId.is_not_null())
 }
 
 /// End unowned (HTTP browser) sessions whose backing is gone: they are kept
@@ -411,48 +617,62 @@ async fn end_connection_bound_sessions(
 async fn end_sessions_without_cookie(
     db: &DatabaseConnection,
 ) -> Result<Vec<UserSessionId>, WarpgateError> {
+    crate::user_sessions::revoke_open_matching(db, sessions_without_cookie_condition()).await
+}
+
+/// Which open sessions [`end_sessions_without_cookie`] ends, shared with the
+/// query-plan test.
+fn sessions_without_cookie_condition() -> Condition {
     let grace_cutoff = OffsetDateTime::now_utc() - SHARED_SESSION_ORPHAN_GRACE;
-    crate::user_sessions::revoke_open_matching(
-        db,
-        Condition::all()
-            .add(UserSession::Column::Protocol.eq(Protocol::Http.name()))
-            .add(UserSession::Column::NodeId.is_null())
-            .add(UserSession::Column::Started.lt(grace_cutoff))
-            .add(
-                UserSession::Column::Id.not_in_subquery(
-                    sea_orm::sea_query::Query::select()
-                        .column(HttpSession::Column::UserSessionId)
-                        .from(HttpSession::Entity)
-                        .and_where(Expr::col(HttpSession::Column::UserSessionId).is_not_null())
-                        .to_owned(),
-                ),
+    Condition::all()
+        .add(UserSession::Column::Protocol.eq(Protocol::Http.name()))
+        .add(UserSession::Column::NodeId.is_null())
+        .add(UserSession::Column::Started.lt(grace_cutoff))
+        .add(
+            UserSession::Column::Id.not_in_subquery(
+                sea_orm::sea_query::Query::select()
+                    .column(HttpSession::Column::UserSessionId)
+                    .from(HttpSession::Entity)
+                    .and_where(Expr::col(HttpSession::Column::UserSessionId).is_not_null())
+                    .to_owned(),
             ),
-    )
-    .await
+        )
 }
 
 /// Safety net: no target access may read as open past its parent. The normal
 /// end paths close children with their parent in one statement; this catches
 /// whatever a crash left behind.
+///
+/// Written as `EXISTS` on the parent rather than `IN (SELECT id FROM
+/// user_sessions WHERE ended IS NOT NULL)`: SQLite planned the `IN` form as a
+/// scan of every ended user session, all of history, inside an UPDATE that
+/// holds the write lock, every 15 s. This form walks only the open target
+/// sessions (m00089's partial index) and looks each parent up by primary key.
 async fn end_children_of_ended_parents(db: &DatabaseConnection) -> Result<(), WarpgateError> {
+    end_children_of_ended_parents_query().exec(db).await?;
+    Ok(())
+}
+
+fn end_children_of_ended_parents_query() -> sea_orm::UpdateMany<TargetSession::Entity> {
     TargetSession::Entity::update_many()
         .col_expr(
             TargetSession::Column::Ended,
             Expr::value(OffsetDateTime::now_utc()),
         )
         .filter(TargetSession::Column::Ended.is_null())
-        .filter(
-            TargetSession::Column::UserSessionId.in_subquery(
-                sea_orm::sea_query::Query::select()
-                    .column(UserSession::Column::Id)
-                    .from(UserSession::Entity)
-                    .and_where(Expr::col(UserSession::Column::Ended).is_not_null())
-                    .to_owned(),
-            ),
-        )
-        .exec(db)
-        .await?;
-    Ok(())
+        .filter(Expr::exists(
+            sea_orm::sea_query::Query::select()
+                .expr(Expr::val(1))
+                .from(UserSession::Entity)
+                .and_where(
+                    Expr::col((UserSession::Entity, UserSession::Column::Id))
+                        .equals((TargetSession::Entity, TargetSession::Column::UserSessionId)),
+                )
+                .and_where(
+                    Expr::col((UserSession::Entity, UserSession::Column::Ended)).is_not_null(),
+                )
+                .to_owned(),
+        ))
 }
 
 pub async fn alive_nodes(db: &DatabaseConnection) -> Result<Vec<Node::Model>, WarpgateError> {
@@ -854,5 +1074,242 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(by_id, vec![UserSessionId(under_live)]);
+    }
+
+    #[test]
+    fn heartbeat_health_is_fresh_right_after_a_success() {
+        let started = Instant::now();
+        let now = started + Duration::from_secs(300);
+        let health = heartbeat_health_at(Some(now - Duration::from_secs(4)), started, now);
+        assert_eq!(
+            health,
+            HeartbeatHealth {
+                age_seconds: 4,
+                stale: false
+            }
+        );
+    }
+
+    #[test]
+    fn heartbeat_health_goes_stale_past_the_threshold() {
+        let started = Instant::now();
+        let now = started + Duration::from_secs(600);
+        let at_limit = heartbeat_health_at(Some(now - HEARTBEAT_STALE_AFTER), started, now);
+        assert!(!at_limit.stale, "exactly at the threshold is still fresh");
+        let past = heartbeat_health_at(Some(now - Duration::from_secs(91)), started, now);
+        assert_eq!(
+            past,
+            HeartbeatHealth {
+                age_seconds: 91,
+                stale: true
+            }
+        );
+    }
+
+    #[test]
+    fn heartbeat_health_without_a_success_counts_from_startup() {
+        let started = Instant::now();
+        let in_grace = heartbeat_health_at(None, started, started + Duration::from_secs(30));
+        assert_eq!(
+            in_grace,
+            HeartbeatHealth {
+                age_seconds: 30,
+                stale: false
+            }
+        );
+        let after_grace = heartbeat_health_at(None, started, started + Duration::from_secs(120));
+        assert_eq!(
+            after_grace,
+            HeartbeatHealth {
+                age_seconds: 120,
+                stale: true
+            }
+        );
+    }
+
+    #[test]
+    fn the_clock_reports_a_recorded_success_as_fresh() {
+        let clock = HeartbeatClock::new();
+        assert_eq!(
+            clock.health().age_seconds,
+            0,
+            "no success yet: age counts from startup"
+        );
+        clock.record_success();
+        let health = clock.health();
+        assert!(!health.stale);
+        assert_eq!(health.age_seconds, 0);
+    }
+
+    #[test]
+    fn reaping_waits_for_an_unbroken_heartbeat_streak() {
+        let now = Instant::now();
+        let later = now + HEARTBEAT_TIMEOUT;
+        assert!(!may_reap_at(None, Some(later), later));
+        assert!(!may_reap_at(Some(now), Some(now), now));
+        let almost = now + HEARTBEAT_TIMEOUT - Duration::from_secs(1);
+        assert!(!may_reap_at(Some(now), Some(almost), almost));
+        assert!(may_reap_at(Some(now), Some(later), later));
+    }
+
+    #[test]
+    fn a_hung_heartbeat_stops_reaping_though_its_streak_holds() {
+        let now = Instant::now();
+        let later = now + HEARTBEAT_TIMEOUT + REAP_NEEDS_HEARTBEAT_WITHIN;
+        // Last success exactly at the limit still reaps
+        assert!(may_reap_at(
+            Some(now),
+            Some(later - REAP_NEEDS_HEARTBEAT_WITHIN),
+            later
+        ));
+        // One second older: the heartbeat has hung, no error broke the streak
+        assert!(!may_reap_at(
+            Some(now),
+            Some(later - REAP_NEEDS_HEARTBEAT_WITHIN - Duration::from_secs(1)),
+            later
+        ));
+        assert!(!may_reap_at(Some(now), None, later));
+    }
+
+    #[test]
+    fn a_failed_heartbeat_restarts_the_reap_streak() {
+        let clock = HeartbeatClock::new();
+        assert!(!clock.may_reap());
+        clock.record_success();
+        assert!(!clock.may_reap());
+        let first = clock.streak_start_ms.load(Ordering::Relaxed);
+        // Later successes do not move the streak start
+        clock.record_success();
+        assert_eq!(clock.streak_start_ms.load(Ordering::Relaxed), first);
+        clock.record_failure();
+        assert_eq!(
+            clock.streak_start_ms.load(Ordering::Relaxed),
+            HeartbeatClock::NEVER
+        );
+        clock.record_success();
+        assert!(!clock.may_reap());
+    }
+
+    #[tokio::test]
+    async fn db_task_intervals_never_run_back_to_back() {
+        let interval = db_task_interval(Duration::from_secs(15));
+        assert_eq!(
+            interval.missed_tick_behavior(),
+            tokio::time::MissedTickBehavior::Delay
+        );
+    }
+
+    /// The safety net closes a child whose parent ended without it (a crash
+    /// between the two writes) and leaves the children of open parents alone.
+    #[tokio::test]
+    async fn unit_safety_net_closes_only_children_of_ended_parents() {
+        let db = migrated_db().await;
+        let ended_parent = user_session(&db, None, Protocol::MySql).await;
+        let leftover = target_session(&db, ended_parent, None).await;
+        UserSession::Entity::update_many()
+            .col_expr(
+                UserSession::Column::Ended,
+                Expr::value(OffsetDateTime::now_utc()),
+            )
+            .filter(UserSession::Column::Id.eq(warpgate_common::UserSessionId(ended_parent)))
+            .exec(&db)
+            .await
+            .unwrap();
+        let open_parent = user_session(&db, None, Protocol::MySql).await;
+        let live = target_session(&db, open_parent, None).await;
+
+        end_children_of_ended_parents(&db).await.unwrap();
+
+        assert!(!is_open(&db, leftover).await);
+        assert!(is_open(&db, live).await);
+    }
+
+    /// The reaper's two sweeps run every 15 s, holding SQLite's write lock for
+    /// as long as they read. They must reach only open sessions through
+    /// m00089's partial indexes, never scan the session history: the
+    /// `IN (SELECT id FROM user_sessions ...)` form did, and on a busy install
+    /// (35k sessions) held the lock past every writer's busy timeout.
+    #[tokio::test]
+    async fn unit_reaper_sweeps_read_only_open_sessions() {
+        use sea_orm::{ConnectionTrait, DbBackend, QueryTrait, Statement};
+
+        let db = migrated_db().await;
+        let plan = |sql: String| {
+            let db = &db;
+            async move {
+                db.query_all_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("EXPLAIN QUERY PLAN {sql}"),
+                ))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.try_get_by_index::<String>(3).unwrap())
+                .collect::<Vec<_>>()
+            }
+        };
+
+        let children = plan(
+            end_children_of_ended_parents_query()
+                .build(DbBackend::Sqlite)
+                .to_string(),
+        )
+        .await;
+        assert!(
+            children
+                .iter()
+                .any(|step| step.contains("idx_target_sessions_open_by_user_session")),
+            "{children:?}"
+        );
+        assert!(
+            !children.iter().any(|step| step.starts_with("SCAN")
+                && !step.contains("USING INDEX idx_target_sessions_open_by_user_session")),
+            "{children:?}"
+        );
+
+        for (name, condition) in [
+            ("cookie sweep", sessions_without_cookie_condition()),
+            (
+                "connection-bound sweep",
+                connection_bound_sessions_condition(
+                    UserSession::Column::NodeId.is_not_in([NodeId(Uuid::new_v4())]),
+                ),
+            ),
+        ] {
+            // The read `revoke_open_matching` runs for the sweep.
+            let sql = UserSession::Entity::find()
+                .filter(UserSession::Column::Ended.is_null())
+                .filter(condition)
+                .select_only()
+                .column(UserSession::Column::Id)
+                .build(DbBackend::Sqlite)
+                .to_string();
+            let steps = plan(sql).await;
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step.contains("idx_user_sessions_open_by_node")),
+                "{name}: {steps:?}"
+            );
+        }
+    }
+
+    /// m00089 must survive a crash between its two statements: on SQLite no
+    /// transaction covers a migration, so a restart re-runs it with one index
+    /// already present.
+    #[tokio::test]
+    async fn unit_open_session_index_migration_reruns_cleanly() {
+        use sea_orm::ConnectionTrait;
+
+        let db = migrated_db().await;
+        db.execute_unprepared(
+            "DELETE FROM seaql_migrations WHERE version = 'm00089_cove_open_session_indexes'",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("DROP INDEX idx_user_sessions_open_by_node")
+            .await
+            .unwrap();
+        migrate_database(&db).await.unwrap();
     }
 }

@@ -35,13 +35,13 @@ export const protocolInfo: Partial<Record<TargetKind, string>> = {
 
 * No credential injection.
 * Basic credentials embedded in the target URL are forwarded as-is.
-* Warpgate adds \`X-Warpgate-Username\`, \`X-Warpgate-Authentication-Type\` and \`X-Forwarded-*\`.
+* Warpgate adds \`X-Warpgate-Username\`, \`X-Warpgate-Authentication-Type\` and \`X-Forwarded-*\`. A ticket session is sent without a username, unless the target's additional headers include a non-empty \`X-Cove-Backend-Token\`.
 * TLS at target is optional.
 
 ## Warpgate ↔ client
 
 * Warpgate requires TLS from the client and sets HSTS.
-* Target selection: through the menu, \`?warpgate-target=<name>\` or a subdomain bound in the target options.
+* Target selection: through the menu, or a subdomain bound in the target options. A target bound to a subdomain is served on that subdomain only; \`?warpgate-target=<name>\` selects a target that is not bound to one.
 
 ## HTTP protocol
 

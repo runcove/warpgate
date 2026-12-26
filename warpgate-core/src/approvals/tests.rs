@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use sea_orm::ActiveValue::Set;
@@ -101,6 +101,7 @@ fn admin_actor() -> ApprovalActor {
     ApprovalActor {
         username: Some("admin".into()),
         user_id: UserId(Uuid::nil()),
+        sso_at: None,
     }
 }
 
@@ -295,6 +296,85 @@ async fn pruning_leaves_anything_still_being_waited_on() {
         "a delivered decision is history"
     );
     assert!(!survives(gave_up).await, "an abandoned request is history");
+}
+
+/// The sweep selects a batch and then deletes it in a second statement. A
+/// request that stops matching in between must survive: one reopened (and
+/// reopening spends a ticket use, which a delete would not refund) is live
+/// again, and one whose start moved past the cutoff is no longer expired.
+#[tokio::test]
+async fn batch_delete_spares_a_row_that_stopped_matching_after_the_select() {
+    use sea_orm::sea_query::Expr;
+
+    let db = migrated_db().await;
+    let reopened = UserSessionId(Uuid::new_v4());
+    let restarted = UserSessionId(Uuid::new_v4());
+    let expired = [UserSessionId(Uuid::new_v4()), UserSessionId(Uuid::new_v4())];
+    let all = [reopened, restarted, expired[0], expired[1]];
+    for session in all {
+        pending_row(&db, session, "a-target").await;
+        close_request(
+            &db,
+            session,
+            ApprovalKind::Admin,
+            "a-target",
+            SessionApprovalRequest::UndecidedApprovalRequestStatus::Abandoned,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Every row is inactive and older than the cutoff: the select takes all four.
+    let cutoff = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let batch = SessionApprovalRequest::Entity::find()
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), all.len());
+
+    // Between the select and the delete: one request is reopened through the
+    // real path, and another's start moves past the cutoff.
+    pending_row(&db, reopened, "a-target").await;
+    assert_eq!(
+        status_of(&db, reopened, "a-target").await,
+        SessionApprovalRequest::ApprovalRequestStatus::Pending,
+        "the setup must have reopened the request",
+    );
+    SessionApprovalRequest::Entity::update_many()
+        .col_expr(
+            SessionApprovalRequest::Column::Started,
+            Expr::value(cutoff + time::Duration::hours(1)),
+        )
+        .filter(one_request(restarted, ApprovalKind::Admin))
+        .exec(&db)
+        .await
+        .unwrap();
+
+    let deleted = SessionApprovalRequest::delete_selected_before(&db, &batch, cutoff)
+        .await
+        .unwrap();
+
+    assert_eq!(deleted, 2);
+    let survives = async |session| {
+        find_question(
+            &db,
+            SessionApprovalRequest::Key::new(session, ApprovalKind::Admin, "a-target"),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    };
+    assert!(
+        survives(reopened).await,
+        "a request reopened since the select"
+    );
+    assert!(
+        survives(restarted).await,
+        "a request no longer before the cutoff"
+    );
+    for session in expired {
+        assert!(!survives(session).await, "an expired request is deleted");
+    }
 }
 
 /// The reaper runs on a timer against every row in the table, so it meets
@@ -657,6 +737,7 @@ async fn a_decision_written_later_is_picked_up() {
                 ApprovalActor {
                     username: Some("admin".into()),
                     user_id: UserId(Uuid::nil()),
+                    sso_at: None,
                 },
             )
             .await
@@ -699,7 +780,16 @@ fn remembered_subject(target: &str, hash: [u8; 32]) -> ApprovalSubject {
     ApprovalSubject {
         remote_ip: Some("10.0.0.5".parse().unwrap()),
         remember_by: password_credentials(hash),
+        user_info: remembered_user(),
         ..plain_subject(target)
+    }
+}
+
+/// The account the remembered approvals below are for.
+fn remembered_user() -> AuthStateUserInfo {
+    AuthStateUserInfo {
+        id: UserId(Uuid::from_u128(0xA11CE)),
+        username: "someone".into(),
     }
 }
 
@@ -710,7 +800,10 @@ fn lookup_key(target: &str, hash: [u8; 32]) -> WebApprovalMatchKey {
         Protocol::Ssh,
         // Case differs from the stored row's "someone" on purpose:
         // usernames compare case-insensitively across the auth stack.
-        "Someone",
+        &AuthStateUserInfo {
+            username: "Someone".into(),
+            ..remembered_user()
+        },
         target,
         &password_credentials(hash),
     )
@@ -741,6 +834,7 @@ async fn an_approval_only_login_is_remembered_on_the_empty_credential_set() {
     let subject = ApprovalSubject {
         remote_ip: Some("10.0.0.5".parse().unwrap()),
         remember_by: RememberApprovalBy::from_credentials(vec![]),
+        user_info: remembered_user(),
         ..plain_subject("prod")
     };
     advertise_row(&db, session_id, &subject).await;
@@ -751,7 +845,7 @@ async fn an_approval_only_login_is_remembered_on_the_empty_credential_set() {
             ApprovalKind::Admin,
             "10.0.0.5".parse().unwrap(),
             Protocol::Ssh,
-            "someone",
+            &remembered_user(),
             target,
             &RememberApprovalBy::from_credentials(vec![]),
         )
@@ -772,6 +866,42 @@ async fn an_approval_only_login_is_remembered_on_the_empty_credential_set() {
             .await
             .unwrap()
     );
+}
+
+/// A remembered approval is for the account it was given to: once that
+/// account is renamed, another account taking the name does not have it, with
+/// or without a credential of its own.
+#[tokio::test]
+async fn a_remembered_approval_does_not_pass_to_the_next_account_of_the_name() {
+    let db = migrated_db().await;
+    let subject_of = |user: AuthStateUserInfo, remember_by: &RememberApprovalBy| ApprovalSubject {
+        remote_ip: Some("10.0.0.5".parse().unwrap()),
+        remember_by: remember_by.clone(),
+        user_info: user,
+        ..plain_subject("prod")
+    };
+    let next_holder = AuthStateUserInfo {
+        id: UserId(Uuid::new_v4()),
+        ..remembered_user()
+    };
+
+    for remember_by in [
+        RememberApprovalBy::from_credentials(vec![]),
+        password_credentials([7u8; 32]),
+    ] {
+        let session_id = UserSessionId(Uuid::new_v4());
+        let given = subject_of(remembered_user(), &remember_by);
+        advertise_row(&db, session_id, &given).await;
+        assert!(approve_with_scope(&db, session_id, "prod", ApprovalScope::AllTargets).await);
+
+        for (user, remembered) in [(remembered_user(), true), (next_holder.clone(), false)] {
+            let key = subject_of(user, &remember_by).match_key().unwrap();
+            assert_eq!(
+                approval_is_remembered(&db, &key, GRACE).await.unwrap(),
+                remembered
+            );
+        }
+    }
 }
 
 /// The bypass answers from the stored rows, so it must demand the full
@@ -812,7 +942,7 @@ async fn a_remembered_approval_requires_a_full_match() {
         ApprovalKind::User,
         existing.identity().remote_ip(),
         existing.identity().protocol(),
-        existing.identity().username(),
+        &remembered_user(),
         "prod",
         &RememberApprovalBy::Credentials(existing.identity().other_credentials().clone()),
     )
@@ -979,6 +1109,80 @@ pub(crate) async fn seed_ticket(
     .await
     .unwrap();
     id
+}
+
+/// A seeded ticket of the given origin, with a role that grants its target
+/// held by its user. Returns the ticket, the user, the target and the role.
+pub(crate) async fn ticket_with_the_users_role(
+    db: &DatabaseConnection,
+    origin: warpgate_db_entities::Ticket::TicketOrigin,
+) -> (Uuid, UserId, TargetId, warpgate_common::RoleId) {
+    use sea_orm::ActiveModelTrait;
+    use warpgate_db_entities::{Role, TargetRoleAssignment, Ticket, UserRoleAssignment};
+
+    let ticket_id = seed_ticket(db, None, None).await;
+    let ticket = Ticket::Entity::find_by_id(ticket_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    Ticket::ActiveModel {
+        id: Set(ticket_id),
+        origin: Set(origin),
+        ..Default::default()
+    }
+    .update(db)
+    .await
+    .unwrap();
+
+    let role_id = warpgate_common::RoleId(Uuid::new_v4());
+    Role::ActiveModel {
+        id: Set(role_id),
+        name: Set(format!("role-{role_id}")),
+        description: Set(String::new()),
+        is_default: Set(false),
+        provider: Set(None),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    TargetRoleAssignment::ActiveModel {
+        target_id: Set(ticket.target_id),
+        role_id: Set(role_id),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    UserRoleAssignment::ActiveModel {
+        user_id: Set(ticket.user_id),
+        role_id: Set(role_id),
+        granted_at: Set(Some(OffsetDateTime::now_utc())),
+        expires_at: Set(None),
+        revoked_at: Set(None),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    (ticket_id, ticket.user_id, ticket.target_id, role_id)
+}
+
+pub(crate) async fn set_role_revoked(
+    db: &DatabaseConnection,
+    user_id: UserId,
+    role_id: warpgate_common::RoleId,
+    on: bool,
+) {
+    use sea_orm::ActiveModelTrait;
+
+    warpgate_db_entities::UserRoleAssignment::ActiveModel {
+        user_id: Set(user_id),
+        role_id: Set(role_id),
+        revoked_at: Set(on.then(OffsetDateTime::now_utc)),
+        ..Default::default()
+    }
+    .update(db)
+    .await
+    .unwrap();
 }
 
 async fn uses_left(db: &DatabaseConnection, id: Uuid) -> Option<i16> {
@@ -1162,6 +1366,7 @@ async fn a_decision_aimed_at_an_earlier_asking_settles_nothing() {
         &ApprovalActor {
             username: Some("admin".into()),
             user_id: UserId(Uuid::nil()),
+            sso_at: None,
         },
     )
     .await
@@ -1233,24 +1438,8 @@ async fn session_teardown_gives_held_uses_back() {
 /// as never-interested for the whole process, so a thread-local subscriber
 /// set afterwards sees nothing whenever another test thread got there
 /// first — which passes alone and fails in the suite.
-fn audit_events() -> &'static Mutex<Vec<HashMap<&'static str, String>>> {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    use crate::logging::layer::ValuesLogLayer;
-
-    static EVENTS: OnceLock<Mutex<Vec<HashMap<&'static str, String>>>> = OnceLock::new();
-    let events = EVENTS.get_or_init(|| Mutex::new(Vec::new()));
-    static INSTALLED: OnceLock<()> = OnceLock::new();
-    INSTALLED.get_or_init(|| {
-        let subscriber =
-            tracing_subscriber::registry().with(ValuesLogLayer::new(|values, _target| {
-                if let Ok(mut events) = events.lock() {
-                    events.push(values.into_values());
-                }
-            }));
-        let _ = tracing::subscriber::set_global_default(subscriber);
-    });
-    events
+pub(crate) fn audit_events() -> &'static Mutex<Vec<HashMap<&'static str, String>>> {
+    crate::recordings::test_support::log_events()
 }
 
 /// The audit events of one `_type` recorded for one session.
@@ -1329,7 +1518,7 @@ async fn a_rejection_gives_the_use_back() {
 /// Delivering recorded self-approval decisions to the auth state they were
 /// asked for. Needs a real `Services` because delivery spans the store and the
 /// rows; everything heavy in it just wraps the same in-memory database.
-mod delivery {
+pub(crate) mod delivery {
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -1367,7 +1556,7 @@ mod delivery {
         }
     }
 
-    pub(super) async fn test_services(db: &DatabaseConnection) -> Services {
+    pub(crate) async fn test_services(db: &DatabaseConnection) -> Services {
         let params = GlobalParams::new(PathBuf::from("/warpgate.yaml"), false).unwrap();
         let rate_limiter_registry = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
         let cluster = Arc::new(Cluster::new(db.clone(), 0).await.unwrap());
@@ -1397,6 +1586,9 @@ mod delivery {
             listener_status: Default::default(),
             secret_backends,
             post_quantum_policy,
+            pending_closes: Default::default(),
+            live_streams: Default::default(),
+            viewer_slots: Default::default(),
         }
     }
 
@@ -1532,6 +1724,87 @@ mod delivery {
         );
     }
 
+    /// A step-up SSO re-check must not be satisfied by a remembered approval,
+    /// nor counted as one. The first half is the control: the same remembered
+    /// approval does let an ordinary web-approval login through, so the
+    /// second half fails for the guard's reason and not the fixture's.
+    /// Remove the step-up guard in `try_web_approval_bypass` and the second
+    /// half fails.
+    #[tokio::test]
+    async fn step_up_need_is_not_satisfiable_by_a_recent_approval() {
+        use sea_orm::ActiveModelTrait;
+        use warpgate_db_entities::Parameters;
+
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        let mut parameters: Parameters::ActiveModel =
+            Parameters::Entity::get(&db).await.unwrap().into();
+        parameters.web_approval_grace_period_seconds = Set(Some(3600));
+        parameters.update(&db).await.unwrap();
+
+        let user = test_user();
+        let remote_ip: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+
+        // An earlier session's approval, remembered for this target.
+        let earlier = UserSessionId(Uuid::new_v4());
+        let subject = ApprovalSubject {
+            remote_ip: Some(remote_ip),
+            remember_by: RememberApprovalBy::from_credentials(vec![]),
+            ..user_subject(earlier, &user, "a-target")
+        };
+        advertise_row_on(&db, services.cluster.node_id, earlier, &subject).await;
+        assert!(
+            record_decision(
+                &db,
+                earlier,
+                ApprovalKind::User,
+                "a-target",
+                ApprovalDecision::Approved(ApprovalScope::Target),
+                admin_actor(),
+            )
+            .await
+            .unwrap()
+        );
+
+        let new_state = |session_id: UserSessionId| {
+            let services = services.clone();
+            let user = user.clone();
+            async move {
+                services.auth_state_store.lock().await.create(
+                    &session_id,
+                    &user,
+                    Protocol::Ssh,
+                    "a-target",
+                    Box::new(RequireWebApproval),
+                    Some(remote_ip),
+                    None,
+                )
+            }
+        };
+
+        // Control: an ordinary web-approval login is let through, marked as
+        // bypassed.
+        let plain = new_state(UserSessionId(Uuid::new_v4())).await;
+        assert!(services.try_web_approval_bypass(&plain).await.unwrap());
+        assert!(plain.lock().await.web_approval_from_grace_bypass());
+        assert!(matches!(
+            plain.lock().await.verify(),
+            AuthResult::Accepted { .. }
+        ));
+
+        // A pending step-up is not satisfied by it.
+        let stepped_up = new_state(UserSessionId(Uuid::new_v4())).await;
+        stepped_up.lock().await.require_step_up();
+        assert!(!services.try_web_approval_bypass(&stepped_up).await.unwrap());
+        let state = stepped_up.lock().await;
+        assert!(!state.has_real_web_approval());
+        assert!(!state.web_approval_from_grace_bypass());
+        assert!(matches!(
+            state.verify(),
+            AuthResult::Need(ref kinds) if kinds.contains(&CredentialKind::WebUserApproval)
+        ));
+    }
+
     /// A fresh attempt on the same connection can take the session's state
     /// over for a different user. An answer given about the previous user's
     /// login must not satisfy the new user's — same session, same target,
@@ -1607,6 +1880,7 @@ mod delivery {
                 ApprovalActor {
                     username: Some(subject.user_info.username.clone()),
                     user_id: subject.user_info.id,
+                    sso_at: None,
                 },
             )
             .await
@@ -1733,6 +2007,12 @@ mod polled_gate {
                 tls: Tls::default(),
                 headers: Default::default(),
                 external_host: None,
+                single_websocket: false,
+                path_allowlist: None,
+                websocket_paths: None,
+                signed_statement: false,
+                public: false,
+                unix_socket: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
@@ -1781,12 +2061,14 @@ mod polled_gate {
         let db = migrated_db().await;
         audit_events();
         let services = test_services(&db).await;
+        // Spent at authentication: the fixture's 0 is the post-spend state.
+        let ticket_id = ticket_with_uses(&db, 0).await;
 
         let mut target = gated_target("open");
         target.require_approval = false;
         let gate = services
             .poll_admin_approval(
-                crate::TargetAuthorization::new(someone(), target, Protocol::Http, None),
+                crate::TargetAuthorization::new(someone(), target, Protocol::Http, Some(ticket_id)),
                 UserSessionId(Uuid::new_v4()),
                 GatedConnection {
                     remote_ip: None,
@@ -1797,6 +2079,8 @@ mod polled_gate {
             .unwrap();
 
         assert!(matches!(gate, PolledGate::Approved(_)));
+        // Admission gives no use back: a one-use ticket stays one-use.
+        assert_eq!(uses_left(&db, ticket_id).await, Some(0));
     }
 
     /// A poll whose re-ask cannot be paid for is a denial, not an eternal
@@ -2110,5 +2394,767 @@ mod polled_gate {
             Advertised::AlreadyAdvertised,
             "an answer on the row is not overwritten by asking again",
         );
+    }
+}
+
+/// A ticket's sessions under a concurrent or failed delete: either the open is
+/// refused or the delete closes what opened, and a close that fails after the
+/// delete committed is retried, even by the next process.
+mod ticket_deletion {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait};
+    use warpgate_common::{
+        Target, TargetHTTPOptions, TargetOptions, TargetSessionId, Tls, WarpgateError,
+    };
+    use warpgate_db_entities::{PendingSessionClose, TargetSession, Ticket, UserSession};
+
+    use super::*;
+
+    async fn bare_user_session(db: &DatabaseConnection) -> UserSessionId {
+        let session_id = UserSessionId(Uuid::new_v4());
+        UserSession::ActiveModel {
+            id: Set(session_id),
+            username: Set(Some("alice".into())),
+            user_id: Set(None),
+            remote_address: Set("127.0.0.1:22".into()),
+            started: Set(OffsetDateTime::now_utc()),
+            ended: Set(None),
+            protocol: Set("HTTP".into()),
+            node_id: Set(None),
+            auth_state_node_id: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        session_id
+    }
+
+    async fn session_with_target_session(
+        db: &DatabaseConnection,
+        target_id: TargetId,
+        ticket_id: Option<Uuid>,
+    ) -> UserSessionId {
+        let session_id = bare_user_session(db).await;
+        TargetSession::ActiveModel {
+            id: Set(TargetSessionId(Uuid::new_v4())),
+            user_session_id: Set(session_id),
+            target_snapshot: Set(r#"{"name":"web"}"#.into()),
+            target_id: Set(target_id),
+            started: Set(OffsetDateTime::now_utc()),
+            ended: Set(None),
+            ticket_id: Set(ticket_id),
+            node_id: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        session_id
+    }
+
+    async fn ended(db: &DatabaseConnection, id: UserSessionId) -> bool {
+        UserSession::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .ended
+            .is_some()
+    }
+
+    fn http_options() -> TargetOptions {
+        TargetOptions::Http(TargetHTTPOptions {
+            url: "http://target".into(),
+            tls: Tls::default(),
+            headers: Default::default(),
+            external_host: None,
+            single_websocket: false,
+            path_allowlist: None,
+            websocket_paths: None,
+            signed_statement: false,
+            public: false,
+            unix_socket: None,
+        })
+    }
+
+    /// Registers a target session the way a protocol does once a ticket has
+    /// admitted the connection.
+    async fn open_under_ticket(
+        db: &DatabaseConnection,
+        session_id: UserSessionId,
+        ticket_id: Uuid,
+    ) -> Result<(), WarpgateError> {
+        open_under_ticket_for(db, session_id, ticket_id, TargetId(Uuid::new_v4())).await
+    }
+
+    /// [`open_under_ticket`] for a given target, which a role-access ticket's
+    /// check of the user's roles needs.
+    async fn open_under_ticket_for(
+        db: &DatabaseConnection,
+        session_id: UserSessionId,
+        ticket_id: Uuid,
+        target_id: TargetId,
+    ) -> Result<(), WarpgateError> {
+        open(db, session_id, Some(ticket_id), None, target_id).await
+    }
+
+    /// Registers a target session with no ticket, admitted on the user's role
+    /// access to the target.
+    async fn open_on_role_access(
+        db: &DatabaseConnection,
+        session_id: UserSessionId,
+        user_id: UserId,
+        target_id: TargetId,
+    ) -> Result<(), WarpgateError> {
+        open(db, session_id, None, Some(user_id), target_id).await
+    }
+
+    async fn open(
+        db: &DatabaseConnection,
+        session_id: UserSessionId,
+        ticket_id: Option<Uuid>,
+        role_access_of: Option<UserId>,
+        target_id: TargetId,
+    ) -> Result<(), WarpgateError> {
+        let target = Target {
+            id: target_id,
+            name: "web".into(),
+            description: String::new(),
+            allow_roles: vec![],
+            options: http_options(),
+            rate_limit_bytes_per_second: None,
+            group_id: None,
+            ticket_max_duration_seconds: None,
+            ticket_requests_disabled: false,
+            ticket_require_approval: false,
+            require_approval: false,
+            ticket_max_uses: None,
+            provider: None,
+        };
+        TargetSession::open_or_lookup(
+            db,
+            TargetSessionId(Uuid::new_v4()),
+            session_id,
+            &target,
+            None,
+            ticket_id,
+            role_access_of,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn target_session_rows(db: &DatabaseConnection, id: UserSessionId) -> usize {
+        TargetSession::Entity::find()
+            .filter(TargetSession::Column::UserSessionId.eq(id))
+            .all(db)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    async fn fail_every_close(db: &DatabaseConnection) {
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_close BEFORE UPDATE ON user_sessions \
+             BEGIN SELECT RAISE(ABORT, 'close failed'); END",
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn stop_failing_closes(db: &DatabaseConnection) {
+        db.execute_unprepared("DROP TRIGGER fail_close")
+            .await
+            .unwrap();
+    }
+
+    /// The delete and the open both lock the ticket row, so they run one
+    /// after the other. Run the open second: it must be refused and leave no
+    /// session behind, rather than registering a session whose ticket is gone
+    /// and which the delete, having already collected its sessions, never
+    /// closes.
+    #[tokio::test]
+    async fn a_session_is_not_opened_under_a_ticket_that_was_deleted() {
+        let db = migrated_db().await;
+        let services = super::delivery::test_services(&db).await;
+        let ticket_id = seed_ticket(&db, None, None).await;
+        let session = bare_user_session(&db).await;
+
+        services
+            .delete_ticket_closing_sessions(ticket_id)
+            .await
+            .unwrap();
+
+        let opened = open_under_ticket(&db, session, ticket_id).await;
+        assert!(
+            matches!(opened, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+            "{opened:?}",
+        );
+        assert_eq!(target_session_rows(&db, session).await, 0);
+    }
+
+    /// A session under a role-access ticket is refused, and leaves no target
+    /// session, once the user's role that grants the target is revoked; it is
+    /// admitted while the role is held. An admin-approved or admin-issued
+    /// ticket is not tied to the role and is admitted either way.
+    #[tokio::test]
+    async fn a_role_access_ticket_opens_a_session_only_while_the_user_holds_the_role() {
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        let db = migrated_db().await;
+
+        for (origin, needs_role) in [
+            (TicketOrigin::RoleAccess, true),
+            (TicketOrigin::AdminApproved, false),
+            (TicketOrigin::AdminIssued, false),
+        ] {
+            let (ticket_id, user_id, target_id, role_id) =
+                ticket_with_the_users_role(&db, origin).await;
+            let session = bare_user_session(&db).await;
+
+            set_role_revoked(&db, user_id, role_id, true).await;
+            let revoked = open_under_ticket_for(&db, session, ticket_id, target_id).await;
+            if needs_role {
+                assert!(
+                    matches!(revoked, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+                    "{origin:?}: {revoked:?}",
+                );
+                assert_eq!(target_session_rows(&db, session).await, 0, "{origin:?}");
+
+                set_role_revoked(&db, user_id, role_id, false).await;
+                open_under_ticket_for(&db, session, ticket_id, target_id)
+                    .await
+                    .unwrap();
+            } else {
+                revoked.unwrap();
+            }
+            assert_eq!(target_session_rows(&db, session).await, 1, "{origin:?}");
+        }
+    }
+
+    /// Removing the role from the target, not only revoking it from the user,
+    /// refuses the open: for a role-access ticket and for a session admitted
+    /// on role access with no ticket. Putting the role back admits it again.
+    #[tokio::test]
+    async fn a_session_is_refused_once_the_role_is_removed_from_the_target() {
+        use warpgate_db_entities::TargetRoleAssignment;
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        let db = migrated_db().await;
+        let (ticket_id, user_id, target_id, role_id) =
+            ticket_with_the_users_role(&db, TicketOrigin::RoleAccess).await;
+        let ticket_session = bare_user_session(&db).await;
+        let ticketless_session = bare_user_session(&db).await;
+
+        TargetRoleAssignment::Entity::delete_many()
+            .filter(TargetRoleAssignment::Column::TargetId.eq(target_id))
+            .filter(TargetRoleAssignment::Column::RoleId.eq(role_id))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        let by_ticket = open_under_ticket_for(&db, ticket_session, ticket_id, target_id).await;
+        assert!(
+            matches!(by_ticket, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+            "{by_ticket:?}",
+        );
+        let by_role = open_on_role_access(&db, ticketless_session, user_id, target_id).await;
+        assert!(
+            matches!(by_role, Err(WarpgateError::InvalidTarget)),
+            "{by_role:?}",
+        );
+        assert_eq!(target_session_rows(&db, ticket_session).await, 0);
+        assert_eq!(target_session_rows(&db, ticketless_session).await, 0);
+
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(target_id),
+            role_id: Set(role_id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        open_under_ticket_for(&db, ticket_session, ticket_id, target_id)
+            .await
+            .unwrap();
+        open_on_role_access(&db, ticketless_session, user_id, target_id)
+            .await
+            .unwrap();
+    }
+
+    /// A session admitted on role access with no ticket is refused, and
+    /// leaves no target session, once the role is revoked; it is admitted
+    /// while the role is held.
+    #[tokio::test]
+    async fn a_role_access_session_without_a_ticket_opens_only_while_the_user_holds_the_role() {
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        let db = migrated_db().await;
+        let (_, user_id, target_id, role_id) =
+            ticket_with_the_users_role(&db, TicketOrigin::RoleAccess).await;
+        let session = bare_user_session(&db).await;
+
+        set_role_revoked(&db, user_id, role_id, true).await;
+        let revoked = open_on_role_access(&db, session, user_id, target_id).await;
+        assert!(
+            matches!(revoked, Err(WarpgateError::InvalidTarget)),
+            "{revoked:?}",
+        );
+        assert_eq!(target_session_rows(&db, session).await, 0);
+
+        set_role_revoked(&db, user_id, role_id, false).await;
+        open_on_role_access(&db, session, user_id, target_id)
+            .await
+            .unwrap();
+        assert_eq!(target_session_rows(&db, session).await, 1);
+    }
+
+    async fn set_role_expiry(
+        db: &DatabaseConnection,
+        user_id: UserId,
+        role_id: warpgate_common::RoleId,
+        expires_at: Option<OffsetDateTime>,
+    ) {
+        warpgate_db_entities::UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            expires_at: Set(expires_at),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+    }
+
+    /// A role that has just expired is refused, for a role-access ticket and
+    /// for role access with no ticket; one expiring later is admitted.
+    #[tokio::test]
+    async fn a_session_is_refused_once_the_role_has_expired() {
+        use time::Duration;
+        use warpgate_db_entities::Ticket::TicketOrigin;
+
+        let db = migrated_db().await;
+        let (ticket_id, user_id, target_id, role_id) =
+            ticket_with_the_users_role(&db, TicketOrigin::RoleAccess).await;
+        let session = bare_user_session(&db).await;
+
+        set_role_expiry(
+            &db,
+            user_id,
+            role_id,
+            Some(OffsetDateTime::now_utc() - Duration::milliseconds(1)),
+        )
+        .await;
+        let by_ticket = open_under_ticket_for(&db, session, ticket_id, target_id).await;
+        assert!(
+            matches!(by_ticket, Err(WarpgateError::InvalidTicket(id)) if id == ticket_id),
+            "{by_ticket:?}",
+        );
+        let by_role = open_on_role_access(&db, session, user_id, target_id).await;
+        assert!(
+            matches!(by_role, Err(WarpgateError::InvalidTarget)),
+            "{by_role:?}",
+        );
+        assert_eq!(target_session_rows(&db, session).await, 0);
+
+        set_role_expiry(
+            &db,
+            user_id,
+            role_id,
+            Some(OffsetDateTime::now_utc() + Duration::hours(1)),
+        )
+        .await;
+        open_on_role_access(&db, session, user_id, target_id)
+            .await
+            .unwrap();
+    }
+
+    /// The expiry is compared with the time the clock given to
+    /// `has_active_access_locked_at` reads: a clock reading before the expiry
+    /// admits, and one reading at the expiry or after it refuses (expired at
+    /// its instant, as the sweep counts it). This does not show that the
+    /// clock is read after the row lock is taken; the real-backend test in
+    /// `tests/test_ticket_row_lock.py` covers that.
+    #[tokio::test]
+    async fn the_locked_access_check_compares_expiry_with_the_clock_it_is_given() {
+        use sea_orm::TransactionTrait;
+        use time::Duration;
+        use warpgate_db_entities::Ticket::TicketOrigin;
+        use warpgate_db_entities::UserRoleAssignment;
+
+        let db = migrated_db().await;
+        let (_, user_id, target_id, role_id) =
+            ticket_with_the_users_role(&db, TicketOrigin::RoleAccess).await;
+        let expires_at = OffsetDateTime::now_utc() + Duration::hours(1);
+        set_role_expiry(&db, user_id, role_id, Some(expires_at)).await;
+
+        let held_at = |clock_reads: OffsetDateTime| {
+            let db = db.clone();
+            async move {
+                let transaction = db.begin().await.unwrap();
+                let held = UserRoleAssignment::Entity::has_active_access_locked_at(
+                    &transaction,
+                    user_id,
+                    target_id,
+                    || clock_reads,
+                )
+                .await
+                .unwrap();
+                transaction.rollback().await.unwrap();
+                held
+            }
+        };
+        assert!(held_at(expires_at - Duration::nanoseconds(1)).await);
+        assert!(!held_at(expires_at).await);
+        assert!(!held_at(expires_at + Duration::seconds(50)).await);
+    }
+
+    /// The other order: the open committed first, so the delete finds the
+    /// session and ends it.
+    #[tokio::test]
+    async fn a_session_opened_under_a_ticket_is_closed_when_the_ticket_is_deleted() {
+        let db = migrated_db().await;
+        let services = super::delivery::test_services(&db).await;
+        let ticket_id = seed_ticket(&db, None, None).await;
+        let session = bare_user_session(&db).await;
+
+        open_under_ticket(&db, session, ticket_id).await.unwrap();
+        assert!(!ended(&db, session).await);
+
+        services
+            .delete_ticket_closing_sessions(ticket_id)
+            .await
+            .unwrap();
+
+        assert!(ended(&db, session).await);
+        assert!(PendingSessionClose::pending(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_is_not_opened_under_an_expired_ticket() {
+        let db = migrated_db().await;
+        let ticket_id = seed_ticket(
+            &db,
+            None,
+            Some(OffsetDateTime::now_utc() - time::Duration::seconds(60)),
+        )
+        .await;
+        let session = bare_user_session(&db).await;
+
+        let opened = open_under_ticket(&db, session, ticket_id).await;
+        assert!(
+            matches!(opened, Err(WarpgateError::TicketExpired(id)) if id == ticket_id),
+            "{opened:?}",
+        );
+        assert_eq!(target_session_rows(&db, session).await, 0);
+    }
+
+    /// The delete commits before the sessions are closed. If the close fails,
+    /// the ticket row is gone and nothing can find the sessions again by it,
+    /// so the close is queued and the sweep's retry ends them.
+    #[tokio::test]
+    async fn a_close_that_fails_after_a_ticket_delete_is_retried() {
+        let db = migrated_db().await;
+        let services = super::delivery::test_services(&db).await;
+        let ticket_id = seed_ticket(&db, None, None).await;
+        let session = bare_user_session(&db).await;
+        open_under_ticket(&db, session, ticket_id).await.unwrap();
+
+        fail_every_close(&db).await;
+        services
+            .delete_ticket_closing_sessions(ticket_id)
+            .await
+            .unwrap();
+
+        assert!(!ended(&db, session).await);
+        assert_eq!(services.pending_closes.len(), 1);
+
+        // Still failing: it stays queued.
+        services.retry_pending_closes().await;
+        assert!(!ended(&db, session).await);
+        assert_eq!(services.pending_closes.len(), 1);
+
+        stop_failing_closes(&db).await;
+        services.retry_pending_closes().await;
+
+        assert!(ended(&db, session).await);
+        assert_eq!(services.pending_closes.len(), 0);
+    }
+
+    /// The node stops after the delete committed and before the close
+    /// succeeded: the in-memory queue is lost. The first sweep after the
+    /// restart still closes the session, because the delete recorded it.
+    #[tokio::test]
+    async fn a_session_whose_close_was_lost_in_a_restart_is_closed_by_the_first_sweep() {
+        let db = migrated_db().await;
+        let mut services = super::delivery::test_services(&db).await;
+        let ticket_id = seed_ticket(&db, None, None).await;
+        let session = bare_user_session(&db).await;
+        open_under_ticket(&db, session, ticket_id).await.unwrap();
+
+        fail_every_close(&db).await;
+        services
+            .delete_ticket_closing_sessions(ticket_id)
+            .await
+            .unwrap();
+        assert!(!ended(&db, session).await);
+
+        // The restart: the queue is empty and the ticket is gone.
+        stop_failing_closes(&db).await;
+        services.pending_closes = Default::default();
+
+        services.retry_pending_closes().await;
+
+        assert!(ended(&db, session).await);
+        assert!(
+            PendingSessionClose::pending(&db).await.unwrap().is_empty(),
+            "the record is cleared once the session is closed",
+        );
+    }
+
+    /// A delete can name more open sessions than one statement can bind
+    /// parameters for: the record is written in chunks, and marking an
+    /// overlapping set again neither fails nor duplicates. 20 000 rows bind
+    /// 40 000 parameters, above the bundled SQLite's limit of 32 766, so a
+    /// single statement would fail here.
+    #[tokio::test]
+    async fn a_large_set_of_pending_closes_is_recorded_in_chunks() {
+        let db = migrated_db().await;
+        let ids: Vec<UserSessionId> = (0..20_000).map(|_| UserSessionId(Uuid::new_v4())).collect();
+
+        PendingSessionClose::mark(&db, &ids).await.unwrap();
+        assert_eq!(
+            PendingSessionClose::pending(&db).await.unwrap().len(),
+            20_000
+        );
+
+        PendingSessionClose::mark(&db, &ids[5_000..]).await.unwrap();
+        assert_eq!(
+            PendingSessionClose::pending(&db).await.unwrap().len(),
+            20_000
+        );
+    }
+
+    /// The race itself: the open and the delete run together, started in both
+    /// orders. Whatever the interleaving, a session that was opened must end
+    /// up closed, and an open that lost must have been refused.
+    ///
+    /// Collecting the admitted sessions before the delete's transaction (the
+    /// shape upstream has) fails this on SQLite, where every transaction
+    /// holds the one connection: the delete collects, the open then commits
+    /// its session, and the delete finds nothing to close. SQLite cannot show
+    /// the row lock itself; that holds on PostgreSQL/MySQL by the same
+    /// argument as `UserSession::lock_for_update`.
+    #[tokio::test]
+    async fn a_session_opened_while_its_ticket_is_deleted_is_closed_or_refused() {
+        let db = migrated_db().await;
+        let services = super::delivery::test_services(&db).await;
+
+        for round in 0..20 {
+            let ticket_id = seed_ticket(&db, None, None).await;
+            let session = bare_user_session(&db).await;
+
+            let (opened, deleted) = if round % 2 == 0 {
+                tokio::join!(
+                    open_under_ticket(&db, session, ticket_id),
+                    services.delete_ticket_closing_sessions(ticket_id),
+                )
+            } else {
+                let (deleted, opened) = tokio::join!(
+                    services.delete_ticket_closing_sessions(ticket_id),
+                    open_under_ticket(&db, session, ticket_id),
+                );
+                (opened, deleted)
+            };
+
+            deleted.unwrap();
+            match opened {
+                Ok(()) => assert!(
+                    ended(&db, session).await,
+                    "round {round}: a session opened under a deleted ticket is still open",
+                ),
+                Err(error) => {
+                    assert!(
+                        matches!(error, WarpgateError::InvalidTicket(_)),
+                        "round {round}: {error:?}",
+                    );
+                    assert_eq!(target_session_rows(&db, session).await, 0);
+                }
+            }
+        }
+    }
+
+    /// The same race with the target deleted instead of the ticket: deleting
+    /// a target removes its tickets and closes the sessions they admitted, so
+    /// a session opened under one of them must end up closed or have been
+    /// refused.
+    #[tokio::test]
+    async fn a_session_opened_while_its_target_is_deleted_is_closed_or_refused() {
+        use warpgate_db_entities::Target as TargetEntity;
+
+        let db = migrated_db().await;
+        let services = super::delivery::test_services(&db).await;
+
+        for round in 0..20 {
+            let ticket_id = seed_ticket(&db, None, None).await;
+            let target_id = Ticket::Entity::find_by_id(ticket_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .target_id;
+            // `seed_ticket` leaves the options empty; the delete parses them
+            TargetEntity::ActiveModel {
+                id: Set(target_id),
+                options: Set(serde_json::to_value(http_options()).unwrap()),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+            let session = bare_user_session(&db).await;
+
+            let delete_target = async {
+                let (_, admitted) = crate::resources::targets::delete(
+                    &db,
+                    crate::resources::Actor::Admin,
+                    target_id,
+                )
+                .await
+                .unwrap();
+                services.close_admitted_sessions(admitted).await.unwrap();
+            };
+
+            let opened = if round % 2 == 0 {
+                let (opened, ()) =
+                    tokio::join!(open_under_ticket(&db, session, ticket_id), delete_target);
+                opened
+            } else {
+                let ((), opened) =
+                    tokio::join!(delete_target, open_under_ticket(&db, session, ticket_id));
+                opened
+            };
+
+            assert!(
+                Ticket::Entity::find_by_id(ticket_id)
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "round {round}: the ticket is still there",
+            );
+            match opened {
+                Ok(()) => assert!(
+                    ended(&db, session).await,
+                    "round {round}: a session opened under a deleted target's ticket is still open",
+                ),
+                Err(error) => {
+                    assert!(
+                        matches!(error, WarpgateError::InvalidTicket(_)),
+                        "round {round}: {error:?}",
+                    );
+                    assert_eq!(target_session_rows(&db, session).await, 0);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_ticket_ends_only_the_sessions_it_opened() {
+        let db = migrated_db().await;
+        let services = super::delivery::test_services(&db).await;
+        let ticket_id = seed_ticket(&db, None, None).await;
+        let ticket = Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let with_ticket = session_with_target_session(&db, ticket.target_id, Some(ticket_id)).await;
+        let without = session_with_target_session(&db, ticket.target_id, None).await;
+
+        services
+            .delete_ticket_closing_sessions(ticket_id)
+            .await
+            .unwrap();
+
+        assert!(ended(&db, with_ticket).await);
+        assert!(!ended(&db, without).await);
+        assert!(
+            Ticket::Entity::find_by_id(ticket_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The sweep, run after another ticket's delete, leaves a session whose own
+    /// ticket is still there open.
+    #[tokio::test]
+    async fn a_session_with_a_live_ticket_is_left_open_by_the_sweep() {
+        let db = migrated_db().await;
+        let services = super::delivery::test_services(&db).await;
+        let live_ticket = seed_ticket(&db, None, None).await;
+        let live = bare_user_session(&db).await;
+        open_under_ticket(&db, live, live_ticket).await.unwrap();
+
+        let gone_ticket = seed_ticket(&db, None, None).await;
+        let gone = bare_user_session(&db).await;
+        open_under_ticket(&db, gone, gone_ticket).await.unwrap();
+        services
+            .delete_ticket_closing_sessions(gone_ticket)
+            .await
+            .unwrap();
+        assert!(ended(&db, gone).await);
+        assert!(PendingSessionClose::pending(&db).await.unwrap().is_empty());
+
+        // What one pass of the sweep runs.
+        services.close_sessions_of_expired_tickets().await.unwrap();
+        services
+            .close_sessions_without_role_access(None, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        services.retry_pending_closes().await;
+
+        assert!(!ended(&db, live).await);
+        assert_eq!(target_session_rows(&db, live).await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_ticket_ends_only_the_sessions_it_opened() {
+        let db = migrated_db().await;
+        let services = super::delivery::test_services(&db).await;
+        let expired = seed_ticket(
+            &db,
+            None,
+            Some(OffsetDateTime::now_utc() - time::Duration::seconds(60)),
+        )
+        .await;
+        let current = seed_ticket(
+            &db,
+            None,
+            Some(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+        )
+        .await;
+        let expired_target = Ticket::Entity::find_by_id(expired)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .target_id;
+        let current_target = Ticket::Entity::find_by_id(current)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .target_id;
+
+        let under_expired = session_with_target_session(&db, expired_target, Some(expired)).await;
+        let under_current = session_with_target_session(&db, current_target, Some(current)).await;
+        let without = session_with_target_session(&db, expired_target, None).await;
+
+        services.close_sessions_of_expired_tickets().await.unwrap();
+
+        assert!(ended(&db, under_expired).await);
+        assert!(!ended(&db, under_current).await);
+        assert!(!ended(&db, without).await);
     }
 }

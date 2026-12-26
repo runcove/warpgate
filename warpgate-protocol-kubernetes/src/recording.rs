@@ -8,7 +8,10 @@ use tokio::sync::Mutex;
 use warpgate_core::recordings::{NDJsonRecordingWriter, Recorder, RecordingWriterOpener};
 use warpgate_db_entities::Recording::RecordingKind;
 
-/// One recorded Kubernetes API request/response as stored in a data NDJSON line
+/// One recorded Kubernetes API request/response as stored in a data NDJSON line.
+/// A request has two lines: its record without a response (`response_status` and
+/// `response_body` null), written before it is sent, then the complete record,
+/// which is the only one `index.ndjson` names
 #[derive(Serialize, Deserialize, Debug)]
 pub struct KubernetesRecordingItem {
     #[serde(with = "time::serde::rfc3339")]
@@ -42,6 +45,45 @@ pub struct KubernetesRecorder {
 }
 
 impl KubernetesRecorder {
+    /// Reports this recording's failure once (see
+    /// [`NDJsonRecordingWriter::write_failed`]); returns whether unrecorded sessions
+    /// are refused.
+    pub fn write_failed(&self, cause: &dyn std::fmt::Display) -> bool {
+        self.writer.write_failed(cause)
+    }
+
+    /// Waits for everything written to the data file so far to reach it.
+    pub async fn flush(&self) -> Result<(), warpgate_core::recordings::Error> {
+        self.writer.flush().await
+    }
+
+    /// Writes a request's data line with no response yet, before the request is
+    /// sent. [`Self::record_response`] follows it with the complete line, which
+    /// is the one the index points to; this line has no index entry.
+    pub async fn record_request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: std::collections::HashMap<String, String>,
+        request_body: &[u8],
+    ) -> Result<(), warpgate_core::recordings::Error> {
+        let mut next_offset = self.next_offset.lock().await;
+        let length = self
+            .writer
+            .write_json_line(&KubernetesRecordingItem {
+                timestamp: OffsetDateTime::now_utc(),
+                request_method: method.to_string(),
+                request_path: path.to_string(),
+                request_headers: headers,
+                request_body: Bytes::from(request_body.to_vec()),
+                response_status: None,
+                response_body: None,
+            })
+            .await?;
+        *next_offset += length as u64;
+        Ok(())
+    }
+
     pub async fn record_response(
         &self,
         method: &str,
@@ -245,5 +287,137 @@ pub(crate) mod tests {
     fn corrupt_gzip_is_recorded_empty() {
         let body = Bytes::from_static(b"definitely not gzip");
         assert!(decode(Some(&header("gzip")), &body, 1024).is_empty());
+    }
+
+    /// A recordings service on a real disk root, for the recording tests.
+    pub(crate) struct TestRecordings {
+        pub(crate) recordings: warpgate_core::recordings::SessionRecordings,
+        pub(crate) db: sea_orm::DatabaseConnection,
+        pub(crate) id: warpgate_common::TargetSessionId,
+        pub(crate) root: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Recordings on, with unrecorded sessions refused or not. With `start_fails`,
+    /// a start fails for real: `--recordings-keep-group-read` with files secured,
+    /// and the session's directory under the recordings root a symlink, which the
+    /// start refuses to follow.
+    pub(crate) async fn test_recordings(refuse: bool, start_fails: bool) -> TestRecordings {
+        use sea_orm::ActiveValue::Set;
+        use sea_orm::{ActiveModelTrait, Database, IntoActiveModel};
+        use uuid::Uuid;
+        use warpgate_common::{GlobalParams, NodeId, TargetId, TargetSessionId, UserSessionId};
+        use warpgate_db_entities::Parameters::{
+            self, ConfigMigrationValues, RecordingsDiskConfig, RecordingsStorageConfig,
+            set_config_migration_values,
+        };
+
+        warpgate_core::recordings::test_support::log_events();
+        let dir = tempfile::tempdir().unwrap();
+        let id = TargetSessionId(Uuid::new_v4());
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        warpgate_db_migrations::migrate_database(&db).await.unwrap();
+        let root = dir.path().join("recordings");
+        if start_fails {
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(dir.path().join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("elsewhere"), root.join(id.to_string()))
+                .unwrap();
+        }
+        let mut parameters = Parameters::Entity::get(&db)
+            .await
+            .unwrap()
+            .into_active_model();
+        parameters.recordings_enable = Set(true);
+        parameters.recordings_storage = Set(serde_json::to_string(&RecordingsStorageConfig::Disk(
+            RecordingsDiskConfig {
+                path: "recordings".into(),
+            },
+        ))
+        .unwrap());
+        parameters.update(&db).await.unwrap();
+        warpgate_db_entities::TargetSession::ActiveModel {
+            id: Set(id),
+            user_session_id: Set(UserSessionId(Uuid::new_v4())),
+            target_snapshot: Set("{}".into()),
+            target_id: Set(TargetId(Uuid::new_v4())),
+            started: Set(time::OffsetDateTime::now_utc()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let params = GlobalParams::new(dir.path().join("warpgate.yaml"), start_fails)
+            .unwrap()
+            .with_recordings_keep_group_read(start_fails)
+            .with_refuse_unrecorded_sessions(refuse);
+        TestRecordings {
+            recordings: warpgate_core::recordings::SessionRecordings::new(
+                db.clone(),
+                &params,
+                NodeId(Uuid::new_v4()),
+            ),
+            db,
+            id,
+            root,
+            _dir: dir,
+        }
+    }
+
+    pub(crate) fn owner() -> warpgate_core::recordings::RecordingOwner {
+        warpgate_core::recordings::RecordingOwner {
+            protocol: "kubernetes",
+            user: "alice".into(),
+            target: "cluster".into(),
+        }
+    }
+
+    impl TestRecordings {
+        /// Fails the open recording files, as a full disk would.
+        pub(crate) fn fail(&self) {
+            assert!(
+                warpgate_core::recordings::test_support::fail_open_recording_files(&self.root) >= 1
+            );
+        }
+
+        /// The one failed-recording line logged for this session, at `stage`.
+        pub(crate) fn assert_one_failure_line(&self, stage: &str, required: bool) {
+            assert_eq!(self.recordings.failed_recordings(), 1);
+            let lines = warpgate_core::recordings::test_support::failed_recording_lines(&self.id);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["protocol"], "kubernetes");
+            assert_eq!(lines[0]["user"], "alice");
+            assert_eq!(lines[0]["target"], "cluster");
+            assert_eq!(lines[0]["stage"], stage);
+            assert_eq!(lines[0]["required"], required.to_string());
+        }
+
+        /// Waits (bounded) until this session's recorded `data.ndjson` files contain
+        /// `needle`; false if they never do.
+        pub(crate) async fn recorded(&self, needle: &str) -> bool {
+            fn data_files(dir: &std::path::Path, out: &mut String) {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        data_files(&path, out);
+                    } else if path.file_name().is_some_and(|n| n == "data.ndjson") {
+                        out.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+                    }
+                }
+            }
+            for _ in 0..400 {
+                let mut data = String::new();
+                data_files(&self.root, &mut data);
+                if data.contains(needle) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        }
     }
 }

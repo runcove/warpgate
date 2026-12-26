@@ -7,11 +7,14 @@
 use poem::{Endpoint, EndpointExt, Request};
 use poem_openapi::SecurityScheme;
 use poem_openapi::auth::ApiKey;
-use warpgate_common::{AdminPermission, AdminPermissionSet, WarpgateError};
-use warpgate_common_http::AuthenticatedRequestContext;
+use warpgate_common::{AdminPermission, AdminPermissionSet, UserId, WarpgateError};
+use warpgate_common_http::logging::redacted_path;
+use warpgate_common_http::{AuthenticatedRequestContext, RequestAuthorization};
 use warpgate_core::resources::audit::ChangedBy;
 
-use super::common::{admin_permission_set, user_admin_permission_set};
+use super::common::{
+    UserChange, admin_permission_set, require_may_change_user, user_admin_permission_set,
+};
 
 /// Proof that a specific [`AdminPermission`] was checked. Minted only by
 /// [`AdminContext::require`]; take it where a permission must have been verified so
@@ -119,6 +122,15 @@ impl AdminContext {
     pub(crate) const fn changed_by(&self) -> ChangedBy {
         ChangedBy::Admin(self.access().ctx.auth.user_id())
     }
+
+    /// A context holding `permissions`, for handler tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        ctx: AuthenticatedRequestContext,
+        permissions: AdminPermissionSet,
+    ) -> Self {
+        Self::Token(AdminTokenAuth(AdminAccess { ctx, permissions }))
+    }
 }
 
 impl std::ops::Deref for AdminContext {
@@ -195,11 +207,47 @@ impl std::ops::Deref for ClusterOrAdminContext {
     }
 }
 
+/// Whether `auth` is a user's API token and `user_id` is that same user.
+fn is_token_on_own_account(auth: &RequestAuthorization, user_id: UserId) -> bool {
+    matches!(auth, RequestAuthorization::UserToken { .. }) && auth.user_id() == user_id
+}
+
 /// poem-openapi transform to prevent admins from editing a higher-level admin user
 ///
 /// expects user ID as first path param
 pub fn guard_user_mutation(ep: impl Endpoint) -> impl Endpoint {
-    ep.before(|req| async move {
+    guard_user_mutation_inner(ep, UserChange::OwnedOnly)
+}
+
+/// [`guard_user_mutation`] for the route that deletes a public key: a limited
+/// caller may also act on a user it did not create when that user passes the
+/// role rule.
+pub fn guard_user_removal(ep: impl Endpoint) -> impl Endpoint {
+    guard_user_mutation_inner(ep, UserChange::OwnedOrInPrefix)
+}
+
+/// [`guard_user_mutation`] for deleting a user: only a user the caller
+/// created, holding no admin role and no access role outside its prefix.
+pub fn guard_user_delete(ep: impl Endpoint) -> impl Endpoint {
+    guard_user_mutation_inner(ep, UserChange::OwnedDelete)
+}
+
+/// [`guard_user_mutation`] for the routes that add an access role to a user or
+/// change one: a user that never had a role, or with roles outside a
+/// limited caller's prefix, may receive one, since the route checks the role itself.
+pub fn guard_user_role_add(ep: impl Endpoint) -> impl Endpoint {
+    guard_user_mutation_inner(ep, UserChange::RoleAdd)
+}
+
+/// [`guard_user_mutation`] for the route that revokes an access role: the
+/// user's roles outside a limited caller's prefix do not matter, since the
+/// route checks the role itself.
+pub fn guard_user_role_remove(ep: impl Endpoint) -> impl Endpoint {
+    guard_user_mutation_inner(ep, UserChange::RoleRemove)
+}
+
+fn guard_user_mutation_inner(ep: impl Endpoint, change: UserChange) -> impl Endpoint {
+    ep.before(move |req| async move {
         let Some(ctx) = req.data::<AuthenticatedRequestContext>() else {
             return Err(WarpgateError::NoAdminAccess.into());
         };
@@ -210,13 +258,51 @@ pub fn guard_user_mutation(ep: impl Endpoint) -> impl Endpoint {
         let user_id = req
             .raw_path_param("param0")
             .and_then(|id| id.parse().ok())
-            .map(warpgate_common::UserId)
+            .map(UserId)
             .ok_or_else(|| WarpgateError::InvalidRequest("user id missing from path".into()))?;
+        // A user's API token never changes its own user's account.
+        if is_token_on_own_account(&ctx.auth, user_id) {
+            return Err(WarpgateError::TokenOwnAccount.into());
+        }
         let caller = admin_permission_set(ctx).await?;
         let target = user_admin_permission_set(&ctx.services().db, user_id).await?;
         if !caller.is_superset_of(target) {
             return Err(WarpgateError::TargetUserOutranksAdmin.into());
         }
+        let action = format!("{} {}", req.method(), redacted_path(req.uri().path()));
+        require_may_change_user(ctx, &action, user_id, change).await?;
         Ok(req)
     })
+}
+
+#[cfg(test)]
+mod own_account_tests {
+    use uuid::Uuid;
+    use warpgate_common::UserId;
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+
+    use super::is_token_on_own_account;
+
+    #[test]
+    fn a_user_token_is_refused_on_its_own_account_only() {
+        let me = UserId(Uuid::from_u128(1));
+        let other = UserId(Uuid::from_u128(2));
+        let token = RequestAuthorization::UserToken {
+            user_id: me,
+            username: "alice".into(),
+        };
+        assert!(is_token_on_own_account(&token, me));
+        assert!(!is_token_on_own_account(&token, other));
+
+        // The same user's web session, and the built-in admin token, are not refused.
+        let session = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id: me,
+            username: "alice".into(),
+        });
+        assert!(!is_token_on_own_account(&session, me));
+        assert!(!is_token_on_own_account(
+            &RequestAuthorization::AdminToken,
+            me
+        ));
+    }
 }

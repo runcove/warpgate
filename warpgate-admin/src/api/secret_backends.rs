@@ -19,7 +19,7 @@ use warpgate_core::resources::audit::{self, Audited, ComparableValues, RowKind, 
 use warpgate_db_entities::{SecretBackend, SshClientKey, Target};
 
 use super::AdminContext;
-use crate::api::common::is_unique_violation;
+use crate::api::common::{is_unique_violation, require_not_role_limited};
 
 #[derive(Serialize, Object)]
 #[oai(rename = "SecretBackend")]
@@ -571,6 +571,7 @@ impl Api {
     ) -> Result<TestResolveApiResponse, WarpgateError> {
         // Currently Target.svelte and Parameters.svelte are the only views where it's used
         admin.require(AdminPermission::TargetsEdit)?;
+        require_not_role_limited(&admin, "test secret reference").await?;
 
         let secret_ref = match SecretRef::from_str(&body.reference) {
             Ok(r) => r,
@@ -596,6 +597,7 @@ impl Api {
     ) -> Result<GetSecretReferenceUsageResponse, WarpgateError> {
         // Currently Target.svelte and Parameters.svelte are the only views where it's used
         admin.require(AdminPermission::TargetsEdit)?;
+        require_not_role_limited(&admin, "list secret references").await?;
         let services = admin.services();
 
         let Some(model) = SecretBackend::Entity::find_by_id(id)
@@ -728,5 +730,53 @@ mod tests {
             None
         );
         assert_eq!(update(&stored, |_| {}), None);
+    }
+}
+
+#[cfg(test)]
+mod limited_user_tests {
+    use warpgate_common::UserId;
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token_for};
+
+    #[tokio::test]
+    async fn a_limited_user_neither_tests_nor_lists_secret_references() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc = || user_token_for("svc", UserId(Uuid::new_v4()));
+        let request = || {
+            Json(TestResolveRequest {
+                reference: "not a reference".into(),
+            })
+        };
+
+        assert!(matches!(
+            Api.api_test_secret_resolve(admin_as(&services, svc()).await, request())
+                .await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        assert!(matches!(
+            Api.api_get_secret_reference_usage(
+                Path(Uuid::new_v4()),
+                admin_as(&services, svc()).await
+            )
+            .await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+
+        // A caller that is not limited gets the route's own answer.
+        let admin = || admin_as(&services, RequestAuthorization::AdminToken);
+        assert!(
+            Api.api_test_secret_resolve(admin().await, request())
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            Api.api_get_secret_reference_usage(Path(Uuid::new_v4()), admin().await)
+                .await,
+            Ok(GetSecretReferenceUsageResponse::NotFound)
+        ));
     }
 }

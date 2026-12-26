@@ -264,6 +264,49 @@ impl ServiceOutput {
         }
     }
 
+    /// A service message, in place of the progress line if one is on screen
+    #[must_use]
+    pub fn render_message(&self, msg: &str) -> String {
+        format!(
+            "{}{} {}\r\n",
+            self.erase_display(),
+            paint_fg(Color::Blue, false, "● Warpgate:"),
+            msg.replace('\n', "\r\n")
+        )
+    }
+
+    /// An error, in place of the progress line if one is on screen
+    ///
+    /// The line is erased whether or not the animation was already stopped:
+    /// left on screen, the next message would erase this error in its place.
+    #[must_use]
+    pub fn render_error(&self, msg: &str) -> String {
+        self.stop_progress();
+        format!(
+            "{}{} {msg}\r\n",
+            self.erase_display(),
+            paint_fg(Color::Red, false, "● Warpgate:"),
+        )
+    }
+
+    /// What a person sees when a target's host key is not the stored one.
+    /// Each key is its type and its base64 form.
+    #[must_use]
+    pub fn render_host_key_mismatch(&self, stored: (&str, &str), received: (&str, &str)) -> String {
+        [
+            self.render_error("Host key doesn't match the stored one."),
+            self.render_message(&format!(
+                "Stored key   ({}): {}\nReceived key ({}): {}",
+                stored.0, stored.1, received.0, received.1
+            )),
+            self.render_message("If you know that the key is correct (e.g. it has been changed),"),
+            self.render_message(
+                "you can remove the old key in the Warpgate management UI and try again",
+            ),
+        ]
+        .concat()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Bytes> {
         self.output_tx.subscribe()
     }
@@ -310,5 +353,68 @@ mod tests {
             output.take_frame(&frame).as_deref(),
             Some(&b"chain\r\n"[..])
         );
+    }
+
+    /// The lines left on a terminal after `output`, which may only move the
+    /// cursor the way this module does.
+    fn screen(output: &str) -> Vec<String> {
+        let mut lines = vec![String::new()];
+        let mut row = 0usize;
+        let mut rest = output;
+        while let Some(ch) = rest.chars().next() {
+            if let Some(tail) = rest.strip_prefix(CURSOR_UP) {
+                row = row.saturating_sub(1);
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix(ERASE_LINE) {
+                lines[row].clear();
+                rest = tail;
+            } else {
+                if ch == '\n' {
+                    row += 1;
+                    if row == lines.len() {
+                        lines.push(String::new());
+                    }
+                } else if ch != '\r' {
+                    lines[row].push(ch);
+                }
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn a_host_key_mismatch_stays_on_screen_after_the_progress_line() {
+        for stopped_first in [true, false] {
+            let output = ServiceOutput::new();
+            output.start_progress(vec![]).await;
+            let mut sent = String::from("earlier output\r\n");
+            let frame = output
+                .take_frame(&Bytes::from_static(b"chain\r\n"))
+                .unwrap();
+            sent.push_str(std::str::from_utf8(&frame).unwrap());
+
+            // A connection error stops the animation before it is reported.
+            if stopped_first {
+                output.stop_progress();
+            }
+            sent.push_str(&output.render_host_key_mismatch(
+                ("ssh-ed25519", "STOREDKEY"),
+                ("ssh-rsa", "RECEIVEDKEY"),
+            ));
+            sent.push_str(&output.render_message("Session closed"));
+
+            let lines = screen(&sent);
+            assert_eq!(lines.len(), 8, "{lines:?}");
+            assert_eq!(lines[0], "earlier output");
+            assert!(
+                lines[1].contains("Host key doesn't match the stored one."),
+                "{lines:?}"
+            );
+            assert!(lines[2].contains("Stored key   (ssh-ed25519): STOREDKEY"));
+            assert!(lines[3].contains("Received key (ssh-rsa): RECEIVEDKEY"));
+            assert!(lines[6].contains("Session closed"));
+            assert!(!lines.iter().any(|line| line.contains("chain")));
+        }
     }
 }

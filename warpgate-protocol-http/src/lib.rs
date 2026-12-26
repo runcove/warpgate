@@ -1,15 +1,33 @@
 #![recursion_limit = "256"]
+mod access_page;
 pub mod api;
+mod app_names;
 mod approval_gate;
 mod catchall;
 mod client_cache;
 mod common;
+mod handoff;
+mod health;
+mod loopback_owner;
 mod middleware;
+mod not_answering_page;
 mod path_matcher;
 pub mod proxy;
+mod public_target;
 mod session;
 mod session_handle;
 mod session_storage;
+mod sso_request_store;
+mod step_up;
+#[cfg(test)]
+mod step_up_gate_tests;
+#[cfg(test)]
+mod test_db;
+#[cfg(test)]
+mod test_same_answers;
+mod unauthenticated_page;
+mod unix_socket;
+mod viewer;
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -21,30 +39,32 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use http::HeaderValue;
 use poem::endpoint::{EmbeddedFileEndpoint, EmbeddedFilesEndpoint};
+use poem::listener::{AcceptorExt, BoxAcceptor};
 use poem::middleware::SetHeader;
 use poem::session::{ServerSession, Session};
-use poem::web::Data;
+use poem::web::{Data, RemoteAddr};
 use poem::{Endpoint, EndpointExt, FromRequest, IntoEndpoint, IntoResponse, Route, Server};
 use poem_openapi::OpenApiService;
 use tokio::sync::Mutex;
 use tracing::{Instrument, warn};
 use warpgate_admin::admin_api_app;
-use warpgate_common::version::warpgate_version;
+use warpgate_common::helpers::concurrent_acceptor::ConcurrentAcceptor;
+use warpgate_common::helpers::proxy_protocol::read_header;
 use warpgate_common::{ListenEndpoint, Protocol};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::cluster_tls::{ClusterAwareTlsConfigs, cluster_aware_tls_acceptor};
 use warpgate_common_http::errors::render_errors;
-use warpgate_common_http::ext::construct_external_url;
 use warpgate_common_http::logging::{
     get_client_ip, log_request_error, log_request_result, span_for_request,
 };
 use warpgate_common_http::{
-    HTTP2_MAX_CONCURRENT_STREAMS_PER_CONN, WARPGATE_PLAYGROUND_CSP, cluster_peer_extension,
-    tls_connection_info_extension, warpgate_csp_with_connect_src,
+    HTTP2_MAX_CONCURRENT_STREAMS_PER_CONN, PlainHttpListener, WARPGATE_PLAYGROUND_CSP,
+    cluster_peer_extension, tls_connection_info_extension, warpgate_csp_with_connect_src,
 };
 use warpgate_core::{ProtocolServer, Services};
 use warpgate_db_entities::Parameters::RecordingsStorageConfig;
 use warpgate_tls::TlsCertificateAndPrivateKey;
+use warpgate_version::warpgate_version;
 use warpgate_web::Assets;
 use warpgate_web_desktop::WebDesktopClientManager;
 use warpgate_web_desktop::api::ws_handler as desktop_web_client_ws_handler;
@@ -55,7 +75,9 @@ use crate::api::common::forward_ws_to_session_owner;
 use crate::client_cache::HttpClientCache;
 use crate::common::{SessionExt, endpoint_auth, page_auth};
 use crate::middleware::{
-    CookieHostMiddleware, SecurityHeadersMiddleware, TicketMiddleware, limit_request_body,
+    CookieGateMiddleware, LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP, LoopbackHostMiddleware,
+    LoopbackSessionCookieMiddleware, ManagementScopeMiddleware, OriginCheckMiddleware,
+    SecurityHeadersMiddleware, TargetOriginCheckMiddleware, TicketMiddleware, limit_request_body,
 };
 use crate::session::SessionStore;
 use crate::session_storage::SharedSessionStorage;
@@ -95,6 +117,36 @@ async fn recordings_storage_browser_origin(ctx: &UnauthenticatedRequestContext) 
     }
 }
 
+/// The acceptor of a plain-HTTP loopback listener on `address`, for a
+/// process whose effective uid is `euid`: refused, before anything is bound,
+/// when that is root's; otherwise only connections whose client socket
+/// `lookup` finds owned by `euid` come out of it. Wrapped inside the PROXY
+/// protocol reader, so the owner checked is the one of the actual TCP peer.
+async fn loopback_acceptor(
+    address: &ListenEndpoint,
+    proxy_protocol: bool,
+    lookup: Arc<dyn loopback_owner::SocketOwnerLookup>,
+    euid: u32,
+) -> Result<BoxAcceptor> {
+    let our_uid = loopback_owner::serving_uid(euid)?;
+    let acceptor = address.poem_acceptor().await?;
+    let acceptor = loopback_owner::same_account_acceptor(acceptor, lookup, our_uid);
+    if !proxy_protocol {
+        return Ok(acceptor.boxed());
+    }
+    Ok(ConcurrentAcceptor::new(
+        acceptor,
+        |(mut io, local_addr, remote_addr, scheme)| async move {
+            let remote_addr = match read_header(&mut io).await? {
+                Some(address) => RemoteAddr(address.into()),
+                None => remote_addr,
+            };
+            Ok((io, local_addr, remote_addr, scheme))
+        },
+    )
+    .boxed())
+}
+
 impl ProtocolServer for HTTPProtocolServer {
     async fn bind(
         self,
@@ -102,22 +154,62 @@ impl ProtocolServer for HTTPProtocolServer {
         proxy_protocol: bool,
         tls: Vec<TlsCertificateAndPrivateKey>,
     ) -> Result<BoxFuture<'static, Result<()>>> {
-        if tls.is_empty() {
-            anyhow::bail!("HTTP requires a TLS certificate and key");
+        let plain_http = self
+            .services
+            .config
+            .lock()
+            .await
+            .store
+            .http
+            .plain_http_on_loopback;
+        // The config check refuses this already; checked again on the address
+        // actually bound, so plain HTTP is never served off loopback.
+        if plain_http && !address.is_loopback() {
+            anyhow::bail!(
+                "`http.plain_http_on_loopback` is set, but {address:?} is not a loopback address; refusing to serve plain HTTP"
+            );
         }
-        // Public certificates by SNI; the cluster identity (with mandatory
-        // client auth) under its own SNI name
-        let tls_configs = ClusterAwareTlsConfigs::new(
-            tls,
-            &self.services.cluster.tls_identity,
-            self.services
-                .post_quantum_required_for_clients(Protocol::Http),
-        )
-        .context("rustls setup")?;
 
-        let session_storage = SharedSessionStorage::new(self.services.db.clone());
+        // A plain-HTTP loopback listener needs no certificate and serves no TLS
+        let tls_configs = if plain_http {
+            None
+        } else {
+            if tls.is_empty() {
+                anyhow::bail!("HTTP requires a TLS certificate and key");
+            }
+            // Public certificates by SNI; the cluster identity (with mandatory
+            // client auth) under its own SNI name
+            Some(
+                ClusterAwareTlsConfigs::new(
+                    tls,
+                    &self.services.cluster.tls_identity,
+                    self.services
+                        .post_quantum_required_for_clients(Protocol::Http),
+                )
+                .context("rustls setup")?,
+            )
+        };
+
+        // Each browser session ends this long after its sign-in, whatever
+        // its use; the connections opened from it end with it.
+        let session_lifetime = self
+            .services
+            .config
+            .lock()
+            .await
+            .store
+            .http
+            .session_lifetime;
+        let session_storage = SharedSessionStorage::new(self.services.db.clone())
+            .with_session_lifetime(session_lifetime);
         let session_store = SessionStore::new();
+        session_store
+            .lock()
+            .await
+            .set_session_lifetime(session_lifetime);
         let http_client_cache = HttpClientCache::new(std::time::Duration::MAX);
+        let sso_request_store: crate::sso_request_store::SsoRequestStore =
+            crate::sso_request_store::SsoRequestStore::new();
 
         let cache_bust = || {
             SetHeader::new().overriding(
@@ -141,46 +233,23 @@ impl ProtocolServer for HTTPProtocolServer {
             )
         };
 
-        // Set cookie domain to base host (e.g., ".warp.tavahealth.com") so it works for
-        // the base host and all its subdomains (e.g., "foo.warp.tavahealth.com").
-        // This is more restrictive than using the parent domain and ensures cookies only
-        // work for the base host and its subdomains, not sibling domains.
+        // The session cookie's lifetime: capped on a plain-HTTP loopback listener.
+        let session_cookie_max_age = if plain_http {
+            cookie_max_age.min(LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP)
+        } else {
+            cookie_max_age
+        };
+
+        // The base host (e.g., ".warp.example.com") the session cookie used to be
+        // shared across: the cookie is host-only now (`CookieGateMiddleware`),
+        // and this is only where a browser's old cookie is expired. The info API
+        // reports the same host (`redirect_base_host`), and the login page sends the
+        // browser on only to it and its subdomains.
         let base_cookie_domain: Option<String> = {
             let config = self.services.config.lock().await;
-            match construct_external_url(None, &config, None).await {
-                Ok(url) => {
-                    if let Some(host) = url.host_str() {
-                        // Use the base host directly with a leading dot (e.g., ".warp.tavahealth.com")
-                        // This allows cookies to work for:
-                        // - warp.tavahealth.com (exact match)
-                        // - foo.warp.tavahealth.com (subdomain)
-                        // - bar.warp.tavahealth.com (subdomain)
-                        // But NOT for:
-                        // - tavahealth.com (parent domain)
-                        // - reporting.tavahealth.com (sibling domain)
-                        let domain = format!(".{host}");
-                        tracing::info!(
-                            "Cookie domain configured: {} (base host: {}) - cookies will work for {} and all its subdomains",
-                            domain,
-                            host,
-                            host
-                        );
-                        Some(domain)
-                    } else {
-                        tracing::warn!(
-                            "Failed to determine cookie domain - external_host may not be configured. Cookies will be scoped to request host, which may prevent cross-subdomain authentication."
-                        );
-                        None
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to construct external URL for cookie domain: {:?}. Cookies will be scoped to request host.",
-                        e
-                    );
-                    None
-                }
-            }
+            crate::common::session_cookie_base_host(&config)
+                .await
+                .map(|host| format!(".{host}"))
         };
 
         // /@warpgate/ routes
@@ -212,6 +281,11 @@ impl ProtocolServer for HTTPProtocolServer {
                     "/assets",
                     EmbeddedFilesEndpoint::<Assets>::new().with(cache_static()),
                 )
+                // The handoff of a sign-in to a target's own host (`handoff`):
+                // begun and redeemed on that host, minted on the control plane.
+                .at(handoff::BEGIN_PATH, poem::get(handoff::begin_endpoint))
+                .at(handoff::START_PATH, poem::get(handoff::start_endpoint))
+                .at(handoff::REDEEM_PATH, poem::get(handoff::redeem_endpoint))
                 .nest(
                     ADMIN_API_MOUNT,
                     endpoint_auth(admin_api_app).with(cache_bust()),
@@ -241,6 +315,8 @@ impl ProtocolServer for HTTPProtocolServer {
                         }),
                 )
                 .at("/api/logo", poem::get(api::logo::api_get_logo))
+                // Liveness, from memory only; see health.rs.
+                .at("/api/health", health::health_endpoint)
                 .at(
                     api::gitops_webhook::PATH,
                     poem::post(api::gitops_webhook::api_post_gitops_webhook),
@@ -268,6 +344,9 @@ impl ProtocolServer for HTTPProtocolServer {
                             warpgate_csp_with_connect_src(Some("http://127.0.0.1:*")),
                         )),
                 )
+                .around(app_names::private_app_routes)
+                .with(OriginCheckMiddleware)
+                .with(ManagementScopeMiddleware)
                 .around(limit_request_body)
                 .around({
                     let services = services;
@@ -302,7 +381,11 @@ impl ProtocolServer for HTTPProtocolServer {
             .nest("/_warpgate", at_warpgate_endpoints())
             .nest_no_strip(
                 "/",
-                page_auth(catchall::catchall_endpoint).around(render_errors),
+                // On a loopback listener, a state-changing request to a target
+                // must come from Warpgate's own origin; refused before auth.
+                page_auth(catchall::catchall_endpoint)
+                    .with(TargetOriginCheckMiddleware)
+                    .around(render_errors),
             )
             .around(inject_request_authorization)
             .around(move |ep, req| async move {
@@ -323,26 +406,49 @@ impl ProtocolServer for HTTPProtocolServer {
 
                 ep.call(req).instrument(span).await
             })
-            .with(
+            // Each `with_if` wraps a boxed endpoint: its `EitherEndpoint` holds
+            // the stack twice, which otherwise nests too deep to compile.
+            .boxed()
+            // No HSTS from a listener that serves no TLS.
+            .with_if(
+                !plain_http,
                 SetHeader::new()
                     .overriding(http::header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
             )
             .with(TicketMiddleware::new())
             .with(ServerSession::new(
-                crate::common::session_cookie_config().max_age(cookie_max_age),
+                crate::common::session_cookie_config().max_age(session_cookie_max_age),
                 session_storage.clone(),
             ))
-            .with(CookieHostMiddleware::new(base_cookie_domain))
+            .boxed()
+            .with_if(
+                plain_http,
+                LoopbackSessionCookieMiddleware::new(session_cookie_max_age),
+            )
+            // Outside every reader of the session cookie: the only place the
+            // browser's Warpgate cookies are read and written.
+            .with(CookieGateMiddleware::new(plain_http, base_cookie_domain))
             .with(cluster_peer_extension())
             .with(tls_connection_info_extension())
+            .data(PlainHttpListener(plain_http))
             .data(UnauthenticatedRequestContext::new(self.services.clone()).await)
             .data(http_client_cache.clone())
             .data(session_store.clone())
+            .data(sso_request_store.clone())
             .data(session_storage.clone())
             // Outermost on purpose: session loading and header parsing run
             // before routing and fail the same way a handler does.
-            .around(render_errors);
+            .around(render_errors)
+            .boxed()
+            // Outside even that: on a plain-HTTP loopback listener, a request
+            // for any other host is answered 421 before anything else runs.
+            .with_if(
+                plain_http,
+                LoopbackHostMiddleware::new(address.port(), self.services.config.clone()),
+            )
+            .boxed();
 
+        let handoff_db = self.services.db.clone();
         tokio::spawn(async move {
             loop {
                 let live = {
@@ -358,9 +464,38 @@ impl ProtocolServer for HTTPProtocolServer {
                 if let Err(error) = session_storage.gc(cookie_max_age).await {
                     warn!(%error, "Failed to expire stored HTTP sessions");
                 }
+                sso_request_store.vacuum().await;
+                if let Err(error) =
+                    handoff::purge_expired(&handoff_db, time::OffsetDateTime::now_utc()).await
+                {
+                    warn!(%error, "Failed to purge expired target-host handoffs");
+                }
+                handoff::vacuum_rate_limit();
+                app_names::report_openings();
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
+
+        let Some(tls_configs) = tls_configs else {
+            // Other OS accounts on this machine can reach loopback too: only
+            // connections opened by this process's account are served.
+            let acceptor = loopback_acceptor(
+                &address,
+                proxy_protocol,
+                Arc::new(loopback_owner::KernelSocketTable::detect().await),
+                loopback_owner::effective_uid()?,
+            )
+            .await?;
+            warn!(
+                ?address,
+                "Serving HTTP without TLS (`http.plain_http_on_loopback`)"
+            );
+            return Ok(async move {
+                Server::new_with_acceptor(acceptor).run(app).await?;
+                Ok(())
+            }
+            .boxed());
+        };
 
         // Bind the socket now (errors here are non-fatal to the supervisor); the
         // returned future drives the accept loop (errors there restart the listener).
@@ -390,5 +525,166 @@ impl ProtocolServer for HTTPProtocolServer {
 impl Debug for HTTPProtocolServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "HTTPProtocolServer")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use poem::listener::Acceptor;
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+    use crate::loopback_owner::SocketOwnerLookup;
+
+    /// A socket table in which every socket is owned by one uid.
+    struct OwnedBy(u32);
+
+    impl SocketOwnerLookup for OwnedBy {
+        fn owner_uid(
+            &self,
+            _local: SocketAddr,
+            _remote: SocketAddr,
+        ) -> anyhow::Result<Option<u32>> {
+            Ok(Some(self.0))
+        }
+    }
+
+    /// Connects once to a loopback listener built as `bind` builds it, for
+    /// Warpgate running as 501 and a client socket owned by `owner`: whether
+    /// the connection came out of the acceptor, and what the client read when
+    /// it did not.
+    async fn connect_to_loopback_listener(owner: u32) -> (bool, Vec<u8>) {
+        let address = ListenEndpoint::from("127.0.0.1:0".parse::<SocketAddr>().unwrap());
+        let mut acceptor = loopback_acceptor(&address, false, Arc::new(OwnedBy(owner)), 501)
+            .await
+            .unwrap();
+        let bound = *acceptor
+            .local_addr()
+            .first()
+            .unwrap()
+            .as_socket_addr()
+            .unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(bound).await.unwrap();
+        let accepted = tokio::time::timeout(Duration::from_millis(500), acceptor.accept()).await;
+        let mut received = Vec::new();
+        if accepted.is_err() {
+            // Refused: the connection is closed without a byte.
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received))
+                .await
+                .unwrap();
+        }
+        (accepted.is_ok_and(|accepted| accepted.is_ok()), received)
+    }
+
+    /// SSO logout ends the login, so it must not be reachable by a GET (a
+    /// link or an image could fire it): the user API, nested under both
+    /// prefixes as `bind` nests it, answers GET with 405 and routes POST.
+    #[tokio::test]
+    async fn sso_logout_is_not_a_get_route_under_either_prefix() {
+        let api = || {
+            Route::new().nest(
+                "/api",
+                OpenApiService::new(crate::api::get(), "test", "0").server("/@warpgate/api"),
+            )
+        };
+        let app = Route::new()
+            .nest("/@warpgate", api())
+            .nest("/_warpgate", api())
+            .with(ServerSession::new(
+                poem::session::CookieConfig::default(),
+                poem::session::MemoryStorage::new(),
+            ));
+        let cli = poem::test::TestClient::new(app);
+        for prefix in ["/@warpgate", "/_warpgate"] {
+            let path = format!("{prefix}/api/sso/logout");
+            cli.get(&path)
+                .send()
+                .await
+                .assert_status(http::StatusCode::METHOD_NOT_ALLOWED);
+            // POST is routed: not a missing route or a refused method.
+            let status = cli.post(&path).send().await.0.status();
+            assert!(
+                status != http::StatusCode::METHOD_NOT_ALLOWED
+                    && status != http::StatusCode::NOT_FOUND,
+                "POST {path}: {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_refuses_to_start_as_root() {
+        let address = ListenEndpoint::from("127.0.0.1:0".parse::<SocketAddr>().unwrap());
+        let Err(error) = loopback_acceptor(&address, false, Arc::new(OwnedBy(0)), 0).await else {
+            panic!("a loopback listener started for root");
+        };
+        assert!(error.to_string().contains("root"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_serves_its_own_account() {
+        let (accepted, _) = connect_to_loopback_listener(501).await;
+        assert!(accepted);
+    }
+
+    /// Connects once to each address of a two-address loopback listener built
+    /// as `bind` builds it (`127.0.0.1` and `[::1]`), for a client socket
+    /// owned by `owner`: per address, whether the connection came out of the
+    /// acceptor.
+    async fn connect_to_each_loopback_address(owner: u32) -> Vec<(SocketAddr, bool)> {
+        let address = ListenEndpoint::from_addresses([
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            "[::1]:0".parse::<SocketAddr>().unwrap(),
+        ])
+        .unwrap();
+        let mut acceptor = loopback_acceptor(&address, false, Arc::new(OwnedBy(owner)), 501)
+            .await
+            .unwrap();
+        let bound: Vec<SocketAddr> = acceptor
+            .local_addr()
+            .iter()
+            .map(|a| *a.as_socket_addr().unwrap())
+            .collect();
+        assert_eq!(bound.len(), 2);
+        let mut results = Vec::new();
+        for addr in bound {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let accepted =
+                tokio::time::timeout(Duration::from_millis(500), acceptor.accept()).await;
+            if accepted.is_err() {
+                // Refused: the connection is closed without a byte.
+                let mut received = Vec::new();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received))
+                        .await
+                        .unwrap();
+                assert!(received.is_empty(), "{addr}");
+            }
+            results.push((addr, accepted.is_ok_and(|accepted| accepted.is_ok())));
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_checks_every_address() {
+        for (addr, accepted) in connect_to_each_loopback_address(501).await {
+            assert!(accepted, "{addr}: own account refused");
+        }
+        let foreign = connect_to_each_loopback_address(502).await;
+        assert!(foreign.iter().any(|(addr, _)| addr.is_ipv4()));
+        assert!(foreign.iter().any(|(addr, _)| addr.is_ipv6()));
+        for (addr, accepted) in foreign {
+            assert!(!accepted, "{addr}: another account served");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_closes_another_accounts_connections() {
+        let (accepted, received) = connect_to_loopback_listener(502).await;
+        assert!(!accepted);
+        assert!(received.is_empty());
     }
 }

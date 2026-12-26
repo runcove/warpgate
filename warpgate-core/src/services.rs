@@ -1,43 +1,41 @@
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use sea_orm::sea_query::Expr;
-use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, EntityTrait, JoinType, PaginatorTrait, QueryFilter,
-    QuerySelect, RelationTrait,
-};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, broadcast};
 use tracing::warn;
 use uuid::Uuid;
-use warpgate_common::auth::{AuthState, CredentialKind};
+use warpgate_common::auth::{AuthState, CredentialKind, CredentialPolicy};
 use warpgate_common::helpers::net::PreAuth;
 use warpgate_common::{
-    GlobalParams, PostQuantumPolicy, PostQuantumService, Protocol, Secret, TargetId, UserId,
+    GlobalParams, PostQuantumPolicy, PostQuantumService, Protocol, Secret, User, UserId,
     UserSessionId, WarpgateConfig, WarpgateError,
 };
 use warpgate_db_entities::Parameters::MfaEnforcement;
 use warpgate_db_entities::{
-    OtpCredential, Parameters, SsoCredential, TargetSession, Ticket, TicketRequest, UserSession,
-    begin_write,
+    OtpCredential, Parameters, PendingSessionClose, SsoCredential, TargetSession, Ticket,
+    TicketRequest, UserSession, begin_write,
 };
 use warpgate_tls::{HandshakeFuture, TlsCryptoLevel};
 
 use crate::auth_state_store::ApprovalRequestSink;
-use crate::cluster::{Cluster, ClusterNotification, REAP_INTERVAL};
+use crate::cluster::{Cluster, ClusterNotification, REAP_INTERVAL, db_task_interval};
 use crate::db::connect_to_db_and_migrate;
 use crate::helpers::i64_seconds_to_duration;
+use crate::live_streams::LiveStreams;
 use crate::login_protection::LoginProtectionService;
 use crate::rate_limiting::RateLimiterRegistry;
 use crate::recordings::SessionRecordings;
 use crate::resources::AdmittedSessions;
+use crate::viewer_slots::ViewerSlots;
 use crate::{
     AuthStateStore, CachedParameter, ConfigProvider, ConfigProviderEnum, DatabaseConfigProvider,
-    ListenerStatusRegistry, SecretBackendRegistry, SessionsFilter, State,
+    ListenerStatusRegistry, PendingCloses, SecretBackendRegistry, SessionsFilter, State,
+    check_ip_allowed,
 };
 
 #[derive(Clone)]
@@ -55,7 +53,21 @@ pub struct Services {
     pub global_params: Arc<GlobalParams>,
     pub listener_status: ListenerStatusRegistry,
     pub secret_backends: Arc<SecretBackendRegistry>,
+    /// Public only with the `test-support` feature, so another crate's tests can
+    /// build `Services`; otherwise it stays inside this crate.
+    #[cfg(feature = "test-support")]
+    pub post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
+    #[cfg(not(feature = "test-support"))]
     pub(crate) post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
+    /// Session closes that failed after a delete committed, retried by the
+    /// ticket expiry sweep (see [`crate::pending_closes`]).
+    pub pending_closes: PendingCloses,
+    /// This node's live proxied HTTP requests, so an access change can end
+    /// them ([`Services::close_sessions_no_longer_authorised`]).
+    pub live_streams: LiveStreams,
+    /// Who holds the one viewer slot of each `single_websocket` target on this
+    /// node.
+    pub viewer_slots: ViewerSlots,
 }
 
 /// How often a node picks up self approvals decided elsewhere. One query per
@@ -66,7 +78,7 @@ const APPROVAL_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// close); everything within this window becomes one cluster notification.
 const SESSION_CHANGE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 
-const TICKET_EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+pub const TICKET_EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Services {
     pub async fn close_sessions(&self, scope: SessionsFilter) -> Result<(), WarpgateError> {
@@ -86,9 +98,16 @@ impl Services {
         self.cluster.start().await?;
         let services = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(REAP_INTERVAL);
+            let mut interval = db_task_interval(REAP_INTERVAL);
             loop {
                 interval.tick().await;
+                // A node whose own heartbeat is broken or too new cannot tell
+                // a dead peer from one that has not had the chance to write
+                // its row yet (for example after a database outage that hit
+                // every node).
+                if !services.cluster.may_reap() {
+                    continue;
+                }
                 match crate::cluster::reap(&services.db).await {
                     Ok(ids) if !ids.is_empty() => {
                         services
@@ -103,6 +122,11 @@ impl Services {
         Ok(())
     }
 
+    /// Closes the sessions a ticket admitted, after the change that ended
+    /// their admission committed (a deleted ticket, target or user). The
+    /// change cannot be undone, so a close that fails is queued and retried by
+    /// the expiry sweep rather than reported: the sessions would otherwise
+    /// stay open, because nothing else can find them (the ticket row is gone).
     pub async fn close_admitted_sessions(
         &self,
         sessions: AdmittedSessions,
@@ -110,21 +134,37 @@ impl Services {
         if sessions.0.is_empty() {
             return Ok(());
         }
-        self.close_sessions(SessionsFilter::Sessions { ids: sessions.0 })
+        let ids = sessions.0;
+        match self
+            .close_sessions(SessionsFilter::Sessions { ids: ids.clone() })
             .await
+        {
+            Ok(()) => self.forget_persisted_closes(&ids).await,
+            Err(error) => {
+                warn!(%error, sessions = ids.len(), "Could not close sessions after their admission was deleted; retrying on the next sweep");
+                self.pending_closes.push(ids);
+            }
+        }
+        Ok(())
     }
 
     pub async fn delete_ticket_closing_sessions(
         &self,
         ticket_id: Uuid,
     ) -> Result<(), WarpgateError> {
+        let txn = begin_write(&self.db).await?;
+        // Locked first: a session being registered under this ticket either
+        // committed before this point, so it is collected below, or finds the
+        // ticket gone and is refused.
+        Ticket::lock_for_update(&txn, ticket_id).await?;
         let admitted = TargetSession::open_user_sessions_admitted_by_tickets(
-            &self.db,
+            &txn,
             Ticket::Column::Id.eq(ticket_id),
         )
         .await?;
-
-        let txn = begin_write(&self.db).await?;
+        // Recorded with the delete: if the node stops before the close below
+        // succeeds, the sweep after the restart still finds these sessions.
+        PendingSessionClose::mark(&txn, &admitted).await?;
         TicketRequest::Entity::delete_many()
             .filter(TicketRequest::Column::TicketId.eq(Some(ticket_id)))
             .exec(&txn)
@@ -143,52 +183,6 @@ impl Services {
         )
         .await?;
         self.close_admitted_sessions(AdmittedSessions(ids)).await
-    }
-
-    /// Close sessions whose role-based access has ended: their user no longer
-    /// holds an active role assignment (not expired, not revoked) that grants
-    /// the target. Includes sessions admitted by tickets that require role
-    /// access; other ticket sessions are left to the ticket sweep.
-    pub async fn close_sessions_without_role_access(&self) -> Result<(), WarpgateError> {
-        let open: Vec<(UserSessionId, TargetId, Option<UserId>)> = TargetSession::Entity::find()
-            .join(
-                JoinType::InnerJoin,
-                TargetSession::Relation::UserSession.def(),
-            )
-            .join(JoinType::LeftJoin, TargetSession::Relation::Ticket.def())
-            .filter(TargetSession::Column::Ended.is_null())
-            .filter(
-                Condition::any()
-                    .add(TargetSession::Column::TicketId.is_null())
-                    .add(Ticket::Column::Origin.eq(Ticket::TicketOrigin::RoleAccess)),
-            )
-            .select_only()
-            .column(TargetSession::Column::UserSessionId)
-            .column(TargetSession::Column::TargetId)
-            .column(UserSession::Column::UserId)
-            .into_tuple()
-            .all(&self.db)
-            .await?;
-        let mut allowed: HashMap<UserId, HashSet<TargetId>> = HashMap::new();
-        let mut lost: HashSet<UserSessionId> = HashSet::new();
-        for (session, target, user) in open {
-            // Sessions without a user (e.g. the admin token) are not role-admitted.
-            let Some(user) = user else { continue };
-            if lost.contains(&session) {
-                continue;
-            }
-            let targets = match allowed.entry(user) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    entry.insert(self.config_provider.authorized_target_ids(user).await?)
-                }
-            };
-            if !targets.contains(&target) {
-                lost.insert(session);
-            }
-        }
-        self.close_admitted_sessions(AdmittedSessions(lost.into_iter().collect()))
-            .await
     }
 
     pub async fn new(
@@ -246,7 +240,7 @@ impl Services {
         {
             let login_protection = login_protection.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(3600));
+                let mut interval = db_task_interval(Duration::from_secs(3600));
                 loop {
                     interval.tick().await;
                     if let Err(e) = login_protection.cleanup_expired().await {
@@ -278,6 +272,9 @@ impl Services {
             listener_status: Arc::default(),
             secret_backends,
             post_quantum_policy,
+            pending_closes: PendingCloses::default(),
+            live_streams: LiveStreams::default(),
+            viewer_slots: ViewerSlots::default(),
         };
 
         {
@@ -300,14 +297,65 @@ impl Services {
         {
             let services = services.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(TICKET_EXPIRY_SWEEP_INTERVAL);
+                let mut interval = db_task_interval(TICKET_EXPIRY_SWEEP_INTERVAL);
+                // Role assignments that expired after this point are new to
+                // the next sweep; to the first one, every expired one is.
+                let mut role_expiry_swept_until = None;
                 loop {
                     interval.tick().await;
                     if let Err(error) = services.close_sessions_of_expired_tickets().await {
                         warn!("Failed to close sessions of expired tickets: {error}");
                     }
-                    if let Err(error) = services.close_sessions_without_role_access().await {
-                        warn!("Failed to close sessions without role access: {error}");
+                    let now = OffsetDateTime::now_utc();
+                    match services
+                        .close_sessions_without_role_access(role_expiry_swept_until, now)
+                        .await
+                    {
+                        Ok(()) => role_expiry_swept_until = Some(now),
+                        Err(error) => {
+                            warn!("Failed to close sessions without role access: {error}");
+                        }
+                    }
+                    services.retry_pending_closes().await;
+                }
+            });
+        }
+
+        // Live proxied requests are re-checked when any node reports an access
+        // change, and on every sweep: a role assignment that expires reports
+        // nothing, and a notification can be missed. A task of its own, so that
+        // slow lookups do not hold up the sweep above.
+        {
+            let services = services.clone();
+            let mut notifications = services.cluster.subscribe();
+            tokio::spawn(async move {
+                let mut interval = db_task_interval(TICKET_EXPIRY_SWEEP_INTERVAL);
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {}
+                        msg = notifications.recv() => match msg {
+                            Ok(ClusterNotification::LiveStreamsReauthorize)
+                            | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Ok(_) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    services.reauthorize_live_streams().await;
+                }
+            });
+        }
+
+        // Close live sessions whose row another node's reaper ended while this
+        // node was cut off from the database (see
+        // `State::close_local_sessions_ended_in_db`), on the reaper's cadence.
+        {
+            let state = services.state.clone();
+            tokio::spawn(async move {
+                let mut interval = db_task_interval(REAP_INTERVAL);
+                loop {
+                    interval.tick().await;
+                    if let Err(error) = State::close_local_sessions_ended_in_db(&state).await {
+                        warn!(%error, "Could not reconcile live sessions with the database");
                     }
                 }
             });
@@ -318,7 +366,7 @@ impl Services {
         {
             let services = services.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(APPROVAL_SWEEP_INTERVAL);
+                let mut interval = db_task_interval(APPROVAL_SWEEP_INTERVAL);
                 loop {
                     interval.tick().await;
                     if let Err(error) = services.apply_decided_user_approvals().await {
@@ -398,7 +446,44 @@ impl Services {
             rate_limit_credential_type,
         )
         .await?;
+        self.store_auth_state(session_id, &user, policy, protocol, target_name, remote_ip)
+            .await
+    }
 
+    /// As [`Self::create_auth_state`], for an account another credential
+    /// already proved: nothing is looked up by name, so it works for an
+    /// account whose name fits several too.
+    pub async fn create_auth_state_for_user(
+        &self,
+        session_id: &UserSessionId,
+        user: &User,
+        protocol: Protocol,
+        target_name: &str,
+        supported_credential_types: &[CredentialKind],
+        remote_ip: Option<IpAddr>,
+    ) -> Result<Arc<Mutex<AuthState>>, WarpgateError> {
+        self.login_protection
+            .ensure_account_allowed(remote_ip, user.id)
+            .await?;
+        check_ip_allowed(user.allowed_ip_ranges.as_ref(), remote_ip, &user.username)?;
+        let policy = self
+            .config_provider
+            .get_credential_policy(user.id, supported_credential_types)
+            .await?
+            .ok_or_else(|| WarpgateError::UserNotFound(user.username.clone()))?;
+        self.store_auth_state(session_id, user, policy, protocol, target_name, remote_ip)
+            .await
+    }
+
+    async fn store_auth_state(
+        &self,
+        session_id: &UserSessionId,
+        user: &User,
+        policy: Box<dyn CredentialPolicy + Sync + Send>,
+        protocol: Protocol,
+        target_name: &str,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<Arc<Mutex<AuthState>>, WarpgateError> {
         // Link user session to this node which is gonna hold the auth state
         UserSession::Entity::update_many()
             .col_expr(
@@ -413,13 +498,22 @@ impl Services {
 
         Ok(self.auth_state_store.lock().await.create(
             session_id,
-            &user,
+            user,
             protocol,
             target_name,
             policy,
             remote_ip,
             pre_auth,
         ))
+    }
+
+    /// Ends the unauthenticated phase of the session's connection. For a
+    /// protocol that has a finished login before the session gets its user.
+    /// Idempotent
+    pub async fn login_finished(&self, session_id: &UserSessionId) {
+        if let Some(pre_auth) = self.pre_auth(session_id).await {
+            pre_auth.login_finished();
+        }
     }
 
     /// The unauthenticated phase of a local connection-bound session

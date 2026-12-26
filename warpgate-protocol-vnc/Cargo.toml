@@ -31,4 +31,10 @@ warpgate-desktop-ui = { path = "../warpgate-desktop-ui" }
 warpgate-tls = { path = "../warpgate-tls", default-features = false }
 
 [dev-dependencies]
+sea-orm.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+warpgate-core = { path = "../warpgate-core", features = ["test-util"] }
+warpgate-db-migrations = { path = "../warpgate-db-migrations", features = ["sqlite"] }

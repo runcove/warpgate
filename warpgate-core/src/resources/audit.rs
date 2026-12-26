@@ -473,6 +473,7 @@ mod tests {
             ldap_object_uuid: None,
             allowed_ip_ranges: ranges,
             provider: None,
+            creator_user_id: None,
         }
     }
 

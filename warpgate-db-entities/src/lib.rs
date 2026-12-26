@@ -12,6 +12,7 @@ macro_rules! with_every_entity {
             CertificateRevocation,
             FailedLoginAttempt,
             HttpSession,
+            HttpSsoStamp,
             IpBlock,
             KnownHost,
             KubernetesSession,
@@ -29,6 +30,7 @@ macro_rules! with_every_entity {
             SessionApprovalRequest,
             SshClientKey,
             SsoCredential,
+            StatementKey,
             Target,
             TargetGroup,
             TargetRoleAssignment,
@@ -64,6 +66,15 @@ pub async fn begin_write<C: sea_orm::TransactionTrait>(
     })
     .await
 }
+
+// Not in the list above: the list drives `copy-database`, and these rows are
+// transient (a session close still owed), so they are not copied.
+// Copying the database drops the per-user queue (`PendingUserClose`); a stale row
+// only closes sessions.
+pub mod PendingSessionClose;
+pub mod PendingUserClose;
+// Handoffs live for seconds; copying the database drops them.
+pub mod HttpHandoff;
 
 /// Inserts `model` unless a row with the same `key` exists, which is left as
 /// it is. `OnConflict::do_nothing()` renders `ON DUPLICATE KEY IGNORE` on

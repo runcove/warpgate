@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.31.1-20-g2ad9d52f0-modified"
+    "version": "v0.32.0-426-g9d11e5620-modified"
   },
   "servers": [
     {
@@ -104,6 +104,59 @@
           }
         ],
         "operationId": "close_all_sessions"
+      }
+    },
+    "/hidden-sessions": {
+      "get": {
+        "summary": "Whether `username` (matched ignoring case, as the list's filter) has an\nopen session this caller cannot close: so that a list with nothing\nleft to close is not taken for a user with nothing left open. Always\n`false` for a caller that is not limited. Sessions the user opened\nunder an earlier name count too, and since the list does not show them\nunder this name, they count even if the caller could close them.",
+        "description": "With `target` given (each must be a target the caller created; any\ntarget for a caller that is not limited), only a session this caller\ncannot close that still reaches one of them counts: its target session\nthere is not ended and still carries, or would still be allowed, a\nrequest or connection. Whatever cannot be checked counts as `true`.",
+        "parameters": [
+          {
+            "name": "username",
+            "schema": {
+              "type": "string"
+            },
+            "in": "query",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "target",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              }
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/HiddenSessions"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "get_hidden_sessions"
       }
     },
     "/sessions/{id}": {
@@ -1701,6 +1754,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1790,7 +1853,14 @@
             }
           },
           "400": {
-            "description": ""
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "409": {
             "description": "",
@@ -6074,7 +6144,8 @@
           "blocked_at",
           "expires_at",
           "block_count",
-          "reason"
+          "reason",
+          "is_exempt"
         ],
         "properties": {
           "ip_address": {
@@ -6094,6 +6165,10 @@
           },
           "reason": {
             "type": "string"
+          },
+          "is_exempt": {
+            "type": "boolean",
+            "description": "True when this address is currently on the exempt list, in which\ncase the block is NOT enforced (a stale row can outlive the address\nbeing exempted, or the exempt list changing after it was written)."
           }
         }
       },
@@ -6510,6 +6585,11 @@
             "type": "string",
             "format": "date-time"
           },
+          "last_sso_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Timestamp of the last step-up SSO refresh that stamped this credential.\n`None` if the credential has never been gated on a fresh SSO - either\nstep-up is disabled, the user hasn't reconnected since the feature\nshipped, or the feature is disabled globally."
+          },
           "openssh_public_key": {
             "type": "string"
           }
@@ -6727,6 +6807,19 @@
           }
         ]
       },
+      "HiddenSessions": {
+        "type": "object",
+        "title": "HiddenSessions",
+        "description": "Whether open sessions of a user remain that the caller can neither close\nnor (wholly) see. It names no session and no target.",
+        "required": [
+          "remaining"
+        ],
+        "properties": {
+          "remaining": {
+            "type": "boolean"
+          }
+        }
+      },
       "ImportLdapUsersRequest": {
         "type": "object",
         "title": "ImportLdapUsersRequest",
@@ -6805,7 +6898,7 @@
           },
           "client_ip": {
             "type": "string",
-            "description": "The client IP after applying the X-Forwarded-For trust setting."
+            "description": "The client IP as Warpgate records it: the `client_ip_header` if one is\nconfigured, else the peer. X-Forwarded-For is shown but never used."
           }
         }
       },
@@ -7368,6 +7461,9 @@
           "password_login_mode": {
             "$ref": "#/components/schemas/PasswordLoginMode"
           },
+          "sso_auto_redirect": {
+            "type": "boolean"
+          },
           "mfa_enforcement": {
             "$ref": "#/components/schemas/MfaEnforcement"
           },
@@ -7498,6 +7594,13 @@
             "format": "int32",
             "minimum": 1.0
           },
+          "lp_ip_exempt_cidrs": {
+            "type": "array",
+            "description": "Replaces the whole list; `[]` clears it. Every entry must be a CIDR.",
+            "items": {
+              "type": "string"
+            }
+          },
           "banner": {
             "type": "string"
           },
@@ -7588,6 +7691,7 @@
           "ssh_host_key_verification",
           "ssh_post_quantum_host_key_enabled",
           "password_login_mode",
+          "sso_auto_redirect",
           "mfa_enforcement",
           "mfa_policy_exempt_sso_users",
           "default_credential_policy",
@@ -7617,6 +7721,7 @@
           "lp_preauth_max_connections",
           "lp_preauth_max_connections_per_source",
           "lp_preauth_timeout_seconds",
+          "lp_ip_exempt_cidrs",
           "banner",
           "web_clients_enabled",
           "post_quantum_only_clients",
@@ -7656,6 +7761,9 @@
           },
           "password_login_mode": {
             "$ref": "#/components/schemas/PasswordLoginMode"
+          },
+          "sso_auto_redirect": {
+            "type": "boolean"
           },
           "mfa_enforcement": {
             "$ref": "#/components/schemas/MfaEnforcement"
@@ -7768,6 +7876,13 @@
           "lp_preauth_timeout_seconds": {
             "type": "integer",
             "format": "int32"
+          },
+          "lp_ip_exempt_cidrs": {
+            "type": "array",
+            "description": "CIDR networks whose failed logins never block the address itself.",
+            "items": {
+              "type": "string"
+            }
           },
           "banner": {
             "type": "string"
@@ -9463,6 +9578,39 @@
           },
           "external_host": {
             "type": "string"
+          },
+          "public": {
+            "type": "boolean",
+            "description": "When `true`, the target is served on its own host (`external_host`)\nwithout a Warpgate login. An anonymous visitor is proxied with no\nidentity headers, on a session that is never stored; an API or admin\ntoken is refused with 401. A target that requires admin approval is not\nserved this way, and neither is one with no host of its own. Turning\nthis off ends the requests it let through. Default `false`.",
+            "default": false
+          },
+          "single_websocket": {
+            "type": "boolean",
+            "description": "When `true`, one WebSocket at a time is served on this target,\nwhatever its path: a second signed-in user is refused with 409, and\nthe same user opening another socket replaces the first.",
+            "default": false
+          },
+          "path_allowlist": {
+            "type": "array",
+            "description": "When set, the proxy forwards a request to this target only if its\npath equals one of these entries exactly, byte for byte: nothing is\ndecoded or normalised, so any other spelling is refused with 403. The\nmatch is on the path alone; the query string is ignored. Only GET and\nHEAD are forwarded (a WebSocket upgrade is a GET); any other method is\nrefused with 405. Each entry starts with `/` and holds no `?`, `#`,\n`%` or `//`. Default unset: every path and method is forwarded.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "websocket_paths": {
+            "type": "array",
+            "description": "The only paths a WebSocket upgrade is served on, matched exactly as\n`path_allowlist` is. When `path_allowlist` is set and this is unset, no\nupgrade is served at all, so a route the upstream adds later is refused\nwithout anyone listing it. A path here needs no `path_allowlist` entry;\na plain request to it still does. Same entry rules. Default unset.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "signed_statement": {
+            "type": "boolean",
+            "description": "When `true`, every request Warpgate proxies to this target on a signed-in\nsession carries a short-lived signed statement of who the session is and\nwhen it last did single sign-on (header `x-warpgate-session-freshness`).\nTwo cases get none: a target bound to a host (`external_host` set)\noutside Warpgate's own host and its subdomains (where the session\ncookie is sent), and a ticket session (a ticket is a credential for one\ntarget, not a sign-in).\nThe keys that verify it are published at `/@warpgate/api/statement-keys`.\nDefault `false`.",
+            "default": false
+          },
+          "unix_socket": {
+            "type": "string",
+            "description": "Absolute path of a Unix socket to reach the target through, in place\nof a TCP connection to the host in `url`, which still gives the `Host`\nheader and the scheme. Only served when `http.plain_http_on_loopback`\nis on. At each connection the socket and its directory must be owned\nby the account Warpgate runs as, the directory must not be accessible\nto group or others (mode 0700), and neither may be a symlink. Every\ndirectory above it must be a real directory (the path may not go\nthrough a symlink) owned by root or that account, and writable by\ngroup or others only when root-owned and sticky, as `/tmp` is. For\nWebSocket requests the process serving the socket must also run as\nthat account."
           }
         }
       },
@@ -9847,6 +9995,13 @@
           "jump_host": {
             "type": "string",
             "format": "uuid"
+          },
+          "env": {
+            "type": "object",
+            "description": "Custom environment variables to inject into downstream SSH sessions",
+            "additionalProperties": {
+              "type": "string"
+            }
           }
         }
       },

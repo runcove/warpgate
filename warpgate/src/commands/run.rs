@@ -13,7 +13,6 @@ use tracing::{debug, error, info, warn};
 use warpgate_common::encryption::validate_encryption_config;
 #[cfg(unix)]
 use warpgate_common::helpers::net::raise_open_files_limit;
-use warpgate_common::version::warpgate_version;
 use warpgate_common::{GlobalParams, WarpgateConfig};
 use warpgate_core::db::cleanup_db;
 use warpgate_core::logging::install_database_logger;
@@ -25,6 +24,7 @@ use warpgate_protocol_postgres::PostgresProtocolServer;
 use warpgate_protocol_rdp::RdpProtocolServer;
 use warpgate_protocol_ssh::SSHProtocolServer;
 use warpgate_protocol_vnc::VncProtocolServer;
+use warpgate_version::warpgate_version;
 
 use crate::config::{load_config, watch_config};
 use crate::listener_supervisor::{
@@ -44,7 +44,7 @@ async fn spawn_supervisor(
 ) -> Result<JoinHandle<()>> {
     let params = selector(&config_rx.borrow());
     if params.enabled {
-        if requires_tls && params.tls.is_empty() {
+        if requires_tls && !params.plaintext && params.tls.is_empty() {
             anyhow::bail!("{name} listener: no TLS certificate/key configured");
         }
         validate_tls(&params.tls)
@@ -97,11 +97,66 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
 
     install_database_logger(services.db.clone());
 
+    // Entries naming a user with an SSO or password credential never apply;
+    // say so once, now that the database is available.
+    if let Some(step_up) = &config.store.step_up_interval
+        && let Err(error) =
+            warpgate_core::auth::step_up::warn_exempt_users_with_credentials(&services.db, step_up)
+                .await
+    {
+        warn!(
+            ?error,
+            "Could not check step_up_interval.exempt_users against user credentials"
+        );
+    }
+
+    if let Err(error) = warpgate_core::db::report_usernames_that_clash(&services.db).await {
+        warn!(?error, "Could not check usernames for clashes");
+    }
+
+    if let Err(error) = warpgate_core::db::report_api_token_service_users(
+        &services.db,
+        &config.store.http.api_token_service_users,
+    )
+    .await
+    {
+        warn!(
+            ?error,
+            "Could not check http.api_token_service_users against users and credentials"
+        );
+    }
+
+    if let Err(error) = warpgate_core::db::report_access_role_name_prefixes(
+        &services.db,
+        &config.store.http.access_role_name_prefixes,
+    )
+    .await
+    {
+        warn!(
+            ?error,
+            "Could not check http.access_role_name_prefixes against users"
+        );
+    }
+
+    if let Err(error) = warpgate_core::db::report_names_under_access_role_name_prefixes(
+        &services.db,
+        &config.store.http.access_role_name_prefixes,
+    )
+    .await
+    {
+        warn!(
+            ?error,
+            "Could not check http.access_role_name_prefixes against existing access roles and target groups"
+        );
+    }
+
     // Runs even when the SSH listener is disabled so that the admin UI can
     // manage the keys and other protocols' features relying on them work.
     let keys_path = config.store.ssh.keys_path(params);
     warpgate_protocol_ssh::ensure_host_keys(&services.db, &keys_path).await?;
     warpgate_protocol_ssh::ensure_client_keys(&services.db, &keys_path).await?;
+    // The key that signs session statements, only with an encryption key.
+    warpgate_core::statement_keys::ensure_statement_key(&services.db).await?;
 
     // Encrypt before listeners start
     if warpgate_core::backfill_credential_encryption(&services.db).await?
@@ -154,15 +209,19 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
         });
         let base = base.clone();
         let selector: ConfigSelector<WarpgateConfig> = Arc::new(move |c: &WarpgateConfig| {
+            // Plain HTTP serves no certificate, so none is loaded or watched.
+            let plaintext = c.store.http.plain_http_on_loopback;
             let mut tls = Vec::new();
-            if let Some(pair) =
-                TlsPathPair::new(&base, &c.store.http.certificate, &c.store.http.key)
-            {
-                tls.push(pair);
-            }
-            for sni in &c.store.http.sni_certificates {
-                if let Some(pair) = TlsPathPair::new(&base, &sni.certificate, &sni.key) {
+            if !plaintext {
+                if let Some(pair) =
+                    TlsPathPair::new(&base, &c.store.http.certificate, &c.store.http.key)
+                {
                     tls.push(pair);
+                }
+                for sni in &c.store.http.sni_certificates {
+                    if let Some(pair) = TlsPathPair::new(&base, &sni.certificate, &sni.key) {
+                        tls.push(pair);
+                    }
                 }
             }
             ListenerParams {
@@ -170,6 +229,7 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
                 endpoint: c.store.http.listen.clone(),
                 proxy_protocol: c.store.http.proxy_protocol,
                 tls,
+                plaintext,
             }
         });
         supervisors.push(
@@ -194,6 +254,7 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
                 endpoint: c.store.ssh.listen.clone(),
                 proxy_protocol: c.store.ssh.proxy_protocol,
                 tls: Vec::new(),
+                plaintext: false,
             });
         supervisors.push(
             spawn_supervisor("SSH", false, factory, selector, &config_rx, status_registry).await?,
@@ -224,6 +285,7 @@ pub async fn command(params: &GlobalParams, enable_admin_token: bool) -> Result<
                     tls: TlsPathPair::new(&base, &c.store.$cfg.certificate, &c.store.$cfg.key)
                         .into_iter()
                         .collect(),
+                    plaintext: false,
                 });
             spawn_supervisor($name, true, factory, selector, &config_rx, status_registry).await?
         }};

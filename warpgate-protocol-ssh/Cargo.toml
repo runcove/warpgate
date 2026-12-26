@@ -42,4 +42,12 @@ warpgate-tls = { path = "../warpgate-tls" }
 zeroize = { version = "^1.5", default-features = false }
 
 [dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+# Test-only constructors (`PreAuth::for_test`) and public `Services` fields for
+# the session tests; dev-dependencies only, so normal builds are unchanged.
+warpgate-common = { path = "../warpgate-common", default-features = false, features = ["test-util"] }
+warpgate-common-http = { path = "../warpgate-common-http", default-features = false, features = ["test-util"] }
+warpgate-core = { path = "../warpgate-core", default-features = false, features = ["test-support", "test-util"] }
 warpgate-db-migrations = { path = "../warpgate-db-migrations", features = ["sqlite"] }

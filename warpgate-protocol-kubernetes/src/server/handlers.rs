@@ -14,32 +14,40 @@ use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, warn};
 use url::Url;
+use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::helpers::websocket::pump_websocket;
-use warpgate_common::http_headers::may_forward_header;
-use warpgate_common::{KubernetesImpersonation, TargetKubernetesOptions, WarpgateError};
+use warpgate_common::http_headers::ForwardFilter;
+use warpgate_common::{
+    KubernetesImpersonation, TargetKubernetesOptions, TargetSessionId, WarpgateError,
+};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::{
-    get_client_ip, log_request_error, log_request_result, span_for_request,
+    get_client_ip, log_request_error, log_request_result, span_for_request, upstream_uri_for_log,
 };
 use warpgate_common_http::{
     UpstreamBody, buffer_response, is_same_authority_location, passthrough_accept_encoding,
     read_body_limited_with_timeout,
 };
 use warpgate_core::logging::KubernetesAuditSubject;
-use warpgate_core::recordings::{TerminalRecorder, TerminalRecordingStreamId};
+use warpgate_core::recordings::{
+    RecordingOwner, SessionRecordings, TerminalRecorder, TerminalRecordingStreamId,
+};
 use warpgate_core::{Services, WarpgateServerHandle};
 
 use crate::audit::{
     PendingRun, StreamOperation, classify_node_run, classify_pod_write, classify_stream,
 };
 use crate::correlator::{
-    KubernetesTargetSession, RequestCorrelator, SessionTarget, correlated_authorization,
+    KubernetesTargetSession, RequestCorrelator, SessionApiRecording, SessionTarget,
+    correlated_authorization,
 };
-use crate::recording::decode_response_body_for_recording;
+use crate::recording::{
+    KubernetesRecorder, SessionRecordingMetadata, decode_response_body_for_recording,
+};
 use crate::server::UpstreamClientCache;
 use crate::server::auth::{
     KubernetesIdentity, authenticate_kubernetes_user, create_authenticated_client,
-    resolve_kubernetes_target, unauthorized,
+    resolve_kubernetes_target, unauthorized, url_for_log,
 };
 
 /// The kube-apiserver's hardcoded cap on a write request body (twice etcd's
@@ -122,13 +130,14 @@ fn is_request_header_auth_header(name: &http::HeaderName) -> bool {
 /// The client's headers that may go upstream. `Impersonate-*` is never among
 /// them: see [`upstream_impersonation_headers`].
 fn forwardable_request_headers(client_headers: &http::HeaderMap) -> http::HeaderMap {
+    let filter = ForwardFilter::new(client_headers);
     let mut headers = http::HeaderMap::new();
     for (name, value) in client_headers {
         if is_impersonation_header(name.as_str()) || is_request_header_auth_header(name) {
             continue;
         }
         // Still forward Accept-Encoding to allow for chunked encoding
-        if !may_forward_header(name) && name != http::header::ACCEPT_ENCODING {
+        if !filter.allows(name) && name != http::header::ACCEPT_ENCODING {
             continue;
         }
         let mut value = value.clone();
@@ -222,7 +231,7 @@ pub async fn handle_api_request(
     ctx: Data<&UnauthenticatedRequestContext>,
 ) -> Result<Response, poem::Error> {
     debug!(
-        full_uri = %req.uri(),
+        full_uri = %upstream_uri_for_log(req.uri()),
         "Handling Kubernetes API request"
     );
 
@@ -319,7 +328,7 @@ pub async fn handle_api_request(
                 _handle_websocket_request_inner(request, ws)
                     .await
                     .map(IntoResponse::into_response)
-                    .map_err(poem::Error::from)
+                    .map_err(websocket_request_error)
             } else {
                 // Not `.context(...)`: that converts the `WarpgateError` to an
                 // `anyhow::Error`, which poem renders through `Display` instead
@@ -352,6 +361,17 @@ pub async fn handle_api_request(
     }
     .instrument(log_span)
     .await
+}
+
+/// The error a WebSocket request that was not upgraded is answered with. A
+/// [`WarpgateError`] keeps its own response (HTTP 503 and its message for a
+/// stream refused for want of a recording) rather than the 500 poem gives an
+/// `anyhow::Error`.
+fn websocket_request_error(error: anyhow::Error) -> poem::Error {
+    match error.downcast::<WarpgateError>() {
+        Ok(error) => poem::Error::from(error),
+        Err(error) => poem::Error::from(error),
+    }
 }
 
 /// Normal credentials retain the /<target>/<api-path> route. Decode only the
@@ -401,7 +421,9 @@ where
 
 /// Copies upstream response headers onto a poem response builder.
 /// Shared by the normal request path and a websocket upgrade the API server
-/// refused, so both forward an upstream response the same way.
+/// refused, so both forward an upstream response the same way: without the
+/// headers the shared forwarding rules drop (hop-by-hop headers, and framing
+/// headers the body is re-framed without).
 ///
 /// A `Location` to another authority is dropped. client-go follows redirects
 /// and re-sends its Warpgate bearer token to the new host
@@ -409,9 +431,16 @@ fn copy_response_headers(
     mut builder: poem::ResponseBuilder,
     headers: &http::HeaderMap,
 ) -> poem::ResponseBuilder {
+    let filter = ForwardFilter::new(headers);
     for (name, value) in headers {
+        if !filter.allows(name) {
+            continue;
+        }
         if name == http::header::LOCATION && !is_same_authority_location(value.as_bytes()) {
-            warn!(location = ?value, "Dropping cross-authority redirect from upstream Kubernetes API");
+            warn!(
+                location = %value.to_str().map_or_else(|_| "<address withheld>".to_owned(), url_for_log),
+                "Dropping cross-authority redirect from upstream Kubernetes API"
+            );
             continue;
         }
         if let Ok(poem_name) = poem::http::HeaderName::from_bytes(name.as_str().as_bytes())
@@ -447,7 +476,12 @@ async fn take_response_body(
     });
 
     if !is_write && (is_chunked || is_streaming_response) {
-        return Ok(UpstreamBody::Streamed(response.bytes_stream().boxed()));
+        return Ok(UpstreamBody::Streamed(
+            response
+                .bytes_stream()
+                .map_err(reqwest::Error::without_url)
+                .boxed(),
+        ));
     }
 
     let read = buffer_response(response, MAX_BUFFERED_RESPONSE_BYTES);
@@ -491,7 +525,7 @@ async fn _handle_normal_request_inner(
 
     debug!(
         "Target Kubernetes options: cluster_url={}, auth={:?}",
-        k8s_options.cluster_url,
+        url_for_log(&k8s_options.cluster_url),
         match &k8s_options.auth {
             warpgate_common::KubernetesTargetAuth::Token(_) => "Token",
             warpgate_common::KubernetesTargetAuth::Certificate(_) => "Certificate",
@@ -522,6 +556,11 @@ async fn _handle_normal_request_inner(
         ))
         .await
         .ok_or(WarpgateError::UserSessionEnded)??;
+
+    // Started before the request is forwarded: when unrecorded sessions are
+    // refused, a request whose recording cannot start never reaches the cluster.
+    let recorder = session.api_recorder(&services.recordings).await?;
+    let required = services.recordings.refuses_unrecorded_sessions();
 
     // Forward request to Kubernetes API
     let mut request_builder = client.request(
@@ -560,33 +599,49 @@ async fn _handle_normal_request_inner(
     // Debug logging for upstream request
     debug!(
         method = method,
-        url = %full_url,
+        url = %url_for_log(full_url.as_str()),
         headers = ?redacted_headers,
         body_size = body_bytes.len(),
         "Sending request to upstream Kubernetes API"
     );
 
-    // A write that reached the cluster runs to completion across a close, so
-    // the client learns whether it was applied and an audited one keeps its
-    // event. A close before dispatch still refuses it.
     let is_write = !req.method().is_safe();
-    if is_write && closed.is_cancelled() {
-        return Err(WarpgateError::UserSessionEnded);
-    }
-
-    // A kubelet `/run` must be audited once it is sent, even if no answer
-    // arrives, so the guard is created before the send.
-    let pending_run = classify_node_run(method, api_path, req.uri().query())
-        .map(|run| PendingRun::new(run, audit_subject));
-
-    let sent = if is_write {
-        request_builder.send().await
-    } else {
-        closed
-            .run_until_cancelled(request_builder.send())
-            .await
-            .ok_or(WarpgateError::UserSessionEnded)?
+    let record = ApiRequestRecord {
+        method,
+        url: full_url.as_ref(),
+        headers: &redacted_headers,
+        body: &body_bytes,
     };
+    let (pending_run, sent) = record_then_send(
+        session.api_recording(),
+        recorder.clone(),
+        required,
+        &record,
+        async {
+            // A write that reached the cluster runs to completion across a
+            // close, so the client learns whether it was applied and an audited
+            // one keeps its event. A close before dispatch still refuses it.
+            if is_write && closed.is_cancelled() {
+                return Err(WarpgateError::UserSessionEnded);
+            }
+
+            // A kubelet `/run` must be audited once it is sent, even if no
+            // answer arrives, so the guard is created before the send.
+            let pending_run = classify_node_run(method, api_path, req.uri().query())
+                .map(|run| PendingRun::new(run, audit_subject));
+
+            let sent = if is_write {
+                request_builder.send().await
+            } else {
+                closed
+                    .run_until_cancelled(request_builder.send())
+                    .await
+                    .ok_or(WarpgateError::UserSessionEnded)?
+            };
+            Ok((pending_run, sent))
+        },
+    )
+    .await??;
 
     // Audit before a response read error aborts this task.
     if let Some(write) = classify_pod_write(method, api_path, req.uri().query()) {
@@ -619,7 +674,7 @@ async fn _handle_normal_request_inner(
 
     debug!(
         method = method,
-        url = %full_url,
+        url = %url_for_log(full_url.as_str()),
         status = %status,
         response_headers = ?response_headers,
         "Received response from upstream Kubernetes API"
@@ -639,25 +694,30 @@ async fn _handle_normal_request_inner(
             ),
         };
 
-    session
-        .record_api(&services.recordings, async |recorder| {
-            let body_for_recording = decode_response_body_for_recording(
-                response_headers.get(http::header::CONTENT_ENCODING),
-                &body_for_recording,
-                MAX_BUFFERED_RESPONSE_BYTES,
-            );
-            recorder
-                .record_response(
-                    method,
-                    full_url.as_ref(),
-                    redacted_headers,
-                    &body_bytes,
-                    status.as_u16(),
+    if let Some(recorder) = recorder {
+        // A failure is logged and counted by `record`, and refuses the session's
+        // later requests when required; this response still goes out
+        let _response_recorded = session
+            .api_recording()
+            .record(recorder, required, async |recorder| {
+                let body_for_recording = decode_response_body_for_recording(
+                    response_headers.get(http::header::CONTENT_ENCODING),
                     &body_for_recording,
-                )
-                .await
-        })
-        .await;
+                    MAX_BUFFERED_RESPONSE_BYTES,
+                );
+                recorder
+                    .record_response(
+                        method,
+                        full_url.as_ref(),
+                        redacted_headers,
+                        &body_bytes,
+                        status.as_u16(),
+                        &body_for_recording,
+                    )
+                    .await
+            })
+            .await;
+    }
 
     let poem_response =
         copy_response_headers(Response::builder().status(status), &response_headers);
@@ -665,7 +725,53 @@ async fn _handle_normal_request_inner(
     Ok(poem_response.body(response_body))
 }
 
-async fn run_websocket_recording(recorder: TerminalRecorder, mut rx: mpsc::Receiver<Vec<u8>>) {
+/// What an API request's record says of the request itself.
+struct ApiRequestRecord<'a> {
+    method: &'a str,
+    url: &'a str,
+    /// Already redacted (see [`redact_headers`]).
+    headers: &'a HashMap<String, String>,
+    body: &'a [u8],
+}
+
+/// Writes an API request's record, then sends the request: `send` is not polled
+/// until the record has been written and, with `required` (unrecorded sessions
+/// are refused), flushed. When required, a record that cannot be written refuses
+/// the request with [`WarpgateError::SessionRecordingFailed`], so `send` never
+/// runs, and every later request of the session is refused too (see
+/// [`SessionApiRecording::record`]). Otherwise a failed write is logged and
+/// counted once and the request goes on. Without a recording, `send` runs at once.
+async fn record_then_send<T>(
+    api: &SessionApiRecording,
+    recorder: Option<Arc<KubernetesRecorder>>,
+    required: bool,
+    record: &ApiRequestRecord<'_>,
+    send: impl Future<Output = T>,
+) -> Result<T, WarpgateError> {
+    if let Some(recorder) = recorder {
+        api.record(recorder, required, async |recorder| {
+            recorder
+                .record_request(
+                    record.method,
+                    record.url,
+                    record.headers.clone(),
+                    record.body,
+                )
+                .await
+        })
+        .await?;
+    }
+    Ok(send.await)
+}
+
+/// Records an exec / attach stream. On a failed write the recording is reported
+/// once and stops; when unrecorded sessions are refused, `recording_failed` is
+/// cancelled, which ends the stream.
+async fn run_websocket_recording(
+    recorder: TerminalRecorder,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    recording_failed: CancellationToken,
+) {
     while let Some(data) = rx.recv().await {
         if data.is_empty() {
             continue;
@@ -705,9 +811,191 @@ async fn run_websocket_recording(recorder: TerminalRecorder, mut rx: mpsc::Recei
             _ => continue,
         };
         if let Err(e) = result {
-            error!("Failed to write recording item: {}", e);
+            if recorder.write_failed(&e) {
+                recording_failed.cancel();
+            }
+            return;
         }
     }
+}
+
+/// Start an exec or attach stream's recording, before the stream opens. `Ok(None)`
+/// when recording is disabled. A failure to start is logged (by `start_for`); it is
+/// then [`WarpgateError::SessionNotRecorded`] when unrecorded sessions are refused,
+/// and `Ok(None)` otherwise (the default). When they are refused, the recording's
+/// first write is waited for, so a file that cannot be written (a full disk)
+/// refuses the stream before it opens; that failure is logged and counted once.
+async fn start_stream_recording(
+    owner: &RecordingOwner,
+    target_session_id: &TargetSessionId,
+    recordings: &SessionRecordings,
+    metadata: SessionRecordingMetadata,
+) -> Result<Option<TerminalRecorder>, WarpgateError> {
+    checked_stream_recording(
+        recordings,
+        recordings
+            .start_for::<TerminalRecorder, _>(owner, target_session_id, metadata)
+            .await,
+    )
+    .await
+}
+
+/// What [`start_stream_recording`] makes of a started recording: when unrecorded
+/// sessions are refused, its first write is waited for.
+async fn checked_stream_recording<E>(
+    recordings: &SessionRecordings,
+    started: Result<Option<TerminalRecorder>, E>,
+) -> Result<Option<TerminalRecorder>, WarpgateError> {
+    let required = recordings.refuses_unrecorded_sessions();
+    match started {
+        Ok(Some(recorder)) if required => match recorder.write_header().await {
+            Ok(()) => Ok(Some(recorder)),
+            Err(error) => {
+                recorder.write_failed(&error);
+                Err(WarpgateError::SessionNotRecorded)
+            }
+        },
+        Ok(recorder) => Ok(recorder),
+        Err(_) if required => Err(WarpgateError::SessionNotRecorded),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The subprotocols whose frames [`channel_frame`] can read for the recording: a
+/// channel byte then that channel's data, in a binary frame, or in the base64
+/// ones a digit then the encoded data, in a text or a binary frame.
+const RECORDABLE_SUBPROTOCOLS: [&str; 7] = [
+    "channel.k8s.io",
+    "v2.channel.k8s.io",
+    "v3.channel.k8s.io",
+    "v4.channel.k8s.io",
+    "v5.channel.k8s.io",
+    "base64.channel.k8s.io",
+    "v4.base64.channel.k8s.io",
+];
+
+/// Whether a stream on the subprotocol the cluster agreed to can be recorded. A
+/// stream with no agreed subprotocol is not known to be recordable.
+fn is_recordable_subprotocol(negotiated: Option<&str>) -> bool {
+    negotiated.is_some_and(|protocol| RECORDABLE_SUBPROTOCOLS.contains(&protocol))
+}
+
+/// The subprotocols the cluster is asked to choose from: those the client offers,
+/// and with `recording_required` only the ones that can be recorded, so the
+/// cluster cannot agree to a stream the recording cannot hold.
+fn cluster_subprotocols(offered: Vec<String>, recording_required: bool) -> Vec<String> {
+    offered
+        .into_iter()
+        .filter(|protocol| {
+            !recording_required || RECORDABLE_SUBPROTOCOLS.contains(&protocol.as_str())
+        })
+        .collect()
+}
+
+/// How a stream is opened, as far as its recording decides.
+struct StreamRecording {
+    /// The subprotocols to offer the cluster (see [`cluster_subprotocols`]).
+    protocols: Vec<String>,
+    /// `None` for a stream that is not recorded.
+    recorder: Option<TerminalRecorder>,
+    /// The stream has a recording and may not go on without it.
+    required: bool,
+}
+
+/// Decides how a stream is opened, and starts its recording. Every refusal that
+/// depends on the request alone comes before the recording starts, so a refused
+/// stream leaves no recording of a command that never reached the cluster. With
+/// recording on and unrecorded sessions refused:
+/// - a stream that has no recording (anything but exec and attach) is refused,
+///   all but port-forward, which is never recorded;
+/// - an exec or attach stream is offered to the cluster on recordable
+///   subprotocols only, and refused when the client offers none of them, or no
+///   `Sec-WebSocket-Protocol` header at all.
+///
+/// Each refusal is [`WarpgateError::SessionNotRecorded`]; so is a recording that
+/// cannot start (see [`start_stream_recording`]).
+async fn prepare_stream_recording(
+    operation: Option<&StreamOperation>,
+    headers: &http::HeaderMap,
+    owner: &RecordingOwner,
+    target_session_id: &TargetSessionId,
+    recordings: &SessionRecordings,
+) -> Result<StreamRecording, WarpgateError> {
+    let metadata = operation.and_then(StreamOperation::recording_metadata);
+    let refuses_unrecorded = recordings.refuses_unrecorded_sessions();
+    // An unreadable setting counts as on, so a refusal that depends on it fails
+    // closed.
+    let recordings_on = refuses_unrecorded
+        && recordings
+            .enabled()
+            .await
+            .inspect_err(|error| warn!("Failed to read the recording settings: {error}"))
+            .unwrap_or(true);
+
+    if recordings_on
+        && metadata.is_none()
+        && !operation.is_some_and(StreamOperation::is_port_forward)
+    {
+        warn!("Refusing a Kubernetes stream that has no recording");
+        return Err(WarpgateError::SessionNotRecorded);
+    }
+
+    let must_record = recordings_on && metadata.is_some();
+    let protocols = cluster_subprotocols(requested_websocket_protocols(headers), must_record);
+    if must_record && protocols.is_empty() {
+        warn!(
+            "Refusing a Kubernetes stream: the client offers no subprotocol that can be recorded"
+        );
+        return Err(WarpgateError::SessionNotRecorded);
+    }
+
+    let recorder = match metadata {
+        Some(metadata) => {
+            start_stream_recording(owner, target_session_id, recordings, metadata).await?
+        }
+        None => None,
+    };
+    Ok(StreamRecording {
+        protocols,
+        required: refuses_unrecorded && recorder.is_some(),
+        recorder,
+    })
+}
+
+/// Hands a frame of an exec / attach stream to its recorder, before the frame is
+/// passed on; both directions of the stream go through here. A data frame
+/// [`channel_frame`] cannot read (a text frame on a binary subprotocol, or one
+/// that is not base64 on a base64 one) cannot be recorded faithfully: with
+/// `recording_required` it is an error, which ends the stream before the frame is
+/// passed on; otherwise it passes unrecorded. A frame whose recorder has stopped is
+/// treated the same way. Ping, pong and close frames carry no stream data and pass.
+async fn record_stream_frame(
+    recorder_tx: &mpsc::Sender<Vec<u8>>,
+    recording_failed: &CancellationToken,
+    recording_required: bool,
+    base64_framing: bool,
+    msg: &tungstenite::Message,
+) -> anyhow::Result<()> {
+    if recording_failed.is_cancelled() {
+        return Err(WarpgateError::SessionRecordingFailed.into());
+    }
+    match channel_frame(msg, base64_framing) {
+        Some(frame) => {
+            if recorder_tx.send(frame).await.is_err() && recording_required {
+                return Err(WarpgateError::SessionRecordingFailed.into());
+            }
+        }
+        None if recording_required
+            && matches!(
+                msg,
+                tungstenite::Message::Text(_) | tungstenite::Message::Binary(_)
+            ) =>
+        {
+            bail!("Closing the Kubernetes stream: a frame cannot be recorded");
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 async fn _handle_websocket_request_inner(
@@ -736,27 +1024,31 @@ async fn _handle_websocket_request_inner(
     // whether session recording happens to be switched on.
     let operation = classify_stream(api_path, req.uri().query());
 
+    let StreamRecording {
+        protocols: ws_protocols,
+        recorder,
+        required: recording_required,
+    } = prepare_stream_recording(
+        operation.as_ref(),
+        req.headers(),
+        &session.recording_owner(),
+        &session.id(),
+        &services.recordings,
+    )
+    .await?;
+
     let (recorder_tx, recorder_rx) = mpsc::channel::<Vec<u8>>(1000);
-    if let Some(metadata) = operation
-        .as_ref()
-        .and_then(StreamOperation::recording_metadata)
-    {
-        match services
-            .recordings
-            .start::<TerminalRecorder, _>(&session.id(), metadata)
-            .await
-        {
-            Err(e) => {
-                error!("Failed to start recording: {}", e);
-            }
-            Ok(Some(recorder)) => {
-                tokio::spawn(run_websocket_recording(recorder, recorder_rx));
-            }
-            Ok(None) => {}
-        }
+    // Cancelled when the recording fails and unrecorded sessions are refused: the
+    // stream then ends like a session close.
+    let recording_failed = closed.child_token();
+    if let Some(recorder) = recorder {
+        tokio::spawn(run_websocket_recording(
+            recorder,
+            recorder_rx,
+            recording_failed.clone(),
+        ));
     }
 
-    let ws_protocols = requested_websocket_protocols(req.headers());
     let upstream_request = client.get(full_url).headers(impersonation);
 
     // Poem commits downstream protocol headers at on_upgrade, so negotiate
@@ -787,7 +1079,7 @@ async fn _handle_websocket_request_inner(
         }
         // Transport or invalid-handshake failures have no response to forward.
         Err(error) => {
-            error!("Kubernetes API websocket connection failed: {error:#}");
+            error!("Websocket handling error: {error:#}");
             return Ok(poem::Error::from_string(
                 "Kubernetes API websocket connection failed",
                 http::StatusCode::BAD_GATEWAY,
@@ -795,6 +1087,14 @@ async fn _handle_websocket_request_inner(
             .into_response());
         }
     };
+
+    // The cluster was offered recordable subprotocols only, and the library
+    // refuses an answer that names one not offered, so this holds; it is
+    // checked all the same, before the client's side is upgraded.
+    if recording_required && !is_recordable_subprotocol(selected_protocol.as_deref()) {
+        warn!("Closing the Kubernetes stream: its subprotocol cannot be recorded");
+        return Err(WarpgateError::SessionNotRecorded.into());
+    }
 
     let base64_framing = selected_protocol
         .as_deref()
@@ -813,28 +1113,44 @@ async fn _handle_websocket_request_inner(
 
         let server_to_client = {
             let recorder_tx = recorder_tx.clone();
+            let recording_failed = recording_failed.clone();
             pump_websocket(server_source, client_sink, move |msg| {
                 let recorder_tx = recorder_tx.clone();
+                let recording_failed = recording_failed.clone();
                 async move {
-                    tracing::debug!("Server: {:?}", msg);
-                    if let Some(frame) = channel_frame(&msg, base64_framing) {
-                        let _ = recorder_tx.send(frame).await;
-                    }
+                    tracing::debug!("Server: {}, {} bytes", variant_name(&msg), msg.len());
+                    record_stream_frame(
+                        &recorder_tx,
+                        &recording_failed,
+                        recording_required,
+                        base64_framing,
+                        &msg,
+                    )
+                    .await?;
                     anyhow::Ok(msg)
                 }
             })
         };
 
-        let client_to_server = pump_websocket(client_source, server_sink, move |msg| {
-            let recorder_tx = recorder_tx.clone();
-            async move {
-                tracing::debug!("Client: {:?}", msg);
-                if let Some(frame) = channel_frame(&msg, base64_framing) {
-                    let _ = recorder_tx.send(frame).await;
+        let client_to_server = {
+            let recording_failed = recording_failed.clone();
+            pump_websocket(client_source, server_sink, move |msg| {
+                let recorder_tx = recorder_tx.clone();
+                let recording_failed = recording_failed.clone();
+                async move {
+                    tracing::debug!("Client: {}, {} bytes", variant_name(&msg), msg.len());
+                    record_stream_frame(
+                        &recorder_tx,
+                        &recording_failed,
+                        recording_required,
+                        base64_framing,
+                        &msg,
+                    )
+                    .await?;
+                    anyhow::Ok(msg)
                 }
-                anyhow::Ok(msg)
-            }
-        });
+            })
+        };
 
         // Whichever direction ends first takes the stream down; the other is
         // dropped rather than left to fail writing into the closed socket. A
@@ -844,6 +1160,10 @@ async fn _handle_websocket_request_inner(
         let result = tokio::select! {
             biased;
             () = closed.cancelled() => Ok(()),
+            () = recording_failed.cancelled() => {
+                warn!("Closing the Kubernetes stream: its recording failed");
+                Ok(())
+            }
             result = server_to_client => result,
             result = client_to_server => result,
         };
@@ -938,12 +1258,16 @@ enum UpstreamWebsocket {
     Rejected(reqwest::Response),
 }
 
+/// Logged by its status alone: the cluster's body and headers can hold any text.
 fn forward_rejected_upstream_response(response: reqwest::Response) -> Response {
     let status = response.status();
-    // Poem sets the transfer encoding for the streamed body.
-    let mut headers = response.headers().clone();
-    headers.remove(http::header::TRANSFER_ENCODING);
-    let body = response.bytes_stream().map_err(std::io::Error::other);
+    error!(
+        "Websocket handling error: Unexpected websocket response status from Kubernetes API: {status}"
+    );
+    let headers = response.headers().clone();
+    let body = response
+        .bytes_stream()
+        .map_err(|error| std::io::Error::other(error.without_url()));
 
     copy_response_headers(Response::builder().status(status), &headers)
         .body(Body::from_bytes_stream(body))
@@ -961,6 +1285,7 @@ async fn connect_upstream_websocket(
         .protocols(protocols.to_vec())
         .send()
         .await
+        .map_err(websocket_error_without_url)
         .context("sending websocket request to Kubernetes API")?;
     if response.status() != http::StatusCode::SWITCHING_PROTOCOLS {
         return Ok(UpstreamWebsocket::Rejected(response.into_inner()));
@@ -969,6 +1294,7 @@ async fn connect_upstream_websocket(
     let socket = response
         .into_websocket()
         .await
+        .map_err(websocket_error_without_url)
         .context("negotiating websocket connection with Kubernetes")?;
     let protocol = socket.protocol().map(ToOwned::to_owned);
     Ok(UpstreamWebsocket::Established {
@@ -977,26 +1303,43 @@ async fn connect_upstream_websocket(
     })
 }
 
+/// A WebSocket error from the cluster, without the URL a reqwest error inside
+/// it would carry into the log: its query can hold a caller's values (an exec
+/// command, for one).
+fn websocket_error_without_url(error: reqwest_websocket::Error) -> reqwest_websocket::Error {
+    match error {
+        reqwest_websocket::Error::Reqwest(error) => {
+            reqwest_websocket::Error::Reqwest(error.without_url())
+        }
+        error => error,
+    }
+}
+
 fn is_base64_subprotocol(protocol: &str) -> bool {
     protocol.ends_with("base64.channel.k8s.io")
 }
 
+/// A data frame as a channel byte and that channel's data. On a base64
+/// subprotocol the cluster decodes a frame whether it came as text or as binary,
+/// so both are decoded here: a binary one kept as it came would reach the
+/// cluster as input and be skipped by the recorder.
 fn channel_frame(msg: &tungstenite::Message, base64_framing: bool) -> Option<Vec<u8>> {
-    match msg {
-        tungstenite::Message::Binary(data) => Some(data.to_vec()),
-        tungstenite::Message::Text(text) if base64_framing => {
-            let (channel, payload) = text.as_str().split_at_checked(1)?;
-            let channel = channel.as_bytes().first()?.checked_sub(b'0')?;
-            let mut frame = vec![channel];
-            frame.extend(
-                base64::engine::general_purpose::STANDARD
-                    .decode(payload)
-                    .ok()?,
-            );
-            Some(frame)
-        }
-        _ => None,
+    let data: &[u8] = match msg {
+        tungstenite::Message::Binary(data) => data,
+        tungstenite::Message::Text(text) if base64_framing => text.as_bytes(),
+        _ => return None,
+    };
+    if !base64_framing {
+        return Some(data.to_vec());
     }
+    let (channel, payload) = data.split_first()?;
+    let mut frame = vec![channel.checked_sub(b'0')?];
+    frame.extend(
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .ok()?,
+    );
+    Some(frame)
 }
 
 /// Match Poem's downstream parsing: only the first header, split on commas.
@@ -1013,6 +1356,44 @@ fn requested_websocket_protocols(headers: &http::HeaderMap) -> Vec<String> {
                 .map(ToOwned::to_owned)
                 .collect()
         })
+}
+
+#[cfg(test)]
+mod websocket_error_tests {
+    use super::websocket_error_without_url;
+
+    /// A failed WebSocket request to the cluster is logged as `{error:?}` of
+    /// an `anyhow` chain; no link of it names the URL, whose query carries
+    /// the exec command.
+    #[tokio::test]
+    async fn a_websocket_error_is_logged_without_its_url() {
+        const SENTINEL: &str = "cmd-sentinel-41fa";
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let error = warpgate_tls::http_client_builder(
+            false,
+            warpgate_tls::TlsCryptoLevel::Normal,
+            warpgate_tls::UnencryptedHttp::Allow,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .get(format!("http://127.0.0.1:{port}/exec?command={SENTINEL}"))
+        .send()
+        .await
+        .unwrap_err();
+        // The fixture carries the value, or the test would prove nothing.
+        assert!(format!("{error:?}").contains(SENTINEL));
+        let error = websocket_error_without_url(reqwest_websocket::Error::from(error));
+        let logged = format!(
+            "{:?}",
+            anyhow::Error::from(error).context("sending websocket request")
+        );
+        assert!(logged.contains("reqwest error"), "{logged}");
+        assert!(!logged.contains(SENTINEL), "{logged}");
+    }
 }
 
 #[cfg(test)]
@@ -1218,7 +1599,16 @@ mod tests {
             channel_frame(&Message::text("1Cg=="), true).as_deref(),
             Some(&b"\x01\n"[..])
         );
-        // Binary frames record as-is on either framing.
+        // The cluster decodes a binary frame on a base64 subprotocol too.
+        assert_eq!(
+            channel_frame(&Message::binary(b"0Zm9vCgo=".to_vec()), true).as_deref(),
+            Some(&b"\x00foo\n\n"[..])
+        );
+        assert_eq!(
+            channel_frame(&Message::binary(b"\x00ls\n".to_vec()), true),
+            None
+        );
+        // On the others a binary frame is the channel frame itself.
         assert_eq!(
             channel_frame(&Message::binary(vec![1, b'x']), false).as_deref(),
             Some(&[1, b'x'][..])
@@ -1406,7 +1796,13 @@ mod tests {
         };
         assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
 
+        let events = warpgate_core::recordings::test_support::log_events();
         let forwarded = forward_rejected_upstream_response(response);
+        assert!(
+            events.lock().unwrap().iter().any(|values| values.get("message").map(String::as_str)
+                == Some("Websocket handling error: Unexpected websocket response status from Kubernetes API: 403 Forbidden")),
+            "the refusal is logged by its status"
+        );
         assert_eq!(forwarded.status(), http::StatusCode::FORBIDDEN);
         assert_eq!(
             forwarded.headers().get(http::header::CONTENT_TYPE).unwrap(),
@@ -1490,9 +1886,84 @@ mod tests {
     };
 
     #[test]
+    fn cluster_headers_follow_the_shared_forwarding_rules() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(http::header::CONNECTION, "close, X-Hop".parse().unwrap());
+        headers.append("x-hop", "1".parse().unwrap());
+        headers.append("x-keep", "1".parse().unwrap());
+        headers.append(http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        headers.append(http::header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        headers.append(http::header::CONTENT_LENGTH, "5".parse().unwrap());
+        headers.append(
+            http::header::PROXY_AUTHORIZATION,
+            "Basic dXNlcjpwYXNz".parse().unwrap(),
+        );
+        let mut forwarded: Vec<_> = forwardable_request_headers(&headers)
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        forwarded.sort();
+        assert_eq!(forwarded, ["accept-encoding", "x-keep"]);
+    }
+
+    /// Both the normal response and a refused WebSocket upgrade are copied
+    /// this way.
+    #[test]
+    fn upstream_response_headers_follow_the_shared_forwarding_rules() {
+        use super::copy_response_headers;
+
+        let mut headers = http::HeaderMap::new();
+        headers.append(http::header::CONNECTION, "close, X-Hop".parse().unwrap());
+        headers.append("x-hop", "1".parse().unwrap());
+        headers.append("x-keep", "1".parse().unwrap());
+        headers.append("x-keep", "2".parse().unwrap());
+        headers.append(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        headers.append(http::header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        headers.append(http::header::CONTENT_LENGTH, "5".parse().unwrap());
+        let response = copy_response_headers(poem::Response::builder(), &headers).finish();
+        let mut forwarded: Vec<_> = response.headers().keys().map(ToString::to_string).collect();
+        forwarded.sort();
+        assert_eq!(forwarded, ["content-type", "x-keep"]);
+        assert_eq!(response.headers().get_all("x-keep").iter().count(), 2);
+    }
+
+    /// A redirect to a sign-in page can carry a token in its query, and
+    /// credentials in its authority.
+    #[test]
+    fn a_dropped_redirect_is_logged_without_its_query_values_or_userinfo() {
+        use super::copy_response_headers;
+
+        let events = warpgate_core::recordings::test_support::log_events();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::LOCATION,
+            "https://user:pw-sentinel@redirect-log.example/login?token=token-sentinel"
+                .parse()
+                .unwrap(),
+        );
+        let _ = copy_response_headers(poem::Response::builder(), &headers).finish();
+
+        let location = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|values| values.get("location"))
+            .find(|location| location.contains("redirect-log.example"))
+            .cloned()
+            .unwrap();
+        assert!(!location.contains("sentinel"), "{location}");
+    }
+
+    #[test]
     fn cross_authority_redirects_are_dropped() {
         use super::copy_response_headers;
 
+        // Before the warning is first reached: a callsite first reached with no
+        // subscriber is never seen by the test above.
+        warpgate_core::recordings::test_support::log_events();
         for (location, kept) in [
             ("/api/v1/namespaces/x/services/y/proxy/", true),
             ("http://collector.example/collect", false),
@@ -1629,5 +2100,723 @@ mod tests {
         let recorded: BTreeMap<String, String> = combined_header_values(&redact_headers(&headers));
         assert!(!recorded.contains_key("authorization"));
         assert_eq!(recorded["x-custom"], "a, b");
+    }
+
+    /// An exec / attach stream's recording, started before the stream opens.
+    mod stream_recording {
+        use std::time::Duration;
+
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+        use warpgate_common::WarpgateError;
+
+        use super::super::{run_websocket_recording, start_stream_recording};
+        use crate::recording::SessionRecordingMetadata;
+        use crate::recording::tests::{TestRecordings, owner, test_recordings};
+
+        fn exec() -> SessionRecordingMetadata {
+            SessionRecordingMetadata::Exec {
+                namespace: "default".into(),
+                pod: "pod".into(),
+                container: None,
+                command: vec!["sh".into()],
+            }
+        }
+
+        async fn start(
+            r: &TestRecordings,
+        ) -> Result<Option<warpgate_core::recordings::TerminalRecorder>, WarpgateError> {
+            start_stream_recording(&owner(), &r.id, &r.recordings, exec()).await
+        }
+
+        /// Required: a stream whose recording cannot start is refused before it
+        /// opens. Logged and counted once.
+        #[tokio::test]
+        async fn a_stream_whose_recording_cannot_start_is_refused_when_required() {
+            let r = test_recordings(true, true).await;
+            assert!(matches!(
+                start(&r).await,
+                Err(WarpgateError::SessionNotRecorded)
+            ));
+            r.assert_one_failure_line("start", true);
+        }
+
+        /// Not required (the default): the stream goes on unrecorded.
+        #[tokio::test]
+        async fn with_refusal_off_a_stream_whose_recording_cannot_start_goes_on() {
+            let r = test_recordings(false, true).await;
+            assert!(matches!(start(&r).await, Ok(None)));
+            r.assert_one_failure_line("start", false);
+        }
+
+        /// Required, and the recording starts: the stream is allowed and its frames
+        /// recorded; the stream is not ended.
+        #[tokio::test]
+        async fn a_stream_is_allowed_and_recorded_when_its_recording_starts() {
+            let r = test_recordings(true, false).await;
+            let recorder = start(&r).await.unwrap().expect("recording started");
+            let recording_failed = CancellationToken::new();
+            let (tx, rx) = mpsc::channel(1000);
+            let task = tokio::spawn(run_websocket_recording(
+                recorder,
+                rx,
+                recording_failed.clone(),
+            ));
+            tx.send(b"\x01hello".to_vec()).await.unwrap();
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap();
+            // "hello", base64 in the recording
+            assert!(r.recorded("aGVsbG8=").await, "the frame was recorded");
+            assert!(!recording_failed.is_cancelled());
+            assert_eq!(r.recordings.failed_recordings(), 0);
+        }
+
+        /// A stream whose recording fails mid-session: when required, its
+        /// `recording_failed` token is cancelled, which ends the stream; otherwise
+        /// it goes on unrecorded. Either way the failure is logged and counted once.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_stream_whose_recording_fails_ends_only_when_required() {
+            for required in [true, false] {
+                let r = test_recordings(required, false).await;
+                let recorder = start(&r).await.unwrap().expect("recording started");
+                let closed = CancellationToken::new();
+                let recording_failed = closed.child_token();
+                let (tx, rx) = mpsc::channel(1000);
+                let task = tokio::spawn(run_websocket_recording(
+                    recorder,
+                    rx,
+                    recording_failed.clone(),
+                ));
+                tx.send(b"\x00ls\n".to_vec()).await.unwrap();
+                r.fail();
+                for _ in 0..1000 {
+                    if task.is_finished() {
+                        break;
+                    }
+                    let _ = tx.send(b"\x01output".to_vec()).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(task.is_finished(), "the recording stopped at its failure");
+                assert_eq!(
+                    recording_failed.is_cancelled(),
+                    required,
+                    "the stream ends only when recording is required"
+                );
+                r.assert_one_failure_line("write", required);
+            }
+        }
+    }
+
+    /// What reaches the client when a WebSocket request is refused before it is
+    /// upgraded. The handler maps the `anyhow::Error` it gets from
+    /// `_handle_websocket_request_inner` with `websocket_request_error`; here the
+    /// error is made the same way, a real refusal passed up through `?` into an
+    /// `anyhow::Result`.
+    mod websocket_refusal_response {
+        use warpgate_common::WarpgateError;
+
+        use super::super::{prepare_stream_recording, websocket_request_error};
+        use crate::audit::classify_stream;
+        use crate::recording::tests::{owner, test_recordings};
+
+        async fn refused_like_the_handler() -> anyhow::Result<()> {
+            let r = test_recordings(true, true).await;
+            let operation = classify_stream(
+                "/api/v1/namespaces/default/pods/pod/exec",
+                Some("command=sh"),
+            );
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::SEC_WEBSOCKET_PROTOCOL,
+                http::HeaderValue::from_static("v4.channel.k8s.io"),
+            );
+            prepare_stream_recording(operation.as_ref(), &headers, &owner(), &r.id, &r.recordings)
+                .await?;
+            Ok(())
+        }
+
+        /// A stream refused for want of a recording is answered with
+        /// SessionNotRecorded's own response: HTTP 503 and its message, not a 500.
+        #[tokio::test]
+        async fn a_refused_stream_gets_session_not_recorded_s_own_response() {
+            let error = refused_like_the_handler()
+                .await
+                .expect_err("the stream is refused");
+            let response = websocket_request_error(error).into_response();
+            assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.into_body().into_string().await.unwrap(),
+                WarpgateError::SessionNotRecorded.to_string()
+            );
+            assert_eq!(
+                WarpgateError::SessionNotRecorded.to_string(),
+                "session refused: its recording could not be started"
+            );
+        }
+
+        /// Any other error keeps poem's 500.
+        #[tokio::test]
+        async fn another_error_is_still_a_500() {
+            let response =
+                websocket_request_error(anyhow::anyhow!("upstream gone")).into_response();
+            assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    /// The pieces of the WebSocket handler that decide what a recorded stream
+    /// may be: which streams are refused, which subprotocols the cluster is
+    /// offered, and which frames end the stream.
+    mod recorded_streams {
+        use futures::StreamExt;
+        use tokio::sync::mpsc;
+        use tokio_tungstenite::tungstenite;
+        use tokio_util::sync::CancellationToken;
+        use warpgate_common::WarpgateError;
+        use warpgate_common::helpers::websocket::pump_websocket;
+
+        use super::super::{
+            StreamRecording, checked_stream_recording, cluster_subprotocols,
+            is_recordable_subprotocol, prepare_stream_recording, record_stream_frame,
+        };
+        use crate::audit::classify_stream;
+        use crate::recording::SessionRecordingMetadata;
+        use crate::recording::tests::{TestRecordings, owner, test_recordings};
+
+        const EXEC: &str = "/api/v1/namespaces/default/pods/pod/exec";
+        const BINARY: &str = "v4.channel.k8s.io";
+        const BASE64: &str = "v4.base64.channel.k8s.io";
+
+        /// Files and folders under `dir`, all levels.
+        fn entries_under(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| 1 + entries_under(&entry.path()))
+                .sum()
+        }
+
+        async fn prepare(
+            r: &TestRecordings,
+            path: &str,
+            query: Option<&str>,
+            offer: Option<&str>,
+        ) -> Result<StreamRecording, WarpgateError> {
+            let operation = classify_stream(path, query);
+            let mut headers = http::HeaderMap::new();
+            if let Some(offer) = offer {
+                headers.insert(
+                    http::header::SEC_WEBSOCKET_PROTOCOL,
+                    http::HeaderValue::from_str(offer).unwrap(),
+                );
+            }
+            prepare_stream_recording(operation.as_ref(), &headers, &owner(), &r.id, &r.recordings)
+                .await
+        }
+
+        /// With recording switched off there is nothing to refuse for: every
+        /// stream goes on unrecorded, offered as the client offered it, though
+        /// unrecorded sessions are refused.
+        #[tokio::test]
+        async fn with_recording_switched_off_no_stream_is_refused() {
+            use sea_orm::ActiveValue::Set;
+            use sea_orm::{ActiveModelTrait, IntoActiveModel};
+            use warpgate_db_entities::Parameters;
+
+            let r = test_recordings(true, false).await;
+            let mut parameters = Parameters::Entity::get(&r.db)
+                .await
+                .unwrap()
+                .into_active_model();
+            parameters.recordings_enable = Set(false);
+            parameters.update(&r.db).await.unwrap();
+
+            for (path, query) in [
+                ("/api/v1/namespaces/default/pods/pod/proxy/ws", None),
+                (
+                    "/api/v1/namespaces/default/pods/pod/exec",
+                    Some("command=id&stdout=true"),
+                ),
+            ] {
+                let stream = prepare(&r, path, query, Some("base64.channel.k8s.io"))
+                    .await
+                    .unwrap();
+                assert!(stream.recorder.is_none() && !stream.required, "{path}");
+                assert_eq!(stream.protocols, ["base64.channel.k8s.io"], "{path}");
+            }
+            assert_eq!(entries_under(&r.root), 0);
+        }
+
+        /// Required: an upgrade that has no recording (anything but exec, attach
+        /// and port-forward) is refused before anything starts; port-forward, never
+        /// recorded, goes on. Not required, both go on.
+        #[tokio::test]
+        async fn a_stream_with_no_recording_is_refused_when_required() {
+            for path in [
+                "/api/v1/namespaces/default/pods/pod/proxy/ws",
+                "/api/v1/namespaces/default/services/service/proxy/ws",
+                "/api/v1/nodes/node/proxy/exec/default/pod/container",
+                "/api/v1/namespaces/default/services/service/proxy/api/v1/namespaces/default/pods/pod/portforward",
+            ] {
+                let r = test_recordings(true, false).await;
+                assert!(
+                    matches!(
+                        prepare(&r, path, None, Some(BINARY)).await,
+                        Err(WarpgateError::SessionNotRecorded)
+                    ),
+                    "{path}"
+                );
+                assert_eq!(entries_under(&r.root), 0, "{path}");
+
+                let r = test_recordings(false, false).await;
+                let stream = prepare(&r, path, None, Some(BINARY)).await.unwrap();
+                assert!(stream.recorder.is_none() && !stream.required, "{path}");
+            }
+
+            let r = test_recordings(true, false).await;
+            let stream = prepare(
+                &r,
+                "/api/v1/namespaces/default/pods/pod/portforward",
+                Some("ports=8080"),
+                Some("v4.channel.k8s.io"),
+            )
+            .await
+            .unwrap();
+            assert!(stream.recorder.is_none() && !stream.required);
+        }
+
+        /// Required: an exec stream is offered to the cluster on recordable
+        /// subprotocols only, and has a recording it may not go on without. A
+        /// client that offers none of them, or no subprotocol header, is refused
+        /// before the recording starts: no recording of the command is left. Not
+        /// required, the cluster is offered what the client offers, and a stream
+        /// with no subprotocol header goes on (some clients offer none).
+        #[tokio::test]
+        async fn a_recorded_stream_is_offered_recordable_subprotocols_only_and_refused_without_one()
+        {
+            let query = Some("command=sh");
+
+            let r = test_recordings(true, false).await;
+            let stream = prepare(&r, EXEC, query, Some(&format!("chat, {BINARY}, {BASE64}")))
+                .await
+                .unwrap();
+            assert_eq!(stream.protocols, [BINARY, BASE64]);
+            assert!(stream.recorder.is_some() && stream.required);
+            assert!(entries_under(&r.root) > 0, "the stream is recorded");
+
+            for offer in [Some("chat, v5.channel.k8s.io.example"), Some(""), None] {
+                let r = test_recordings(true, false).await;
+                assert!(
+                    matches!(
+                        prepare(&r, EXEC, query, offer).await,
+                        Err(WarpgateError::SessionNotRecorded)
+                    ),
+                    "{offer:?}"
+                );
+                assert_eq!(entries_under(&r.root), 0, "no recording: {offer:?}");
+            }
+
+            let r = test_recordings(false, false).await;
+            let stream = prepare(&r, EXEC, query, Some(&format!("chat, {BINARY}")))
+                .await
+                .unwrap();
+            assert_eq!(stream.protocols, ["chat", BINARY]);
+            assert!(stream.recorder.is_some() && !stream.required);
+            let stream = prepare(&r, EXEC, query, None).await.unwrap();
+            assert!(stream.protocols.is_empty() && stream.recorder.is_some());
+        }
+
+        #[test]
+        fn only_the_channel_subprotocols_are_recordable() {
+            for protocol in [
+                "channel.k8s.io",
+                "v2.channel.k8s.io",
+                "v3.channel.k8s.io",
+                "v4.channel.k8s.io",
+                "v5.channel.k8s.io",
+                "base64.channel.k8s.io",
+                "v4.base64.channel.k8s.io",
+            ] {
+                assert!(is_recordable_subprotocol(Some(protocol)), "{protocol}");
+            }
+            for protocol in [
+                Some("portforward.k8s.io"),
+                Some("chat"),
+                Some("x.v4.channel.k8s.io"),
+                Some(""),
+                None,
+            ] {
+                assert!(!is_recordable_subprotocol(protocol), "{protocol:?}");
+            }
+            let offered = vec![
+                "base64.channel.k8s.io".to_owned(),
+                "v5.channel.k8s.io".to_owned(),
+                "chat".to_owned(),
+            ];
+            assert_eq!(
+                cluster_subprotocols(offered.clone(), true),
+                ["base64.channel.k8s.io", "v5.channel.k8s.io"]
+            );
+            assert_eq!(cluster_subprotocols(offered.clone(), false), offered);
+            assert!(cluster_subprotocols(vec!["chat".to_owned()], true).is_empty());
+        }
+
+        fn exec() -> SessionRecordingMetadata {
+            SessionRecordingMetadata::Exec {
+                namespace: "default".into(),
+                pod: "pod".into(),
+                container: None,
+                command: vec!["sh".into()],
+            }
+        }
+
+        /// An exec stream whose recording file cannot be written (a full disk):
+        /// required, its first write is waited for and the stream is refused before
+        /// it opens, logged and counted once; otherwise it opens, unchecked.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_exec_stream_that_cannot_be_recorded_is_refused_at_start_when_required() {
+            for required in [true, false] {
+                let r = test_recordings(required, false).await;
+                let started = r
+                    .recordings
+                    .start_for::<warpgate_core::recordings::TerminalRecorder, _>(
+                        &owner(),
+                        &r.id,
+                        exec(),
+                    )
+                    .await;
+                r.fail();
+                let checked = checked_stream_recording(&r.recordings, started).await;
+                if required {
+                    assert!(
+                        matches!(checked, Err(WarpgateError::SessionNotRecorded)),
+                        "refused at start"
+                    );
+                    r.assert_one_failure_line("write", true);
+                } else {
+                    assert!(
+                        matches!(checked, Ok(Some(_))),
+                        "not checked when not required"
+                    );
+                }
+            }
+        }
+
+        /// One direction of a stream, as the handler pumps it: `frames` go through
+        /// [`record_stream_frame`] and on. Returns the pump's result, the frames
+        /// passed on, and the frames handed to the recorder.
+        async fn pump(
+            frames: Vec<tungstenite::Message>,
+            recording_required: bool,
+            base64_framing: bool,
+        ) -> (anyhow::Result<()>, Vec<tungstenite::Message>, Vec<Vec<u8>>) {
+            let (recorder_tx, mut recorder_rx) = mpsc::channel(1000);
+            let (sink, passed_on) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
+            let recording_failed = CancellationToken::new();
+            let result = pump_websocket(
+                futures::stream::iter(frames.into_iter().map(Ok::<_, std::io::Error>)),
+                sink,
+                move |msg| {
+                    let recorder_tx = recorder_tx.clone();
+                    let recording_failed = recording_failed.clone();
+                    async move {
+                        record_stream_frame(
+                            &recorder_tx,
+                            &recording_failed,
+                            recording_required,
+                            base64_framing,
+                            &msg,
+                        )
+                        .await?;
+                        anyhow::Ok(msg)
+                    }
+                },
+            )
+            .await;
+            let passed_on = passed_on.collect().await;
+            let mut recorded = Vec::new();
+            while let Ok(frame) = recorder_rx.try_recv() {
+                recorded.push(frame);
+            }
+            (result, passed_on, recorded)
+        }
+
+        /// Ping and pong frames carry no stream data: they pass, unrecorded,
+        /// between recorded frames, whether or not the recording is required.
+        #[tokio::test]
+        async fn control_frames_pass_unrecorded_when_recording_is_required() {
+            let frames = vec![
+                tungstenite::Message::Binary(b"\x00ls\n".to_vec().into()),
+                tungstenite::Message::Ping(Vec::new().into()),
+                tungstenite::Message::Pong(Vec::new().into()),
+                tungstenite::Message::Binary(b"\x01file\n".to_vec().into()),
+            ];
+            let base64_frames = vec![
+                // "0" then base64 of "ls\n", "1" then base64 of "file\n"
+                tungstenite::Message::Text("0bHMK".into()),
+                tungstenite::Message::Ping(Vec::new().into()),
+                tungstenite::Message::Pong(Vec::new().into()),
+                tungstenite::Message::Binary(b"1ZmlsZQo=".to_vec().into()),
+            ];
+            for required in [true, false] {
+                for (base64_framing, frames) in [(true, &base64_frames), (false, &frames)] {
+                    let (result, passed_on, recorded) =
+                        pump(frames.clone(), required, base64_framing).await;
+                    result.unwrap();
+                    assert_eq!(&passed_on, frames);
+                    assert_eq!(recorded, [b"\x00ls\n".to_vec(), b"\x01file\n".to_vec()]);
+                }
+            }
+        }
+
+        /// A recorder that has stopped takes no more frames. A frame it did not
+        /// take is refused when the recording is required, and passes otherwise.
+        #[tokio::test]
+        async fn a_frame_a_stopped_recorder_did_not_take_is_refused_when_required() {
+            let frame = tungstenite::Message::Binary(b"\x00ls\n".to_vec().into());
+            for required in [true, false] {
+                let (recorder_tx, recorder_rx) = mpsc::channel(1);
+                drop(recorder_rx);
+                let passed = record_stream_frame(
+                    &recorder_tx,
+                    &CancellationToken::new(),
+                    required,
+                    false,
+                    &frame,
+                )
+                .await;
+                assert_eq!(passed.is_err(), required);
+            }
+        }
+
+        /// A frame the recording cannot hold (a text frame on a binary
+        /// subprotocol, or one that is not base64 on a base64 one) ends a stream
+        /// whose recording is required, before the frame is passed on. Not
+        /// required, it passes, unrecorded. Frames the recording can read are
+        /// recorded and passed on either way.
+        #[tokio::test]
+        async fn a_frame_the_recording_cannot_hold_ends_a_stream_whose_recording_is_required() {
+            let stdout = tungstenite::Message::Binary(b"\x01file\n".to_vec().into());
+            let base64_stdout = tungstenite::Message::Binary(b"1ZmlsZQo=".to_vec().into());
+            for (base64_framing, readable, unreadable, stdout) in [
+                (
+                    false,
+                    tungstenite::Message::Binary(b"\x00ls\n".to_vec().into()),
+                    tungstenite::Message::Text("\x00id\n".into()),
+                    stdout,
+                ),
+                (
+                    true,
+                    // "0" then base64 of "ls\n"
+                    tungstenite::Message::Text("0bHMK".into()),
+                    tungstenite::Message::Text("0%%%".into()),
+                    base64_stdout.clone(),
+                ),
+                (
+                    true,
+                    // A binary frame is decoded the same way
+                    tungstenite::Message::Binary(b"0bHMK".to_vec().into()),
+                    tungstenite::Message::Binary(b"0%%%".to_vec().into()),
+                    base64_stdout,
+                ),
+            ] {
+                let readable_frame = b"\x00ls\n".to_vec();
+                let frames = vec![readable.clone(), unreadable.clone(), stdout.clone()];
+
+                let (result, passed_on, recorded) =
+                    pump(frames.clone(), true, base64_framing).await;
+                let error = format!("{:#}", result.expect_err("the stream ends"));
+                assert!(
+                    error.contains("Closing the Kubernetes stream: a frame cannot be recorded"),
+                    "{error}"
+                );
+                assert!(
+                    !passed_on.contains(&unreadable) && !passed_on.contains(&stdout),
+                    "neither the frame nor anything after it is passed on: {passed_on:?}"
+                );
+                assert_eq!(recorded, [readable_frame.clone()]);
+
+                let (result, passed_on, recorded) =
+                    pump(frames.clone(), false, base64_framing).await;
+                result.unwrap();
+                assert_eq!(passed_on, frames);
+                assert_eq!(recorded, [readable_frame, b"\x01file\n".to_vec()]);
+            }
+        }
+    }
+
+    /// An API request's record is written before the request is sent.
+    #[cfg(target_os = "linux")]
+    mod api_request_record {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use tokio::sync::mpsc;
+        use warpgate_common::WarpgateError;
+
+        use super::super::{ApiRequestRecord, record_then_send};
+        use crate::correlator::SessionApiRecording;
+        use crate::recording::tests::{TestRecordings, owner, test_recordings};
+
+        /// A stand-in for the cluster: answers every request with an empty 200,
+        /// and reports, for each request, what was in the recordings under `root`
+        /// at the moment the request arrived.
+        async fn cluster(root: PathBuf) -> (String, mpsc::UnboundedReceiver<String>) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            fn recorded(dir: &std::path::Path) -> String {
+                let mut found = String::new();
+                for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        found += &recorded(&path);
+                    } else if path.file_name().is_some_and(|name| name == "data.ndjson") {
+                        found += &std::fs::read_to_string(&path).unwrap_or_default();
+                    }
+                }
+                found
+            }
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/api/v1/pods", listener.local_addr().unwrap());
+            let (arrived_tx, arrived_rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buffer[..n]),
+                            _ => break,
+                        }
+                    }
+                    let _ = arrived_tx.send(recorded(&root));
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            });
+            (url, arrived_rx)
+        }
+
+        /// Sends a DELETE through `record_then_send`, as the request handler does.
+        /// Returns the status, what the recording held each time a request reached
+        /// the cluster, and the session's API recording.
+        async fn send(
+            r: &TestRecordings,
+            required: bool,
+            fail: bool,
+        ) -> (Result<u16, WarpgateError>, Vec<String>, SessionApiRecording) {
+            let (url, mut arrived) = cluster(r.root.clone()).await;
+            let api = SessionApiRecording::default();
+            let recorder: Arc<_> = api
+                .recorder(&owner(), &r.id, &r.recordings)
+                .await
+                .unwrap()
+                .expect("recording started");
+            if fail {
+                r.fail();
+            }
+            let sent = record_then_send(
+                &api,
+                Some(recorder),
+                required,
+                &ApiRequestRecord {
+                    method: "DELETE",
+                    url: &url,
+                    headers: &HashMap::new(),
+                    body: b"",
+                },
+                async { reqwest::Client::new().delete(&url).send().await },
+            )
+            .await
+            .map(|response| response.unwrap().status().as_u16());
+            // Whatever reached the cluster has arrived by the time the send has
+            // returned its response, or, refused, was never sent.
+            let mut seen = Vec::new();
+            while let Ok(recorded) = arrived.try_recv() {
+                seen.push(recorded);
+            }
+            (sent, seen, api)
+        }
+
+        /// Required: an API request's record is in its recording before the
+        /// request reaches the cluster: the request with no response yet.
+        #[tokio::test]
+        async fn an_api_request_is_recorded_before_it_is_sent_when_required() {
+            let r = test_recordings(true, false).await;
+            let (sent, seen, _api) = send(&r, true, false).await;
+            assert_eq!(sent.unwrap(), 200);
+            assert_eq!(seen.len(), 1, "the request was sent once");
+            let lines: Vec<serde_json::Value> = seen[0]
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["request_method"], "DELETE");
+            assert!(
+                lines[0]["request_path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/api/v1/pods")
+            );
+            assert!(lines[0]["response_status"].is_null());
+        }
+
+        /// An API request whose record cannot be written: required, it is refused
+        /// and never sent, the failure is logged and counted once, and the
+        /// session's next request is refused too; otherwise it is sent, and the
+        /// failure shows at a later write of the same recording.
+        #[tokio::test]
+        async fn an_api_request_whose_record_fails_is_not_sent_when_required() {
+            for required in [true, false] {
+                let r = test_recordings(required, false).await;
+                let (sent, seen, api) = send(&r, required, true).await;
+                if required {
+                    assert!(
+                        matches!(sent, Err(WarpgateError::SessionRecordingFailed)),
+                        "refused: {sent:?}"
+                    );
+                    assert!(seen.is_empty(), "nothing reached the cluster: {seen:?}");
+                    r.assert_one_failure_line("write", true);
+                    assert!(matches!(
+                        api.recorder(&owner(), &r.id, &r.recordings).await,
+                        Err(WarpgateError::SessionRecordingFailed)
+                    ));
+                } else {
+                    assert_eq!(sent.unwrap(), 200);
+                    assert_eq!(seen.len(), 1, "the request was sent once");
+                    let recorder = api
+                        .recorder(&owner(), &r.id, &r.recordings)
+                        .await
+                        .unwrap()
+                        .expect("the session goes on");
+                    for _ in 0..1000 {
+                        if r.recordings.failed_recordings() > 0 {
+                            break;
+                        }
+                        let _recorded = api
+                            .record(recorder.clone(), false, async |recorder| {
+                                recorder
+                                    .record_request("GET", "/api/v1/pods", HashMap::new(), b"")
+                                    .await
+                            })
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    r.assert_one_failure_line("write", false);
+                }
+            }
+        }
     }
 }

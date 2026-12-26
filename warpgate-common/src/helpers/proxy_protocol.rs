@@ -75,7 +75,11 @@ pub async fn read_header_before_tls<Io: AsyncRead + Unpin>(
     Ok((PrefixedStream::new(io, prefix), header))
 }
 
-async fn read_header<R: AsyncRead + Unpin>(stream: &mut R) -> anyhow::Result<Option<SocketAddr>> {
+/// Reads the PROXY header every connection to the listener must start with.
+/// `None` for a `LOCAL` or `UNKNOWN` header, which has no client address
+pub async fn read_header<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> anyhow::Result<Option<SocketAddr>> {
     timeout(READ_TIMEOUT, read_header_inner(stream))
         .await
         .context("timed out reading PROXY protocol header")?
@@ -269,6 +273,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parses_v1_unknown_header() {
+        let address = read_header_from(b"PROXY UNKNOWN\r\n").await.unwrap();
+        assert_eq!(address, None);
+    }
+
+    #[tokio::test]
     async fn parses_v2_tcp4_address() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&Ipv4Addr::new(203, 0, 113, 10).octets());
@@ -296,6 +306,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(address, "[::1]:12345".parse().unwrap());
+    }
+
+    #[tokio::test]
+    async fn parses_v2_local_as_fallback() {
+        let address = read_header_from(&v2_header(0x20, 0x00, &[])).await.unwrap();
+        assert_eq!(address, None);
     }
 
     #[tokio::test]

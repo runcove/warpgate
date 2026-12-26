@@ -98,6 +98,7 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "version_check",
@@ -542,15 +543,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d12c37257553c19e9aee6cba77814fdc9e07844abfc8b3a2c377cd920ee5a993"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "atomic-polyfill"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
-dependencies = [
- "critical-section",
 ]
 
 [[package]]
@@ -1937,28 +1929,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cryptoki"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "625cf4599c43d69a16996ce2573fc80745a0b0300c962f0bfa11d55b6cab2b2d"
-dependencies = [
- "bitflags 2.13.2",
- "cryptoki-sys",
- "libloading",
- "log",
- "secrecy",
-]
-
-[[package]]
-name = "cryptoki-sys"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1fd850498411e4057f1cba79e6e2bc7cbe960544c1046ab46d4685c403a1121"
-dependencies = [
- "libloading",
-]
-
-[[package]]
 name = "csscolorparser"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2467,9 +2437,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.3",
  "digest 0.11.3",
@@ -2671,7 +2641,7 @@ checksum = "04839bdf9d8c10f66806fad16b852fc72aab80873aebc3cb69d85b4fa41543ed"
 dependencies = [
  "autocfg",
  "defmt 0.3.101",
- "heapless 0.8.0",
+ "heapless",
  "serde",
 ]
 
@@ -2768,7 +2738,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
- "libz-sys",
  "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
@@ -4026,15 +3995,6 @@ dependencies = [
 
 [[package]]
 name = "hash32"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
-dependencies = [
- "byteorder",
-]
-
-[[package]]
-name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
@@ -4120,24 +4080,11 @@ dependencies = [
 
 [[package]]
 name = "heapless"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
-dependencies = [
- "atomic-polyfill",
- "hash32 0.2.1",
- "rustc_version",
- "spin 0.9.9",
- "stable_deref_trait",
-]
-
-[[package]]
-name = "heapless"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
 dependencies = [
- "hash32 0.3.1",
+ "hash32",
  "stable_deref_trait",
 ]
 
@@ -4978,24 +4925,6 @@ checksum = "45f72d972fe3b5c41602af5dae2a7efb2194879e618c65ccf3c524aaa6d81de4"
 dependencies = [
  "ironrdp-async",
  "tokio",
-]
-
-[[package]]
-name = "iso7816"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd3c7e91da489667bb054f9cd2f1c60cc2ac4478a899f403d11dbc62189215b0"
-dependencies = [
- "heapless 0.7.17",
-]
-
-[[package]]
-name = "iso7816-tlv"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7660d28d24a831d690228a275d544654a30f3b167a8e491cf31af5fe5058b546"
-dependencies = [
- "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -6322,9 +6251,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -7892,9 +7821,7 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.66.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05a1adeb032888903134d04e957178e8a961aa1978d9d964133712097e339563"
+version = "0.67.1"
 dependencies = [
  "aes 0.9.4",
  "aws-lc-rs",
@@ -7923,6 +7850,7 @@ dependencies = [
  "hmac 0.13.0",
  "inout 0.2.6",
  "keccak",
+ "libc",
  "log",
  "md5",
  "ml-kem",
@@ -7963,9 +7891,9 @@ dependencies = [
 
 [[package]]
 name = "russh-cryptovec"
-version = "0.66.0"
+version = "0.66.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2268368917138c15d6f4105abe15662d9cf4faf02cafa72c0690ddea7e9f0351"
+checksum = "d5f36f9894959e0e6a49b09c20acbb77edcf651d34640925c934bd21ff1b13d6"
 dependencies = [
  "log",
  "nix 0.31.4",
@@ -8528,15 +8456,6 @@ dependencies = [
  "der 0.8.3",
  "hybrid-array",
  "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "secrecy"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
-dependencies = [
  "zeroize",
 ]
 
@@ -9234,9 +9153,9 @@ dependencies = [
 
 [[package]]
 name = "ssh-cipher"
-version = "0.4.0-rc.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10ea83b52338eaa0a55ee94b6bbb09d37c578f2d81879b4e9a80f759e11d415e"
+checksum = "42f7ada35b05fb4161cf275217828f28a54a3969e6b9abcac53a7d2c3c2a3e19"
 dependencies = [
  "aead 0.6.1",
  "aes 0.9.4",
@@ -9251,10 +9170,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "ssh-encoding"
-version = "0.4.0-rc.2"
+name = "ssh-derive"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba1ca56f98e11d505435cff13941addebb68aa2a324e74cb17101897bc4db6e"
+checksum = "1f3ee6c86c2c0ca12fb0d6e0ab534b17fb477ea4a9c80444b5c029f801b925fe"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "ssh-encoding"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb8f66132fd504638c9d9ac637c076e8bf1f2a7f08b5a4391e420cf032f607b0"
 dependencies = [
  "base64ct",
  "bytes",
@@ -9262,18 +9192,20 @@ dependencies = [
  "ctutils",
  "digest 0.11.3",
  "pem-rfc7468 1.0.0",
+ "ssh-derive",
  "zeroize",
 ]
 
 [[package]]
 name = "ssh-key"
-version = "0.7.0-rc.13"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ab2552014ed24ac5428e40ff546eb8eab78bd5107899295de1811fde40823da"
+checksum = "4d3568b7d177c15e3bfe93292648d8178e02069367a4a59721a921e98b993260"
 dependencies = [
  "argon2",
  "bcrypt-pbkdf",
  "ctutils",
+ "curve25519-dalek",
  "dsa",
  "ed25519-dalek",
  "hex",
@@ -9305,7 +9237,6 @@ dependencies = [
  "cfg-if",
  "crypto-bigint",
  "crypto-mac",
- "cryptoki",
  "futures",
  "getrandom 0.3.4",
  "hmac 0.13.0",
@@ -9335,7 +9266,6 @@ dependencies = [
  "widestring",
  "windows",
  "windows-registry",
- "winscard",
  "zeroize",
 ]
 
@@ -9497,7 +9427,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9645,6 +9575,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]
@@ -10427,6 +10377,7 @@ dependencies = [
  "enum_dispatch",
  "futures",
  "humantime",
+ "nix 0.31.4",
  "notify",
  "rand 0.10.4",
  "rcgen",
@@ -10439,6 +10390,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "tempfile",
+ "tikv-jemallocator",
  "time",
  "tokio",
  "tokio-stream",
@@ -10460,6 +10412,7 @@ dependencies = [
  "warpgate-protocol-ssh",
  "warpgate-protocol-vnc",
  "warpgate-tls",
+ "warpgate-version",
  "yaml_serde",
 ]
 
@@ -10503,6 +10456,7 @@ dependencies = [
  "warpgate-ldap",
  "warpgate-protocol-ssh",
  "warpgate-tls",
+ "warpgate-version",
 ]
 
 [[package]]
@@ -10591,7 +10545,6 @@ dependencies = [
  "data-encoding",
  "delegate",
  "futures",
- "git-version",
  "governor",
  "humantime-serde",
  "ipnet",
@@ -10614,9 +10567,11 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.11.3",
  "socket2",
  "strum",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -10650,6 +10605,7 @@ version = "0.32.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "data-encoding",
  "futures",
  "html-escape",
  "poem",
@@ -10680,6 +10636,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "data-encoding",
+ "ed25519-dalek",
  "enum_dispatch",
  "futures",
  "governor",
@@ -10700,6 +10657,7 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -10725,6 +10683,7 @@ dependencies = [
  "warpgate-secrets-vault",
  "warpgate-sso",
  "warpgate-tls",
+ "warpgate-version",
  "webpki",
  "zune-jpeg",
 ]
@@ -10794,12 +10753,17 @@ name = "warpgate-desktop-auth"
 version = "0.23.4"
 dependencies = [
  "anyhow",
+ "sea-orm",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "uuid",
  "warpgate-common",
  "warpgate-common-http",
  "warpgate-core",
+ "warpgate-db-entities",
+ "warpgate-db-migrations",
  "warpgate-desktop-ui",
 ]
 
@@ -10863,13 +10827,18 @@ dependencies = [
  "cookie",
  "data-encoding",
  "delegate",
+ "ed25519-dalek",
  "futures",
+ "governor",
  "hmac 0.13.0",
  "html-escape",
  "http",
+ "jsonwebtoken",
+ "libc",
  "percent-encoding",
  "poem",
  "poem-openapi",
+ "rcgen",
  "regex",
  "reqwest",
  "russh",
@@ -10897,6 +10866,7 @@ dependencies = [
  "warpgate-db-migrations",
  "warpgate-sso",
  "warpgate-tls",
+ "warpgate-version",
  "warpgate-web",
  "warpgate-web-clients-common",
  "warpgate-web-desktop",
@@ -10926,6 +10896,7 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -10942,6 +10913,7 @@ dependencies = [
  "warpgate-common-http",
  "warpgate-core",
  "warpgate-db-entities",
+ "warpgate-db-migrations",
  "warpgate-sso",
  "warpgate-tls",
 ]
@@ -11029,6 +11001,10 @@ dependencies = [
  "openssl",
  "reqwest",
  "rustls",
+ "sea-orm",
+ "serde_json",
+ "tempfile",
+ "time",
  "tokio",
  "tokio-openssl",
  "tokio-rustls",
@@ -11039,6 +11015,7 @@ dependencies = [
  "warpgate-common",
  "warpgate-core",
  "warpgate-db-entities",
+ "warpgate-db-migrations",
  "warpgate-desktop-auth",
  "warpgate-desktop-ui",
  "warpgate-tls",
@@ -11060,6 +11037,8 @@ dependencies = [
  "russh",
  "sea-orm",
  "serde",
+ "serde_json",
+ "tempfile",
  "termcolor",
  "termwiz",
  "thiserror 2.0.21",
@@ -11094,7 +11073,11 @@ dependencies = [
  "md-5 0.11.0",
  "num-bigint 0.5.1",
  "rustls",
+ "sea-orm",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -11105,6 +11088,7 @@ dependencies = [
  "warpgate-common-http",
  "warpgate-core",
  "warpgate-db-entities",
+ "warpgate-db-migrations",
  "warpgate-desktop-auth",
  "warpgate-desktop-ui",
  "warpgate-tls",
@@ -11186,6 +11170,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpgate-version"
+version = "0.32.0"
+dependencies = [
+ "git-version",
+]
+
+[[package]]
 name = "warpgate-web"
 version = "0.32.0"
 dependencies = [
@@ -11225,7 +11216,9 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-util",
  "tracing",
@@ -11234,6 +11227,7 @@ dependencies = [
  "warpgate-common-http",
  "warpgate-core",
  "warpgate-db-entities",
+ "warpgate-db-migrations",
  "warpgate-protocol-rdp",
  "warpgate-protocol-vnc",
  "warpgate-web-clients-common",
@@ -11253,7 +11247,9 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-util",
  "tracing",
@@ -11262,6 +11258,7 @@ dependencies = [
  "warpgate-common-http",
  "warpgate-core",
  "warpgate-db-entities",
+ "warpgate-db-migrations",
  "warpgate-protocol-ssh",
  "warpgate-web-clients-common",
 ]
@@ -11835,27 +11832,6 @@ checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "winscard"
-version = "0.4.0"
-dependencies = [
- "bitflags 2.13.2",
- "crypto-bigint",
- "flate2",
- "iso7816",
- "iso7816-tlv",
- "num-derive 0.5.1",
- "num-traits",
- "picky",
- "picky-asn1-x509",
- "rsa 0.10.0",
- "sha1 0.11.0",
- "time",
- "tracing",
- "uuid",
- "widestring",
 ]
 
 [[package]]

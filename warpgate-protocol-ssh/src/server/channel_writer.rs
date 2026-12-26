@@ -45,6 +45,9 @@ enum ChannelWriteOperation {
 pub struct ChannelWriter {
     tx: mpsc::UnboundedSender<ChannelWriteOperation>,
     data_slots: Arc<Semaphore>,
+    /// How many chunks of data were queued for the client, for tests
+    #[cfg(test)]
+    data_queued: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ChannelWriter {
@@ -89,7 +92,14 @@ impl ChannelWriter {
         Self {
             tx,
             data_slots: Arc::new(Semaphore::new(OUTBOUND_DATA_SLOTS)),
+            #[cfg(test)]
+            data_queued: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn data_queued(&self) -> usize {
+        self.data_queued.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The outbound data budget, to be claimed before accepting target-side
@@ -99,6 +109,14 @@ impl ChannelWriter {
     }
 
     fn enqueue(&self, operation: ChannelWriteOperation) -> Result<()> {
+        #[cfg(test)]
+        if matches!(
+            operation,
+            ChannelWriteOperation::Data(..) | ChannelWriteOperation::ExtendedData(..)
+        ) {
+            self.data_queued
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.tx
             .send(operation)
             .map_err(|_| anyhow!("ChannelWriter task has stopped"))

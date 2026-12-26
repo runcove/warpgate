@@ -6,6 +6,7 @@ use warpgate_common::{AdminPermission, TargetId, UserSessionId, WarpgateError};
 use warpgate_protocol_ssh::{RCCommand, RCEvent, RemoteClient, resolve_ssh_chain_for_admin};
 
 use super::AdminContext;
+use crate::api::common::require_target_owned;
 
 pub struct Api;
 
@@ -41,6 +42,7 @@ impl Api {
         body: Json<CheckSshHostKeyRequest>,
     ) -> Result<CheckSshHostKeyResponse, WarpgateError> {
         admin.require(AdminPermission::TargetsEdit)?;
+        require_target_owned(&admin, "check SSH host key", body.target_id).await?;
 
         let ssh_chain =
             resolve_ssh_chain_for_admin(admin.services(), body.target_id, admin.auth.username())
@@ -109,5 +111,53 @@ impl Api {
                 "{err:#}"
             )))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use warpgate_common::UserId;
+
+    use super::*;
+    use crate::api::test_support::{
+        admin_as, insert_ssh_target, services, setup_db, user_token_for,
+    };
+
+    #[tokio::test]
+    async fn a_limited_user_checks_the_host_key_of_its_own_targets_only() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = UserId(Uuid::new_v4());
+        // Port 1 on loopback: nothing answers, so a check that is let
+        // through ends in a connection error at once.
+        let own = insert_ssh_target(&db, "own", "127.0.0.1", Some(1), Some(svc_id)).await;
+        let by_other = insert_ssh_target(
+            &db,
+            "by-other",
+            "127.0.0.1",
+            Some(1),
+            Some(UserId(Uuid::new_v4())),
+        )
+        .await;
+        let unowned = insert_ssh_target(&db, "unowned", "127.0.0.1", Some(1), None).await;
+        let check = |target_id| {
+            let services = &services;
+            async move {
+                let limited = admin_as(services, user_token_for("svc", svc_id)).await;
+                Api.api_ssh_check_host_key(limited, Json(CheckSshHostKeyRequest { target_id }))
+                    .await
+            }
+        };
+
+        for target in [&by_other, &unowned] {
+            assert!(matches!(
+                check(target.id).await,
+                Err(WarpgateError::TargetNotOwned)
+            ));
+        }
+        assert!(!matches!(
+            check(own.id).await,
+            Err(WarpgateError::TargetNotOwned)
+        ));
     }
 }

@@ -359,7 +359,7 @@
     interface KubernetesExecStarted1 extends KubernetesEvent {
         _type: 'KubernetesExecStarted1'
         container?: string
-        /** argv, stored as a JSON array in a single field. */
+        /** The program, or `<withheld>`; older events hold the whole argv as a JSON array. */
         command: string
         tty: string
         stdin: string
@@ -493,8 +493,8 @@
     }
 
     /**
-     * Kubernetes audit events pack argv, ports and image lists into one field
-     * as a JSON array, so a log row stays a flat set of values.
+     * Kubernetes audit events pack ports and image lists into one field as a
+     * JSON array, so a log row stays a flat set of values.
      */
     function formatJsonList(
         raw: string | undefined,

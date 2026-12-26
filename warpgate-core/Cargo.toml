@@ -12,6 +12,7 @@ argon2.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 data-encoding.workspace = true
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 enum_dispatch.workspace = true
 futures.workspace = true
 governor.workspace = true
@@ -32,6 +33,7 @@ rustls.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["formatting", "local-offset"] }
 tokio.workspace = true
@@ -56,13 +58,21 @@ warpgate-resources = { path = "../warpgate-resources" }
 warpgate-secrets-vault = { path = "../warpgate-secrets-vault" }
 warpgate-sso = { path = "../warpgate-sso", default-features = false }
 warpgate-tls = { path = "../warpgate-tls" }
+warpgate-version = { path = "../warpgate-version" }
 webpki = { version = "0.22", default-features = false }
 zune-jpeg.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+# `PreAuth::for_test`, for the session tests only
+warpgate-common = { path = "../warpgate-common", features = ["test-util"] }
 
 [features]
+# `recordings::test_support`, for other crates' tests.
+test-util = []
 postgres = ["sea-orm/sqlx-postgres"]
 mysql = ["sea-orm/sqlx-mysql"]
 sqlite = ["sea-orm/sqlx-sqlite"]
+# Makes Services fields another crate's tests need public; never enable it in a build.
+test-support = []

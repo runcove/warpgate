@@ -194,6 +194,12 @@ pub enum SsoInternalProviderConfig {
         additional_trusted_audiences: Option<Vec<String>>,
         #[serde(default)]
         trust_unknown_audiences: bool,
+        /// Custom claim name to use as the Warpgate username.
+        /// If set, this claim is read from the ID token and used instead of
+        /// preferred_username. The sign-in is refused if the token does not
+        /// carry it as a non-empty string.
+        #[serde(default)]
+        username_claim: Option<String>,
     },
 }
 
@@ -330,6 +336,14 @@ impl SsoInternalProviderConfig {
         }
     }
 
+    /// Whether the provider accepts `prompt=login` on an authorize request.
+    /// Google rejects it, so a forced login there relies on the `auth_time`
+    /// check at the return alone.
+    #[inline]
+    pub const fn supports_prompt_login(&self) -> bool {
+        !matches!(self, Self::Google { .. })
+    }
+
     #[inline]
     pub const fn auth_type(&self) -> AuthType {
         #[allow(clippy::match_like_matches_macro)]
@@ -407,6 +421,14 @@ impl SsoInternalProviderConfig {
                 additional_trusted_audiences,
                 ..
             } => additional_trusted_audiences.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn username_claim(&self) -> Option<&str> {
+        match self {
+            Self::Custom { username_claim, .. } => username_claim.as_deref(),
             _ => None,
         }
     }

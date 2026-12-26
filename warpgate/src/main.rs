@@ -11,8 +11,8 @@ use anyhow::Result;
 use clap::{ArgAction, Parser};
 use logging::init_logging;
 use tracing::error;
-use warpgate_common::version::warpgate_version;
 use warpgate_common::{GlobalParams, LogFormat, Secret};
+use warpgate_version::warpgate_version;
 
 use crate::config::load_config;
 
@@ -35,12 +35,33 @@ pub struct Cli {
     /// Do not tighten UNIX modes of config and data files
     #[clap(long)]
     skip_securing_files: bool,
+
+    /// Secure the recordings tree by removing bits (directories to at most 750, files to
+    /// at most 640, and created at most at those modes) instead of setting exactly 700 / 600, so
+    /// a separate reader keeps the read access a default POSIX ACL on the recordings
+    /// root gives it. Every access beyond the owner comes from the ACL: `run` refuses to
+    /// start unless the umask covers 0077. A group grant on the root alone does not
+    /// reach new files: setgid is stripped, so they get Warpgate's primary group. Never
+    /// opens up existing files. Has no effect with --skip-securing-files
+    #[clap(long)]
+    recordings_keep_group_read: bool,
+
+    /// Refuse a session whose recording is enabled but fails to start (an SSH
+    /// connection is closed, a web or Kubernetes request fails, a desktop session
+    /// ends), instead of logging the failure and letting it continue unrecorded.
+    /// Off by default: such sessions are logged and continue unrecorded
+    #[clap(long, default_value_t = false, action = ArgAction::Set, value_name = "BOOL")]
+    recordings_refuse_unrecorded_sessions: bool,
 }
 
 impl Cli {
     #[allow(clippy::wrong_self_convention)]
     pub fn into_global_params(&self) -> anyhow::Result<GlobalParams> {
-        warpgate_common::GlobalParams::new(self.config.clone(), !self.skip_securing_files)
+        Ok(
+            warpgate_common::GlobalParams::new(self.config.clone(), !self.skip_securing_files)?
+                .with_recordings_keep_group_read(self.recordings_keep_group_read)
+                .with_refuse_unrecorded_sessions(self.recordings_refuse_unrecorded_sessions),
+        )
     }
 }
 
@@ -145,6 +166,11 @@ pub(crate) enum Commands {
     },
     /// Show Warpgate's SSH client keys
     ClientKeys,
+    /// Manage the keys that sign session statements
+    StatementKeys {
+        #[clap(subcommand)]
+        action: crate::commands::statement_keys::StatementKeysCommand,
+    },
     /// Run Warpgate
     Run {
         /// Enable an API token (passed via the `WARPGATE_ADMIN_TOKEN` env var) that automatically maps to the first admin user
@@ -221,6 +247,7 @@ async fn _main() -> Result<()> {
             Ok(())
         }
         Commands::Run { enable_admin_token } => {
+            params.check_umask_for_recordings()?;
             crate::commands::run::command(&params, *enable_admin_token).await
         }
         Commands::Check => crate::commands::check::command(&params).await,
@@ -274,6 +301,9 @@ async fn _main() -> Result<()> {
             destination,
         ),
         Commands::ClientKeys => crate::commands::client_keys::command(&params).await,
+        Commands::StatementKeys { action } => {
+            crate::commands::statement_keys::command(&params, action).await
+        }
         Commands::RecoverAccess { username } => {
             crate::commands::recover_access::command(&params, username.as_ref()).await
         }
@@ -293,10 +323,76 @@ async fn _main() -> Result<()> {
     }
 }
 
+/// The static musl build uses jemalloc; see `warpgate/Cargo.toml`.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Keep this process's memory and environment out of core dumps.
+///
+/// `LimitCORE=0` alone does not: where `kernel.core_pattern` is a pipe, the
+/// kernel ignores a limit of 0 and starts the crash handler, and
+/// systemd-coredump logs the crashed process's environment even when it stores
+/// no dump. The environment holds the encryption key and the admin token. For a
+/// process that is not dumpable the kernel starts no handler. It also keeps
+/// other processes of the same user from reading `/proc/<pid>/environ`.
+#[cfg(target_os = "linux")]
+fn forbid_core_dumps() -> nix::Result<()> {
+    nix::sys::prctl::set_dumpable(false)
+}
+
 #[tokio::main]
 async fn main() {
+    // Before anything else, and before logging is set up.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = forbid_core_dumps() {
+        eprintln!("Could not turn core dumps off for this process: {error}");
+    }
+    warpgate_version::set_warpgate_version(warpgate_version::git_describe!());
     if let Err(error) = _main().await {
         error!(?error, "Fatal error");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refuses(args: &[&str]) -> bool {
+        Cli::try_parse_from(args)
+            .unwrap()
+            .into_global_params()
+            .unwrap()
+            .refuse_unrecorded_sessions()
+    }
+
+    /// The process is not dumpable once core dumps are forbidden. The setting
+    /// is the test process's too; nothing here needs it back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core_dumps_are_forbidden() {
+        forbid_core_dumps().unwrap();
+        assert!(!nix::sys::prctl::get_dumpable().unwrap());
+        // Reading our own /proc entries still works.
+        std::fs::read_to_string("/proc/self/status").unwrap();
+    }
+
+    /// Sessions whose recording cannot start are refused only when the flag turns it on.
+    #[test]
+    fn unrecorded_sessions_are_not_refused_by_default() {
+        assert!(!refuses(&["warpgate", "check"]));
+        assert!(refuses(&[
+            "warpgate",
+            "--recordings-refuse-unrecorded-sessions",
+            "true",
+            "check"
+        ]));
+        assert!(!refuses(&[
+            "warpgate",
+            "--recordings-refuse-unrecorded-sessions",
+            "false",
+            "check"
+        ]));
     }
 }

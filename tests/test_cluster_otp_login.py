@@ -39,7 +39,12 @@ class Test:
         # With `proxy_protocol`, clients reach both nodes through a relay that
         # sends a PROXY header, while B still connects to A directly.
         node_a = processes.start_wg(
-            config_patch={"http": {"proxy_protocol": proxy_protocol}}
+            config_patch={
+                "http": {
+                    "proxy_protocol": proxy_protocol,
+                    "serve_unbound_http_targets": True,
+                }
+            }
         )
         wait_port(node_a.http_port, recv=False)
         node_b = processes.start_wg(share_with=node_a)

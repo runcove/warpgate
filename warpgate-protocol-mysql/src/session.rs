@@ -9,9 +9,10 @@ use tokio::sync::Mutex;
 use tracing::{error, info, info_span, trace, warn};
 use url::Url;
 use warpgate_common::auth::{AuthSelector, redacted_selector};
+use warpgate_common::helpers::logging::statement_kind;
 use warpgate_common::helpers::rng::get_crypto_rng;
 use warpgate_common::{PostQuantumService, Protocol, Secret, TargetMySqlOptions, UserSessionId};
-use warpgate_common_http::ext::construct_external_url;
+use warpgate_common_http::ext::construct_control_plane_url;
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthOkPermit, DbAuthTransport, Services, WarpgateServerHandle,
     run_db_authorization,
@@ -74,7 +75,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> DbAuthTransport for MySqlSession<
     }
 
     async fn external_url(&mut self) -> Result<Url, MySqlError> {
-        Ok(construct_external_url(None, &*self.services.config.lock().await, None).await?)
+        Ok(construct_control_plane_url(&*self.services.config.lock().await).await?)
     }
 
     /// The MySQL connection phase has no packet for showing the user a link, so
@@ -325,14 +326,14 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
             let Some(payload) = self.stream.recv().await? else {
                 break;
             };
-            trace!(?payload, "server got packet");
+            trace!(length = payload.len(), "server got packet");
 
             let com = payload.first();
 
             // COM_QUERY
             if com == Some(&0x03) {
                 let query = Query::decode(payload)?;
-                info!(query=%query.0, "SQL");
+                log_query(&query);
 
                 client.stream.push(&query, ())?;
                 client.stream.flush().await?;
@@ -381,7 +382,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
             let Some(response) = client.stream.recv().await? else {
                 return Err(MySqlError::Eof);
             };
-            trace!(?response, "client got packet");
+            trace!(length = response.len(), "client got packet");
 
             let (relayed, complete) = relay.next(&response)?;
             match relayed {
@@ -396,5 +397,25 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
             }
         }
         Ok(())
+    }
+}
+
+fn log_query(query: &Query) {
+    info!(query=%statement_kind(&query.0), query_length=query.0.len(), "SQL");
+}
+
+#[cfg(test)]
+mod tests {
+    use warpgate_common_http::test_log::logged;
+    use warpgate_database_protocols::mysql::protocol::text::Query;
+
+    use super::log_query;
+
+    #[test]
+    fn a_query_is_logged_as_its_kind_and_length() {
+        let query = Query("SET PASSWORD = 'marker'".into());
+        let line = logged(|| log_query(&query));
+        assert!(line.contains("query=SET query_length=23"), "{line}");
+        assert!(!line.contains("marker"), "{line}");
     }
 }

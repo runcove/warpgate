@@ -199,8 +199,11 @@ pub enum AuditEvent {
         /// omits it for single-container pods and lets the API server choose,
         /// and guessing here would put an unverified name in the audit log.
         container: Option<String>,
-        /// argv as a JSON array.
+        /// The program's name when it is a known one, otherwise `<withheld>`;
+        /// empty when the client named no command.
         command: String,
+        /// The length of the whole command in bytes.
+        command_length: usize,
         tty: bool,
         stdin: bool,
     },
@@ -245,8 +248,11 @@ pub enum AuditEvent {
         image: String,
         /// The container whose namespaces the debug container joins.
         target_container: Option<String>,
-        /// argv as a JSON array.
+        /// The program's name when it is a known one, otherwise `<withheld>`;
+        /// empty when the client named no command.
         command: String,
+        /// The length of the whole command in bytes.
+        command_length: usize,
         tty: bool,
         /// `None` if the cluster sent no response. The container may still
         /// have been added.
@@ -338,6 +344,49 @@ pub enum AuditEvent {
     },
     UnmanagedResourcesExported {
         actor_user_id: UserId,
+    },
+    /// A viewer WebSocket was accepted on a `single_websocket` target.
+    TargetViewerConnected {
+        session_id: Uuid,
+        user_id: UserId,
+        username: String,
+        target_id: TargetId,
+        target_name: String,
+        client_ip: Option<String>,
+        path: String,
+    },
+    /// The same user's new viewer WebSocket replaced their old one.
+    TargetViewerTakeover {
+        old_session_id: Uuid,
+        new_session_id: Uuid,
+        old_client_ip: Option<String>,
+        new_client_ip: Option<String>,
+        user_id: UserId,
+        target_id: TargetId,
+        path: String,
+    },
+    /// A viewer was refused because another user holds the desktop. Logged at
+    /// most once a minute per user and target.
+    TargetViewerRefused {
+        session_id: Uuid,
+        user_id: UserId,
+        username: String,
+        target_id: TargetId,
+        path: String,
+        client_ip: Option<String>,
+        holder_user_id: Option<UserId>,
+    },
+    /// A viewer WebSocket ended. `reason` is a fixed string.
+    TargetViewerDisconnected {
+        session_id: Uuid,
+        user_id: UserId,
+        username: String,
+        target_id: TargetId,
+        target_name: String,
+        client_ip: Option<String>,
+        path: String,
+        duration_ms: u64,
+        reason: &'static str,
     },
 }
 
@@ -685,6 +734,7 @@ impl AuditEvent {
                 pod,
                 container,
                 command,
+                command_length,
                 tty,
                 stdin,
             } => {
@@ -705,6 +755,7 @@ impl AuditEvent {
                     pod = %pod,
                     container = container.as_deref(),
                     command = %command,
+                    command_length = %command_length,
                     tty = %tty,
                     stdin = %stdin,
                     "Kubernetes exec"
@@ -788,6 +839,7 @@ impl AuditEvent {
                 image,
                 target_container,
                 command,
+                command_length,
                 tty,
                 response_status,
             } => {
@@ -807,6 +859,7 @@ impl AuditEvent {
                     image = %image,
                     target_container = target_container.as_deref(),
                     command = %command,
+                    command_length = %command_length,
                     tty = %tty,
                     response_status = response_status.map(tracing::field::display),
                     "Kubernetes debug container"
@@ -1049,6 +1102,102 @@ impl AuditEvent {
                     _type = "UnmanagedResourcesExported1",
                     related_users = %format_related_ids(&[*actor_user_id]),
                     "Unmanaged resources exported with their credentials"
+                );
+            }
+            Self::TargetViewerConnected {
+                session_id,
+                user_id,
+                username,
+                target_id,
+                target_name,
+                client_ip,
+                path,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "TargetViewerConnected1",
+                    session_id = %session_id,
+                    user_id = %user_id,
+                    username = %username,
+                    target_id = %target_id,
+                    target_name = %target_name,
+                    client_ip = client_ip.as_deref(),
+                    path = %path,
+                    related_users = %format_related_ids(&[*user_id]),
+                    "Viewer connected to target"
+                );
+            }
+            Self::TargetViewerTakeover {
+                old_session_id,
+                new_session_id,
+                old_client_ip,
+                new_client_ip,
+                user_id,
+                target_id,
+                path,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "TargetViewerTakeover1",
+                    old_session_id = %old_session_id,
+                    new_session_id = %new_session_id,
+                    old_client_ip = old_client_ip.as_deref(),
+                    new_client_ip = new_client_ip.as_deref(),
+                    user_id = %user_id,
+                    target_id = %target_id,
+                    path = %path,
+                    related_users = %format_related_ids(&[*user_id]),
+                    "Viewer took over the target's viewer slot"
+                );
+            }
+            Self::TargetViewerRefused {
+                session_id,
+                user_id,
+                username,
+                target_id,
+                path,
+                client_ip,
+                holder_user_id,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "TargetViewerRefused1",
+                    session_id = %session_id,
+                    user_id = %user_id,
+                    username = %username,
+                    target_id = %target_id,
+                    path = %path,
+                    client_ip = client_ip.as_deref(),
+                    holder_user_id = holder_user_id.map(tracing::field::display),
+                    related_users = %format_related_ids(&[*user_id]),
+                    "Viewer refused: the desktop is held by another viewer"
+                );
+            }
+            Self::TargetViewerDisconnected {
+                session_id,
+                user_id,
+                username,
+                target_id,
+                target_name,
+                client_ip,
+                path,
+                duration_ms,
+                reason,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "TargetViewerDisconnected1",
+                    session_id = %session_id,
+                    user_id = %user_id,
+                    username = %username,
+                    target_id = %target_id,
+                    target_name = %target_name,
+                    client_ip = client_ip.as_deref(),
+                    path = %path,
+                    duration_ms = %duration_ms,
+                    reason = %reason,
+                    related_users = %format_related_ids(&[*user_id]),
+                    "Viewer disconnected from target"
                 );
             }
         }

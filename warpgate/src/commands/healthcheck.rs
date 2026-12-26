@@ -18,7 +18,12 @@ pub async fn command(params: &GlobalParams) -> Result<()> {
         listen_address
     };
 
-    let url = format!("https://{address}/@warpgate/api/info");
+    let scheme = if config.store.http.plain_http_on_loopback {
+        "http"
+    } else {
+        "https"
+    };
+    let url = format!("{scheme}://{address}/@warpgate/api/info");
 
     #[allow(clippy::disallowed_methods)] // probes localhost
     let client = reqwest::Client::builder()

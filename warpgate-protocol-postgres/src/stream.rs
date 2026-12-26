@@ -1,3 +1,4 @@
+use std::any::type_name;
 use std::fmt::Debug;
 
 use bytes::BytesMut;
@@ -123,8 +124,13 @@ where
         &mut self,
         message: M,
     ) -> Result<(), PostgresStreamError> {
-        trace!(?message, "sending");
+        let buffered = self.outbound_buffer.len();
         message.encode(&mut self.outbound_buffer)?;
+        trace!(
+            message_type = type_name::<M>(),
+            length = self.outbound_buffer.len() - buffered,
+            "sending"
+        );
         Ok(())
     }
 
@@ -140,8 +146,13 @@ where
         ctx: &DecodeContext,
     ) -> Result<Option<T>, PostgresStreamError> {
         loop {
+            let buffered = self.inbound_buffer.len();
             if let Some(message) = T::decode(&mut self.inbound_buffer, ctx)? {
-                trace!(?message, "received");
+                trace!(
+                    message_type = type_name::<T>(),
+                    length = buffered - self.inbound_buffer.len(),
+                    "received"
+                );
                 return Ok(Some(message));
             }
 

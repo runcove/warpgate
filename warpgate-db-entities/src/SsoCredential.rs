@@ -90,6 +90,20 @@ impl Entity {
 }
 
 impl Model {
+    /// Whether a row [`Entity::matching`] found holds exactly the login's
+    /// `sub`. The database may compare text without regard to case (MySQL does
+    /// by default), and a provider's subjects may differ only in case. An
+    /// e-mail match is left to the database's comparison
+    pub fn holds_identity(&self, provider: &str, identity: &SsoIdentity) -> bool {
+        match identity {
+            SsoIdentity::Email { .. } => true,
+            SsoIdentity::Subject { subject, .. } => {
+                self.provider.as_deref() == Some(provider)
+                    && self.subject.as_deref() == Some(subject.as_str())
+            }
+        }
+    }
+
     /// How logs and the UI name the credential
     pub fn label(&self) -> &str {
         self.email
@@ -119,6 +133,33 @@ mod tests {
     use warpgate_common::auth::SsoIdentity;
 
     use super::Model;
+
+    /// SQLite compares with regard to case, so the row another database would
+    /// have found is made here.
+    #[test]
+    fn a_subject_differing_only_in_case_is_another_identity() {
+        let row = Model {
+            id: Uuid::nil(),
+            user_id: UserId(Uuid::nil()),
+            provider: Some("idp".into()),
+            email: Some("alice@example.test".into()),
+            subject: Some("Sub-Alice".into()),
+        };
+        let by_subject = |subject: &str| SsoIdentity::Subject {
+            subject: subject.into(),
+            email: Some("alice@example.test".into()),
+        };
+        assert!(row.holds_identity("idp", &by_subject("Sub-Alice")));
+        assert!(!row.holds_identity("idp", &by_subject("sub-alice")));
+        assert!(!row.holds_identity("IdP", &by_subject("Sub-Alice")));
+        assert!(row.holds_identity(
+            "idp",
+            &SsoIdentity::Email {
+                email: "Alice@example.test".into(),
+                subject: "sub-alice".into(),
+            }
+        ));
+    }
 
     #[test]
     fn fingerprint_covers_what_match_by_checks() {

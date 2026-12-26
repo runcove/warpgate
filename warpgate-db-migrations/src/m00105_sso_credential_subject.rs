@@ -78,11 +78,13 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
+        // The older release matches by e-mail alone, so it cannot use a
+        // credential without one. Left with an empty e-mail, the credential
+        // would match a sign-in whose e-mail claim is empty
         manager
             .exec_stmt(
-                Query::update()
-                    .table(CredentialsSso::Table)
-                    .value(CredentialsSso::Email, "")
+                Query::delete()
+                    .from_table(CredentialsSso::Table)
                     .and_where(Expr::col(CredentialsSso::Email).is_null())
                     .to_owned(),
             )
@@ -170,7 +172,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_emails_become_null_and_back() {
+    async fn empty_emails_become_null_and_are_deleted_on_the_way_back() {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         crate::migrate_up_to(&db, "m00105_sso_credential_subject").await;
@@ -189,6 +191,6 @@ mod tests {
         assert_eq!(emails(&db).await, [None, Some("a@b".into())]);
 
         Migrator::down(&db, Some(1)).await.unwrap();
-        assert_eq!(emails(&db).await, [Some(String::new()), Some("a@b".into())]);
+        assert_eq!(emails(&db).await, [Some("a@b".into())]);
     }
 }

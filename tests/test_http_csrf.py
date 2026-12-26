@@ -1,16 +1,20 @@
 """Cookie authority for the Warpgate surface: other sites and host-bound
-target pages share the session cookie (`Domain=.<external_host>`), so they
-must not be able to use it on the admin and user APIs."""
+target pages must not be able to use the session on the admin and user APIs.
+A target's host gets a session of its own, by a handoff."""
 
-import requests
 import pytest
 from uuid import uuid4
 
 from .api_client import admin_client, sdk
 from .approval_util import NO_ADMIN_PERMISSIONS, create_password_user
-from .conftest import ProcessManager
+from .conftest import SERVE_UNBOUND_HTTP_TARGETS, ProcessManager
 from .test_http_common import *  # noqa
-from .test_http_user_auth_oidc import _create_echo_target, _resolve_hosts_to_localhost
+from .test_http_handoff import FETCH, hand_off
+from .test_http_user_auth_oidc import (
+    _browser,
+    _create_echo_target,
+    _resolve_hosts_to_localhost,
+)
 from .util import wait_port
 
 CONTROL_PLANE = "warpgate.acme.inc"
@@ -20,7 +24,9 @@ NAVIGATION = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
 
 @pytest.fixture(scope="module")
 def wg(processes: ProcessManager):
-    wg = processes.start_wg(config_patch={"external_host": CONTROL_PLANE})
+    wg = processes.start_wg(
+        config_patch={"external_host": CONTROL_PLANE, **SERVE_UNBOUND_HTTP_TARGETS}
+    )
     wait_port(wg.http_port, for_process=wg.process, recv=False)
     with _resolve_hosts_to_localhost(CONTROL_PLANE, TARGET_HOST):
         yield wg
@@ -31,8 +37,8 @@ def _url(host, port):
 
 
 def _login(host, port, username):
-    session = requests.Session()
-    session.verify = False
+    # Host-only cookies stay on their host, as in a browser.
+    session = _browser()
     resp = session.post(
         f"{_url(host, port)}/@warpgate/api/auth/login",
         json={"username": username, "password": "123"},
@@ -50,8 +56,13 @@ def setup(wg, echo_server_port):
         builtin = next(r for r in api.get_admin_roles() if r.name == "warpgate:admin")
         api.add_user_admin_role(admin.id, builtin.id)
         victim, _ = create_password_user(api)
+        # Bound to the full host it is requested on, port included, as host
+        # bindings are matched.
         target = _create_echo_target(
-            api, echo_server_port, role.id, external_host=TARGET_HOST
+            api,
+            echo_server_port,
+            role.id,
+            external_host=f"{TARGET_HOST}:{wg.http_port}",
         )
     return dict(admin=admin, victim=victim, role=role, builtin=builtin, target=target)
 
@@ -83,7 +94,11 @@ class TestHttpCsrf:
             for k, v in headers.items()
         }
         session = _login(CONTROL_PLANE, wg.http_port, setup["admin"].username)
-        assert _grant(session, host, wg.http_port, setup, headers).status_code == 401
+        # Warpgate hides the admin API on a target-bound host altogether (404);
+        # on the control plane the session is ignored (401).
+        expected = 404 if host == TARGET_HOST else 401
+        response = _grant(session, host, wg.http_port, setup, headers)
+        assert response.status_code == expected
 
         with admin_client(_url(CONTROL_PLANE, wg.http_port)) as api:
             roles = api.get_user_admin_roles(setup["victim"].id)
@@ -91,12 +106,22 @@ class TestHttpCsrf:
 
     def test_target_host_reads_and_bootstrap(self, wg, setup):
         session = _login(CONTROL_PLANE, wg.http_port, setup["admin"].username)
+        cp = _url(CONTROL_PLANE, wg.http_port)
         target = _url(TARGET_HOST, wg.http_port)
 
-        assert session.get(f"{target}/@warpgate/admin/api/users").status_code == 401
-        assert session.get(f"{target}/@warpgate/api/targets").status_code == 401
+        # The control plane's session is not one on the target host, which
+        # gets its own by a handoff.
+        resp = session.get(f"{target}/probe", headers=FETCH, allow_redirects=False)
+        assert resp.status_code == 401, resp.text
+        hand_off(session, cp, target)
 
-        info = session.get(f"{target}/@warpgate/api/info")
+        # Warpgate hides its management routes on a target-bound host, and who
+        # is signed in.
+        assert session.get(f"{target}/@warpgate/admin/api/users").status_code == 404
+        assert session.get(f"{target}/@warpgate/api/targets").status_code == 404
+        assert session.get(f"{target}/@warpgate/api/info").status_code == 404
+
+        info = session.get(f"{cp}/@warpgate/api/info")
         assert info.status_code == 200
         assert info.json()["username"] == setup["admin"].username
         assert info.json()["control_plane_host"] == CONTROL_PLANE
@@ -110,8 +135,11 @@ class TestHttpCsrf:
             headers={"Origin": target, "Sec-Fetch-Site": "same-origin"},
         )
         assert resp.status_code // 100 == 2
-        info = session.get(f"{_url(CONTROL_PLANE, wg.http_port)}/@warpgate/api/info")
-        assert info.json()["username"] is None
+        resp = session.get(f"{target}/probe", headers=FETCH, allow_redirects=False)
+        assert resp.status_code == 401, resp.text
+        # It ended the target host's session only.
+        info = session.get(f"{cp}/@warpgate/api/info")
+        assert info.json()["username"] == setup["admin"].username
 
     def test_bound_target_only_on_its_own_host(self, wg, setup, echo_server_port):
         cp = _url(CONTROL_PLANE, wg.http_port)
@@ -119,6 +147,7 @@ class TestHttpCsrf:
         with admin_client(cp) as api:
             unbound = _create_echo_target(api, echo_server_port, setup["role"].id)
         session = _login(CONTROL_PLANE, wg.http_port, setup["admin"].username)
+        hand_off(session, cp, target)
 
         def refused(url):
             resp = session.get(url, allow_redirects=False)
@@ -130,8 +159,12 @@ class TestHttpCsrf:
         assert session.get(f"{target}/probe", allow_redirects=False).status_code == 200
         assert refused(f"{cp}/probe")
 
-        # A bound host serves no other target.
-        assert refused(f"{target}/probe?warpgate-target={unbound.name}")
+        # A bound host serves no other target: a name for another target is
+        # ignored there and the bound target answers (tests/test_http_host_binding.py checks which target).
+        resp = session.get(
+            f"{target}/probe?warpgate-target={unbound.name}", allow_redirects=False
+        )
+        assert resp.status_code == 200, resp.text
         resp = session.get(
             f"{cp}/probe?warpgate-target={unbound.name}", allow_redirects=False
         )
@@ -140,6 +173,11 @@ class TestHttpCsrf:
 
     def test_host_bound_target_is_not_remembered_for_the_main_host(self, wg, setup):
         session = _login(CONTROL_PLANE, wg.http_port, setup["admin"].username)
+        hand_off(
+            session,
+            _url(CONTROL_PLANE, wg.http_port),
+            _url(TARGET_HOST, wg.http_port),
+        )
 
         resp = session.get(
             f"{_url(TARGET_HOST, wg.http_port)}/probe", allow_redirects=False
@@ -172,14 +210,21 @@ class TestHttpCsrf:
 
     def test_logged_out_login_on_target_host(self, wg, setup):
         target = _url(TARGET_HOST, wg.http_port)
-        session = requests.Session()
-        session.verify = False
+        session = _browser()
 
         resp = session.get(f"{target}/app", headers=NAVIGATION, allow_redirects=False)
+        assert resp.status_code == 303
+        # The target host serves no login page: a handoff goes to the control
+        # plane, which sends a signed-out browser to its own login page.
+        cp = _url(CONTROL_PLANE, wg.http_port)
+        start = resp.headers["Location"]
+        assert start.startswith(f"{cp}/@warpgate/handoff/start?"), start
+        resp = session.get(start, headers=NAVIGATION, allow_redirects=False)
         assert resp.status_code == 307
         assert resp.headers["Location"].startswith("/@warpgate#/login?next=")
 
-        session = _login(TARGET_HOST, wg.http_port, setup["admin"].username)
+        session = _login(CONTROL_PLANE, wg.http_port, setup["admin"].username)
+        hand_off(session, cp, target, "/app")
         resp = session.get(f"{target}/app", allow_redirects=False)
         assert resp.status_code // 100 == 2, resp.text
 
@@ -195,23 +240,25 @@ class TestHttpCsrfMfaGate:
                 sdk.ParameterUpdate(mfa_enforcement=sdk.MfaEnforcement.ENROLL)
             )
         try:
-            session = _login(TARGET_HOST, wg.http_port, user.username)
+            session = _login(CONTROL_PLANE, wg.http_port, user.username)
+            hand_off(session, cp, target, "/app")
 
+            # The target host serves no enrolment page: it is on the control
+            # plane.
             resp = session.get(f"{target}/app", headers=NAVIGATION, allow_redirects=False)
             assert resp.status_code == 307
-            assert resp.headers["Location"] == "/@warpgate#/mfa-setup"
+            assert resp.headers["Location"] == f"{cp}/@warpgate#/mfa-setup"
 
-            info = session.get(f"{target}/@warpgate/api/info").json()
+            info = session.get(f"{cp}/@warpgate/api/info").json()
             assert info["needs_mfa_setup"] is True
-            assert info["control_plane_host"] == CONTROL_PLANE
 
-            # OTP enrolment is refused on a target host.
+            # OTP enrolment is not served on a target host.
             resp = session.post(
                 f"{target}/@warpgate/api/profile/credentials/otp",
                 json={"secret_key": list(range(20))},
                 headers={"Origin": target, "Sec-Fetch-Site": "same-origin"},
             )
-            assert resp.status_code == 401, resp.text
+            assert resp.status_code == 404, resp.text
 
             resp = session.post(
                 f"{cp}/@warpgate/api/profile/credentials/otp",

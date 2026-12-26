@@ -4,9 +4,12 @@ use poem::Request;
 use poem::http::HeaderName;
 use poem::http::header::HOST;
 use poem::http::uri::Scheme;
-use warpgate_common::http_headers::{X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO};
+use warpgate_common::http_headers::{X_FORWARDED_HOST, X_FORWARDED_PROTO};
 
-use crate::{X_WARPGATE_CLUSTER_CLIENT_IP, is_cluster_peer_request};
+use crate::{
+    X_WARPGATE_CLUSTER_CLIENT_HOST, X_WARPGATE_CLUSTER_CLIENT_IP, X_WARPGATE_CLUSTER_CLIENT_PROTO,
+    is_cluster_peer_request,
+};
 
 // proxies append to the end of XFF header
 pub fn last_forwarded_header_value(value: &str) -> Option<&str> {
@@ -28,7 +31,18 @@ fn last_forwarded_value<'a>(req: &'a Request, name: &HeaderName) -> Option<&'a s
         .and_then(last_forwarded_header_value)
 }
 
+/// The host the client asked for: an authenticated cluster peer's word, else
+/// `X-Forwarded-Host` when trusted, else the `Host` header.
 pub fn trusted_host_header(should_trust_x_forwarded: bool, req: &Request) -> Option<String> {
+    if is_cluster_peer_request(req)
+        && let Some(host) = req
+            .header(&X_WARPGATE_CLUSTER_CLIENT_HOST)
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+    {
+        return Some(host.to_string());
+    }
+
     if should_trust_x_forwarded && let Some(host) = last_forwarded_value(req, &X_FORWARDED_HOST) {
         return Some(host.to_string());
     }
@@ -39,34 +53,68 @@ pub fn trusted_host_header(should_trust_x_forwarded: bool, req: &Request) -> Opt
     })
 }
 
+/// Request data from the HTTP listener: whether it serves plain HTTP
+/// (`http.plain_http_on_loopback`). A request without it came over TLS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlainHttpListener(pub bool);
+
+/// The scheme the client used: an authenticated cluster peer's word, else
+/// `X-Forwarded-Proto` when trusted, else the request's own scheme.
 pub fn trusted_proto(should_trust_x_forwarded: bool, req: &Request) -> Scheme {
-    if should_trust_x_forwarded
+    if is_cluster_peer_request(req)
+        && let Some(proto) = req
+            .header(&X_WARPGATE_CLUSTER_CLIENT_PROTO)
+            .and_then(|proto| Scheme::try_from(proto.trim()).ok())
+    {
+        proto
+    } else if should_trust_x_forwarded
         && let Some(proto) = last_forwarded_value(req, &X_FORWARDED_PROTO)
         && let Ok(s) = Scheme::try_from(proto)
     {
         s
     } else {
-        req.original_uri()
-            .scheme()
-            .cloned()
-            .unwrap_or(Scheme::HTTPS)
+        req.original_uri().scheme().cloned().unwrap_or_else(|| {
+            if req
+                .data::<PlainHttpListener>()
+                .is_some_and(|listener| listener.0)
+            {
+                Scheme::HTTP
+            } else {
+                Scheme::HTTPS
+            }
+        })
     }
 }
 
+/// The client address for a web request: an authenticated cluster peer's
+/// word, else the header the operator named in `client_ip_header` (only when
+/// the request carries exactly one line of it),
+/// else the socket peer. `X-Forwarded-For` is never read here: the caller writes
+/// it, so it cannot say who the caller is. A proxy in front of Warpgate names
+/// the header it sets itself (e.g. `CF-Connecting-IP`, `X-Real-IP`).
 pub fn trusted_client_ip(
     req: &Request,
     remote_ip: Option<String>,
-    trust_x_forwarded: bool,
+    client_ip_header: Option<&str>,
 ) -> Option<String> {
     if is_cluster_peer_request(req)
         && let Some(ip) = req.header(&X_WARPGATE_CLUSTER_CLIENT_IP)
     {
         Some(ip.to_string())
-    } else if trust_x_forwarded
-        && let Some(ip) =
-            last_forwarded_value(req, &X_FORWARDED_FOR).and_then(|ip| ip.parse::<IpAddr>().ok())
-    {
-        Some(ip.to_string())
+    } else if let Some(name) = client_ip_header {
+        // Exactly one line of the header, or none counts: a proxy that adds its
+        // own line instead of replacing the client's would leave the client's
+        // first, so with two lines neither is believed.
+        let mut lines = req.headers().get_all(name).iter();
+        match (lines.next(), lines.next()) {
+            (Some(value), None) => value
+                .to_str()
+                .ok()
+                .and_then(|value| value.trim().parse::<IpAddr>().ok())
+                .map(|ip| ip.to_string())
+                .or(remote_ip),
+            _ => remote_ip,
+        }
     } else {
         remote_ip
     }
@@ -78,6 +126,7 @@ mod tests {
     use poem::http::header::HOST;
     use uuid::Uuid;
     use warpgate_common::NodeId;
+    use warpgate_common::http_headers::X_FORWARDED_FOR;
 
     use super::*;
     use crate::ClusterPeer;
@@ -111,6 +160,19 @@ mod tests {
     }
 
     #[test]
+    fn trusted_host_header_preserves_port() {
+        let req = Request::builder()
+            .uri_str("http://internal.example")
+            .header(HOST, "vm.example.com:3000")
+            .finish();
+
+        assert_eq!(
+            trusted_host_header(false, &req),
+            Some("vm.example.com:3000".to_string())
+        );
+    }
+
+    #[test]
     fn trusted_host_falls_back_when_forwarded_host_is_empty() {
         let req = trusted_header_request(Some(" , "), None);
 
@@ -118,6 +180,27 @@ mod tests {
             trusted_host_header(true, &req),
             Some("fallback.example".to_string())
         );
+    }
+
+    #[test]
+    fn trusted_proto_is_https_by_default() {
+        for listener in [None, Some(PlainHttpListener(false))] {
+            let mut builder = Request::builder().header(HOST, "warpgate.example");
+            if let Some(listener) = listener {
+                builder = builder.extension(listener);
+            }
+            assert_eq!(trusted_proto(false, &builder.finish()), Scheme::HTTPS);
+        }
+    }
+
+    #[test]
+    fn trusted_proto_is_http_on_a_plain_http_listener() {
+        let req = Request::builder()
+            .header(HOST, "localhost:8888")
+            .extension(PlainHttpListener(true))
+            .finish();
+
+        assert_eq!(trusted_proto(false, &req), Scheme::HTTP);
     }
 
     #[test]
@@ -137,14 +220,14 @@ mod tests {
     }
 
     #[test]
-    fn trusted_client_ip_uses_last_forwarded_for_value() {
+    fn client_ip_never_comes_from_forwarded_for() {
         let req = Request::builder()
             .header(&X_FORWARDED_FOR, "198.51.100.7, 203.0.113.10")
             .finish();
 
         assert_eq!(
-            trusted_client_ip(&req, Some("10.0.0.1".to_string()), true),
-            Some("203.0.113.10".to_string())
+            trusted_client_ip(&req, Some("10.0.0.1".to_string()), None),
+            Some("10.0.0.1".to_string())
         );
     }
 
@@ -160,9 +243,10 @@ mod tests {
         headers.append(&X_FORWARDED_HOST, "public.example".parse().unwrap());
         headers.append(&X_FORWARDED_PROTO, "http".parse().unwrap());
 
+        // The address is never read from X-Forwarded-For: the peer's it is.
         assert_eq!(
-            trusted_client_ip(&req, None, true),
-            Some("203.0.113.10".to_string())
+            trusted_client_ip(&req, Some("10.0.0.1".to_string()), None),
+            Some("10.0.0.1".to_string())
         );
         assert_eq!(
             trusted_host_header(true, &req),
@@ -178,7 +262,7 @@ mod tests {
             .finish();
 
         assert_eq!(
-            trusted_client_ip(&req, Some("10.0.0.1".to_string()), true),
+            trusted_client_ip(&req, Some("10.0.0.1".to_string()), None),
             Some("10.0.0.1".to_string())
         );
     }
@@ -188,7 +272,7 @@ mod tests {
         let req = Request::builder().header(&X_FORWARDED_FOR, " , ").finish();
 
         assert_eq!(
-            trusted_client_ip(&req, Some("10.0.0.1".to_string()), true),
+            trusted_client_ip(&req, Some("10.0.0.1".to_string()), None),
             Some("10.0.0.1".to_string())
         );
     }
@@ -200,7 +284,7 @@ mod tests {
             .finish();
 
         assert_eq!(
-            trusted_client_ip(&req, Some("10.0.0.1".to_string()), false),
+            trusted_client_ip(&req, Some("10.0.0.1".to_string()), None),
             Some("10.0.0.1".to_string())
         );
     }
@@ -217,7 +301,7 @@ mod tests {
         });
 
         assert_eq!(
-            trusted_client_ip(&req, Some("10.0.0.1".to_string()), false),
+            trusted_client_ip(&req, Some("10.0.0.1".to_string()), None),
             Some("203.0.113.10".to_string())
         );
     }
@@ -229,8 +313,140 @@ mod tests {
             .finish();
 
         assert_eq!(
-            trusted_client_ip(&req, Some("10.0.0.1".to_string()), false),
+            trusted_client_ip(&req, Some("10.0.0.1".to_string()), None),
             Some("10.0.0.1".to_string())
+        );
+    }
+
+    fn cluster_peer_request(host: Option<&str>, proto: Option<&str>, peer: bool) -> Request {
+        let mut builder = Request::builder()
+            .uri_str("http://internal.example")
+            .header(HOST, "node-sni.example");
+        if let Some(value) = host {
+            builder = builder.header(&X_WARPGATE_CLUSTER_CLIENT_HOST, value);
+        }
+        if let Some(value) = proto {
+            builder = builder.header(&X_WARPGATE_CLUSTER_CLIENT_PROTO, value);
+        }
+        let mut req = builder.finish();
+        if peer {
+            req.extensions_mut().insert(ClusterPeer {
+                node_id: NodeId(Uuid::new_v4()),
+            });
+        }
+        req
+    }
+
+    #[test]
+    fn host_and_proto_take_the_forwarding_peers_word_for_them() {
+        // The request's own default here is https, so the peer says http to be seen.
+        let req = cluster_peer_request(Some("client.example:8888"), Some("http"), true);
+
+        assert_eq!(
+            trusted_host_header(false, &req),
+            Some("client.example:8888".to_string())
+        );
+        assert_eq!(trusted_proto(false, &req), Scheme::HTTP);
+    }
+
+    #[test]
+    fn host_and_proto_ignore_cluster_headers_from_a_non_peer() {
+        let req = cluster_peer_request(Some("client.example"), Some("http"), false);
+
+        assert_eq!(
+            trusted_host_header(false, &req),
+            Some("node-sni.example".to_string())
+        );
+        assert_eq!(trusted_proto(false, &req), Scheme::HTTPS);
+    }
+
+    #[test]
+    fn peer_request_without_cluster_host_falls_back_to_the_host_header() {
+        let req = cluster_peer_request(None, Some("not a scheme"), true);
+
+        assert_eq!(
+            trusted_host_header(false, &req),
+            Some("node-sni.example".to_string())
+        );
+        assert_eq!(trusted_proto(false, &req), Scheme::HTTPS);
+    }
+
+    #[test]
+    fn client_ip_header_wins_over_forwarded_for() {
+        let req = Request::builder()
+            .header(&X_FORWARDED_FOR, "198.51.100.66")
+            .header("cf-connecting-ip", "203.0.113.10")
+            .finish();
+
+        assert_eq!(
+            trusted_client_ip(
+                &req,
+                Some("10.244.1.5".to_string()),
+                Some("CF-Connecting-IP")
+            ),
+            Some("203.0.113.10".to_string())
+        );
+    }
+
+    #[test]
+    fn client_ip_header_missing_falls_back_to_peer_not_forwarded_for() {
+        let req = Request::builder()
+            .header(&X_FORWARDED_FOR, "198.51.100.66")
+            .finish();
+
+        assert_eq!(
+            trusted_client_ip(
+                &req,
+                Some("10.244.1.5".to_string()),
+                Some("CF-Connecting-IP")
+            ),
+            Some("10.244.1.5".to_string())
+        );
+    }
+
+    #[test]
+    fn client_ip_header_rejects_a_value_that_is_not_an_address() {
+        let req = Request::builder()
+            .header("cf-connecting-ip", "203.0.113.10, 198.51.100.66")
+            .finish();
+
+        assert_eq!(
+            trusted_client_ip(
+                &req,
+                Some("10.244.1.5".to_string()),
+                Some("CF-Connecting-IP")
+            ),
+            Some("10.244.1.5".to_string())
+        );
+    }
+
+    #[test]
+    fn client_ip_header_sent_twice_falls_back_to_the_peer() {
+        // A proxy that appends its own line leaves the client's line first.
+        let req = Request::builder()
+            .header("cf-connecting-ip", "198.51.100.66")
+            .header("cf-connecting-ip", "203.0.113.10")
+            .finish();
+
+        assert_eq!(
+            trusted_client_ip(
+                &req,
+                Some("10.244.1.5".to_string()),
+                Some("CF-Connecting-IP")
+            ),
+            Some("10.244.1.5".to_string())
+        );
+    }
+
+    #[test]
+    fn client_ip_header_accepts_ipv6() {
+        let req = Request::builder()
+            .header("cf-connecting-ip", "2001:db8::7")
+            .finish();
+
+        assert_eq!(
+            trusted_client_ip(&req, None, Some("CF-Connecting-IP")),
+            Some("2001:db8::7".to_string())
         );
     }
 }

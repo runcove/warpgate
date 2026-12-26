@@ -5,6 +5,7 @@ import socket
 import requests
 import pytest
 from contextlib import contextmanager
+from http.cookiejar import DefaultCookiePolicy
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from uuid import uuid4
 
@@ -81,10 +82,62 @@ def _make_sso_provider_config(
     return sso_entry
 
 
+class _Browser(requests.Session):
+    def prepare_request(self, request):
+        """`requests` copies the session's cookies into a new jar that lost
+        the jar's policy: write the header from the session's own jar."""
+        prepared = super().prepare_request(request)
+        if "Cookie" not in (request.headers or {}):
+            prepared.headers.pop("Cookie", None)
+            prepared.prepare_cookies(self.cookies)
+        return prepared
+
+
+def _browser():
+    """A session that keeps host-only cookies to the host that set them, as a
+    browser does; Python's cookie jar would otherwise send them to subdomains."""
+    browser = _Browser()
+    browser.verify = False
+    browser.cookies.set_policy(
+        DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+    )
+    return browser
+
+
+_NAVIGATE = {"Accept": "text/html", "Sec-Fetch-Mode": "navigate"}
+
+
+def _hand_off(session, bound_url, main_url, path):
+    """Follows a target-host handoff for `session`, signed in on `main_url`,
+    and checks that `path` is then served on `bound_url`."""
+    response = session.get(f"{bound_url}{path}", headers=_NAVIGATE, allow_redirects=False)
+    assert response.status_code == 303, response.text
+    start = response.headers["Location"]
+    assert start.startswith(f"{main_url}/@warpgate/handoff/start?"), start
+    response = session.get(start, headers=_NAVIGATE, allow_redirects=False)
+    assert response.status_code == 303, response.text
+    redeem = response.headers["Location"]
+    assert redeem.startswith(f"{bound_url}/@warpgate/handoff?"), redeem
+    response = session.get(redeem, headers=_NAVIGATE, allow_redirects=False)
+    assert response.status_code == 303, response.text
+    assert response.headers["Location"] == f"{bound_url}{path}"
+    response = session.get(
+        f"{bound_url}{path}", headers={"Accept": "application/json"}, allow_redirects=False
+    )
+    assert response.status_code // 100 == 2, response.text
+    assert response.json()["path"] == path
+
+
 def _start_wg_with_oidc(processes, wg_http_port, oidc_port, *, external_host="127.0.0.1", **sso_kwargs):
     """Start a warpgate instance wired to the OIDC mock."""
     sso_config = _make_sso_provider_config(oidc_port, **sso_kwargs)
-    config_patch = {"sso_providers": [sso_config], "external_host": external_host}
+    config_patch = {
+        "sso_providers": [sso_config],
+        "external_host": external_host,
+        # These tests reach echo targets with no hostname by name
+        # (`?warpgate-target=`), which is off by default.
+        "http": {"serve_unbound_http_targets": True},
+    }
     wg = processes.start_wg(
         http_port=wg_http_port,
         config_patch=config_patch,
@@ -123,7 +176,7 @@ def _session_cookie_domains(session):
     domains = set()
     for domain, paths in session.cookies._cookies.items():
         for cookies_by_name in paths.values():
-            if "warpgate-http-session" in cookies_by_name:
+            if "__Host-warpgate-http-session" in cookies_by_name:
                 domains.add(domain)
     return domains
 
@@ -241,23 +294,24 @@ class TestHTTPUserAuthOIDC:
     @pytest.mark.parametrize(
         "case",
         [
-            # Login at external_host: SSO return URL pinned to external_host.
+            # Login at external_host: SSO return URL pinned to external_host,
+            # and the bound target host gets its session by a handoff.
             dict(
                 login_host="warpgate.acme.inc",
                 return_url_domain="external_host",
                 expected_return_host="warpgate.acme.inc",
             ),
-            # Login at a subdomain with ExternalHost: return URL is still external_host.
+            # Login at external_host with HostHeader: return URL follows the request host.
             dict(
-                login_host="target.warpgate.acme.inc",
-                return_url_domain="external_host",
+                login_host="warpgate.acme.inc",
+                return_url_domain="host_header",
                 expected_return_host="warpgate.acme.inc",
             ),
-            # Login at a subdomain with HostHeader: return URL follows the request host.
+            # A bound target host serves no sign-in at all.
             dict(
                 login_host="target.warpgate.acme.inc",
                 return_url_domain="host_header",
-                expected_return_host="target.warpgate.acme.inc",
+                expected_return_host=None,
             ),
         ],
     )
@@ -273,7 +327,6 @@ class TestHTTPUserAuthOIDC:
         wg_http_port = alloc_port()
         redirect_uris = [
             f"https://{login_host}:{wg_http_port}/@warpgate/api/sso/return",
-            f"https://{expected_return_host}:{wg_http_port}/@warpgate/api/sso/return",
         ]
         oidc_port = processes.start_oidc_server(
             wg_http_port,
@@ -287,19 +340,20 @@ class TestHTTPUserAuthOIDC:
             return_url_domain=return_url_domain,
         )
         wg_url = f"https://{login_host}:{wg.http_port}"
+        external_host_url = f"https://warpgate.acme.inc:{wg.http_port}"
         target_url = f"https://target.warpgate.acme.inc:{wg.http_port}"
 
         with _resolve_hosts_to_localhost(
             "warpgate.acme.inc",
             "target.warpgate.acme.inc",
         ):
-            with admin_client(wg_url) as api:
+            with admin_client(external_host_url) as api:
                 role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid4()}"))
-                target = _create_echo_target(
+                _create_echo_target(
                     api,
                     echo_server_port,
                     role.id,
-                    external_host="target.warpgate.acme.inc",
+                    external_host=f"target.warpgate.acme.inc:{wg.http_port}",
                 )
                 user = api.create_user(
                     sdk.CreateUserRequest(username=f"user-{uuid4()}")
@@ -313,11 +367,24 @@ class TestHTTPUserAuthOIDC:
                 )
                 api.add_user_role(user.id, role.id)
 
-            session = requests.Session()
-            session.verify = False
+            session = _browser()
             start_resp = session.get(
                 f"{wg_url}/@warpgate/api/sso/providers/test-oidc/start"
             )
+            if expected_return_host is None:
+                assert start_resp.status_code == 404, start_resp.status_code
+                # Nor the SSO return: it answers as an unknown route does.
+                unknown = f"{wg_url}/@warpgate/api/no-such-route"
+                sso_return = f"{wg_url}/@warpgate/api/sso/return?code=c&state=s"
+                for method in ("GET", "POST"):
+                    expected = session.request(method, unknown, allow_redirects=False)
+                    assert expected.status_code == 404, expected.text[:500]
+                    resp = session.request(method, sso_return, allow_redirects=False)
+                    assert (resp.status_code, resp.content) == (
+                        expected.status_code,
+                        expected.content,
+                    ), f"{method}: {resp.status_code} {resp.text[:500]}"
+                return
             assert start_resp.status_code == 200, (
                 f"Failed to start SSO: {start_resp.status_code} {start_resp.text[:500]}"
             )
@@ -331,45 +398,57 @@ class TestHTTPUserAuthOIDC:
             assert callback_resp.status_code in (302, 307)
             assert callback_resp.headers["Location"] == f"{wg_url}/@warpgate#/login"
 
-            target_resp = session.get(
-                f"{target_url}/some/path?warpgate-target={target.name}",
-                allow_redirects=False,
-            )
-            assert target_resp.status_code // 100 == 2
-            assert target_resp.json()["path"] == "/some/path"
+            # The session cookie is host-only, on the host the login ran on.
+            assert _session_cookie_domains(session) == {login_host}
+
+            # The bound target host takes the sign-in through a handoff.
+            _hand_off(session, target_url, external_host_url, "/some/path")
 
     @pytest.mark.parametrize(
         "case",
         [
-            # Login at external_host: cookie Domain=.warpgate.acme.inc so all subdomains inherit it.
+            # Login at external_host: the cookie is host-only, so a subdomain
+            # never receives it.
             dict(
                 login_host="warpgate.acme.inc",
                 return_url_domain="external_host",
-                expect_start_ok=True,
+                expect_start_status=200,
+                expect_signed_in=True,
                 cross_check_host="sub.warpgate.acme.inc",
             ),
-            # Login at a subdomain: cookie Domain=.warpgate.acme.inc, valid at parent too.
+            # A subdomain that is not the control plane serves no sign-in.
             dict(
                 login_host="sub.warpgate.acme.inc",
                 return_url_domain="host_header",
-                expect_start_ok=True,
-                cross_check_host="warpgate.acme.inc",
+                expect_start_status=404,
+                expect_signed_in=False,
+                cross_check_host=None,
+            ),
+            dict(
+                login_host="sub.warpgate.acme.inc",
+                return_url_domain="external_host",
+                expect_start_status=404,
+                expect_signed_in=False,
+                cross_check_host=None,
             ),
             # Unrelated domain + external_host: IdP callback would reach external_host while
             # session lives on not-sub-domain.acme.inc — rejected early with HTTP 400.
             dict(
                 login_host="not-sub-domain.acme.inc",
                 return_url_domain="external_host",
-                expect_start_ok=False,
+                expect_start_status=400,
+                expect_signed_in=False,
                 cross_check_host=None,
             ),
             # Unrelated domain + host_header: SSO completes, but a session is
-            # cleared on any host that is neither external_host nor its subdomain.
+            # cleared on any host that is neither external_host nor its
+            # subdomain, and warpgate.acme.inc never receives it.
             dict(
                 login_host="not-sub-domain.acme.inc",
                 return_url_domain="host_header",
-                expect_start_ok=True,
-                cross_check_host=None,
+                expect_start_status=200,
+                expect_signed_in=False,
+                cross_check_host="warpgate.acme.inc",
             ),
         ],
     )
@@ -381,7 +460,8 @@ class TestHTTPUserAuthOIDC:
     ):
         login_host = case["login_host"]
         return_url_domain = case["return_url_domain"]
-        expect_start_ok = case["expect_start_ok"]
+        expect_start_status = case["expect_start_status"]
+        expect_signed_in = case["expect_signed_in"]
         cross_check_host = case["cross_check_host"]
         wg_http_port = alloc_port()
         redirect_uris = [
@@ -427,20 +507,18 @@ class TestHTTPUserAuthOIDC:
                 )
                 api.add_user_role(user.id, role.id)
 
-            session = requests.Session()
-            session.verify = False
+            session = _browser()
 
             start_resp = session.get(
                 f"{wg_url}/@warpgate/api/sso/providers/test-oidc/start"
             )
 
-            if not expect_start_ok:
-                # Incompatible domain: external_host ≠ login_host and no
-                # subdomain relationship while return_url_domain=external_host.
-                assert start_resp.status_code == 400
+            # 400 is an incompatible host: return_url_domain=external_host and
+            # login_host is not the control-plane host.
+            assert start_resp.status_code == expect_start_status
+            if expect_start_status != 200:
                 return
 
-            assert start_resp.status_code == 200
             auth_url = start_resp.json()["url"]
 
             _, redirect_url = _complete_oidc_login(session, oidc_port, auth_url)
@@ -448,26 +526,22 @@ class TestHTTPUserAuthOIDC:
             assert callback_resp.status_code in (302, 307)
             assert "login_error" not in callback_resp.headers["Location"]
 
-            if cross_check_host is None:
-                info = session.get(f"{wg_url}/@warpgate/api/info").json()
-                assert info["username"] is None
-                return
+            # The session cookie is host-only, on login_host.
+            assert _session_cookie_domains(session) == {login_host}
 
-            # Verify the session cookie domain covers login_host.
-            cookie_domains = _session_cookie_domains(session)
-            assert cookie_domains, (
-                "Expected at least one domain with the session cookie"
-            )
+            info = session.get(f"{wg_url}/@warpgate/api/info").json()
+            assert info["username"] == (user.username if expect_signed_in else None)
 
             # Access the echo target from cross_check_host using the session
+            assert cross_check_host is not None
             cross_url = f"https://{cross_check_host}:{wg.http_port}"
             cross_resp = session.get(
                 f"{cross_url}/probe?warpgate-target={echo_target.name}",
                 allow_redirects=False,
             )
-            assert cross_resp.status_code // 100 == 2, (
-                f"Expected authenticated access from {cross_check_host} "
-                f"(login was at {login_host}), got {cross_resp.status_code}"
+            assert cross_resp.status_code // 100 != 2, (
+                f"Expected session NOT to be shared with {cross_check_host} "
+                f"(login was at {login_host}), but got {cross_resp.status_code}"
             )
 
     def test_oidc_auth_flow(

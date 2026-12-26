@@ -52,7 +52,7 @@ where
     }
 
     pub async fn flush(&mut self) -> std::io::Result<()> {
-        trace!(outbound_buffer=?self.outbound_buffer, "sending");
+        trace!(length = self.outbound_buffer.len(), "sending");
         self.stream.write_all(&self.outbound_buffer[..]).await?;
         self.outbound_buffer = BytesMut::new();
         self.stream.flush().await?;
@@ -65,7 +65,7 @@ where
             {
                 let got_full_packet = self.codec.decode(&mut self.inbound_buffer, &mut payload)?;
                 if got_full_packet {
-                    trace!(?payload, "received");
+                    trace!(length = payload.len(), "received");
                     return Ok(Some(payload.freeze()));
                 }
             }
@@ -73,7 +73,7 @@ where
             if read_bytes == 0 {
                 return Ok(None);
             }
-            trace!(inbound_buffer=?self.inbound_buffer, "received chunk");
+            trace!(length = self.inbound_buffer.len(), "received chunk");
         }
     }
 
@@ -107,7 +107,10 @@ where
     }
 }
 
-const MAX_ALLOWED_PACKET: usize = 1024 * 1024 * 1024;
+/// Upper bound for the negotiated packet size. MySQL allows up to 1 GiB, but a
+/// packet is buffered whole, so a 1 GiB ceiling lets one connection hold as much
+/// memory as a small deployment has in total.
+const MAX_ALLOWED_PACKET: usize = 64 * 1024 * 1024;
 
 fn effective_max_packet(negotiated: u32) -> usize {
     (negotiated as usize).clamp(DEFAULT_MAX_ALLOWED_PACKET, MAX_ALLOWED_PACKET)
@@ -122,5 +125,7 @@ mod tests {
         assert_eq!(effective_max_packet(0), DEFAULT_MAX_ALLOWED_PACKET);
         assert_eq!(effective_max_packet(64 << 20), 64 << 20);
         assert_eq!(effective_max_packet(u32::MAX), MAX_ALLOWED_PACKET);
+        assert_eq!(MAX_ALLOWED_PACKET, 64 << 20);
+        assert_eq!(effective_max_packet(1 << 30), MAX_ALLOWED_PACKET);
     }
 }

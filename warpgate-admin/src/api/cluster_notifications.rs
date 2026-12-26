@@ -3,6 +3,7 @@ use poem::http::StatusCode;
 use poem::web::{Data, Json};
 use warpgate_common_http::AuthenticatedRequestContext;
 use warpgate_core::cluster::ClusterNotification;
+use warpgate_core::live_streams::LiveStreamsQuery;
 use warpgate_core::{SessionsFilter, State};
 
 fn require_cluster_peer(ctx: &AuthenticatedRequestContext) -> poem::Result<()> {
@@ -32,4 +33,14 @@ pub async fn api_post_cluster_close_sessions(
     require_cluster_peer(&ctx)?;
     State::close_local_sessions(&ctx.services().state, &scope).await;
     Ok(())
+}
+
+/// see Services::live_streams_running
+#[handler]
+pub fn api_post_cluster_live_streams(
+    Data(ctx): Data<&AuthenticatedRequestContext>,
+    Json(query): Json<LiveStreamsQuery>,
+) -> poem::Result<Json<bool>> {
+    require_cluster_peer(ctx)?;
+    Ok(Json(ctx.services().live_streams.any_matches(&query)))
 }

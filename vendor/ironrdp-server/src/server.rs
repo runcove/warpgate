@@ -5569,12 +5569,13 @@ impl RdpServer {
                 }
 
                 unexpected => {
-                    warn!(?unexpected, "Unexpected share data pdu");
+                    // Only its name: a PDU can hold what the client typed or copied.
+                    warn!(pdu = unexpected.as_short_name(), "Unexpected share data pdu");
                 }
             },
 
             unexpected => {
-                warn!(?unexpected, "Unexpected share control");
+                warn!(pdu = unexpected.as_short_name(), "Unexpected share control");
             }
         }
 

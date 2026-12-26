@@ -8,11 +8,11 @@ use uuid::Uuid;
 pub use warpgate_common::TargetDataRequest;
 use warpgate_common::{
     RoleId, RowId, SSHTargetAuth, SshClientKeyId, StoredSecrets, Target as TargetConfig,
-    TargetGroupId, TargetId, TargetOptions, WarpgateError,
+    TargetGroupId, TargetId, TargetOptions, UserId, WarpgateError,
 };
 use warpgate_db_entities::{
-    KnownHost, Role, SshClientKey, Target, TargetGroup, TargetRoleAssignment, TargetSession,
-    Ticket, TicketRequest, begin_write,
+    KnownHost, PendingSessionClose, Role, SshClientKey, Target, TargetGroup, TargetRoleAssignment,
+    TargetSession, Ticket, TicketRequest, begin_write,
 };
 use warpgate_resources::{
     Comparable, ComparableValues, OptionReferences, ResourceKind, Row, TargetSpec,
@@ -54,6 +54,21 @@ fn set_data(
     model.ticket_require_approval = Set(data.ticket_require_approval);
     model.require_approval = Set(data.require_approval);
     model.ticket_max_uses = Set(data.ticket_max_uses);
+    Ok(())
+}
+
+/// Refuses options that could not be served as written. Every write of a
+/// target passes here, an administrator's and a provider's alike.
+fn check_options(options: &TargetOptions) -> Result<(), ResourceError> {
+    if let TargetOptions::Http(options) = options {
+        options.check_path_allowlist()?;
+        if options.sets_reserved_header() {
+            return Err(ResourceError::ReservedHeader);
+        }
+        if options.public && options.single_websocket {
+            return Err(ResourceError::PublicSingleWebsocket);
+        }
+    }
     Ok(())
 }
 
@@ -155,11 +170,23 @@ pub async fn create<C: ConnectionTrait>(
     actor: Actor,
     data: &TargetDataRequest,
 ) -> Result<Unaudited<Target::Model>, ResourceError> {
+    create_for(db, actor, data, None).await
+}
+
+/// [`create`], recording the user (by id) that created the target.
+pub async fn create_for<C: ConnectionTrait>(
+    db: &C,
+    actor: Actor,
+    data: &TargetDataRequest,
+    creator_user_id: Option<UserId>,
+) -> Result<Unaudited<Target::Model>, ResourceError> {
     check_name(&data.name)?;
+    check_options(&data.options)?;
     let mut model = Target::ActiveModel {
         id: Set(TargetId(Uuid::new_v4())),
         kind: Set((&data.options).into()),
         provider: Set(actor.provider_id()),
+        creator_user_id: Set(creator_user_id),
         ..Default::default()
     };
     set_data(&mut model, data)?;
@@ -174,6 +201,7 @@ pub async fn update<C: ConnectionTrait>(
     data: &TargetDataRequest,
 ) -> Result<Unaudited<Target::Model>, ResourceError> {
     check_name(&data.name)?;
+    check_options(&data.options)?;
     let before = Target::Entity::find_by_id(id)
         .one(db)
         .await?
@@ -189,12 +217,39 @@ pub async fn update<C: ConnectionTrait>(
     Ok(Unaudited::updated(before, after))
 }
 
+async fn another_ssh_target_uses<C: ConnectionTrait>(
+    db: &C,
+    except: TargetId,
+    host: &str,
+    port: u16,
+) -> Result<bool, DbErr> {
+    let others = Target::Entity::find()
+        .filter(Target::Column::Kind.eq(Target::TargetKind::Ssh))
+        .filter(Target::Column::Id.ne(except))
+        .all(db)
+        .await?;
+    Ok(others.into_iter().any(|other| {
+        matches!(
+            serde_json::from_value(other.options),
+            Ok(TargetOptions::Ssh(options)) if options.host == host && options.port == port
+        )
+    }))
+}
+
 pub async fn delete<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     actor: Actor,
     id: TargetId,
 ) -> Result<(Unaudited<Target::Model>, AdmittedSessions), ResourceError> {
     let txn = begin_write(db).await?;
+    // The tickets are locked before the first read of the transaction, so the
+    // snapshot that MySQL's REPEATABLE READ fixes at that read is taken after
+    // any holder of a ticket lock has committed. A session being registered
+    // under one of the tickets either committed (and is collected below) or
+    // finds its ticket gone (and is refused). Registration locks the user
+    // session and then the ticket and never waits on a target row, so this
+    // order cannot deadlock with it.
+    Ticket::lock_all_for_target(&txn, id).await?;
     let target = Target::Entity::find_by_id(id)
         .one(&txn)
         .await?
@@ -216,6 +271,9 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
         Ticket::Column::TargetId.eq(target.id),
     )
     .await?;
+    // Recorded with the delete, so a close that does not finish before a
+    // restart is picked up by the next sweep.
+    PendingSessionClose::mark(&txn, &admitted).await?;
     Ticket::Entity::delete_many()
         .filter(Ticket::Column::TargetId.eq(target.id))
         .exec(&txn)
@@ -223,7 +281,11 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
 
     let options = serde_json::from_value::<TargetOptions>(target.options.clone())
         .map_err(WarpgateError::from)?;
-    if let TargetOptions::Ssh(ssh_options) = &options {
+    // SSH targets at one address share its known host key: it goes with the last
+    // of them.
+    if let TargetOptions::Ssh(ssh_options) = &options
+        && !another_ssh_target_uses(&txn, target.id, &ssh_options.host, ssh_options.port).await?
+    {
         KnownHost::Entity::delete_many()
             .filter(KnownHost::Column::Host.eq(&ssh_options.host))
             .filter(KnownHost::Column::Port.eq(i32::from(ssh_options.port)))

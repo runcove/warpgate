@@ -25,6 +25,8 @@ pub enum WarpgateError {
     DatabaseError(#[from] sea_orm::DbErr),
     #[error("ticket not found: {0}")]
     InvalidTicket(Uuid),
+    #[error("ticket expired: {0}")]
+    TicketExpired(Uuid),
     #[error("invalid target")]
     InvalidTarget,
     #[error("invalid credential type")]
@@ -63,6 +65,10 @@ pub enum WarpgateError {
     UserSessionAlreadyAttributed,
     #[error("user session is no longer open")]
     UserSessionEnded,
+    /// A sign-in completed after the user was removed, or from an address
+    /// outside the user's current allowed IP ranges
+    #[error("sign-in refused: the user may not sign in from this address")]
+    UserNoLongerAdmitted,
     #[error(transparent)]
     Anyhow(#[from] anyhow::Error),
     #[error(transparent)]
@@ -86,13 +92,30 @@ pub enum WarpgateError {
     #[error("rustls setup: {0}")]
     TlsSetup(#[from] RustlsSetupError),
     #[error("reqwest: {0}")]
-    Reqwest(#[from] reqwest::Error),
+    /// Built through `From`, which drops the URL: see there.
+    Reqwest(reqwest::Error),
     #[error("admin role required")]
     NoAdminAccess,
     #[error("admin permission required: {0:?}")]
     NoAdminPermission(AdminPermission),
     #[error("cannot modify a user with admin permissions you do not hold")]
     TargetUserOutranksAdmin,
+    #[error("this user can only manage access roles whose names start with {0:?}")]
+    AccessRoleOutsidePrefix(String),
+    #[error("this user can only manage target groups whose names start with {0:?}")]
+    TargetGroupOutsidePrefix(String),
+    #[error("this action is not available to a user limited to access roles with a name prefix")]
+    AccessRolePrefixLimited,
+    #[error("this user can only change targets it created")]
+    TargetNotOwned,
+    #[error(
+        "this session is also open on targets of another instance; only that instance's targets keep it"
+    )]
+    SessionSharedWithOtherInstance,
+    #[error("this user can only change users it created")]
+    UserNotOwned,
+    #[error("an API token cannot change its own user's account")]
+    TokenOwnAccount,
     #[error("AWS: {0}")]
     Aws(Box<dyn Error + Send + Sync>),
     #[error("IP address {0} is not in the allowed range for user {1}")]
@@ -107,6 +130,16 @@ pub enum WarpgateError {
     SecretBackend(#[from] SecretError),
     #[error("an administrator did not approve this session")]
     SessionNotApproved,
+    /// A sign-in of any kind on a session authorized by a ticket. A ticket
+    /// session never becomes a user session: the person signs out first.
+    #[error("sign-in refused on a ticket session: sign out, then sign in with single sign-on")]
+    TicketSessionSignIn,
+    /// The session's recording could not be started and unrecorded sessions are refused.
+    #[error("session refused: its recording could not be started")]
+    SessionNotRecorded,
+    /// The session's recording failed mid-session and unrecorded sessions are refused.
+    #[error("session closed: its recording failed")]
+    SessionRecordingFailed,
     #[error("cluster peer unreachable: {0}")]
     ClusterPeerUnreachable(String),
     #[error(transparent)]
@@ -136,16 +169,28 @@ impl UserFacingReason for WarpgateError {
     fn user_facing_reason(&self) -> String {
         match self {
             Self::InvalidTicket(_)
+            | Self::TicketExpired(_)
             | Self::InvalidTarget
             | Self::InvalidCredentialType
             | Self::UserNotFound(_)
             | Self::NameTaken
             | Self::SessionNotApproved
+            | Self::TicketSessionSignIn
+            | Self::SessionNotRecorded
+            | Self::SessionRecordingFailed
             | Self::UserSessionAlreadyAttributed
             | Self::UserSessionEnded
+            | Self::UserNoLongerAdmitted
             | Self::NoAdminAccess
             | Self::NoAdminPermission(_)
             | Self::TargetUserOutranksAdmin
+            | Self::AccessRoleOutsidePrefix(_)
+            | Self::TargetGroupOutsidePrefix(_)
+            | Self::AccessRolePrefixLimited
+            | Self::TargetNotOwned
+            | Self::SessionSharedWithOtherInstance
+            | Self::UserNotOwned
+            | Self::TokenOwnAccount
             | Self::IpAddrNotAllowed(..)
             | Self::LoginRefused(_)
             | Self::InvalidNetworkAddress(_)
@@ -209,6 +254,9 @@ impl UserFacingReason for SsoError {
             | Self::SignatureVerification(_) => "SSO token verification failed".into(),
             Self::Reqwest(_) | Self::Io(_) | Self::Tls(_) => "SSO provider request failed".into(),
             Self::GoogleDirectory(_) => "Google Directory API error".into(),
+            Self::UsernameClaimMissing { .. } => {
+                "the SSO account has no username in the claim this provider uses".into()
+            }
         }
     }
 }
@@ -234,22 +282,45 @@ impl ResponseError for WarpgateError {
     fn status(&self) -> poem::http::StatusCode {
         match self {
             Self::InvalidTicket(_)
+            | Self::TicketExpired(_)
             | Self::UserNotFound(_)
             | Self::RoleNotFound(_)
             | Self::IpAddrNotAllowed(..)
+            | Self::UserNoLongerAdmitted
             | Self::LoginRefused(_) => poem::http::StatusCode::UNAUTHORIZED,
-            Self::NameTaken => poem::http::StatusCode::CONFLICT,
+            Self::NameTaken | Self::SessionSharedWithOtherInstance => {
+                poem::http::StatusCode::CONFLICT
+            }
             Self::InvalidRequest(_) => poem::http::StatusCode::BAD_REQUEST,
             Self::RequestBodyTooLarge => poem::http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::RequestBodyTimeout => poem::http::StatusCode::REQUEST_TIMEOUT,
-            Self::NoAdminAccess | Self::NoAdminPermission(_) | Self::TargetUserOutranksAdmin => {
+            Self::NoAdminAccess
+            | Self::NoAdminPermission(_)
+            | Self::TargetUserOutranksAdmin
+            | Self::AccessRoleOutsidePrefix(_)
+            | Self::TargetGroupOutsidePrefix(_)
+            | Self::AccessRolePrefixLimited
+            | Self::TargetNotOwned
+            | Self::UserNotOwned
+            | Self::TokenOwnAccount => poem::http::StatusCode::FORBIDDEN,
+            Self::SessionLimitReached => poem::http::StatusCode::TOO_MANY_REQUESTS,
+            Self::SessionNotApproved | Self::TicketSessionSignIn => {
                 poem::http::StatusCode::FORBIDDEN
             }
-            Self::SessionLimitReached => poem::http::StatusCode::TOO_MANY_REQUESTS,
-            Self::SessionNotApproved => poem::http::StatusCode::FORBIDDEN,
+            Self::SessionNotRecorded | Self::SessionRecordingFailed => {
+                poem::http::StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::ClusterPeerUnreachable(_) => poem::http::StatusCode::BAD_GATEWAY,
             _ => poem::http::StatusCode::INTERNAL_SERVER_ERROR,
         }
+    }
+}
+
+/// The URL is dropped: its query can carry a caller's values, and this error
+/// reaches the log.
+impl From<reqwest::Error> for WarpgateError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Reqwest(err.without_url())
     }
 }
 
@@ -285,6 +356,50 @@ mod tests {
         // stopped carrying the text and would prove nothing about the boundary.
         assert!(leaky.to_string().contains("SELECT"));
         assert_eq!(leaky.user_facing_reason(), "Internal Server Error");
+    }
+
+    /// A ticket that expired while the user waited for approval says so,
+    /// instead of reading like a missing ticket.
+    #[test]
+    fn an_expired_ticket_is_reported_as_expired() {
+        let expired = WarpgateError::TicketExpired(uuid::Uuid::nil());
+        assert!(expired.user_facing_reason().contains("ticket expired"));
+    }
+
+    /// A failed outbound request's error is kept without its URL, whose query
+    /// can carry a caller's values: neither the error's text nor its debug
+    /// form, which both reach the log, contains them.
+    #[tokio::test]
+    async fn a_reqwest_error_is_kept_without_its_url() {
+        const SENTINEL: &str = "q-sentinel-6d1f";
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let client = warpgate_tls::http_client_builder(
+            false,
+            warpgate_tls::TlsCryptoLevel::Normal,
+            warpgate_tls::UnencryptedHttp::Allow,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let error = client
+            .get(format!("http://127.0.0.1:{port}/x?access_token={SENTINEL}"))
+            .send()
+            .await
+            .unwrap_err();
+        // The fixture carries the value, or the test would prove nothing.
+        assert!(format!("{error:?}").contains(SENTINEL));
+        let error = WarpgateError::from(error);
+        for logged in [
+            error.to_string(),
+            format!("{error:?}"),
+            format!("{error:#}"),
+        ] {
+            assert!(!logged.contains(SENTINEL), "{logged}");
+        }
+        assert!(matches!(error, WarpgateError::Reqwest(_)));
     }
 
     /// The other half of the split. Without this the test above would also

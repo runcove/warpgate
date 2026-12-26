@@ -4,11 +4,12 @@ use bytes::Bytes;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
-use warpgate_common::{UserId, UserSessionId};
+use warpgate_common::{UserId, UserSessionId, WarpgateError};
 use warpgate_core::recordings::DesktopRecorder;
 use warpgate_core::{DesktopEvent, DesktopInput, DesktopRect, Framebuffer, Rect};
-use warpgate_web_clients_common::{ManagedSession, Sheddable, WebSession};
+use warpgate_web_clients_common::{
+    CloseReason, ManagedSession, SessionPhase, Sheddable, WebSession,
+};
 
 use crate::protocol::{ServerMessage, WsRect};
 
@@ -136,11 +137,30 @@ impl WebDesktopSession {
         let Some(backend) = self.backend.get() else {
             return;
         };
+        // Once the session has ended (for its recording or otherwise) nothing more is
+        // forwarded, though the backend may not have stopped yet: input the recording
+        // never writes (a refresh, say) would otherwise still pass.
+        if self.cancellation().is_cancelled() {
+            return;
+        }
         // Record the viewer's input for audit before forwarding (like native RDP/VNC).
+        // A failed write is reported once by the recorder; when unrecorded sessions are
+        // refused the session ends before the input is forwarded.
         if let Some(recorder) = &backend.recorder
             && let Err(error) = recorder.write_input(&input).await
+            && recorder.write_failed(&error)
         {
-            warn!(%error, "Failed to record web-desktop viewer input");
+            self.push(ServerMessage::State(SessionPhase::Closed {
+                reason: CloseReason::Error,
+                message: Some(WarpgateError::SessionRecordingFailed.to_string()),
+            }))
+            .await;
+            self.abort();
+            return;
+        }
+        // The recording's write awaits: the session may have ended meanwhile.
+        if self.cancellation().is_cancelled() {
+            return;
         }
         // let inputs drop under backpressure
         let _ = backend.input_tx.try_send(input);
@@ -165,5 +185,273 @@ impl ManagedSession for WebDesktopSession {
 
     fn on_removed(&self) {
         self.core.abort();
+    }
+}
+
+// Every test here fails a recording with `fail_open_recording_files`, which is
+// Linux only.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod tests {
+    use std::time::Duration;
+
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{ActiveModelTrait, Database, IntoActiveModel};
+    use tokio::sync::mpsc::Receiver;
+    use uuid::Uuid;
+    use warpgate_common::{GlobalParams, TargetSessionId};
+    use warpgate_core::cluster::Cluster;
+    use warpgate_core::rate_limiting::RateLimiterRegistry;
+    use warpgate_core::recordings::{
+        DesktopRecordingMetadata, RecordingOwner, SessionRecordings, test_support,
+    };
+    use warpgate_core::{SessionHandle, State, UserSessionStateInit};
+    use warpgate_db_entities::Parameters::{
+        self, ConfigMigrationValues, RecordingsDiskConfig, RecordingsStorageConfig,
+        set_config_migration_values,
+    };
+    use warpgate_db_migrations::migrate_database;
+
+    use super::*;
+
+    struct NoopHandle;
+
+    impl SessionHandle for NoopHandle {
+        fn close(&mut self) {}
+    }
+
+    /// A web desktop session whose recording started on a real disk root, then
+    /// fails as a full disk would.
+    pub(crate) struct Harness {
+        pub(crate) session: WebDesktopSession,
+        forwarded: Receiver<DesktopInput>,
+        /// The recorder bound to the session's backend.
+        pub(crate) recorder: Arc<DesktopRecorder>,
+        recordings: Arc<SessionRecordings>,
+        id: TargetSessionId,
+        required: bool,
+        _dir: tempfile::TempDir,
+    }
+
+    pub(crate) async fn desktop_failing_mid_session(refuse: bool) -> Harness {
+        test_support::log_events();
+        let dir = tempfile::tempdir().unwrap();
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        let mut parameters = Parameters::Entity::get(&db)
+            .await
+            .unwrap()
+            .into_active_model();
+        parameters.recordings_enable = Set(true);
+        parameters.recordings_storage = Set(serde_json::to_string(&RecordingsStorageConfig::Disk(
+            RecordingsDiskConfig {
+                path: "recordings".into(),
+            },
+        ))
+        .unwrap());
+        parameters.update(&db).await.unwrap();
+        let params = GlobalParams::new(dir.path().join("warpgate.yaml"), false)
+            .unwrap()
+            .with_refuse_unrecorded_sessions(refuse);
+        let recordings = Arc::new(SessionRecordings::new(
+            db.clone(),
+            &params,
+            warpgate_common::NodeId(Uuid::from_u128(1)),
+        ));
+
+        let registry = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let cluster = Cluster::new(db.clone(), 0).await.unwrap();
+        let state = State::new(
+            &db,
+            &registry,
+            cluster.node_id,
+            Arc::new(warpgate_core::CachedParameter::new(db.clone(), |db| {
+                Box::pin(warpgate_db_entities::Parameters::Entity::post_quantum_policy(db))
+            })),
+        );
+        let server_handle = State::register_node_local_user_session(
+            &state,
+            warpgate_common::Protocol::Rdp,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(NoopHandle),
+            },
+        )
+        .await
+        .unwrap();
+        let user_session = server_handle.lock().await.user_session_id();
+        let id = TargetSessionId(Uuid::new_v4());
+        warpgate_db_entities::TargetSession::ActiveModel {
+            id: Set(id),
+            user_session_id: Set(user_session),
+            target_snapshot: Set("{}".into()),
+            target_id: Set(warpgate_common::TargetId(Uuid::new_v4())),
+            started: Set(time::OffsetDateTime::now_utc()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let owner = RecordingOwner {
+            protocol: "web-desktop",
+            user: "alice".into(),
+            target: "desktop".into(),
+        };
+        let recorder = recordings
+            .start_for::<DesktopRecorder, _>(&owner, &id, DesktopRecordingMetadata::Desktop)
+            .await
+            .unwrap()
+            .unwrap();
+        let session = WebDesktopSession::new(
+            user_session,
+            UserId(Uuid::new_v4()),
+            "desktop".into(),
+            warpgate_db_entities::Target::TargetKind::Rdp,
+            server_handle,
+            CancellationToken::new(),
+        );
+        let (input_tx, forwarded) = tokio::sync::mpsc::channel(10_000);
+        let recorder = Arc::new(recorder);
+        session.bind_backend(DesktopBackend {
+            input_tx,
+            recorder: Some(recorder.clone()),
+        });
+        assert!(
+            test_support::fail_open_recording_files(&dir.path().join("recordings")) >= 2,
+            "the data and index files were broken"
+        );
+        Harness {
+            session,
+            forwarded,
+            recorder,
+            recordings,
+            id,
+            required: refuse,
+            _dir: dir,
+        }
+    }
+
+    impl Harness {
+        pub(crate) fn failures(&self) -> u64 {
+            self.recordings.failed_recordings()
+        }
+
+        fn aborted(&self) -> bool {
+            self.session.cancellation().is_cancelled()
+        }
+
+        fn forwarded(&mut self) -> usize {
+            let mut n = 0;
+            while self.forwarded.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        }
+
+        /// Sends viewer input until the failure is seen (writes are queued, so the
+        /// first ones after the break can still be accepted). Returns how many inputs
+        /// were sent and how many were forwarded to the desktop.
+        async fn input_until_failure(&mut self) -> (usize, usize) {
+            let (mut inputs, mut forwarded) = (0, 0);
+            for _ in 0..1000 {
+                self.session
+                    .send_input(DesktopInput::Pointer {
+                        x: 1,
+                        y: 1,
+                        buttons: 0,
+                    })
+                    .await;
+                inputs += 1;
+                forwarded += self.forwarded();
+                // The recorder's own task logs the failure as soon as it happens; the
+                // session sees it at its next write. So when required, wait for the
+                // end; otherwise for the log line.
+                let seen = if self.required {
+                    self.aborted()
+                } else {
+                    self.recordings.failed_recordings() > 0
+                };
+                if seen {
+                    return (inputs, forwarded);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the recording never failed");
+        }
+
+        pub(crate) fn assert_one_failure_line(&self, required: bool) {
+            assert_eq!(self.recordings.failed_recordings(), 1);
+            let lines = test_support::failed_recording_lines(&self.id);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["protocol"], "web-desktop");
+            assert_eq!(lines[0]["stage"], "write");
+            assert_eq!(lines[0]["required"], required.to_string());
+        }
+    }
+
+    /// Required: viewer input whose recording fails ends the session, tells the
+    /// viewer, and is not forwarded to the desktop.
+    #[tokio::test]
+    async fn input_whose_recording_fails_ends_the_session_when_required() {
+        let mut h = desktop_failing_mid_session(true).await;
+        let (inputs, forwarded) = h.input_until_failure().await;
+        assert!(h.aborted(), "the session is ended");
+        assert_eq!(
+            forwarded,
+            inputs - 1,
+            "the input whose recording failed was not forwarded"
+        );
+        let reason = WarpgateError::SessionRecordingFailed.to_string();
+        assert!(h.session.drain_buffer().await.iter().any(|m| matches!(
+            m,
+            ServerMessage::State(SessionPhase::Closed {
+                reason: CloseReason::Error,
+                message: Some(message),
+            }) if *message == reason
+        )));
+        h.assert_one_failure_line(true);
+    }
+
+    /// Once the session has ended for its recording, no later input reaches the
+    /// desktop, whether or not the recording would write it.
+    #[tokio::test]
+    async fn no_input_passes_once_the_session_ended_for_its_recording() {
+        let mut h = desktop_failing_mid_session(true).await;
+        h.input_until_failure().await;
+        assert!(h.aborted());
+        for input in [
+            DesktopInput::Pointer {
+                x: 3,
+                y: 3,
+                buttons: 1,
+            },
+            DesktopInput::Clipboard("text".into()),
+            DesktopInput::Refresh,
+        ] {
+            h.session.send_input(input).await;
+        }
+        assert_eq!(h.forwarded(), 0, "forwarded after the end");
+    }
+
+    /// Not required (the default): the session goes on unrecorded and every input is
+    /// forwarded; the failure is logged and counted once.
+    #[tokio::test]
+    async fn with_refusal_off_failing_input_recording_ends_nothing() {
+        let mut h = desktop_failing_mid_session(false).await;
+        let (inputs, forwarded) = h.input_until_failure().await;
+        assert_eq!(forwarded, inputs, "every input was forwarded");
+        for _ in 0..3 {
+            h.session
+                .send_input(DesktopInput::Pointer {
+                    x: 2,
+                    y: 2,
+                    buttons: 0,
+                })
+                .await;
+        }
+        assert_eq!(h.forwarded(), 3);
+        assert!(!h.aborted(), "the session goes on");
+        h.assert_one_failure_line(false);
     }
 }

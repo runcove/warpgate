@@ -26,11 +26,46 @@ from typing import List, Optional
 
 from deepmerge import always_merger
 
-from .util import _wait_timeout, alloc_port, port_owners, wait_port
+from .util import _wait_timeout, alloc_port, port_owners, prestarted_targets, wait_port
 from .test_http_common import echo_server_port  # noqa
 
 
 cargo_root = Path(os.getcwd()).parent
+
+
+# CI's pre-started targets (WARPGATE_E2E_TARGETS=prestarted, read in util.py).
+# A job with no docker starts an sshd (the config start_ssh_server writes with no
+# extra_config, trusting only ssh-keys/wg/client-ed25519.pub), a MySQL and a
+# Postgres itself, and the starters below hand those out. A target it does not
+# start is a skip when the job's list (WARPGATE_E2E_SKIPS) names the running
+# test, and an error otherwise. Unset, nothing here changes.
+_phase1_skips: Optional[dict] = None
+
+
+def _phase1_skip_reason(nodeid):
+    """The job's reason for skipping `nodeid` (its `node id<TAB>reason` lines), or None."""
+    global _phase1_skips
+    if _phase1_skips is None:
+        _phase1_skips = {}
+        path = os.getenv("WARPGATE_E2E_SKIPS", "")
+        if path:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    nid, _, reason = line.rstrip("\n").partition("\t")
+                    _phase1_skips[nid] = reason
+    return _phase1_skips.get(nodeid.split("[", 1)[0])
+
+
+def _no_prestarted(what):
+    """A target the pre-started set does not have: never a docker call."""
+    nodeid = os.getenv("PYTEST_CURRENT_TEST", "").rsplit(" ", 1)[0]
+    reason = _phase1_skip_reason(nodeid) if nodeid else None
+    if reason is not None:
+        pytest.skip(f"phase-1 skip list: {reason}")
+    raise RuntimeError(
+        f"WARPGATE_E2E_TARGETS=prestarted has no {what} (asked for by {nodeid or 'a fixture'}), "
+        "and the test is not on the job's skip list"
+    )
 enable_coverage = os.getenv("ENABLE_COVERAGE", "0") == "1"
 binary_path = (
     "target/llvm-cov-target/debug/warpgate"
@@ -304,6 +339,19 @@ class ProcessManager:
     def start_ssh_server(
         self, trusted_keys=[], extra_config="", root_password=None, trusted_ca=[]
     ):
+        if prestarted_targets:
+            fixed = (Path(os.getcwd()) / "ssh-keys/wg/client-ed25519.pub").read_text()
+            if (
+                list(trusted_keys) != [fixed]
+                or extra_config != ""
+                or root_password is not None
+                or list(trusted_ca) != []
+            ):
+                _no_prestarted(
+                    "sshd configured this way (it trusts only "
+                    "ssh-keys/wg/client-ed25519.pub, with nothing else)"
+                )
+            return prestarted_targets["ssh"][1]
         port = alloc_port()
         data_dir = self.ctx.tmpdir / f"sshd-{uuid.uuid4()}"
         data_dir.mkdir(parents=True)
@@ -333,6 +381,7 @@ class ProcessManager:
                 HostKey /ssh-keys/id_ed25519
                 Subsystem	sftp	/usr/lib/ssh/sftp-server
                 LogLevel DEBUG3
+                MaxSessions 64
                 {extra_config}
                 """
             )
@@ -351,6 +400,15 @@ class ProcessManager:
                 "--rm",
                 "--name",
                 container_name,
+                # On an SELinux-enforcing host the container is denied read
+                # access to the bind-mounted sshd_config below, so sshd exits 1
+                # before it ever binds port 22 and every SSH test fails with an
+                # opaque "Port is open but not responding" or an empty command
+                # result. Disabling the label for this throwaway test container
+                # is preferred over `:z`, which would persistently relabel
+                # tracked files in the working tree. No-op on non-SELinux hosts.
+                "--security-opt",
+                "label=disable",
                 "-p",
                 f"{port}:22",
                 # Lets forwarding tests reach servers run by the test itself.
@@ -392,6 +450,8 @@ class ProcessManager:
         return port
 
     def start_s3(self, access_key, secret_key):
+        if prestarted_targets:
+            _no_prestarted("S3 server")
         port = alloc_port()
         self.start(
             [
@@ -413,6 +473,8 @@ class ProcessManager:
         return port
 
     def start_mariadb_server(self):
+        if prestarted_targets:
+            _no_prestarted("MariaDB server")
         port = alloc_port()
         self.start(
             ["docker", "run", "--rm", "-p", f"{port}:3306", "warpgate-e2e-mariadb-server"]
@@ -420,6 +482,14 @@ class ProcessManager:
         return port
 
     def start_mysql_server(self, *mysqld_args):
+        if prestarted_targets:
+            if mysqld_args == ("--tls-version=",) and "mysql_notls" in prestarted_targets:
+                # The job's MySQL started with TLS off.
+                return prestarted_targets["mysql_notls"][1]
+            if mysqld_args:
+                # The pre-started MySQL runs with the job's own flags.
+                _no_prestarted(f"MySQL server with {' '.join(mysqld_args)}")
+            return prestarted_targets["mysql"][1]
         port = alloc_port()
         self.start(
             [
@@ -435,6 +505,8 @@ class ProcessManager:
         return port
 
     def start_vnc_server(self, require_password=False):
+        if prestarted_targets:
+            _no_prestarted("VNC server")
         port = alloc_port()
         args = [
             "docker",
@@ -456,6 +528,8 @@ class ProcessManager:
     def start_rdp_server(self):
         # Headless RDP backend (images/rdp-server) with a fixed login user:pass of
         # `user`:`123`. Warpgate authenticates to it over NLA using the target password.
+        if prestarted_targets:
+            _no_prestarted("RDP server")
         port = alloc_port()
         self.start(
             [
@@ -472,6 +546,15 @@ class ProcessManager:
         return port
 
     def start_postgres_server(self, host_auth_method=None):
+        if prestarted_targets:
+            if host_auth_method == "password" and "postgres_cleartext" in prestarted_targets:
+                # The job's Postgres started with cleartext password auth.
+                return prestarted_targets["postgres_cleartext"][1]
+            if host_auth_method:
+                # The pre-started Postgres runs with the job's own auth method.
+                _no_prestarted(f"Postgres server with host auth method {host_auth_method}")
+            # The job waited for pg_isready before the tests started.
+            return prestarted_targets["postgres"][1]
         port = alloc_port()
         container_name = f"warpgate-e2e-postgres-server-{uuid.uuid4()}"
         env = (
@@ -526,6 +609,8 @@ class ProcessManager:
         It is not a child: the per-test cleanup must not stop it, and
         `docker rm -f` in `stop_k3s` is what removes it.
         """
+        if prestarted_targets:
+            _no_prestarted("k3s cluster")
         if self._k3s:
             return self._k3s
         port = alloc_port()
@@ -774,6 +859,8 @@ class ProcessManager:
         redirect_uris=None,
         extra_clients=None,
     ):
+        if prestarted_targets:
+            _no_prestarted("OIDC mock")
         port = alloc_port()
         container_name = f"warpgate-e2e-oidc-mock-{uuid.uuid4()}"
 
@@ -931,6 +1018,8 @@ class ProcessManager:
         engine since OpenBao's dev-mode entrypoint still recognises the legacy `VAULT_*` names
         inherited from the fork, alongside its own `BAO_*` ones.
         """
+        if prestarted_targets:
+            _no_prestarted(f"{engine} server")
         assert engine in ("vault", "openbao"), f"unknown secret backend engine: {engine}"
         image = "hashicorp/vault" if engine == "vault" else "openbao/openbao"
 
@@ -989,8 +1078,16 @@ class ProcessManager:
         database_url=None,
         env=None,
         import_host_keys=True,
+        run_as: Optional[int] = None,
     ) -> WarpgateProcess:
+        """Starts Warpgate. With `run_as` (a uid, given only when the tests
+        run as root), setup still runs as root but the gateway itself runs as
+        that account, with that uid as its group and no supplementary groups,
+        and its data directory is handed to it."""
         args = args or ["run", "--enable-admin-token"]
+        if run_as is not None:
+            assert not share_with, "run_as is for a gateway with its own data directory"
+            assert os.geteuid() == 0, "only root can start Warpgate as another account"
 
         if share_with:
             import yaml
@@ -1052,7 +1149,12 @@ class ProcessManager:
 
             config_path = data_dir / "warpgate.yaml"
 
-        def run(args, env={}, stdout=stdout, stderr=stderr):
+        def run(args, env={}, stdout=stdout, stderr=stderr, account=None):
+            as_account = (
+                {"user": account, "group": account, "extra_groups": []}
+                if account is not None
+                else {}
+            )
             return self.start(
                 [
                     os.path.join(cargo_root, binary_path),
@@ -1073,6 +1175,7 @@ class ProcessManager:
                 stop_timeout=5,
                 stderr=stderr,
                 stdout=stdout,
+                **as_account,
             )
 
         if not share_with:
@@ -1141,6 +1244,22 @@ class ProcessManager:
             with config_path.open("w") as f:
                 yaml.safe_dump(config, f)
 
+        if run_as is not None:
+            # The session's temp directory is root's and 0700: let the account
+            # pass through it (not list it) to the data directory, which
+            # becomes its own, as it would be for a gateway installed under
+            # that account.
+            os.chmod(self.ctx.tmpdir, os.stat(self.ctx.tmpdir).st_mode | 0o011)
+            for root, dirs, files in os.walk(data_dir):
+                os.chown(root, run_as, run_as)
+                for name in dirs + files:
+                    os.chown(
+                        os.path.join(root, name),
+                        run_as,
+                        run_as,
+                        follow_symlinks=False,
+                    )
+
         log_path = None
         if stdout is None and stderr is None:
             log_path = self.ctx.tmpdir / f"wg-{uuid.uuid4()}.log"
@@ -1150,6 +1269,7 @@ class ProcessManager:
         p = run(
             args,
             env={"WARPGATE_PEER_ADDRESS": f"127.0.0.1:{http_port}", **(env or {})},
+            account=run_as,
             **(
                 {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
                 if log_path
@@ -1258,9 +1378,16 @@ def _stop_test_processes(processes):
     processes.stop_since(mark)
 
 
+# Serves web targets with no hostname of their own, which Warpgate refuses by
+# default. Pass it as `config_patch` to a gateway whose tests open such a
+# target by name (`?warpgate-target=`) or by ticket.
+SERVE_UNBOUND_HTTP_TARGETS = {"http": {"serve_unbound_http_targets": True}}
+
+
 @pytest.fixture(scope="session")
 def shared_wg(processes: ProcessManager):
-    wg = processes.start_wg()
+    # Most tests open echo targets with no hostname by name.
+    wg = processes.start_wg(config_patch=SERVE_UNBOUND_HTTP_TARGETS)
     wait_port(wg.http_port, for_process=wg.process, recv=False)
     wait_port(wg.ssh_port, for_process=wg.process)
     wait_port(wg.kubernetes_port, for_process=wg.process, recv=False)

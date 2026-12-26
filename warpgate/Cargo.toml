@@ -64,6 +64,7 @@ warpgate-protocol-rdp = { path = "../warpgate-protocol-rdp" }
 warpgate-protocol-ssh = { path = "../warpgate-protocol-ssh" }
 warpgate-protocol-vnc = { path = "../warpgate-protocol-vnc" }
 warpgate-tls = { path = "../warpgate-tls" }
+warpgate-version = { path = "../warpgate-version" }
 yaml_serde = { version = "0.10", default-features = false }
 
 [dev-dependencies]
@@ -76,5 +77,14 @@ mysql = ["warpgate-core/mysql"]
 sqlite = ["warpgate-core/sqlite"]
 rdp-openssl-tls = ["warpgate-protocol-rdp/openssl-tls"]
 
+# The static musl build allocates through jemalloc, not musl's mallocng. mallocng
+# keeps freed memory resident when a live allocation sits in the same group; on
+# the same stream of SSH sessions the static build held about 3.5 times what the
+# glibc image held.
+# Unprefixed, so SQLite's own allocations go through jemalloc too.
+[target.'cfg(target_env = "musl")'.dependencies]
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["process"] }
 sd-notify = { version = "0.5", default-features = false }

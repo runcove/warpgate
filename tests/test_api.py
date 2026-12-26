@@ -24,7 +24,7 @@ import requests
 from .api_client import sdk, admin_client as new_admin_client
 from .conftest import ProcessManager, WarpgateProcess, binary_path, cargo_root
 from .test_http_common import *  # noqa
-from .util import wait_port
+from .util import own_database_url, wait_port
 
 
 @dataclass
@@ -1165,11 +1165,30 @@ def _create_user_api_token(
     return token_resp.json()["secret"]
 
 
+@contextlib.contextmanager
+def _session_admin_api(base_url: str, username: str, password: str = "123"):
+    """The admin API as a user's web session. A user's API token is limited to
+    the read-only views, so tests of what an admin may write sign in instead."""
+    session = requests.Session()
+    session.verify = False
+    session.post(
+        f"{base_url}/@warpgate/api/auth/login",
+        json={"username": username, "password": password},
+    ).raise_for_status()
+    config = sdk.Configuration(host=f"{base_url}/@warpgate/admin/api")
+    config.verify_ssl = False
+    with sdk.ApiClient(config) as api_client:
+        api_client.default_headers["Cookie"] = "; ".join(
+            f"{c.name}={c.value}" for c in session.cookies
+        )
+        yield sdk.DefaultApi(api_client)
+
+
 @pytest.fixture(scope="session")
 def pg_wg(processes: ProcessManager):
     db_port = processes.start_postgres_server()
     wg = processes.start_wg(
-        database_url=f"postgres://user:123@localhost:{db_port}/db",
+        database_url=own_database_url("postgres", db_port),
     )
     wait_port(wg.http_port, for_process=wg.process, recv=False)
     wait_port(wg.ssh_port, for_process=wg.process)
@@ -1295,8 +1314,7 @@ def test_admin_api_permission_enforcement(
     )
     allowed_role = _create_admin_role(admin_client, allow_payload)
     allowed_user = _create_user_with_role(admin_client, allowed_role.id)
-    token = _create_user_api_token(url, allowed_user.username, "123")
-    with new_admin_client(url, token) as allowed_api:
+    with _session_admin_api(url, allowed_user.username) as allowed_api:
         try:
             response = case.call(allowed_api, api_test_resources)
             status, body = response.status_code, response.data
@@ -1318,8 +1336,7 @@ def test_admin_api_permission_enforcement(
     else:
         denied_user = _create_user_with_role(admin_client, None)
 
-    denied_token = _create_user_api_token(url, denied_user.username, "123")
-    with new_admin_client(url, denied_token) as denied_api:
+    with _session_admin_api(url, denied_user.username) as denied_api:
         try:
             response = case.call(denied_api, api_test_resources)
             status, body = response.status_code, response.data
@@ -1348,8 +1365,7 @@ def test_admin_cannot_edit_user_with_broader_admin_permissions(
     peer = _create_user_with_role(admin_client, narrow_role.id)
     superior = _create_user_with_role(admin_client, broad_role.id)
 
-    token = _create_user_api_token(url, actor.username, "123")
-    with new_admin_client(url, token) as api:
+    with _session_admin_api(url, actor.username) as api:
         api.create_password_credential(
             peer.id, sdk.NewPasswordCredential(password="456")
         )

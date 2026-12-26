@@ -26,6 +26,7 @@
     let resizeObserver: ResizeObserver | undefined
     let loading = true
     let ptyMode = false
+    let execCommand = ''
 
     // Terminal sizes over time, from the index: a snapshot has to be restored at the size
     // it was taken at.
@@ -88,7 +89,13 @@
     // A `snapshot` is a seek anchor: escape codes reproducing the whole screen.
     type TerminalItem =
         | { time: number; snapshot: string }
-        | { time: number; stream?: 'Input' | 'Output' | 'Error'; data: string }
+        | {
+              time: number
+              stream?: 'Input' | 'Output' | 'Error'
+              data: string
+              /** Set on the item holding the command of an exec request. */
+              command?: boolean
+          }
         | { time: number; cols: number; rows: number }
 
     // Lines of the append-only `index.ndjson`: seek anchors, the size to restore them at,
@@ -126,6 +133,7 @@
                 atKeyframe = true
             },
             apply: async item => {
+                showCommand(item)
                 if ('cols' in item) {
                     await flush()
                     ptyMode ||= Boolean(item.cols)
@@ -144,6 +152,7 @@
             },
             // Snapshots are skipped: they only restate what the stream already put on screen.
             applyLive: async item => {
+                showCommand(item)
                 if ('cols' in item) {
                     ptyMode ||= Boolean(item.cols)
                     resize(item.cols, item.rows)
@@ -181,6 +190,8 @@
         } else {
             await fakeIndex()
         }
+
+        await loadCommand()
 
         // Hold the spinner until the terminal reflects the recording.
         await player.paintInitial()
@@ -231,6 +242,30 @@
         }
         scan.abort()
         player.setIndex([{ time: 0, offset: 0 }], total)
+    }
+
+    function showCommand(item: TerminalItem) {
+        if ('data' in item && item.command) {
+            execCommand = decodeBase64Lossy(item.data)
+        }
+    }
+
+    // An exec's command comes before any other data in the file. In a live recording it may
+    // not be there yet; it is then shown when it is played.
+    async function loadCommand() {
+        const scan = new RangeStream(DATA_URL)
+        await scan.openAt(0, new AbortController().signal)
+        for (;;) {
+            const item = await scan.next<TerminalItem>()
+            if (!item) {
+                break
+            }
+            if ('data' in item) {
+                showCommand(item)
+                break
+            }
+        }
+        scan.abort()
     }
 
     async function writeToTerminal(data: string) {
@@ -326,6 +361,10 @@
         </button>
     {/if}
 
+    {#if execCommand}
+        <pre class="exec-command">{execCommand}</pre>
+    {/if}
+
     <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
     <!-- svelte-ignore a11y-click-events-have-key-events -->
     <div
@@ -362,6 +401,16 @@
         flex-direction: column;
         flex: 1 0 0;
         min-height: 300px;
+    }
+
+    .exec-command {
+        margin: 0;
+        padding: 5px 10px;
+        max-height: 6em;
+        flex-shrink: 0;
+        color: white;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
     }
 
     .container {

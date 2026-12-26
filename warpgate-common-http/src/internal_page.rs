@@ -1,4 +1,16 @@
+use std::sync::LazyLock;
+
+use data_encoding::BASE64;
 use poem::web::Html;
+
+/// The logo, in the page itself: a visitor may get this page on a target's
+/// host without a session there, where Warpgate's assets are not served.
+static LOGO: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "data:image/svg+xml;base64,{}",
+        BASE64.encode(include_bytes!("../../warpgate-web/public/assets/brand.svg"))
+    )
+});
 
 pub fn internal_page(
     heading: &str,
@@ -33,12 +45,13 @@ pub fn internal_page(
             }}
         </style>
         <main>
-            <img src="/@warpgate/assets/brand.svg" />
+            <img src="{logo}" />
             <h1>{heading}</h1>
             <p>{message}</p>
             {detail}
         </main>
-        "#
+        "#,
+        logo = *LOGO,
     ))
 }
 
@@ -60,6 +73,18 @@ mod tests {
         assert!(page.contains("&lt;script&gt;h"));
         assert!(page.contains("&lt;script&gt;m"));
         assert!(page.contains("&lt;script&gt;d"));
+    }
+
+    /// The page loads nothing: its logo is part of it, as its policy allows.
+    #[test]
+    fn the_page_loads_nothing() {
+        let Html(page) = internal_page("Heading", "Message", Some("Detail"), None);
+        assert!(!page.contains("/@warpgate"), "{page}");
+        assert_eq!(
+            page.matches("src=").count(),
+            page.matches(r#"src="data:image/svg+xml;base64,"#).count()
+        );
+        assert!(crate::WARPGATE_CSP.contains("img-src 'self' data:"));
     }
 
     #[test]

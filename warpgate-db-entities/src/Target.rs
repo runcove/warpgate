@@ -1,12 +1,10 @@
-use warpgate_common::TargetGroupId;
-use warpgate_common::TargetId;
 use std::collections::HashMap;
 
 use poem_openapi::{Enum, Object};
 use sea_orm::entity::prelude::*;
 use serde::Serialize;
 use warpgate_common::fuzzy::fuzzy_rank;
-use warpgate_common::{ProviderId, Target, TargetOptions};
+use warpgate_common::{ProviderId, Target, TargetGroupId, TargetId, TargetOptions, UserId};
 
 use crate::TargetGroup;
 
@@ -62,6 +60,11 @@ pub struct Model {
     pub ticket_max_uses: Option<i16>,
     pub require_approval: bool,
     pub provider: Option<ProviderId>,
+    /// The user that created the target through the admin API, by id. Not
+    /// part of any API payload.
+    #[serde(skip)]
+    #[oai(skip)]
+    pub creator_user_id: Option<UserId>,
 }
 
 impl Related<super::Role::Entity> for Entity {
@@ -128,7 +131,8 @@ where
         .iter()
         .filter_map(|x| x.clone().try_into().ok().map(|t| (x, t)))
         .collect::<Vec<_>>();
-    let group_map: HashMap<TargetGroupId, &TargetGroup::Model> = groups.iter().map(|g| (g.id, g)).collect();
+    let group_map: HashMap<TargetGroupId, &TargetGroup::Model> =
+        groups.iter().map(|g| (g.id, g)).collect();
     fuzzy_rank(&targets, query, |(_, t)| {
         let group = t.group_id.and_then(|group_id| group_map.get(&group_id));
         [

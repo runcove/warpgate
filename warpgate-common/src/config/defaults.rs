@@ -109,12 +109,21 @@ pub const fn _default_cookie_max_age() -> Duration {
 }
 
 #[inline]
+pub const fn _default_session_lifetime() -> Duration {
+    Duration::from_hours(24)
+}
+
+#[inline]
 pub const fn _default_empty_vec<T>() -> Vec<T> {
     vec![]
 }
 
 pub fn _default_ssh_listen() -> ListenEndpoint {
     ListenEndpoint::from(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 2222))
+}
+
+pub const fn _default_ssh_channel_stall_timeout() -> Duration {
+    Duration::from_secs(15)
 }
 
 pub const fn _default_ssh_inactivity_timeout() -> Duration {
@@ -128,6 +137,10 @@ pub const fn _default_ssh_target_handshake_timeout() -> Duration {
 #[inline]
 pub fn _default_ssh_ca_mount() -> String {
     "ssh".to_owned()
+}
+
+pub const fn _default_web_auth_wait_timeout() -> Duration {
+    Duration::from_secs(120)
 }
 
 #[allow(clippy::unnecessary_wraps)]

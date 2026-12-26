@@ -1,7 +1,7 @@
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::{ExprTrait, Func, IntoCondition};
 use time::OffsetDateTime;
 use uuid::Uuid;
+use warpgate_common::helpers::username::username_eq_ci;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "user_lockouts")]
@@ -32,10 +32,17 @@ pub enum Relation {}
 impl ActiveModelBehavior for ActiveModel {}
 
 impl Entity {
-    /// Usernames are case-insensitive; match the lockout row the same way
-    /// authentication resolves the account, so lockout can't be sidestepped
-    /// by varying the case of the username.
-    pub fn username_eq_ci(username: &str) -> impl IntoCondition {
-        Expr::expr(Func::lower(Expr::col(Column::Username))).eq(username.to_lowercase())
+    /// The lockout rows for `username`, active or not. Usernames are
+    /// case-insensitive; rows are matched the same way authentication resolves
+    /// the account ([`username_eq_ci`]), so lockout can't be sidestepped by
+    /// varying the case of the username. Only existing accounts are ever
+    /// locked, so the table stays small enough to read whole.
+    pub async fn find_by_username<C: ConnectionTrait>(
+        db: &C,
+        username: &str,
+    ) -> Result<Vec<Model>, DbErr> {
+        let mut lockouts = Self::find().all(db).await?;
+        lockouts.retain(|lockout| username_eq_ci(&lockout.username, username));
+        Ok(lockouts)
     }
 }

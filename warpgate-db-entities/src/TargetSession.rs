@@ -1,11 +1,10 @@
-use warpgate_common::TargetId;
+use sea_orm::QuerySelect;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::QuerySelect;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::{
-    NodeId, StoredSecrets, Target, TargetSessionId, UserSessionId, WarpgateError,
+    NodeId, StoredSecrets, Target, TargetId, TargetSessionId, UserId, UserSessionId, WarpgateError,
 };
 
 use crate::{TargetSession, begin_write};
@@ -78,6 +77,10 @@ pub enum TargetSessionOpenOutcome {
 }
 
 /// (user_session, target) is unique, a user session cannot connect to a target twice
+///
+/// `role_access_of` names the user when their role access is what admitted the
+/// session (no ticket). The role is then re-checked as for a role-access
+/// ticket, inside this transaction.
 pub async fn open_or_lookup(
     db: &DatabaseConnection,
     preferred_id: TargetSessionId,
@@ -85,6 +88,7 @@ pub async fn open_or_lookup(
     target: &Target,
     node_id: Option<NodeId>,
     ticket_id: Option<Uuid>,
+    role_access_of: Option<UserId>,
 ) -> Result<TargetSessionOpenOutcome, WarpgateError> {
     use sea_orm::ActiveValue::Set;
 
@@ -95,6 +99,56 @@ pub async fn open_or_lookup(
     };
     if parent.ended.is_some() {
         return Err(WarpgateError::UserSessionEnded);
+    }
+    // A session a ticket admitted is registered only while the ticket exists
+    // and has not expired. The ticket row is locked until commit, so a delete
+    // of the ticket either already happened (this is refused) or waits and
+    // then finds this session among the ones it closes.
+    //
+    // A ticket approved on the user's role access also needs that access, read
+    // under a lock held to commit: a role change either committed first (this
+    // is refused) or waits, and the close it triggers then finds this session.
+    // The user session lock above is this transaction's first write, so on
+    // SQLite the write lock is already held when the roles are read.
+    if let Some(ticket_id) = ticket_id {
+        let Some(ticket) = super::Ticket::lock_for_update(&transaction, ticket_id).await? else {
+            return Err(WarpgateError::InvalidTicket(ticket_id));
+        };
+        if ticket.expired_at(OffsetDateTime::now_utc()) {
+            return Err(WarpgateError::TicketExpired(ticket_id));
+        }
+        if ticket.origin == super::Ticket::TicketOrigin::RoleAccess
+            && !super::UserRoleAssignment::Entity::has_active_access_locked(
+                &transaction,
+                ticket.user_id,
+                target.id,
+            )
+            .await?
+        {
+            return Err(WarpgateError::InvalidTicket(ticket_id));
+        }
+    } else if let Some(user_id) = role_access_of {
+        // Only a session that is about to be created needs the role: one that
+        // already has its row is looked up, without taking the role lock (on
+        // MySQL an exclusive one on a row shared by every user of the role).
+        // The user session lock keeps a concurrent open of the same session
+        // from inserting between this read and the insert.
+        let exists = Entity::find()
+            .filter(Column::UserSessionId.eq(user_session_id))
+            .filter(Column::TargetId.eq(target.id))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if !exists
+            && !super::UserRoleAssignment::Entity::has_active_access_locked(
+                &transaction,
+                user_id,
+                target.id,
+            )
+            .await?
+        {
+            return Err(WarpgateError::InvalidTarget);
+        }
     }
 
     let snapshot = serde_json::to_value(target.redacted())?;

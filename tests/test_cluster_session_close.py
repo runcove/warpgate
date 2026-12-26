@@ -1,10 +1,10 @@
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .api_client import admin_client, sdk
 from .conftest import ProcessManager
 from .test_ssh_proto import common_args, setup_user_and_target
-from .util import read_until, wait_port
+from .util import open_wg_sqlite_db, read_until, wait_port
 
 
 def _live_ssh_session_id(url, username):
@@ -58,7 +58,7 @@ class Test:
         # Discover the live session via node B (shared DB projection).
         session_id = _poll(lambda: _live_ssh_session_id(url_b, user.username))
         assert session_id is not None, "live session not visible from node B"
-        return url_b, user, session_id, ssh_client
+        return url_b, user, session_id, ssh_client, node_a
 
     def test_cross_node_session_close(
         self,
@@ -66,7 +66,7 @@ class Test:
         timeout,
         wg_c_ed25519_pubkey,
     ):
-        url_b, _, session_id, ssh_client = self._open_session_on_a_and_find_it_on_b(
+        url_b, _, session_id, ssh_client, _ = self._open_session_on_a_and_find_it_on_b(
             processes, timeout, wg_c_ed25519_pubkey
         )
 
@@ -91,7 +91,7 @@ class Test:
         timeout,
         wg_c_ed25519_pubkey,
     ):
-        url_b, user, _, ssh_client = self._open_session_on_a_and_find_it_on_b(
+        url_b, user, _, ssh_client, _ = self._open_session_on_a_and_find_it_on_b(
             processes, timeout, wg_c_ed25519_pubkey
         )
 
@@ -99,3 +99,31 @@ class Test:
             api.delete_user(user.id)
 
         assert ssh_client.wait(timeout=30) is not None, "session was not closed"
+
+    def test_session_ended_in_db_is_closed_by_its_own_node(
+        self,
+        processes: ProcessManager,
+        timeout,
+        wg_c_ed25519_pubkey,
+    ):
+        # What node B's reaper does to a node it believes dead after a database
+        # outage: the session's row is ended while node A's live session keeps
+        # running. Node A must notice and close the session itself.
+        _, _, session_id, ssh_client, node_a = self._open_session_on_a_and_find_it_on_b(
+            processes, timeout, wg_c_ed25519_pubkey
+        )
+
+        connection = open_wg_sqlite_db(node_a.config_path)
+        try:
+            connection.execute(
+                "UPDATE user_sessions"
+                " SET ended = strftime('%Y-%m-%d %H:%M:%S', 'now') || '+00:00'"
+                " WHERE id = ? OR id = ?",
+                (UUID(str(session_id)).bytes, str(session_id)),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        # Reconciled on the reaper's 15 s cadence
+        assert ssh_client.wait(timeout=60) is not None, "session was not closed"

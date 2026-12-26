@@ -50,6 +50,24 @@ fn parse_nullable<T: ParseFromJSON>(value: Option<Value>) -> ParseResult<Option<
     })
 }
 
+/// Every entry must parse as a CIDR network (a bare address is refused); one
+/// bad entry fails the whole request, so nothing is saved.
+fn parse_cidr_list(value: Option<Value>) -> ParseResult<Option<Vec<String>>> {
+    let Some(cidrs) =
+        Option::<Vec<String>>::parse_from_json(value).map_err(ParseError::propagate)?
+    else {
+        return Ok(None);
+    };
+    for cidr in &cidrs {
+        if let Err(e) = cidr.parse::<ipnet::IpNet>() {
+            return Err(ParseError::custom(format!(
+                "{cidr:?} is not a CIDR network: {e}"
+            )));
+        }
+    }
+    Ok(Some(cidrs))
+}
+
 /// Every field not cleared here is part of the secret's destination, so
 /// changing a newly added field requires the secret until it is cleared here
 fn secret_destination(config: &RecordingsStorageConfig) -> RecordingsStorageConfig {
@@ -138,6 +156,7 @@ struct ParameterValues {
     pub ssh_host_key_verification: Parameters::SshHostKeyVerificationMode,
     pub ssh_post_quantum_host_key_enabled: bool,
     pub password_login_mode: Parameters::PasswordLoginMode,
+    pub sso_auto_redirect: bool,
     pub mfa_enforcement: Parameters::MfaEnforcement,
     pub mfa_policy_exempt_sso_users: bool,
     pub default_credential_policy: UserRequireCredentialsPolicy,
@@ -170,6 +189,8 @@ struct ParameterValues {
     pub lp_preauth_max_connections: i32,
     pub lp_preauth_max_connections_per_source: i32,
     pub lp_preauth_timeout_seconds: i32,
+    /// CIDR networks whose failed logins never block the address itself.
+    pub lp_ip_exempt_cidrs: Vec<String>,
     pub banner: String,
     pub web_clients_enabled: bool,
     /// Protocols whose clients must use a post-quantum key exchange
@@ -212,6 +233,7 @@ impl ParameterValues {
             ssh_host_key_verification: parameters.ssh_host_key_verification,
             ssh_post_quantum_host_key_enabled: parameters.ssh_post_quantum_host_key_enabled,
             password_login_mode: parameters.password_login_mode,
+            sso_auto_redirect: parameters.sso_auto_redirect,
             mfa_enforcement: parameters.mfa_enforcement,
             mfa_policy_exempt_sso_users: parameters.mfa_policy_exempt_sso_users,
             default_credential_policy: parameters.default_credential_policy()?,
@@ -244,6 +266,7 @@ impl ParameterValues {
             lp_preauth_max_connections: parameters.lp_preauth_max_connections,
             lp_preauth_max_connections_per_source: parameters.lp_preauth_max_connections_per_source,
             lp_preauth_timeout_seconds: parameters.lp_preauth_timeout_seconds,
+            lp_ip_exempt_cidrs: parameters.lp_ip_exempt_cidr_list(),
             banner: parameters.banner.clone(),
             logo_etag: parameters.logo_etag(),
             web_clients_enabled: parameters.web_clients_enabled,
@@ -333,6 +356,7 @@ struct ParameterUpdate {
     pub ssh_host_key_verification: Option<Parameters::SshHostKeyVerificationMode>,
     pub ssh_post_quantum_host_key_enabled: Option<bool>,
     pub password_login_mode: Option<Parameters::PasswordLoginMode>,
+    pub sso_auto_redirect: Option<bool>,
     pub mfa_enforcement: Option<Parameters::MfaEnforcement>,
     pub mfa_policy_exempt_sso_users: Option<bool>,
     pub default_credential_policy: Option<UserRequireCredentialsPolicy>,
@@ -381,6 +405,9 @@ struct ParameterUpdate {
     pub lp_preauth_max_connections_per_source: Option<i32>,
     #[oai(validator(minimum(value = "1")))]
     pub lp_preauth_timeout_seconds: Option<i32>,
+    /// Replaces the whole list; `[]` clears it. Every entry must be a CIDR.
+    #[oai(deserialize_with = "parse_cidr_list")]
+    pub lp_ip_exempt_cidrs: Option<Vec<String>>,
     pub banner: Option<String>,
     pub web_clients_enabled: Option<bool>,
     pub post_quantum_only_clients: Option<Vec<Protocol>>,
@@ -575,6 +602,7 @@ impl Api {
         parameters.ssh_post_quantum_host_key_enabled =
             body.ssh_post_quantum_host_key_enabled.map_or(NotSet, Set);
         parameters.password_login_mode = body.password_login_mode.map_or(NotSet, Set);
+        parameters.sso_auto_redirect = body.sso_auto_redirect.map_or(NotSet, Set);
         parameters.mfa_enforcement = body.mfa_enforcement.map_or(NotSet, Set);
         parameters.mfa_policy_exempt_sso_users =
             body.mfa_policy_exempt_sso_users.map_or(NotSet, Set);
@@ -635,6 +663,10 @@ impl Api {
             .lp_preauth_max_connections_per_source
             .map_or(NotSet, Set);
         parameters.lp_preauth_timeout_seconds = body.lp_preauth_timeout_seconds.map_or(NotSet, Set);
+        parameters.lp_ip_exempt_cidrs = match &body.lp_ip_exempt_cidrs {
+            Some(cidrs) => Set(serde_json::to_string(cidrs)?),
+            None => NotSet,
+        };
         parameters.banner = body.banner.clone().map_or(NotSet, Set);
         parameters.web_clients_enabled = body.web_clients_enabled.map_or(NotSet, Set);
         parameters.post_quantum_only_clients = body
@@ -837,6 +869,41 @@ mod tests {
                 would_lock_out_itself(stored, requested, connection),
                 refused,
                 "{stored:?} {requested:?} {connection:?}"
+            );
+        }
+    }
+
+    fn parse_cidrs(value: serde_json::Value) -> Option<Vec<String>> {
+        match ParameterUpdate::parse_from_json(Some(value)) {
+            Ok(v) => v.lp_ip_exempt_cidrs,
+            Err(e) => panic!("{}", e.into_message()),
+        }
+    }
+
+    #[test]
+    fn exempt_cidrs_accept_ipv4_and_ipv6_networks() {
+        assert_eq!(parse_cidrs(json!({})), None);
+        assert_eq!(
+            parse_cidrs(json!({ "lp_ip_exempt_cidrs": [] })),
+            Some(vec![])
+        );
+        assert_eq!(
+            parse_cidrs(json!({ "lp_ip_exempt_cidrs": ["10.0.0.0/8", "2001:db8::/32"] })),
+            Some(vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()])
+        );
+    }
+
+    #[test]
+    fn exempt_cidrs_refuse_anything_unparsable() {
+        for body in [
+            json!({ "lp_ip_exempt_cidrs": ["not-a-network"] }),
+            json!({ "lp_ip_exempt_cidrs": ["10.0.0.0/8", "192.0.2.0/33"] }),
+            json!({ "lp_ip_exempt_cidrs": ["192.0.2.1"] }),
+            json!({ "lp_ip_exempt_cidrs": "10.0.0.0/8" }),
+        ] {
+            assert!(
+                ParameterUpdate::parse_from_json(Some(body.clone())).is_err(),
+                "{body} was accepted"
             );
         }
     }

@@ -30,3 +30,4 @@ warpgate-tls = { path = "../warpgate-tls" }
 [dev-dependencies]
 rcgen.workspace = true
 rustls = { workspace = true, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

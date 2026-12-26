@@ -81,7 +81,6 @@ version = "1"
 
 [dependencies.sspi]
 version = "0.23"
-features = ["scard"]
 
 [dependencies.tracing]
 version = "0.1"

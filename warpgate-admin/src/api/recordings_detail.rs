@@ -408,6 +408,11 @@ async fn serve_live_stream(
                     continue;
                 }
                 sent = offset;
+                // A blank line (the recording's first write at start), skipped
+                // as the replay from the file does.
+                if data.trim_ascii().is_empty() {
+                    continue;
+                }
                 LiveStreamMessage::Data {
                     data: serde_json::from_slice(&data)?,
                     offset,
@@ -421,9 +426,12 @@ async fn serve_live_stream(
     }
 }
 
+/// The live view of a recording. Closed at `session_ends_at`, when the
+/// browser session it was opened from ends (a fixed time after its sign-in).
 fn live_stream_response(
     ws: WebSocket,
     live: Option<(broadcast::Receiver<LiveChunk>, std::path::PathBuf)>,
+    session_ends_at: Option<std::time::SystemTime>,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| async move {
         let (mut sink, source) = socket.split();
@@ -437,8 +445,13 @@ fn live_stream_response(
 
         if let Some((receiver, path)) = live {
             tokio::spawn(async move {
-                if let Err(error) = serve_live_stream(sink, source, receiver, &path).await {
-                    error!(%error, "Livestream error:");
+                tokio::select! {
+                    result = serve_live_stream(sink, source, receiver, &path) => {
+                        if let Err(error) = result {
+                            error!(%error, "Livestream error:");
+                        }
+                    }
+                    () = warpgate_common_http::session_ended_at(session_ends_at) => {}
                 }
             });
         }
@@ -458,6 +471,9 @@ pub async fn api_get_recording_stream(
 
     let recording = find_recording(&ctx, id.0, None).await?;
     let owner = recording_owner(&ctx, &recording).await?;
+    let session_ends_at = req
+        .data::<warpgate_common_http::SessionKeepalive>()
+        .and_then(warpgate_common_http::SessionKeepalive::ends_at);
 
     proxy_or_serve_websocket(&ctx, req, ws, owner, async move |ws| {
         let recordings = &ctx.services().recordings;
@@ -480,7 +496,7 @@ pub async fn api_get_recording_stream(
             None => None,
         };
 
-        Ok(live_stream_response(ws, live).into_response())
+        Ok(live_stream_response(ws, live, session_ends_at).into_response())
     })
     .await
 }

@@ -4,7 +4,6 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tracing::error;
 use warpgate_db_entities::Recording::RecordingKind;
 
 use super::{Recorder, Result};
@@ -49,6 +48,10 @@ pub enum TerminalRecordingItem {
         stream: TerminalRecordingStreamId,
         #[serde(with = "warpgate_common::helpers::serde_base64")]
         data: Bytes,
+        /// Set on the item holding the command of an exec request. Its stream is
+        /// `Input`, which a reader that does not know this field does not show.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        command: bool,
     },
     PtyResize {
         time: f32,
@@ -88,6 +91,23 @@ pub struct TerminalRecorder {
 }
 
 impl TerminalRecorder {
+    /// Reports this recording's failure (`cause`, typically the error a write
+    /// returned) with the pinned [`crate::recordings::log_text::SESSION_RECORDING_FAILED`]
+    /// line, unless it was already reported. Returns whether the session must now be
+    /// closed (`--recordings-refuse-unrecorded-sessions`).
+    pub fn write_failed(&self, cause: &dyn std::fmt::Display) -> bool {
+        self.data_writer.write_failed(cause)
+    }
+
+    /// Writes an empty line to the index (which readers skip) and waits for it, and
+    /// everything recorded before it, to reach the files: a recording that cannot be
+    /// written then fails before anything of its session reaches the target.
+    pub async fn write_header(&self) -> Result<()> {
+        self.index_writer.write_empty_line().await?;
+        self.index_writer.flush().await?;
+        self.data_writer.flush().await
+    }
+
     fn get_time(&self) -> f32 {
         self.started_at.elapsed().as_secs_f32()
     }
@@ -104,6 +124,21 @@ impl TerminalRecorder {
     }
 
     pub async fn write(&self, stream: TerminalRecordingStreamId, data: &[u8]) -> Result<()> {
+        self.write_data(stream, data, false).await
+    }
+
+    /// Records the command of an exec request.
+    pub async fn write_command(&self, command: &[u8]) -> Result<()> {
+        self.write_data(TerminalRecordingStreamId::Input, command, true)
+            .await
+    }
+
+    async fn write_data(
+        &self,
+        stream: TerminalRecordingStreamId,
+        data: &[u8],
+        command: bool,
+    ) -> Result<()> {
         let mut st = self.state.lock().await;
 
         let time = self.get_time();
@@ -117,6 +152,7 @@ impl TerminalRecorder {
             time,
             stream,
             data: Bytes::from(data.to_vec()),
+            command,
         };
         self.write_data_item(&mut st, &item).await?;
         self.maybe_keyframe(&mut st, time).await?;
@@ -187,7 +223,7 @@ impl Drop for TerminalRecorder {
                 time: state.lock().await.duration,
             };
             if let Err(error) = index_writer.write_json_line(&entry).await {
-                error!(%error, "Failed to write the recording index footer");
+                index_writer.write_failed(&error);
             }
         });
     }
@@ -232,6 +268,13 @@ mod tests {
                 time: 2.0,
                 stream: TerminalRecordingStreamId::Error,
                 data: Bytes::from_static(b"boom"),
+                command: false,
+            },
+            TerminalRecordingItem::Data {
+                time: 2.0,
+                stream: TerminalRecordingStreamId::Input,
+                data: Bytes::from_static(b"ls -la"),
+                command: true,
             },
             TerminalRecordingItem::PtyResize {
                 time: 3.0,
@@ -247,5 +290,28 @@ mod tests {
                 "{json} round-tripped into a different variant"
             );
         }
+    }
+
+    /// The command is an `Input` item with one more field, so a reader without
+    /// that field reads it as input; other items are written without it.
+    #[test]
+    fn a_command_is_an_input_item_with_a_mark() {
+        let json = |stream, command| {
+            serde_json::to_value(TerminalRecordingItem::Data {
+                time: 0.0,
+                stream,
+                data: Bytes::from_static(b"ls"),
+                command,
+            })
+            .expect("serialize")
+        };
+        assert_eq!(
+            json(TerminalRecordingStreamId::Input, true),
+            serde_json::json!({"time": 0.0, "stream": "Input", "data": "bHM=", "command": true})
+        );
+        assert_eq!(
+            json(TerminalRecordingStreamId::Output, false),
+            serde_json::json!({"time": 0.0, "stream": "Output", "data": "bHM="})
+        );
     }
 }

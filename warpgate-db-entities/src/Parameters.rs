@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use data_encoding::HEXLOWER;
 use data_url::DataUrl;
+use ipnet::IpNet;
 use poem_openapi::{Enum, Object, Union};
 use sea_orm::entity::prelude::*;
 use sea_orm::{FromJsonQueryResult, QuerySelect};
@@ -316,6 +317,11 @@ pub struct Model {
     pub ssh_host_key_verification: SshHostKeyVerificationMode,
     pub ssh_post_quantum_host_key_enabled: bool,
     pub password_login_mode: PasswordLoginMode,
+    /// When true (and exactly one SSO provider is configured), an
+    /// unauthenticated browser navigation is 302-redirected straight to the
+    /// SSO provider's authorize URL instead of the gateway login SPA.
+    /// Column added by `m00059_sso_auto_redirect`.
+    pub sso_auto_redirect: bool,
     pub mfa_enforcement: MfaEnforcement,
     pub mfa_policy_exempt_sso_users: bool,
     pub ticket_self_service_enabled: bool,
@@ -354,6 +360,11 @@ pub struct Model {
     pub lp_preauth_max_connections: i32,
     pub lp_preauth_max_connections_per_source: i32,
     pub lp_preauth_timeout_seconds: i32,
+    /// JSON list of CIDR strings. A failed login from inside one of these
+    /// networks still counts towards the per-username limit, but never
+    /// blocks the address itself.
+    #[sea_orm(column_type = "Text")]
+    pub lp_ip_exempt_cidrs: String,
     #[sea_orm(column_type = "Text")]
     pub banner: String,
     pub web_clients_enabled: bool,
@@ -443,6 +454,20 @@ impl Model {
     /// silently reverting to disk.
     pub fn recordings_storage_config(&self) -> Result<RecordingsStorageConfig, serde_json::Error> {
         serde_json::from_str(&self.recordings_storage)
+    }
+
+    /// The stored exempt-CIDR list as written by the admin API. A value that
+    /// can't be read yields an empty list, i.e. no address is exempt.
+    pub fn lp_ip_exempt_cidr_list(&self) -> Vec<String> {
+        serde_json::from_str(&self.lp_ip_exempt_cidrs).unwrap_or_default()
+    }
+
+    /// The exempt networks, skipping any entry that doesn't parse.
+    pub fn lp_ip_exempt_networks(&self) -> Vec<IpNet> {
+        self.lp_ip_exempt_cidr_list()
+            .iter()
+            .filter_map(|cidr| cidr.parse().ok())
+            .collect()
     }
 
     /// The login banner shown to connecting clients, or `None` when it's blank.
@@ -658,6 +683,7 @@ mod tests {
             ssh_host_key_verification: SshHostKeyVerificationMode::Prompt,
             ssh_post_quantum_host_key_enabled: true,
             password_login_mode: PasswordLoginMode::Enabled,
+            sso_auto_redirect: false,
             mfa_enforcement: MfaEnforcement::Off,
             mfa_policy_exempt_sso_users: false,
             ticket_self_service_enabled: false,
@@ -696,6 +722,7 @@ mod tests {
             lp_preauth_max_connections: 0,
             lp_preauth_max_connections_per_source: 0,
             lp_preauth_timeout_seconds: 0,
+            lp_ip_exempt_cidrs: "[]".into(),
             banner: "".into(),
             web_clients_enabled: true,
             post_quantum_only_clients: ProtocolSet::default(),
@@ -816,6 +843,47 @@ mod tests {
         ] {
             params.logo = Some(invalid.into());
             assert!(params.logo_image().is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn storage_config_roundtrips() {
+        use warpgate_aws::{AutoCredentials, S3Credentials, StaticCredentials};
+
+        for config in [
+            RecordingsStorageConfig::default(),
+            RecordingsStorageConfig::Disk(RecordingsDiskConfig {
+                path: "/tmp/rec".into(),
+            }),
+            RecordingsStorageConfig::S3(S3StorageConfig {
+                bucket: "b".into(),
+                region: "us-east-1".into(),
+                endpoint: Some("http://minio:9000".into()),
+                path_style: true,
+                prefix: "p/".into(),
+                credentials: S3Credentials::Auto(AutoCredentials {}),
+                scratch_path: Some("/var/lib/warpgate/recordings-scratch".into()),
+                serve_through_warpgate: true,
+            }),
+            RecordingsStorageConfig::S3(S3StorageConfig {
+                bucket: "b".into(),
+                region: "eu-west-1".into(),
+                endpoint: None,
+                path_style: false,
+                prefix: String::new(),
+                credentials: S3Credentials::Static(StaticCredentials {
+                    access_key_id: "AKIA".into(),
+                    secret_access_key: Some("secret".to_owned().into()),
+                }),
+                scratch_path: None,
+                serve_through_warpgate: false,
+            }),
+        ] {
+            let json = serde_json::to_string(&config).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RecordingsStorageConfig>(&json).unwrap(),
+                config,
+            );
         }
     }
 

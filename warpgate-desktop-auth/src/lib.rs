@@ -28,10 +28,12 @@ use warpgate_common::auth::{
 use warpgate_common::{
     FromTargetOptions, Secret, TargetOptionsVariant, TargetSessionId, UserSessionId, WarpgateError,
 };
-use warpgate_common_http::ext::construct_external_url;
+use warpgate_common_http::ext::construct_control_plane_url;
 use warpgate_core::approvals::{GatedConnection, admit_target_session};
 use warpgate_core::auth::{submit_credential, unless_refused};
-use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
+use warpgate_core::recordings::{
+    DesktopRecorder, DesktopRecordingMetadata, RecordingOwner, SessionRecordings,
+};
 use warpgate_core::{
     AdmittedTarget, AuthorizedIdentity, Services, TargetAuthorization, WarpgateServerHandle,
     authorize_and_spend_ticket, authorize_for_target_by_name,
@@ -144,7 +146,8 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                         return Ok(DesktopAuthOutcome::Failed);
                     };
                     let authorization =
-                        finalize_user_auth::<O>(services, &identity, &target_name).await?;
+                        finalize_user_auth::<O>(services, &session_id, &identity, &target_name)
+                            .await?;
                     Ok(DesktopAuthOutcome::Authorized { authorization })
                 }
                 // Go interactive only when *every* still-needed factor is one the holding
@@ -179,6 +182,8 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                     let Ok(authorization) = authorization.narrow::<O>() else {
                         bail!("Target {target_name} is not a {} target", O::PROTOCOL);
                     };
+                    let session_id = server_handle.lock().await.user_session_id();
+                    services.login_finished(&session_id).await;
                     Ok(DesktopAuthOutcome::Authorized { authorization })
                 }
                 None => Ok(DesktopAuthOutcome::Failed),
@@ -191,8 +196,13 @@ pub async fn authenticate<O: TargetOptionsVariant>(
 /// protocol's options variant. Used after the holding screen completes the
 /// interactive factor; taking the sealed [`AuthorizedIdentity`] means the
 /// authentication behind it happened by construction.
+///
+/// Success finishes the login: the connection stops counting as
+/// unauthenticated here, not when the target session starts, since the viewer
+/// may first have a banner to read.
 pub async fn finalize_user_auth<O: TargetOptionsVariant>(
     services: &Services,
+    session_id: &UserSessionId,
     identity: &AuthorizedIdentity,
     target_name: &str,
 ) -> Result<TargetAuthorization<O>> {
@@ -208,6 +218,7 @@ pub async fn finalize_user_auth<O: TargetOptionsVariant>(
     let Ok(authorization) = authorization.narrow::<O>() else {
         bail!("Target {target_name} is not a {} target", O::PROTOCOL);
     };
+    services.login_finished(session_id).await;
     Ok(authorization)
 }
 
@@ -264,7 +275,7 @@ pub async fn admit_desktop_session<O: FromTargetOptions + Send + Sync>(
 async fn web_approval_url(services: &Services, state: &Arc<Mutex<AuthState>>) -> Option<String> {
     let external_url = {
         let config = services.config.lock().await;
-        construct_external_url(None, &config, None)
+        construct_control_plane_url(&config)
             .await
             .inspect_err(|error| warn!(%error, "Failed to construct external URL"))
             .ok()?
@@ -273,23 +284,65 @@ async fn web_approval_url(services: &Services, state: &Arc<Mutex<AuthState>>) ->
     Some(url.to_string())
 }
 
-/// Start a Desktop recording for a native desktop session (RDP / VNC). Returns `None` when
-/// recording is disabled, or fails to start (logged against `protocol_label`).
-pub async fn start_recording(
-    services: &Services,
+/// The user and target named on a native desktop session's failed-recording log line;
+/// `protocol` is `rdp` or `vnc`.
+pub fn recording_owner<O>(protocol: &'static str, admitted: &AdmittedTarget<O>) -> RecordingOwner {
+    RecordingOwner {
+        protocol,
+        user: admitted.user_info().username.clone(),
+        target: admitted.target().name.clone(),
+    }
+}
+
+/// Start a Desktop recording for a native desktop session (RDP / VNC). `Ok(None)` when
+/// recording is disabled. A failure to start is logged (by `start_for`) against `owner`;
+/// it is then [`WarpgateError::SessionNotRecorded`] when unrecorded sessions are refused, and
+/// `Ok(None)` (the session continues unrecorded) otherwise, the default.
+///
+/// Not an `async fn` wrapper, so the future callers hold is no deeper than before.
+pub fn start_recording<'a>(
+    services: &'a Services,
+    target_session_id: &'a TargetSessionId,
+    owner: RecordingOwner,
+) -> impl Future<Output = Result<Option<DesktopRecorder>, WarpgateError>> + Send + 'a {
+    start_recording_in(&services.recordings, target_session_id, owner)
+}
+
+async fn start_recording_in(
+    recordings: &SessionRecordings,
     target_session_id: &TargetSessionId,
-    protocol_label: &str,
-) -> Option<DesktopRecorder> {
-    match services
-        .recordings
-        .start::<DesktopRecorder, _>(target_session_id, DesktopRecordingMetadata::Desktop)
-        .await
-    {
-        Ok(recorder) => recorder,
-        Err(error) => {
-            warn!(%error, protocol = protocol_label, "Failed to start desktop session recording");
-            None
-        }
+    owner: RecordingOwner,
+) -> Result<Option<DesktopRecorder>, WarpgateError> {
+    let started = recordings
+        .start_for::<DesktopRecorder, _>(
+            &owner,
+            target_session_id,
+            DesktopRecordingMetadata::Desktop,
+        )
+        .await;
+    checked_recording(recordings, started).await
+}
+
+/// Maps a started desktop recording to what [`start_recording`] returns. When
+/// unrecorded sessions are refused, the recording's first write is waited for, so
+/// a recording that cannot be written (a full disk) refuses the session before the
+/// target is dialled; that failure is logged and counted by the recorder.
+pub async fn checked_recording(
+    recordings: &SessionRecordings,
+    started: warpgate_core::recordings::Result<Option<DesktopRecorder>>,
+) -> Result<Option<DesktopRecorder>, WarpgateError> {
+    let required = recordings.refuses_unrecorded_sessions();
+    match started {
+        Ok(Some(recorder)) if required => match recorder.write_header().await {
+            Ok(()) => Ok(Some(recorder)),
+            Err(error) => {
+                recorder.write_failed(&error);
+                Err(WarpgateError::SessionNotRecorded)
+            }
+        },
+        Ok(recorder) => Ok(recorder),
+        Err(_) if required => Err(WarpgateError::SessionNotRecorded),
+        Err(_) => Ok(None),
     }
 }
 
@@ -313,5 +366,84 @@ pub async fn auth_prompt(
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{ActiveModelTrait, Database, IntoActiveModel};
+    use uuid::Uuid;
+    use warpgate_common::{GlobalParams, NodeId};
+    use warpgate_db_entities::Parameters::{
+        self, ConfigMigrationValues, RecordingsDiskConfig, RecordingsStorageConfig,
+        set_config_migration_values,
+    };
+    use warpgate_db_migrations::migrate_database;
+
+    use super::*;
+
+    /// Recordings enabled on a root that is a regular file, so every start fails,
+    /// with unrecorded sessions refused or not.
+    async fn failing_recordings(
+        dir: &std::path::Path,
+        refuse: bool,
+        enable: bool,
+    ) -> SessionRecordings {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        std::fs::write(dir.join("recordings"), "not a directory").unwrap();
+        let mut parameters = Parameters::Entity::get(&db)
+            .await
+            .unwrap()
+            .into_active_model();
+        parameters.recordings_enable = Set(enable);
+        parameters.recordings_storage = Set(serde_json::to_string(&RecordingsStorageConfig::Disk(
+            RecordingsDiskConfig {
+                path: "recordings".into(),
+            },
+        ))
+        .unwrap());
+        parameters.update(&db).await.unwrap();
+        let params = GlobalParams::new(dir.join("warpgate.yaml"), false)
+            .unwrap()
+            .with_refuse_unrecorded_sessions(refuse);
+        SessionRecordings::new(db, &params, NodeId(Uuid::from_u128(1)))
+    }
+
+    async fn start(refuse: bool, enable: bool) -> Result<Option<DesktopRecorder>, WarpgateError> {
+        let dir = tempfile::tempdir().unwrap();
+        let recordings = failing_recordings(dir.path(), refuse, enable).await;
+        let owner = RecordingOwner {
+            protocol: "rdp",
+            user: "user".into(),
+            target: "target".into(),
+        };
+        start_recording_in(&recordings, &TargetSessionId(Uuid::new_v4()), owner).await
+    }
+
+    #[tokio::test]
+    async fn a_desktop_session_whose_recording_fails_is_refused_when_required() {
+        assert!(
+            !GlobalParams::new("/warpgate.yaml".into(), false)
+                .unwrap()
+                .refuse_unrecorded_sessions()
+        );
+        assert!(matches!(
+            start(true, true).await,
+            Err(WarpgateError::SessionNotRecorded)
+        ));
+    }
+
+    #[tokio::test]
+    async fn with_refusal_off_a_desktop_session_continues_unrecorded() {
+        assert!(matches!(start(false, true).await, Ok(None)));
+    }
+
+    /// Recording switched off is not a failure: nothing is refused.
+    #[tokio::test]
+    async fn recording_switched_off_refuses_nothing() {
+        assert!(matches!(start(true, false).await, Ok(None)));
     }
 }

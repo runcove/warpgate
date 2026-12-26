@@ -1,17 +1,18 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
 use futures::{Future, FutureExt};
 use russh::keys::{PublicKey, PublicKeyBase64};
-use russh::server::ChannelOpenHandle;
 use russh::{ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Sig};
-use termcolor::Color;
+use time::OffsetDateTime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -24,18 +25,22 @@ use warpgate_common::auth::{
     RememberApprovalBy,
 };
 use warpgate_common::eventhub::{EventHub, EventSender};
+use warpgate_common::helpers::logging::{WITHHELD, command_program, known_program, variant_name};
 use warpgate_common::helpers::net::PreAuth;
-use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
     Secret, TargetOptions, TargetSSHOptions, TargetSessionId, UserFacingReason, UserSessionId,
     WarpgateError,
 };
-use warpgate_common_http::ext::construct_external_url;
+use warpgate_common_http::ext::{construct_control_plane_url, construct_external_url};
 use warpgate_core::approvals::{GateOutcome, GatedConnection};
+use warpgate_core::auth::step_up::{
+    AuthenticatedKey, StepUpExemption, get_pubkey_last_sso_at, is_fresh, public_key_fingerprint,
+    ssh_step_up_exemption, update_pubkey_last_sso_at,
+};
 use warpgate_core::auth::{rate_limited_credential_type, submit_credential, unless_refused};
 use warpgate_core::recordings::{
-    ConnectionRecorder, SessionRecordings, TerminalRecorder, TrafficConnectionParams,
-    TrafficRecorder,
+    self, ConnectionRecorder, RecordingOwner, SessionRecordings, TerminalRecorder,
+    TrafficConnectionParams, TrafficRecorder,
 };
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services, TIMEOUT,
@@ -45,15 +50,19 @@ use warpgate_core::{
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
 
+use self::step_up::{ExemptGrant, StepUpTracker, presented_keys_recorded};
 use super::channel_registry::{Channel, ChannelRegistry, DeferredEvent};
 use super::channel_writer::ChannelWriter;
 use super::event_intake::EventIntake;
 use super::exec_recording::is_scp_transfer;
-use super::russh_handler::ServerHandlerEvent;
+use super::russh_handler::{
+    ChannelInputs, ClientOpenReply, ServerHandlerEvent, server_open_answer,
+};
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
+use crate::channel_audit::HeldInput;
 use crate::server::get_allowed_auth_methods;
-use crate::server::service_output::{VisualConnectionChainItem, paint_fg};
+use crate::server::service_output::VisualConnectionChainItem;
 use crate::server::target_menu::{MenuEvent, spawn_target_menu_loop};
 use crate::{
     ChannelOperation, ConnectionError, DirectTCPIPParams, PtyRequest, RCCommand, RCCommandReply,
@@ -61,7 +70,17 @@ use crate::{
     SshRecordingMetadata, X11Request, resolve_approved_ssh_chain,
 };
 
+mod step_up;
+
 const EVENT_QUEUE_CAPACITY: usize = 128;
+
+/// What the session loop woke for.
+#[allow(clippy::large_enum_variant)]
+enum Woke {
+    Event(Option<Event>),
+    Idle,
+    StepUp,
+}
 
 /// How long a teardown waits for the channel writer's own queue to drain —
 /// i.e. for `Handle::close` to have been *sent* — before giving up on it, and
@@ -76,9 +95,11 @@ const DISCONNECT_NOTICE_GAP: Duration = Duration::from_secs(1);
 /// channels
 const SERVER_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Channel opens that may be unanswered at once, counted separately for each
-/// direction. More are refused. Client opens held while the target session
-/// does not exist count as pending: nothing else bounds them, since the menu
-/// and the approval wait can last as long as the client keeps them busy
+/// direction. More are refused. Until the target is connected, every channel
+/// the client has opened counts as pending, a confirmed one too: session
+/// channels are confirmed before the target has seen them, and nothing else
+/// bounds them, since the menu and the approval wait can last as long as the
+/// client keeps them busy
 const MAX_PENDING_CHANNEL_OPENS: usize = 64;
 
 #[allow(clippy::large_enum_variant)]
@@ -119,9 +140,125 @@ pub enum Event {
     },
 }
 
+/// State of an in-flight auto-continue web-approval wait, carried across
+/// keyboard-interactive rounds.
+///
+/// `waits_used` is deliberately **not** here: this struct is dropped on every
+/// terminal return, so a counter living here would reset and the cap could
+/// never fire. It lives on [`ServerSession`] instead.
+struct WebApprovalWait {
+    /// Early-wake signal for this state id. `Option` so a `Closed` receiver can
+    /// be dropped — a `select!` on a permanently-closed receiver returns
+    /// instantly and would spin rounds at client RTT.
+    receiver: Option<broadcast::Receiver<AuthResult>>,
+    /// Identifies the auth state this wait is bound to. `AuthState` carries no
+    /// id of its own at v0.28.6, so the wait is keyed on the security key the
+    /// state generates for itself — freshly random per state, and the very
+    /// string the user is asked to match in the browser. A round whose current
+    /// state shows a different key discards the wait, so one principal's
+    /// approval can never wake another principal's session.
+    identification_string: String,
+    /// Budget expiry, set lazily at the first zero-prompt round so that time
+    /// spent typing an OTP does not eat the SSO budget.
+    deadline: Option<Instant>,
+    round: u8,
+    /// Single source of truth for whether the approval URL has been emitted.
+    url_shown: bool,
+    /// Set on the round that delivered the not-confirmed message; the next
+    /// round rejects.
+    farewell: bool,
+}
+
 struct PendingKeyboardInteractiveAuth {
     otp_prompt_sent: bool,
-    web_approval_retry_count: Option<u8>,
+    web_approval_wait: Option<WebApprovalWait>,
+}
+
+impl PendingKeyboardInteractiveAuth {
+    const fn fresh() -> Self {
+        Self {
+            otp_prompt_sent: false,
+            web_approval_wait: None,
+        }
+    }
+}
+
+/// How many browser-approval waits one TCP connection may start.
+///
+/// This is the **only** bound on a keyboard-interactive web-approval round —
+/// both the auto-continue path (where a wait is a live broadcast subscription)
+/// and the manual Press-Enter path (where the wait is the human) are charged
+/// against it. There is deliberately no second, per-round counter: one lived on
+/// `PendingKeyboardInteractiveAuth`, which is dropped by every terminal return,
+/// so it reset whenever it mattered.
+///
+/// This is the server-owned bound. The client's `number_of_password_prompts` is
+/// not a control we own, and russh's `max_auth_attempts` is a dead field —
+/// declared and defaulted, but nothing in the crate enforces it.
+const MAX_WEB_AUTH_WAITS: u8 = 3;
+
+/// Charge one wait against the per-connection budget, returning the new count
+/// and whether the cap has been exceeded.
+///
+/// Increment-before-compare is deliberate: it permits exactly
+/// [`MAX_WEB_AUTH_WAITS`] waits and rejects at the start of the next one. The
+/// add saturates because post-cap attempts keep incrementing before they are
+/// rejected, and a wrapping `u8` would silently hand the client a fresh budget.
+const fn bump_waits(used: u8) -> (u8, bool) {
+    let used = used.saturating_add(1);
+    (used, used > MAX_WEB_AUTH_WAITS)
+}
+
+/// Whether a round entering with these inputs is going to create a wait, and so
+/// must charge one against the per-connection budget.
+///
+/// Two of the four blocks of [`ServerSession::web_approval_round_auto`] create a
+/// wait: the TOTP-outstanding block and the new-wait block. The cap counts waits
+/// regardless of which block created them, so a TOTP-plus-web user cannot get an
+/// uncharged wait and repeated TOTP-outstanding rounds cannot re-subscribe for
+/// free. The farewell block rejects and the poll block reuses the carried wait,
+/// so neither charges — the budget bounds waits, not rounds.
+fn round_creates_wait(
+    pending_wait: Option<&WebApprovalWait>,
+    identification_string: &str,
+    totp_outstanding: bool,
+) -> bool {
+    if pending_wait.is_some_and(|wait| wait.farewell) {
+        return false;
+    }
+    if totp_outstanding {
+        return true;
+    }
+    // Rounds 2..N reuse the carried wait; anything else starts a new one,
+    // including the discard of a wait bound to a different principal.
+    pending_wait.is_none_or(|wait| wait.identification_string != identification_string)
+}
+
+/// Keep a carried wait only if it is bound to the auth state this round is
+/// evaluating; otherwise discard it so a new wait starts at round 1.
+///
+/// The discard drops the whole wait, receiver included. Nothing about the
+/// per-connection wait count is reachable from here, which is what makes the
+/// count inherited rather than reset by a mid-connection username switch.
+fn wait_for_state(
+    wait: Option<WebApprovalWait>,
+    identification_string: &str,
+) -> Option<WebApprovalWait> {
+    wait.filter(|wait| wait.identification_string == identification_string)
+}
+
+/// Consume the previous round's pending state and produce this round's, moving
+/// the web-approval wait — and therefore its live broadcast receiver — forward.
+///
+/// The previous struct is consumed by value here rather than by a closure that
+/// only borrows what it needs, which is what makes the receiver actually
+/// survive: dropped, it leaves zero subscribers at the moment `complete()`
+/// sends, and the approval is only noticed at the next poll tick.
+fn carry_forward(previous: PendingKeyboardInteractiveAuth) -> PendingKeyboardInteractiveAuth {
+    PendingKeyboardInteractiveAuth {
+        otp_prompt_sent: false,
+        web_approval_wait: previous.web_approval_wait,
+    }
 }
 
 enum ProbeState {
@@ -155,8 +292,18 @@ pub struct ServerSession {
     /// sessions: a ticket binds one target and grants no account-wide
     /// authorization, so a ticket session reaching the menu fails closed.
     authorized_identity: Option<AuthorizedIdentity>,
+    /// `"user"` or `"ticket"`, sent to the target as
+    /// `WARPGATE_AUTHENTICATION_TYPE`.
+    authentication_type: Option<&'static str>,
+    /// The admitted target's own `env`, kept when the target session is
+    /// stamped: [`Self::target`] moves on to `Connected` once dialled, so it
+    /// cannot be read back from there when a channel asks for a shell or exec.
+    target_env: Option<HashMap<String, String>>,
     session_handle: Option<russh::server::Handle>,
     channels: ChannelRegistry,
+    /// The client's input waiting on each channel's budget, ended when the
+    /// target closes the channel.
+    channel_inputs: ChannelInputs,
     /// Client-side events for channel ids no registered channel carries yet.
     /// They can only refer to a server-initiated open whose
     /// [`Event::ServerChannelOpenResult`] hasn't been processed — until it is,
@@ -182,20 +329,62 @@ pub struct ServerSession {
     auth_state: Option<(Arc<Mutex<AuthState>>, String)>,
     /// A disconnect event used for the approval waiter
     disconnect_token: CancellationToken,
+    /// How long this connection's key sign-in stays good for
+    step_up: StepUpTracker,
+    /// The reason sent to the client in the SSH disconnect message
+    disconnect_description: String,
     keyboard_interactive_state: Option<PendingKeyboardInteractiveAuth>,
     cached_successful_ticket_auth: Option<CachedSuccessfulTicketAuth>,
     allowed_auth_methods: MethodSet,
+    host_key_trust_prompt_active: Arc<AtomicBool>,
+    /// Set once the session is closed for its recording (it failed, or could not
+    /// start, and unrecorded sessions are refused). From then on no client data
+    /// reaches the target and no target output reaches the client, whatever is
+    /// still queued ahead of the disconnect.
+    recording_refused: bool,
     /// Track the state of a client snooping around pre-auth
     probe: ProbeState,
+    /// `probe` as it was before the latest attempt, for
+    /// [`Self::forget_refused_probe`]
+    probe_before_attempt: ProbeState,
     pre_auth: PreAuth,
     /// The russh task, which owns the client socket. Dropping the handle
     /// closes the connection. Without it the connection would last until
     /// russh's inactivity timer. `None` once teardown has taken it
     protocol_task: Option<AbortOnDropHandle<Result<()>>>,
+    /// Browser-approval waits started on this connection, on either the
+    /// auto-continue or the manual Press-Enter path.
+    ///
+    /// This lives here, not on `PendingKeyboardInteractiveAuth`, because that
+    /// struct is re-stored only on the `Auth::Partial` path and dropped by every
+    /// terminal return — a counter there would reset on the next
+    /// keyboard-interactive attempt and the cap could never fire. `ServerSession`
+    /// is constructed once per accepted TCP stream and dies with the connection,
+    /// so the count survives `self.auth_state = None`, every terminal reject, and
+    /// any number of fresh `USERAUTH_REQUEST`s.
+    web_auth_waits_used: u8,
+}
+
+async fn sleep_or_never(wait: Option<Duration>) {
+    match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn session_debug_tag(id: &UserSessionId, remote_address: &SocketAddr) -> String {
     format!("[{id} - {remote_address}]")
+}
+
+/// Whether a client-sent environment variable falls in the namespace Warpgate
+/// itself sets on the target (`WARPGATE_USERNAME`,
+/// `WARPGATE_AUTHENTICATION_TYPE`).
+///
+/// Such requests are dropped. With OpenSSH, Warpgate's own value is sent later
+/// and wins anyway, but a target that trusts these variables must never see a
+/// value the client chose, for instance on a channel Warpgate sends none for.
+fn is_reserved_env_name(name: &str) -> bool {
+    name.starts_with("WARPGATE_")
 }
 
 fn shell_recording_metadata(server_channel_id: ServerChannelId) -> SshRecordingMetadata {
@@ -234,11 +423,135 @@ pub(super) type TrafficRecording = (
     TrafficConnectionParams,
 );
 
+/// The SSO time a `WebUserApproval` in `valid_credentials` vouches for, if it
+/// is evidence that *this* attempt just completed a step-up SSO handshake:
+/// `Some(stamp)` is that time, `None` means it proves nothing.
+///
+/// Two consumers, one question. The freshness gate skips its `last_sso_at` read
+/// when the answer is `Some`, and the accept path stamps the key with exactly
+/// that time (never the time of the approval) and only when it is `Some`.
+///
+/// The stamp is the approving web session's own SSO stamp. It counts only
+/// within `interval`: the approve route does not itself demand a recent SSO,
+/// so a week-old password session can approve a login, but it must not vouch
+/// for a key. An approval from a session with no stamp, or from another user's,
+/// carries `None` and proves nothing either.
+///
+/// An approval injected by the web-approval grace-period bypass answers `None`.
+/// It was granted for an earlier attempt - possibly a different session
+/// entirely - so counting it would both let the gate through without an SSO
+/// handshake and re-stamp the clock, and chained reconnects inside the grace
+/// window would slide the step-up window forward forever. A user whose
+/// `credential_policy.ssh` legitimately lists `WebUserApproval` reaches exactly
+/// that combination, because a policy-raised `Need` is bypassable by design.
+fn web_approval_step_up_stamp(
+    approval_present: bool,
+    approval_was_bypassed: bool,
+    approver_sso_at: Option<OffsetDateTime>,
+    interval: Duration,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    if !approval_present || approval_was_bypassed {
+        return None;
+    }
+    approver_sso_at.filter(|at| is_fresh(Some(*at), interval, now))
+}
+
+/// How long one auto-continue round waits before handing a packet back to the
+/// client.
+///
+/// A server→client packet has to cross the wire well inside the client's
+/// read deadline — an `ServerAliveInterval 30` × `ServerAliveCountMax 3` client
+/// gives a 90 s ceiling — and russh cannot emit anything while an auth handler
+/// future is pending. Keeping each wait short is also what bounds how long the
+/// session's serialized event loop is held, so `Close` and `Disconnect` are
+/// serviced within one round.
+const WEB_AUTH_POLL_CADENCE: Duration = Duration::from_secs(10);
+
+/// How the user answered the host-key trust prompt. Only the exact single byte
+/// `y` trusts the key and only `n` refuses it; anything else (a longer paste, a
+/// stray key, an empty packet) leaves the prompt waiting, so the key is never
+/// trusted by accident.
+fn host_key_prompt_answer(data: &[u8]) -> Option<bool> {
+    match data {
+        b"y" => Some(true),
+        b"n" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether PTY input must be kept from the target because it belongs to the
+/// host-key trust prompt. This has to be read *before* the input is published
+/// as a console event: the prompt task clears the flag when it sees the
+/// answer, so a read after publishing can see "no prompt" and forward the
+/// answer that just resolved it into the target's shell.
+fn host_key_prompt_consumes_input(has_pty: bool, prompt_active: &AtomicBool) -> bool {
+    has_pty && prompt_active.load(Ordering::SeqCst)
+}
+
+/// Text shown when the browser approval never arrived within the budget. It has
+/// to travel in a final zero-prompt `Auth::Partial`, because `Auth::Reject`
+/// carries no message field.
+const WEB_AUTH_NOT_CONFIRMED_MESSAGE: &str =
+    "\n[!] Browser authentication was not confirmed, please try again.\n";
+
+/// Whether a web-approval round has produced the whole `Auth` reply itself, or
+/// whether the caller should keep assembling one.
+enum WebApprovalRoundOutcome {
+    Continue,
+    Return(russh::server::Auth),
+}
+
+/// What an auto-continue web-approval round should do next.
+#[derive(Debug, PartialEq, Eq)]
+enum WebAuthStep {
+    Accept,
+    PollAgain { include_url: bool },
+    Reject { message: Option<String> },
+}
+
+/// The whole decision of an auto-continue round, as a pure function.
+///
+/// It takes the **verdict** that `try_auth_lazy` just returned, never a raw
+/// wake event: being woken is not evidence of approval, since the completion
+/// signal fires on a browser *rejection* as well. Only an explicit `Accepted`
+/// can accept.
+///
+/// It takes `url_shown` rather than a round number so that URL emission has
+/// exactly one source of truth, and it deliberately takes no wait counter — the
+/// per-connection wait cap is enforced on the wait-creation path, before this
+/// function is reached.
+fn next_web_auth_step(
+    now: Instant,
+    deadline: Option<Instant>,
+    url_shown: bool,
+    verdict: &AuthResult,
+) -> WebAuthStep {
+    match verdict {
+        // Wins even over an expired budget: by now `_auth_accept`, `complete()`
+        // and the `last_sso_at` stamp have already run, so rejecting on a stale
+        // deadline would discard a completed authentication.
+        AuthResult::Accepted { .. } => WebAuthStep::Accept,
+        AuthResult::Rejected => WebAuthStep::Reject { message: None },
+        AuthResult::Need(_) => {
+            if deadline.is_some_and(|deadline| now >= deadline) {
+                WebAuthStep::Reject {
+                    message: Some(WEB_AUTH_NOT_CONFIRMED_MESSAGE.to_owned()),
+                }
+            } else {
+                WebAuthStep::PollAgain {
+                    include_url: !url_shown,
+                }
+            }
+        }
+    }
+}
+
 struct PendingDirectOpen {
     channel: ServerChannelId,
     operation: ChannelOperation,
     recording: TrafficRecording,
-    open_handle: ChannelOpenHandle,
+    open_handle: ClientOpenReply,
 }
 
 /// Recordings are keyed on the target session id. It does not exist while the
@@ -270,14 +583,21 @@ impl StampedTargetSession {
     async fn record_connection(
         &mut self,
         recordings: &SessionRecordings,
+        owner: &RecordingOwner,
         (key, metadata, params): TrafficRecording,
     ) -> Result<Option<ConnectionRecorder>> {
+        let required = recordings.refuses_unrecorded_sessions();
         let recorder =
             if let Some(recorder) = self.traffic_recorders.get(&key).and_then(Weak::upgrade) {
                 recorder
             } else {
-                let Some(recorder) = recordings.start(&self.id, metadata).await? else {
-                    return Ok(None);
+                // A failure to start is already reported; unrecorded sessions
+                // are refused or go on unrecorded.
+                let recorder = match recordings.start_for(owner, &self.id, metadata).await {
+                    Ok(Some(recorder)) => recorder,
+                    Ok(None) => return Ok(None),
+                    Err(_) if !required => return Ok(None),
+                    Err(_) => return Err(WarpgateError::SessionNotRecorded.into()),
                 };
                 let recorder = Arc::new(recorder);
                 self.traffic_recorders
@@ -287,7 +607,22 @@ impl StampedTargetSession {
                 recorder
             };
         let mut connection = recorder.connection(params);
-        connection.write_connection_setup().await?;
+        // When required, the setup record reaches the file before the forward
+        // opens, so a recording that cannot be written refuses it.
+        let written = async {
+            connection.write_connection_setup().await?;
+            if required {
+                connection.flush().await?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(error) = written {
+            if connection.write_failed(&error) {
+                return Err(error);
+            }
+            return Ok(None);
+        }
         Ok(Some(connection))
     }
 }
@@ -303,16 +638,47 @@ impl ServerSession {
         remote_address: SocketAddr,
         services: &Services,
         server_handle: Arc<Mutex<WarpgateServerHandle>>,
-        mut session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
-        mut handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
+        session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
+        handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
+        channel_inputs: ChannelInputs,
         protocol_task: AbortOnDropHandle<Result<()>>,
         pre_auth: PreAuth,
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let id = server_handle.lock().await.user_session_id();
 
+        // The span goes on the futures, not on the thread: an `enter()` guard
+        // held across the awaits below stayed entered on whichever worker
+        // thread the setup last ran on, and that thread's later log lines,
+        // from other connections, carried this session's span.
         let span_ = info_span!("SSH", session=%id);
-        let _enter = span_.enter();
+        let session = Self::start_in_span(
+            id,
+            remote_address,
+            services,
+            server_handle,
+            session_handle_rx,
+            handler_event_rx,
+            channel_inputs,
+            protocol_task,
+            pre_auth,
+        )
+        .instrument(span_.clone())
+        .await?;
+        Ok(session.instrument(span_))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn start_in_span(
+        id: UserSessionId,
+        remote_address: SocketAddr,
+        services: &Services,
+        server_handle: Arc<Mutex<WarpgateServerHandle>>,
+        mut session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
+        mut handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
+        channel_inputs: ChannelInputs,
+        protocol_task: AbortOnDropHandle<Result<()>>,
+        pre_auth: PreAuth,
+    ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let mut rc_handles = RemoteClient::create(id, services.clone())?;
 
         let (hub, event_sender) = EventHub::setup(EVENT_QUEUE_CAPACITY);
@@ -327,8 +693,11 @@ impl ServerSession {
             id,
             user_info: None,
             authorized_identity: None,
+            authentication_type: None,
+            target_env: None,
             session_handle: None,
             channels: ChannelRegistry::new(),
+            channel_inputs,
             deferred_server_events: vec![],
             rc_tx: rc_handles.command_tx.clone(),
             rc_abort_tx: rc_handles.abort_tx,
@@ -348,11 +717,17 @@ impl ServerSession {
             channel_writer,
             auth_state: None,
             disconnect_token: CancellationToken::new(),
+            step_up: StepUpTracker::default(),
+            disconnect_description: String::new(),
             keyboard_interactive_state: None,
             cached_successful_ticket_auth: None,
             allowed_auth_methods: get_allowed_auth_methods(services).await?,
+            host_key_trust_prompt_active: Arc::new(AtomicBool::new(false)),
+            recording_refused: false,
             probe: ProbeState::NoAttempt,
+            probe_before_attempt: ProbeState::NoAttempt,
             pre_auth,
+            web_auth_waits_used: 0,
             protocol_task: Some(protocol_task),
         };
 
@@ -425,7 +800,17 @@ impl ServerSession {
         let inactivity_timeout = services.config.lock().await.store.ssh.inactivity_timeout;
 
         Ok(async move {
+            let mut idle_since = Instant::now();
             let result = loop {
+                // Looked at before waiting: a client or target that always has
+                // an event ready must not put the check off.
+                let step_up_wait = this.step_up.recheck_in();
+                if step_up_wait == Some(Duration::ZERO) {
+                    if this.enforce_step_up_window().await {
+                        break Ok(());
+                    }
+                    continue;
+                }
                 let inactivity_timeout = if matches!(this.target, TargetSelection::AwaitingApproval)
                 {
                     // Session waiting for approval will produce no events either way
@@ -434,19 +819,29 @@ impl ServerSession {
                 } else {
                     Some(inactivity_timeout)
                 };
+                // The idle deadline is the last real event + timeout, so a
+                // step-up check never restarts it.
+                let idle_wait =
+                    inactivity_timeout.map(|timeout| timeout.saturating_sub(idle_since.elapsed()));
                 let next_event_fut = this.intake.next();
-                let next_event = match inactivity_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, next_event_fut).await,
-                    None => Ok(next_event_fut.await),
+                let woke = tokio::select! {
+                    biased;
+                    event = next_event_fut => Woke::Event(event),
+                    () = sleep_or_never(step_up_wait) => Woke::StepUp,
+                    () = sleep_or_never(idle_wait) => Woke::Idle,
                 };
-                match next_event {
-                    Ok(Some(event)) => {
-                        if let Err(error) = this.handle_event(event).await {
+                match woke {
+                    Woke::Event(Some(event)) => {
+                        let handled = this.handle_event(event).await;
+                        idle_since = Instant::now();
+                        if let Err(error) = handled {
                             break Err(error);
                         }
                     }
-                    Ok(None) => break Ok(()),
-                    Err(_) => {
+                    Woke::Event(None) => break Ok(()),
+                    // The top of the loop looks at it.
+                    Woke::StepUp => {}
+                    Woke::Idle => {
                         info!("Closing the session due to inactivity");
                         let _ = this.emit_service_message("Closing the session due to inactivity");
                         this.request_disconnect();
@@ -489,19 +884,20 @@ impl ServerSession {
         target_name: &str,
         rate_limit_credential_type: Option<&str>,
     ) -> Result<Arc<Mutex<AuthState>>, WarpgateError> {
-        // The cached state may only be reused for the same username *and* the
-        // same target: its `target_name` scopes web approvals, so switching
-        // targets on one connection must not carry over the previous target's
-        // approval.
+        // The cached state may only be reused for the account the username
+        // stands for now *and* the same target: its `target_name` scopes web
+        // approvals, so switching targets on one connection must not carry over
+        // the previous target's approval.
         if let Some((state, cached_target)) = &self.auth_state
             && cached_target == target_name
-            && username_eq_ci(&state.lock().await.user_info().username, username)
+            && let Some(user) = self.services.config_provider.resolve_user(username).await?
+            && AuthStateUserInfo::from(&user) == *state.lock().await.user_info()
         {
             // A new state is vetted at creation. A reused state is vetted again,
             // because the block or lock may be newer than the state
             self.services
                 .login_protection
-                .ensure_login_allowed(Some(self.remote_address.ip()), username)
+                .ensure_account_allowed(Some(self.remote_address.ip()), user.id)
                 .await?;
             return Ok(state.clone());
         }
@@ -518,6 +914,7 @@ impl ServerSession {
                 rate_limit_credential_type,
             )
             .await?;
+        self.step_up.authenticated_pubkeys.clear();
         self.auth_state = Some((state.clone(), target_name.to_string()));
         Ok(state)
     }
@@ -539,10 +936,34 @@ impl ServerSession {
         if let AuthSelector::User { username, .. } = selector
             && !matches!(self.probe, ProbeState::Settled)
         {
-            self.probe = ProbeState::Probe {
-                username: username.clone(),
-                method,
-            };
+            self.probe_before_attempt = std::mem::replace(
+                &mut self.probe,
+                ProbeState::Probe {
+                    username: username.clone(),
+                    method,
+                },
+            );
+        }
+    }
+
+    /// Login protection refused the latest attempt: the address is blocked or
+    /// the user is locked, so no guess was checked and the attempt is not
+    /// charged. What an earlier attempt is charged with stays, and a later one
+    /// can still be charged.
+    fn forget_refused_probe(&mut self) {
+        if !matches!(self.probe, ProbeState::Settled) {
+            self.probe = std::mem::replace(&mut self.probe_before_attempt, ProbeState::NoAttempt);
+        }
+    }
+
+    /// The failed login that a session which only probed counts as
+    fn take_failed_probe(&mut self) -> Option<(String, &'static str)> {
+        if self.user_info.is_some() || self.pre_auth.evicted() {
+            return None;
+        }
+        match std::mem::replace(&mut self.probe, ProbeState::Settled) {
+            ProbeState::Probe { username, method } => Some((username, method)),
+            ProbeState::NoAttempt | ProbeState::Settled => None,
         }
     }
 
@@ -615,13 +1036,23 @@ impl ServerSession {
             let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
             return;
         }
+        // The channel counts from now, not from its first input.
+        let Some(place) = self.channel_inputs.reserve() else {
+            warn!(channel=%id, "The connection has too many channels, refusing the target's open");
+            let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
+            return;
+        };
         self.channels.begin_server_open(id);
         let sender = self.event_sender.clone();
         tokio::spawn(async move {
-            let result = match tokio::time::timeout(SERVER_CHANNEL_OPEN_TIMEOUT, open).await {
-                Ok(result) => result.map(|channel| ServerChannelId(channel.id())),
-                Err(elapsed) => Err(elapsed.into()),
-            };
+            let result = server_open_answer(
+                place,
+                open,
+                russh::Channel::<russh::server::Msg>::id,
+                SERVER_CHANNEL_OPEN_TIMEOUT,
+            )
+            .await
+            .map(|channel| ServerChannelId(channel.id()));
             let _ = sender
                 .send_once(Event::ServerChannelOpenResult(id, result))
                 .await;
@@ -643,6 +1074,7 @@ impl ServerSession {
             Err(error) => {
                 error!(channel=%id, ?error, "Refusing a port forward that cannot be recorded");
                 let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
+                self.close_for_unrecordable_forward(error).await;
                 return;
             }
         };
@@ -652,17 +1084,35 @@ impl ServerSession {
         }
     }
 
+    /// Who this session's recordings belong to, carried on a failed
+    /// recording's alert line.
+    fn recording_owner(&self) -> RecordingOwner {
+        RecordingOwner {
+            protocol: "ssh",
+            user: self
+                .user_info
+                .as_ref()
+                .map_or_else(String::new, |u| u.username.clone()),
+            target: self
+                .auth_state
+                .as_ref()
+                .map_or_else(String::new, |(_, target)| target.clone()),
+        }
+    }
+
     /// `None` when recording is disabled. On an error the connection must
     /// not be forwarded
     async fn record_connection(
         &mut self,
         recording: TrafficRecording,
     ) -> Result<Option<ConnectionRecorder>> {
+        let owner = self.recording_owner();
         let TargetSessionState::Stamped(session) = &mut self.target_session else {
-            anyhow::bail!("No target session to record a port forward under");
+            debug!("No target session to record a port forward under");
+            return Err(WarpgateError::SessionNotRecorded.into());
         };
         session
-            .record_connection(&self.services.recordings, recording)
+            .record_connection(&self.services.recordings, &owner, recording)
             .await
     }
 
@@ -684,22 +1134,11 @@ impl ServerSession {
     pub fn emit_service_message(&self, msg: &str) -> Result<()> {
         debug!("Service message: {}", msg);
 
-        let _ = self.emit_pty_output(self.service_output.erase_display().as_bytes());
-        let output = format!(
-            "{} {}\r\n",
-            paint_fg(Color::Blue, false, "● Warpgate:"),
-            msg.replace('\n', "\r\n")
-        );
-        self.emit_pty_output(output.as_bytes())
+        self.emit_pty_output(self.service_output.render_message(msg).as_bytes())
     }
 
     pub fn emit_pty_error(&self, msg: &str) -> Result<()> {
-        if self.service_output.progress_visible() {
-            self.service_output.stop_progress();
-            let _ = self.emit_pty_output(self.service_output.erase_display().as_bytes());
-        }
-        let output = format!("{} {msg}\r\n", paint_fg(Color::Red, false, "● Warpgate:"));
-        self.emit_pty_output(output.as_bytes())
+        self.emit_pty_output(self.service_output.render_error(msg).as_bytes())
     }
 
     async fn fail_on_channel_writer_error(&mut self, error: anyhow::Error) -> Result<()> {
@@ -709,10 +1148,37 @@ impl ServerSession {
         Err(error)
     }
 
+    /// A forward was refused because its recording could not start or its
+    /// setup record could not be written. With unrecorded sessions refused the
+    /// whole session closes, as for a shell; otherwise only the forward is
+    /// refused.
+    async fn close_for_unrecordable_forward(&mut self, error: anyhow::Error) {
+        if self.services.recordings.refuses_unrecorded_sessions() {
+            let _ = self.fail_on_recording_error(error).await;
+        }
+    }
+
     /// A recorded session must not continue unrecorded
+    ///
+    /// The failure itself was reported once, with the pinned log line, where it
+    /// happened; only a session whose recording is required gets here. The client
+    /// is told which it was: a [`WarpgateError::SessionNotRecorded`] is a recording
+    /// that could not start, anything else one that failed to write.
     async fn fail_on_recording_error(&mut self, error: anyhow::Error) -> Result<()> {
-        error!(?error, "Session recording failed, closing the session");
-        let _ = self.emit_pty_error("Session recording failed");
+        let reason = if matches!(
+            error.downcast_ref::<WarpgateError>(),
+            Some(WarpgateError::SessionNotRecorded)
+        ) {
+            warn!(session = %self.id, "Closing the connection: its recording could not be started");
+            WarpgateError::SessionNotRecorded
+        } else {
+            warn!(session = %self.id, ?error, "Closing the connection: its recording failed");
+            WarpgateError::SessionRecordingFailed
+        }
+        .to_string();
+        self.recording_refused = true;
+        let _ = self.emit_pty_error(&reason);
+        self.disconnect_description = reason;
         self.request_disconnect();
         self.disconnect_server().await;
         Err(error)
@@ -729,6 +1195,13 @@ impl ServerSession {
     /// where a PTY channel is required for the host key prompt, but we've connected
     /// faster than the client could open one.
     pub async fn maybe_connect_remote(&mut self) -> Result<()> {
+        // A session closed for its recording never reaches the target, whichever
+        // caller asks: a failed stamp from the target menu leaves the target
+        // selected and the event loop running, with requests already queued for
+        // the target.
+        if self.recording_refused {
+            return Err(WarpgateError::SessionNotRecorded.into());
+        }
         if self.rc_state != RCState::NotInitialized {
             return Ok(());
         }
@@ -800,6 +1273,9 @@ impl ServerSession {
             );
 
             let approved = tokio::select! {
+                // A client that is gone wins over an approval that arrives at
+                // the same moment: no target is started for it.
+                biased;
                 () = cancel.cancelled() => None,
                 outcome = gate => outcome.map_or_else(
                     |error| {
@@ -943,7 +1419,7 @@ impl ServerSession {
                     } else {
                         e
                     };
-                    debug!(event=?e, "Event");
+                    debug!(event=%variant_name(&e), "Event");
                     let span = self.make_logging_span();
                     if let Err(err) = self.handle_remote_event(e).instrument(span).await {
                         error!("Client event handler error: {:?}", err);
@@ -960,7 +1436,7 @@ impl ServerSession {
                         && self.channels.uuid_for(ch).is_none()
                         && self.channels.pending_server_opens() > 0
                     {
-                        debug!(channel=%ch.0, event=?e, "Deferring event until the channel open resolves");
+                        debug!(channel=%ch.0, event=%variant_name(&e), "Deferring event until the channel open resolves");
                         self.deferred_server_events.push(e);
                         return Ok(());
                     }
@@ -998,6 +1474,9 @@ impl ServerSession {
                         return Ok(());
                     }
                     self.target = TargetSelection::None;
+                    // The client may have gone after the approval was given
+                    // but before this event was handled: start nothing for it.
+                    let approved = approved.filter(|_| !self.disconnect_token.is_cancelled());
                     let Some(approved) = approved else {
                         self.emit_service_message("Session was not approved by an administrator")?;
                         self.request_disconnect();
@@ -1063,6 +1542,7 @@ impl ServerSession {
                 traffic_recorders: HashMap::new(),
             }),
         );
+        self.target_env.clone_from(&admitted.options().env);
         self.target = TargetSelection::Found(admitted);
         let TargetSessionState::Awaiting {
             recordings,
@@ -1080,7 +1560,8 @@ impl ServerSession {
                 open.operation,
                 Some(open.recording),
                 open.open_handle,
-            );
+            )
+            .await;
         }
         Ok(())
     }
@@ -1187,13 +1668,15 @@ impl ServerSession {
                     ChannelOperation::OpenShell,
                     None,
                     reply.0,
-                );
+                )
+                .await;
             }
 
             ServerHandlerEvent::SubsystemRequest(server_channel_id, name, reply) => {
-                self._channel_subsystem_request(server_channel_id, name)
+                let accepted = self
+                    ._channel_subsystem_request(server_channel_id, name)
                     .await?;
-                let _ = reply.send(true);
+                let _ = reply.send(accepted);
             }
 
             ServerHandlerEvent::PtyRequest(server_channel_id, request, reply) => {
@@ -1221,14 +1704,17 @@ impl ServerSession {
 
             ServerHandlerEvent::ShellRequest(server_channel_id, reply) => {
                 let channel_id = self.map_channel(server_channel_id)?;
-                self.maybe_connect_remote().await?;
-                self.maybe_start_target_selection_menu(channel_id).await?;
-
+                // The recording starts before the target is dialled, so a
+                // refused session never reaches it.
                 self.start_terminal_recording(
                     channel_id,
                     shell_recording_metadata(server_channel_id),
                 )
                 .await?;
+                self.end_request_wait(channel_id);
+                self.maybe_connect_remote().await?;
+                self.maybe_start_target_selection_menu(channel_id).await?;
+                self.inject_own_env(channel_id);
                 let _ = self.send_command(RCCommand::Channel(
                     channel_id,
                     ChannelOperation::RequestShell,
@@ -1271,6 +1757,11 @@ impl ServerSession {
                 let _ = reply.send(());
             }
 
+            ServerHandlerEvent::ChannelInputRefused(channel, reply) => {
+                self._channel_input_refused(channel);
+                let _ = reply.send(());
+            }
+
             ServerHandlerEvent::ChannelEof(channel, reply) => {
                 self._channel_eof(channel)?;
                 let _ = reply.send(());
@@ -1307,8 +1798,12 @@ impl ServerSession {
             }
 
             ServerHandlerEvent::X11Request(channel, request, reply) => {
-                self._channel_x11_request(channel, request).await?;
-                let _ = reply.send(());
+                if self.refuses_unrecordable_forwarding("X11").await {
+                    let _ = reply.send(false);
+                } else {
+                    self._channel_x11_request(channel, request).await?;
+                    let _ = reply.send(true);
+                }
             }
 
             ServerHandlerEvent::TcpIpForward(address, port, reply) => {
@@ -1328,8 +1823,12 @@ impl ServerSession {
             }
 
             ServerHandlerEvent::AgentForward(channel, reply) => {
-                self._agent_forward(channel)?;
-                let _ = reply.send(true);
+                if self.refuses_unrecordable_forwarding("agent").await {
+                    let _ = reply.send(false);
+                } else {
+                    self._agent_forward(channel)?;
+                    let _ = reply.send(true);
+                }
             }
 
             ServerHandlerEvent::Disconnect => (),
@@ -1382,21 +1881,11 @@ impl ServerSession {
                         known_key_type,
                         known_key_base64,
                     } => {
-                        let _ = self.emit_pty_error("Host key doesn't match the stored one.");
-                        let msg = format!(
-                            concat!("Stored key   ({}): {}\n", "Received key ({}): {}",),
-                            known_key_type,
-                            known_key_base64,
-                            received_key_type,
-                            received_key_base64
+                        let output = self.service_output.render_host_key_mismatch(
+                            (&known_key_type, &known_key_base64),
+                            (&received_key_type.to_string(), &received_key_base64),
                         );
-                        self.emit_service_message(&msg)?;
-                        self.emit_service_message(
-                            "If you know that the key is correct (e.g. it has been changed),",
-                        )?;
-                        self.emit_service_message(
-                            "you can remove the old key in the Warpgate management UI and try again",
-                        )?;
+                        self.emit_pty_output(output.as_bytes())?;
                     }
                     ConnectionError::Authentication => {
                         let _ = self.emit_pty_error(
@@ -1417,6 +1906,11 @@ impl ServerSession {
                 self.disconnect_server().await;
             }
             RCEvent::Output(channel, data) => {
+                // Once closed for its recording, nothing more reaches the
+                // client, whatever is still queued ahead of the disconnect.
+                if self.recording_refused {
+                    return Ok(());
+                }
                 if let Some(channel_state) = self.channels.get_mut(&channel)
                     && let Err(error) = channel_state.record_output(&data).await
                 {
@@ -1428,6 +1922,13 @@ impl ServerSession {
                     && let Err(error) = self.channel_writer.write(handle, id, data, slot)
                 {
                     return self.fail_on_channel_writer_error(error).await;
+                }
+            }
+            RCEvent::Opened(channel) => {
+                // From here the target takes the channel's input, and its
+                // requests are passed straight on.
+                if let Some(server_id) = self.channels.get(&channel).and_then(Channel::server_id) {
+                    self.channel_inputs.live(u32::from(server_id.0));
                 }
             }
             RCEvent::Close(channel) => {
@@ -1442,6 +1943,14 @@ impl ServerSession {
                         // sides, so the client half may have closed first.
                         debug!(%channel, ?error, "Target closed a channel already gone from the registry");
                     }
+                }
+                // The registry entry is the only record of the client-side
+                // channel number. If the client half has already gone (its own
+                // close removed it, and removed its input state with it), no
+                // input can still be waiting, so there is nothing to signal
+                // and nothing to leave behind.
+                if let Some(server_id) = self.channels.get(&channel).and_then(Channel::server_id) {
+                    self.channel_inputs.target_closed(u32::from(server_id.0));
                 }
                 self.channels.close(channel);
             }
@@ -1480,6 +1989,11 @@ impl ServerSession {
                 }
             }
             RCEvent::ExtendedData { channel, data, ext } => {
+                // Once closed for its recording, nothing more reaches the
+                // client, whatever is still queued ahead of the disconnect.
+                if self.recording_refused {
+                    return Ok(());
+                }
                 if let Some(channel_state) = self.channels.get_mut(&channel)
                     && let Err(error) = channel_state.audit.on_error_output(&data).await
                 {
@@ -1499,6 +2013,11 @@ impl ServerSession {
                 self.handle_unknown_host_key(key, reply).await?;
             }
             RCEvent::ForwardedTcpIp(id, params) => {
+                // Once closed for its recording, no forward queued ahead of the
+                // disconnect is opened to the client.
+                if self.recording_refused {
+                    return Ok(());
+                }
                 if let Some(session) = self.session_handle.clone() {
                     #[allow(clippy::unwrap_used)]
                     let recording = (
@@ -1531,6 +2050,9 @@ impl ServerSession {
                 }
             }
             RCEvent::ForwardedStreamlocal(id, params) => {
+                if self.recording_refused {
+                    return Ok(());
+                }
                 if let Some(session) = self.session_handle.clone() {
                     let recording = (
                         TrafficRecorderKey::Socket(params.socket_path.clone()),
@@ -1550,14 +2072,18 @@ impl ServerSession {
                 }
             }
             RCEvent::ForwardedAgent(id) => {
-                if let Some(session) = self.session_handle.clone() {
+                if self.refuses_unrecordable_forwarding("agent").await {
+                    let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
+                } else if let Some(session) = self.session_handle.clone() {
                     self.open_server_channel_in_background(id, async move {
                         session.channel_open_agent().await
                     });
                 }
             }
             RCEvent::X11(id, originator_address, originator_port) => {
-                if let Some(session) = self.session_handle.clone() {
+                if self.refuses_unrecordable_forwarding("X11").await {
+                    let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
+                } else if let Some(session) = self.session_handle.clone() {
                     self.open_server_channel_in_background(id, async move {
                         session
                             .channel_open_x11(originator_address, originator_port)
@@ -1620,16 +2146,17 @@ impl ServerSession {
             .subscribe(|e| matches!(e, Event::ConsoleInput(_)))
             .await;
 
+        self.host_key_trust_prompt_active
+            .store(true, Ordering::SeqCst);
+
         let service_output = self.service_output.clone();
+        let prompt_active = self.host_key_trust_prompt_active.clone();
         tokio::spawn(async move {
             loop {
                 match sub.recv().await {
                     Some(Event::ConsoleInput(data)) => {
-                        if &data[..] == b"y" {
-                            let _ = reply.send(true);
-                            break;
-                        } else if &data[..] == b"n" {
-                            let _ = reply.send(false);
+                        if let Some(answer) = host_key_prompt_answer(&data) {
+                            let _ = reply.send(answer);
                             break;
                         }
                     }
@@ -1637,6 +2164,7 @@ impl ServerSession {
                     _ => (),
                 }
             }
+            prompt_active.store(false, Ordering::SeqCst);
             service_output.show_progress();
         });
 
@@ -1647,7 +2175,7 @@ impl ServerSession {
         &mut self,
         channel: ServerChannelId,
         params: DirectTCPIPParams,
-        open_handle: ChannelOpenHandle,
+        open_handle: ClientOpenReply,
     ) {
         info!(%channel, "Opening direct TCP/IP channel from {}:{} to {}:{}", params.originator_address, params.originator_port, params.host_to_connect, params.port_to_connect);
         let key = TrafficRecorderKey::Tcp(params.host_to_connect.clone(), params.port_to_connect);
@@ -1675,7 +2203,7 @@ impl ServerSession {
         &mut self,
         channel: ServerChannelId,
         path: String,
-        open_handle: ChannelOpenHandle,
+        open_handle: ClientOpenReply,
     ) {
         info!(%channel, "Opening direct streamlocal channel to {}", path);
         let key = TrafficRecorderKey::Socket(path.clone());
@@ -1697,15 +2225,16 @@ impl ServerSession {
         channel: ServerChannelId,
         operation: ChannelOperation,
         recording: TrafficRecording,
-        open_handle: ChannelOpenHandle,
+        open_handle: ClientOpenReply,
     ) {
         if !self.admit_client_open(channel) {
             return;
         }
         // Unlike a session channel — whose later shell/exec/subsystem request
         // dials the target — a direct channel is the whole interaction, so the
-        // connection must be initiated here.
-        let _ = self.maybe_connect_remote().await;
+        // connection must be initiated here. It is initiated last: the forward's
+        // recording starts before the target is dialled, and the remote client
+        // holds the open until it is connected.
         if let TargetSessionState::Awaiting { direct_opens, .. } = &mut self.target_session {
             debug!(%channel, "Holding port forward until the target session starts");
             direct_opens.push(PendingDirectOpen {
@@ -1714,9 +2243,11 @@ impl ServerSession {
                 recording,
                 open_handle,
             });
-            return;
+        } else {
+            self._channel_open(channel, operation, Some(recording), open_handle)
+                .await;
         }
-        self._channel_open(channel, operation, Some(recording), open_handle);
+        let _ = self.maybe_connect_remote().await;
     }
 
     /// Whether another client channel open may be taken on. A refused open's
@@ -1726,7 +2257,12 @@ impl ServerSession {
             TargetSessionState::Awaiting { direct_opens, .. } => direct_opens.len(),
             TargetSessionState::Stamped(_) => 0,
         };
-        if held + self.channels.pending_client_opens() >= MAX_PENDING_CHANNEL_OPENS {
+        let opened = if self.rc_state == RCState::Connected {
+            self.channels.pending_client_opens()
+        } else {
+            self.channels.values().count()
+        };
+        if held + opened >= MAX_PENDING_CHANNEL_OPENS {
             warn!(%channel, "Too many channel opens awaiting the target, refusing");
             return false;
         }
@@ -1737,17 +2273,33 @@ impl ServerSession {
     /// the answer, which arrives as [`Event::ClientChannelOpenResult`]. A
     /// target answers a port forward only after its own connect attempt, and
     /// the event loop must keep running until then
-    fn _channel_open(
+    async fn _channel_open(
         &mut self,
         channel: ServerChannelId,
         operation: ChannelOperation,
         recording: Option<TrafficRecording>,
-        open_handle: ChannelOpenHandle,
+        open_handle: ClientOpenReply,
     ) {
+        // A forward's recording starts, and its setup record is written, before
+        // the open reaches the target: a forward that cannot be recorded never
+        // makes the target open a connection.
+        let recorder = match recording {
+            Some(recording) => match self.record_connection(recording).await {
+                Ok(recorder) => Some(recorder),
+                Err(error) => {
+                    error!(%channel, ?error, "Refusing a port forward that cannot be recorded");
+                    // Dropping the handle refuses the client's open.
+                    drop(open_handle);
+                    self.close_for_unrecordable_forward(error).await;
+                    return;
+                }
+            },
+            None => None,
+        };
         let session = matches!(operation, ChannelOperation::OpenShell);
         let id = self
             .channels
-            .begin_client_open(channel, session, open_handle, recording);
+            .begin_client_open(channel, session, open_handle, recorder);
         let sender = self.event_sender.clone();
         self.send_command_with_reply(
             RCCommand::Channel(id, operation),
@@ -1772,24 +2324,7 @@ impl ServerSession {
             Ok(()) => {
                 // The recorder is attached before the deferred output is
                 // replayed, so the target's first bytes are recorded too.
-                let recorder = match self.channels.take_pending_recording(id) {
-                    Some(recording) => match self.record_connection(recording).await {
-                        Ok(recorder) => recorder,
-                        Err(error) => {
-                            error!(channel=%id, ?error, "Refusing a port forward that cannot be recorded");
-                            self.channels
-                                .reject_client_open(
-                                    id,
-                                    ChannelOpenFailure::AdministrativelyProhibited,
-                                )
-                                .await;
-                            let _ =
-                                self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
-                            return Ok(());
-                        }
-                    },
-                    None => None,
-                };
+                let recorder = self.channels.take_pending_recording(id).flatten();
                 if let Some(deferred) = self.channels.accept_client_open(id, recorder).await {
                     self.replay_deferred(deferred).await?;
                 } else {
@@ -1797,7 +2332,12 @@ impl ServerSession {
                     let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
                 }
             }
-            Err(SshClientError::Russh(russh::Error::ChannelOpenFailure(_))) => {
+            // No reply from a stuck target connection: already logged by
+            // `send_command_with_reply`; the client gets a failed open.
+            Err(
+                SshClientError::Russh(russh::Error::ChannelOpenFailure(_))
+                | SshClientError::NoReply(_),
+            ) => {
                 self.channels
                     .reject_client_open(id, ChannelOpenFailure::ConnectFailed)
                     .await;
@@ -1861,22 +2401,35 @@ impl ServerSession {
     ) -> Result<()> {
         let channel_id = self.map_channel(server_channel_id)?;
         let command = std::str::from_utf8(&data).inspect_err(|_| {
-            error!(channel=%channel_id, ?data, "Requested exec - invalid UTF-8");
+            error!(channel=%channel_id, command=%WITHHELD, command_length=data.len(), "Requested exec - invalid UTF-8");
         })?;
-        info!(channel=%channel_id, command=%command, "Exec command");
+        info!(
+            channel=%channel_id,
+            command=%command_program(command),
+            command_length=command.len(),
+            "Exec command"
+        );
 
-        let _ = self.maybe_connect_remote().await;
-        self.maybe_start_target_selection_menu(channel_id).await?;
-
-        let should_record = !is_scp_transfer(command)
+        let mut should_record = !is_scp_transfer(command)
             || Parameters::Entity::get(&self.services.db)
                 .await
                 .map_or(true, |p| p.record_scp);
+        if !should_record && self.refuses_the_unrecordable().await {
+            warn!(
+                session=%self.id,
+                channel=%channel_id,
+                "record_scp is off but recording is required, so the scp exec is recorded anyway"
+            );
+            should_record = true;
+        }
         if !should_record {
-            info!(channel=%channel_id, "Not recording SCP exec session, command was '{command}'");
+            info!(channel=%channel_id, "Not recording SCP exec session");
         }
 
         if should_record {
+            if let Some(channel_state) = self.channels.get_mut(&channel_id) {
+                channel_state.audit.set_exec_command(command.to_string());
+            }
             self.start_terminal_recording(
                 channel_id,
                 SshRecordingMetadata::Exec {
@@ -1887,6 +2440,13 @@ impl ServerSession {
             .await?;
             self.maybe_start_command_detector(channel_id);
         }
+        // Only now, with the recording started: a refused session never dials
+        // the target, and a request refused above leaves the channel's data
+        // dropped, not passed on unrecorded.
+        self.end_request_wait(channel_id);
+        let _ = self.maybe_connect_remote().await;
+        self.maybe_start_target_selection_menu(channel_id).await?;
+        self.inject_own_env(channel_id);
         let _ = self.send_command(RCCommand::Channel(
             channel_id,
             ChannelOperation::RequestExec(command.to_string()),
@@ -1913,35 +2473,88 @@ impl ServerSession {
             }
             TargetSessionState::Stamped(session) => session.id,
         };
+        let required = self.services.recordings.refuses_unrecorded_sessions();
+        let owner = self.recording_owner();
+        let pty = self
+            .channels
+            .get(&channel_id)
+            .and_then(|c| c.pty_size.as_ref())
+            .map(|r| (r.col_width, r.row_height));
+        // Dropped with the recording if that does not start.
+        let exec_command = self
+            .channels
+            .get_mut(&channel_id)
+            .and_then(|c| c.audit.take_exec_command());
         let started = async {
-            let recorder = self
+            // A failure to start is already reported with the pinned line.
+            let recorder = match self
                 .services
                 .recordings
-                .start::<TerminalRecorder, _>(&target_session_id, metadata)
-                .await?;
-            if let Some(recorder) = &recorder
-                && let Some(request) = self
-                    .channels
-                    .get(&channel_id)
-                    .and_then(|c| c.pty_size.as_ref())
+                .start_for::<TerminalRecorder, _>(&owner, &target_session_id, metadata)
+                .await
             {
-                recorder
-                    .write_pty_resize(request.col_width, request.row_height)
-                    .await?;
+                Ok(recorder) => recorder,
+                Err(_) if !required => None,
+                Err(_) => return Err(WarpgateError::SessionNotRecorded.into()),
+            };
+            if let Some(recorder) = &recorder {
+                // When required, the recording's first write is flushed before
+                // anything of the channel reaches the target.
+                let first = async {
+                    if let Some((cols, rows)) = pty {
+                        recorder.write_pty_resize(cols, rows).await?;
+                    }
+                    if let Some(command) = &exec_command {
+                        recorder.write_command(command.as_bytes()).await?;
+                    }
+                    if required {
+                        recorder.write_header().await?;
+                    }
+                    recordings::Result::Ok(())
+                }
+                .await;
+                if let Err(error) = first
+                    && recorder.write_failed(&error)
+                {
+                    return Err(error.into());
+                }
             }
             // Starting the recording awaits, so the channel can be gone by
             // now — e.g. target selection failed and tore the session down.
             let Some(channel_state) = self.channels.get_mut(&channel_id) else {
                 debug!(channel=%channel_id, "Recording started for a channel that is already gone");
-                return Ok(());
+                return Ok(vec![]);
             };
-            channel_state.audit.set_recorder(recorder).await
+            let held = channel_state.audit.take_held_input();
+            channel_state.audit.set_recorder(recorder);
+            anyhow::Ok(held)
         }
         .await;
         match started {
-            Ok(()) => Ok(()),
-            Err(error) => self.fail_on_recording_error(error.into()).await,
+            Ok(held) => self.release_held_input(channel_id, held).await,
+            Err(error) => self.fail_on_recording_error(error).await,
         }
+    }
+
+    /// Forwards what the client sent while the channel's recording was parked,
+    /// in arrival order, each piece written to the recording first. When a
+    /// required recording fails, the rest is dropped with the session.
+    async fn release_held_input(&mut self, channel_id: Uuid, held: Vec<HeldInput>) -> Result<()> {
+        for input in held {
+            let operation = match input {
+                HeldInput::Data(data) => {
+                    if let Some(channel_state) = self.channels.get_mut(&channel_id)
+                        && let Err(error) = channel_state.record_input(&data).await
+                    {
+                        return self.fail_on_recording_error(error).await;
+                    }
+                    ChannelOperation::Data(data)
+                }
+                HeldInput::Eof => ChannelOperation::Eof,
+            };
+            let _ = self.send_command(RCCommand::Channel(channel_id, operation));
+        }
+        Ok(())
     }
 
     fn maybe_start_command_detector(&mut self, channel_id: Uuid) {
@@ -1980,7 +2593,13 @@ impl ServerSession {
         value: String,
     ) -> Result<()> {
         let channel_id = self.map_channel(server_channel_id)?;
-        debug!(channel=%channel_id, %name, %value, "Environment");
+        if is_reserved_env_name(&name) {
+            // Logged without the value: the client chose it, and nothing
+            // downstream should ever see it.
+            warn!(channel=%channel_id, %name, "Dropping a client-sent environment variable in Warpgate's reserved WARPGATE_ namespace");
+            return Ok(());
+        }
+        debug!(channel=%channel_id, %name, value_length=value.len(), "Environment");
         self.send_command(RCCommand::Channel(
             channel_id,
             ChannelOperation::RequestEnv(name, value),
@@ -1988,23 +2607,111 @@ impl ServerSession {
         Ok(())
     }
 
+    /// Asks the target to set who is signed in, then the target's own `env`,
+    /// on a channel about to run a shell or a command. The SSH counterpart of
+    /// the HTTP proxy's identity headers.
+    ///
+    /// The target's `env` comes last, so an administrator's value for one of
+    /// Warpgate's names wins. The requests ask for no reply: a target that does
+    /// not accept a variable runs the shell or command without it.
+    fn inject_own_env(&self, channel_id: Uuid) {
+        let username = self
+            .user_info
+            .as_ref()
+            .map(|user| ("WARPGATE_USERNAME", user.username.as_str()));
+        let authentication_type = self
+            .authentication_type
+            .map(|kind| ("WARPGATE_AUTHENTICATION_TYPE", kind));
+        let target_env = self
+            .target_env
+            .iter()
+            .flatten()
+            .map(|(name, value)| (name.as_str(), value.as_str()));
+
+        for (name, value) in username
+            .into_iter()
+            .chain(authentication_type)
+            .chain(target_env)
+        {
+            let _ = self.send_command(RCCommand::Channel(
+                channel_id,
+                ChannelOperation::RequestEnv(name.to_owned(), value.to_owned()),
+            ));
+        }
+    }
+
+    /// `false` when the request is refused, without reaching the target.
     pub async fn _channel_subsystem_request(
         &mut self,
         server_channel_id: ServerChannelId,
         name: String,
-    ) -> Result<(), SshClientError> {
+    ) -> Result<bool, SshClientError> {
         let channel_id = self.map_channel(server_channel_id)?;
-        info!(channel=%channel_id, "Requesting subsystem {}", &name);
+        // A subsystem (SFTP and every other) has no recorder, so with unrecorded
+        // sessions refused (and recording on) it is refused here, whatever the
+        // state of the target connection: nothing dials the target for it and
+        // nothing is queued for it behind an approval gate. The channel still
+        // awaits its request, so its data stays dropped.
+        if self.refuses_the_unrecordable().await {
+            warn!(
+                session=%self.id,
+                channel=%channel_id,
+                subsystem=?known_program(&name),
+                "Refusing a subsystem request: recording is required and a subsystem cannot be recorded"
+            );
+            return Ok(false);
+        }
+        self.end_request_wait(channel_id);
+        info!(channel=%channel_id, "Requesting subsystem {}", known_program(&name));
         let _ = self.maybe_connect_remote().await;
         self.send_command(RCCommand::Channel(
             channel_id,
             ChannelOperation::RequestSubsystem(name),
-        ))
+        ))?;
+        Ok(true)
+    }
+
+    /// Whether recording is switched on in the settings. An unreadable setting
+    /// counts as on, so a required recording is never skipped on a read error.
+    async fn recordings_enabled(&self) -> bool {
+        self.services.recordings.enabled().await.unwrap_or(true)
+    }
+
+    /// X11 and agent forwarding have no recorder, so with unrecorded sessions
+    /// refused (and recording on) they are refused: the request is not passed to
+    /// the target, and a channel the target opens for either is closed before it
+    /// reaches the client. OpenSSH's client goes on without the forwarding.
+    async fn refuses_unrecordable_forwarding(&self, kind: &str) -> bool {
+        let refused = self.refuses_the_unrecordable().await;
+        if refused {
+            info!(%kind, "Refusing forwarding: it cannot be recorded");
+        }
+        refused
+    }
+
+    /// Whether a request that has no recorder at all is refused: unrecorded
+    /// sessions are refused and recording is switched on.
+    async fn refuses_the_unrecordable(&self) -> bool {
+        self.services.recordings.refuses_unrecorded_sessions() && self.recordings_enabled().await
+    }
+
+    /// The channel's shell, exec or subsystem request has arrived: what it carries
+    /// from now on is recorded.
+    fn end_request_wait(&mut self, channel_id: Uuid) {
+        if let Some(channel_state) = self.channels.get_mut(&channel_id) {
+            channel_state.request_made();
+        }
     }
 
     async fn _data(&mut self, server_channel_id: ServerChannelId, data: Bytes) -> Result<()> {
         let channel_id = self.map_channel(server_channel_id)?;
-        debug!(channel=%server_channel_id.0, ?data, "Data");
+        debug!(channel=%server_channel_id.0, length=data.len(), "Data");
+        // Once closed for its recording, nothing more reaches the target, whatever
+        // is still queued ahead of the disconnect: the failed recorder is gone, so
+        // this data would otherwise pass unrecorded.
+        if self.recording_refused {
+            return Ok(());
+        }
         let has_pty = self.channels.get(&channel_id).is_some_and(Channel::has_pty);
         // Only a terminal turns Ctrl-C into a 0x03 byte. On a forwarded
         // connection it's payload — RDP's first packet starts with 0x03, and
@@ -2032,11 +2739,29 @@ impl ServerSession {
             return Ok(());
         }
 
+        // Decided before the event below is published; see
+        // `host_key_prompt_consumes_input`.
+        let consumed_by_host_key_prompt =
+            host_key_prompt_consumes_input(has_pty, &self.host_key_trust_prompt_active);
+
         if has_pty {
             let _ = self
                 .event_sender
-                .try_send_once(Event::ConsoleInput(data.clone()))
+                // A copy, not a clone: `data` holds its share of the
+                // channel's input budget until dropped, and an idle event
+                // subscriber must not keep that share.
+                .try_send_once(Event::ConsoleInput(Bytes::copy_from_slice(&data)))
                 .await;
+
+            // While a host-key trust prompt is waiting for 'y'/'n', do not forward
+            // PTY input to the target channel. Otherwise the prompt-reply byte is
+            // queued on the target channel and replays into the shell once the
+            // target session opens. Note this runs ahead of the deliberate
+            // early-stdin forward below (#2065) — that path exists for exec/scp
+            // payloads, which never carry a PTY.
+            if consumed_by_host_key_prompt {
+                return Ok(());
+            }
         }
 
         // While the target selection menu is open, keystrokes drive the menu
@@ -2050,10 +2775,32 @@ impl ServerSession {
             return Ok(());
         }
 
-        if let Some(channel_state) = self.channels.get_mut(&channel_id)
-            && let Err(error) = channel_state.record_input(&data).await
+        // Data on a session channel before its shell, exec or subsystem request
+        // has no recording to go to, yet the target's session channel is already
+        // open and some servers hand such data to the command's stdin. With
+        // unrecorded sessions refused it is dropped, as OpenSSH's server does.
+        if self.services.recordings.refuses_unrecorded_sessions()
+            && self
+                .channels
+                .get(&channel_id)
+                .is_some_and(Channel::awaits_request)
         {
-            return self.fail_on_recording_error(error).await;
+            debug!(channel=%channel_id, "Dropping data sent before the channel's request: it cannot be recorded");
+            return Ok(());
+        }
+
+        // The channel's recording is parked behind an approval gate: the input is
+        // held, not dropped (#2065), and is recorded and forwarded once that
+        // recording has started (see `release_held_input`). It keeps its share of
+        // the channel's input budget until then.
+        if let Some(channel_state) = self.channels.get_mut(&channel_id) {
+            if channel_state.audit.holds_input() {
+                channel_state.audit.hold_input(HeldInput::Data(data));
+                return Ok(());
+            }
+            if let Err(error) = channel_state.record_input(&data).await {
+                return self.fail_on_recording_error(error).await;
+            }
         }
 
         let _ = self.send_command(RCCommand::Channel(channel_id, ChannelOperation::Data(data)));
@@ -2067,7 +2814,13 @@ impl ServerSession {
         data: Bytes,
     ) -> Result<()> {
         let channel_id = self.map_channel(server_channel_id)?;
-        debug!(channel=%server_channel_id.0, ?data, "Data");
+        debug!(channel=%server_channel_id.0, length=data.len(), "Data");
+        // The client's extended data (stdin on another stream) has no recording
+        // stream, so it is not forwarded when a recording is required; nor is
+        // anything once the session is closed for its recording.
+        if self.recording_refused || self.services.recordings.refuses_unrecorded_sessions() {
+            return Ok(());
+        }
         let _ = self.send_command(RCCommand::Channel(
             channel_id,
             ChannelOperation::ExtendedData { ext: code, data },
@@ -2135,11 +2888,10 @@ impl ServerSession {
             return russh::server::Auth::reject();
         }
 
-        let username = match &selector {
-            // The signature step spends the ticket. Any key passes the offer
-            AuthSelector::Ticket { .. } => return russh::server::Auth::Accept,
-            AuthSelector::User { username, .. } => username,
-        };
+        // The signature step spends the ticket. Any key passes the offer
+        if matches!(selector, AuthSelector::Ticket { .. }) {
+            return russh::server::Auth::Accept;
+        }
 
         // Blocked IPs, locked users and IPs outside the user's ranges are
         // rejected here, before the key lookup can tell them anything
@@ -2148,10 +2900,7 @@ impl ServerSession {
             Ok(auth_result) => auth_result,
         };
 
-        if matches!(
-            self.try_validate_public_key_offer(username, &key).await,
-            Ok(true)
-        ) {
+        if matches!(self.try_validate_public_key_offer(&key).await, Ok(true)) {
             return russh::server::Auth::Accept;
         }
 
@@ -2281,15 +3030,19 @@ impl ServerSession {
         }
 
         let keyboard_interactive_state = self.keyboard_interactive_state.take();
-        let maybe_otp_cred = keyboard_interactive_state.as_ref().and_then(|s| {
-            if s.otp_prompt_sent {
-                responses.into_iter().next().map(AuthCredential::Otp)
-            } else {
-                None
-            }
-        });
-        let pending_web_auth_retries =
-            keyboard_interactive_state.and_then(|s| s.web_approval_retry_count);
+        let maybe_otp_cred = if keyboard_interactive_state
+            .as_ref()
+            .is_some_and(|s| s.otp_prompt_sent)
+        {
+            responses.into_iter().next().map(AuthCredential::Otp)
+        } else {
+            None
+        };
+        // Destructure the taken struct exactly once and move its carried fields
+        // forward, so an in-flight wait's broadcast receiver is not dropped at
+        // the start of every round.
+        let mut next_pending = keyboard_interactive_state
+            .map_or_else(PendingKeyboardInteractiveAuth::fresh, carry_forward);
 
         Ok(match self.try_auth_lazy(&selector, maybe_otp_cred).await {
             Ok(AuthResult::Accepted { .. }) => russh::server::Auth::Accept,
@@ -2299,16 +3052,14 @@ impl ServerSession {
                 let mut auth_instructions = String::new();
                 let mut auth_prompts = vec![];
 
-                let Some((auth_state, _)) = self.auth_state.as_ref() else {
+                // Cloned, not borrowed: everything the round needs afterwards
+                // wants `&mut self`, so no borrow of `self` may outlive this
+                // point.
+                let Some((auth_state, _)) = self.auth_state.clone() else {
                     return Ok(russh::server::Auth::Reject {
                         proceed_with_methods: None,
                         partial_success: false,
                     });
-                };
-
-                let mut next_pending = PendingKeyboardInteractiveAuth {
-                    otp_prompt_sent: false,
-                    web_approval_retry_count: None,
                 };
 
                 if kinds.contains(&CredentialKind::Totp) {
@@ -2318,45 +3069,43 @@ impl ServerSession {
                 }
 
                 if kinds.contains(&CredentialKind::WebUserApproval) {
-                    let identification_string = {
-                        let auth_state = auth_state.lock().await;
-                        auth_state.awaiting_web_approval(*TIMEOUT);
-                        auth_state.identification_string().to_owned()
+                    auth_state.lock().await.awaiting_web_approval(*TIMEOUT);
+
+                    // Two implementations, selected at configuration level.
+                    // Within a connection there is no fallback: auto-continue
+                    // never degrades to a manual prompt mid-flight, because a
+                    // rarely-exercised degrade branch rots undetected.
+                    let auto_continue = self
+                        .services
+                        .config
+                        .lock()
+                        .await
+                        .store
+                        .ssh
+                        .web_auth_auto_continue;
+
+                    let outcome = if auto_continue {
+                        self.web_approval_round_auto(
+                            &auth_state,
+                            &selector,
+                            &kinds,
+                            &mut auth_name,
+                            &mut auth_instructions,
+                            &mut auth_prompts,
+                            &mut next_pending,
+                        )
+                        .await?
+                    } else {
+                        self.web_approval_round_manual(
+                            &auth_state,
+                            &mut auth_instructions,
+                            &mut auth_prompts,
+                        )
+                        .await
                     };
 
-                    let ext_url =
-                        construct_external_url(None, &*self.services.config.lock().await, None)
-                            .await
-                            .inspect_err(|error| {
-                                warn!(?error, "Failed to construct external URL");
-                            })
-                            .ok();
-
-                    let auth_state = auth_state.lock().await;
-                    let login_url =
-                        ext_url.map(|ext_url| auth_state.construct_web_approval_url(ext_url));
-
-                    auth_instructions.push_str(&format_web_auth_instructions(
-                        login_url,
-                        &identification_string,
-                    ));
-                    auth_prompts.push(("Press Enter when done: ".into(), true));
-
-                    #[allow(clippy::items_after_statements)]
-                    const MAX_RETRIES: u8 = 3;
-                    if let Some(retries) = pending_web_auth_retries {
-                        if retries >= MAX_RETRIES {
-                            drop(auth_state);
-                            self.auth_state = None;
-                            return Ok(russh::server::Auth::reject());
-                        }
-
-                        auth_instructions.push_str(
-                            "\n[!] Browser authentication was not confirmed, please try again.\n",
-                        );
-                        next_pending.web_approval_retry_count = Some(retries + 1);
-                    } else {
-                        next_pending.web_approval_retry_count = Some(0);
+                    if let WebApprovalRoundOutcome::Return(auth) = outcome {
+                        return Ok(auth);
                     }
                 }
 
@@ -2382,6 +3131,324 @@ impl ServerSession {
                 }
             }
         })
+    }
+
+    /// Auto-continue web-approval round (`ssh.web_auth_auto_continue` on).
+    ///
+    /// Each round is one keyboard-interactive exchange. RFC 4256 §3.2 permits
+    /// `num-prompts == 0` and §3.4 *requires* the client to answer with a
+    /// zero-response message, so the client auto-acknowledges with no user
+    /// interaction and hands the server a fresh round to work with. That is the
+    /// whole point of this path: an AI agent or any other non-interactive SSH
+    /// client never has to answer a `Press Enter when done: ` prompt.
+    ///
+    /// The four blocks below are mutually exclusive and each ends in a return.
+    /// Read as sequential `if`s instead, the TOTP-plus-web case would fall out
+    /// of the TOTP block into the new-wait test, find a matching wait and emit a
+    /// zero-prompt round *instead of* the OTP prompt — so those users could
+    /// never log in at all.
+    #[allow(clippy::too_many_arguments)]
+    async fn web_approval_round_auto(
+        &mut self,
+        auth_state: &Arc<Mutex<AuthState>>,
+        selector: &AuthSelector,
+        kinds: &HashSet<CredentialKind>,
+        auth_name: &mut String,
+        auth_instructions: &mut String,
+        auth_prompts: &mut Vec<(Cow<'static, str>, bool)>,
+        next_pending: &mut PendingKeyboardInteractiveAuth,
+    ) -> Result<WebApprovalRoundOutcome> {
+        let pending_wait = next_pending.web_approval_wait.take();
+        // Copied out so no `AuthState` guard is alive past this statement.
+        let identification_string = auth_state.lock().await.identification_string().to_owned();
+        let totp_outstanding = kinds.contains(&CredentialKind::Totp);
+
+        // Charged on wait *creation*, never per round: a per-round increment
+        // against a cap of 3 would reject real users after roughly 30 s, make the
+        // configured budget unreachable and turn the farewell path into dead
+        // code. Charged here, ahead of every block that creates one, so the cap
+        // counts waits regardless of which block created them — and ahead of
+        // `subscribe()` and any auth-state allocation, so a capped client stops
+        // allocating. The count lives on `ServerSession`, so a client alternating
+        // usernames to force the discard path below inherits it rather than
+        // resetting it.
+        if round_creates_wait(
+            pending_wait.as_ref(),
+            &identification_string,
+            totp_outstanding,
+        ) {
+            let (used, capped) = bump_waits(self.web_auth_waits_used);
+            self.web_auth_waits_used = used;
+            if capped {
+                warn!(
+                    waits_used = used,
+                    "Too many browser-approval waits on this connection"
+                );
+                // Deliberately no `self.auth_state = None`: keeping
+                // `get_auth_state`'s memoization means a capped client stops
+                // allocating auth states, each of which the store retains for
+                // ten minutes.
+                return Ok(WebApprovalRoundOutcome::Return(
+                    russh::server::Auth::reject(),
+                ));
+            }
+        }
+
+        // 1. The not-confirmed message went out last round. Reject now, on the
+        //    client's automatic empty response. Emitting no `Partial` is what
+        //    stops this looping.
+        if pending_wait.as_ref().is_some_and(|wait| wait.farewell) {
+            return Ok(WebApprovalRoundOutcome::Return(
+                russh::server::Auth::reject(),
+            ));
+        }
+
+        // 2. TOTP is still outstanding, so this round keeps today's shape: the
+        //    OTP prompt the caller queued, plus the URL in the instructions.
+        //    Owned here rather than delegated to the manual round, because
+        //    delegating would mean `subscribe()` never happens.
+        if totp_outstanding {
+            // The budget for this wait was charged above.
+            // Subscribed on the state itself: at v0.28.6 the change signal lives
+            // on `AuthState`, not in a store-wide map, and sends happen under
+            // the state's own lock — so subscribing here cannot miss a
+            // transition and no signal entry is left behind to be vacuumed.
+            let receiver = auth_state.lock().await.subscribe();
+            let instructions = self.web_auth_instructions(auth_state).await;
+
+            auth_instructions.push_str(&instructions);
+            next_pending.web_approval_wait = Some(WebApprovalWait {
+                receiver: Some(receiver),
+                identification_string: identification_string.clone(),
+                // Left unset: the budget starts at the first zero-prompt round,
+                // so time spent typing the OTP does not eat it.
+                deadline: None,
+                round: 1,
+                // This round printed the URL, so the first zero-prompt round
+                // must suppress it or it goes out twice.
+                url_shown: true,
+                farewell: false,
+            });
+
+            return Ok(self.emit_round(
+                std::mem::take(auth_name),
+                std::mem::take(auth_instructions),
+                std::mem::take(auth_prompts),
+                next_pending,
+            ));
+        }
+
+        // 3. No wait yet, or the carried one belongs to a different principal —
+        //    `get_auth_state` mints a new `AuthState` when the username changes,
+        //    while the carried receiver still points at the old channel. The
+        //    mismatched wait is dropped here and a new one starts at round 1.
+        let Some(mut wait) = wait_for_state(pending_wait, &identification_string) else {
+            // The budget for this wait was charged above.
+            let receiver = auth_state.lock().await.subscribe();
+            let instructions = self.web_auth_instructions(auth_state).await;
+
+            auth_instructions.push_str(&instructions);
+            next_pending.web_approval_wait = Some(WebApprovalWait {
+                receiver: Some(receiver),
+                identification_string,
+                deadline: None,
+                round: 1,
+                url_shown: true,
+                farewell: false,
+            });
+
+            return Ok(self.emit_round(
+                std::mem::take(auth_name),
+                std::mem::take(auth_instructions),
+                // Zero prompts, and returning the reply from here is what keeps
+                // it away from the caller's `auth_prompts.is_empty()` branch,
+                // which rejects.
+                std::mem::take(auth_prompts),
+                next_pending,
+            ));
+        };
+
+        // 4. Rounds 2..N: wait for the approval, then re-evaluate.
+        //
+        //    Nothing may be held across the wait — no mutex guard and no borrow
+        //    of `self`. Awaiting inside the `AuthState` guard would block the
+        //    browser's approve POST on the very lock this round is waiting for,
+        //    and because the approve path takes the global `auth_state_store`
+        //    lock while reaching for the per-state lock, one waiting SSH session
+        //    would freeze SSH, HTTP, MySQL and Postgres auth gateway-wide.
+        let web_auth_wait_timeout = self
+            .services
+            .config
+            .lock()
+            .await
+            .store
+            .ssh
+            .web_auth_wait_timeout;
+
+        let deadline = wait
+            .deadline
+            .unwrap_or_else(|| Instant::now() + web_auth_wait_timeout);
+        wait.deadline = Some(deadline);
+
+        // Clamped so a round never overruns the budget.
+        let sleep_for =
+            WEB_AUTH_POLL_CADENCE.min(deadline.saturating_duration_since(Instant::now()));
+
+        // The signal is only an early-wake optimisation — the auth state is the
+        // source of truth. A lost signal costs at most one round of latency,
+        // never a hang and never a wrong verdict.
+        match wait.receiver.as_mut() {
+            Some(receiver) => {
+                tokio::select! {
+                    signal = receiver.recv() => {
+                        if matches!(signal, Err(broadcast::error::RecvError::Closed)) {
+                            // A closed receiver returns instantly from `select!`
+                            // on every later round — spinning rounds at client
+                            // RTT. Drop it and fall through to a plain clamped
+                            // sleep. Nothing is lost: broadcast delivers a
+                            // buffered value before reporting `Closed`, and the
+                            // verdict below reads the state regardless.
+                            // `Lagged` deliberately falls through instead: it
+                            // means a transition was missed, and re-verifying is
+                            // exactly the right response.
+                            wait.receiver = None;
+                        }
+                    }
+                    () = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+            None => tokio::time::sleep(sleep_for).await,
+        }
+
+        // Authoritative. The completion signal fires on a browser *rejection*
+        // too, so being woken is not evidence of approval — only this verdict
+        // can accept. Re-running the real path also keeps the `last_sso_at`
+        // stamp exactly as it is today.
+        let verdict = self.try_auth_lazy(selector, None).await?;
+
+        match next_web_auth_step(Instant::now(), Some(deadline), wait.url_shown, &verdict) {
+            WebAuthStep::Accept => Ok(WebApprovalRoundOutcome::Return(russh::server::Auth::Accept)),
+            WebAuthStep::Reject { message: None } => Ok(WebApprovalRoundOutcome::Return(
+                russh::server::Auth::reject(),
+            )),
+            WebAuthStep::Reject {
+                message: Some(message),
+            } => {
+                // Two rounds, because `Auth::Reject` has no text field: the
+                // message travels in a final zero-prompt `Partial` and block 1
+                // rejects the client's automatic empty response.
+                wait.farewell = true;
+                next_pending.web_approval_wait = Some(wait);
+                Ok(self.emit_round(String::new(), message, vec![], next_pending))
+            }
+            WebAuthStep::PollAgain { include_url } => {
+                let instructions = if include_url {
+                    self.web_auth_instructions(auth_state).await
+                } else {
+                    // Empty name and instructions: OpenSSH prints neither when
+                    // they are empty, while PuTTY and Paramiko print the
+                    // instruction field on *every* round — so a repeated URL
+                    // would be printed once per round.
+                    String::new()
+                };
+                wait.round = wait.round.saturating_add(1);
+                wait.url_shown = true;
+                next_pending.web_approval_wait = Some(wait);
+                Ok(self.emit_round(String::new(), instructions, vec![], next_pending))
+            }
+        }
+    }
+
+    /// Build the browser-approval instructions block, with the login URL when
+    /// one can be constructed.
+    ///
+    /// Every guard it takes is released before it returns, so it is safe to call
+    /// on either side of a round wait — but never during one.
+    async fn web_auth_instructions(&self, auth_state: &Arc<Mutex<AuthState>>) -> String {
+        let identification_string = auth_state.lock().await.identification_string().to_owned();
+
+        let ext_url = construct_control_plane_url(&*self.services.config.lock().await)
+            .await
+            .inspect_err(|error| {
+                warn!(?error, "Failed to construct external URL");
+            })
+            .ok();
+
+        let auth_state = auth_state.lock().await;
+        let login_url = ext_url.map(|ext_url| auth_state.construct_web_approval_url(ext_url));
+
+        format_web_auth_instructions(login_url, &identification_string)
+    }
+
+    /// Store the pending state for the next round and emit the `Partial` that
+    /// carries it.
+    fn emit_round(
+        &mut self,
+        name: String,
+        instructions: String,
+        prompts: Vec<(Cow<'static, str>, bool)>,
+        next_pending: &mut PendingKeyboardInteractiveAuth,
+    ) -> WebApprovalRoundOutcome {
+        self.keyboard_interactive_state = Some(std::mem::replace(
+            next_pending,
+            PendingKeyboardInteractiveAuth::fresh(),
+        ));
+        WebApprovalRoundOutcome::Return(russh::server::Auth::Partial {
+            name: name.into(),
+            instructions: instructions.into(),
+            prompts: prompts.into(),
+        })
+    }
+
+    /// Today's Press-Enter web-approval round, behaviour unchanged.
+    ///
+    /// `subscribe()` is deliberately never called on this path: doing so would
+    /// create a `completion_signals` entry on every stale-pubkey login, which
+    /// lives until `complete()` or `vacuum()` — a behavioural delta from today.
+    async fn web_approval_round_manual(
+        &mut self,
+        auth_state: &Arc<Mutex<AuthState>>,
+        auth_instructions: &mut String,
+        auth_prompts: &mut Vec<(Cow<'static, str>, bool)>,
+    ) -> WebApprovalRoundOutcome {
+        // Charged first, so a capped client stops doing auth-state work. This
+        // is the same per-connection budget the auto path charges — see
+        // `MAX_WEB_AUTH_WAITS`.
+        let is_retry = self.web_auth_waits_used > 0;
+        let (used, capped) = bump_waits(self.web_auth_waits_used);
+        self.web_auth_waits_used = used;
+        if capped {
+            warn!(
+                waits_used = used,
+                "Too many browser-approval waits on this connection"
+            );
+            self.auth_state = None;
+            return WebApprovalRoundOutcome::Return(russh::server::Auth::reject());
+        }
+
+        let identification_string = auth_state.lock().await.identification_string().to_owned();
+
+        let ext_url = construct_control_plane_url(&*self.services.config.lock().await)
+            .await
+            .inspect_err(|error| {
+                warn!(?error, "Failed to construct external URL");
+            })
+            .ok();
+
+        let auth_state = auth_state.lock().await;
+        let login_url = ext_url.map(|ext_url| auth_state.construct_web_approval_url(ext_url));
+
+        auth_instructions.push_str(&format_web_auth_instructions(
+            login_url,
+            &identification_string,
+        ));
+        auth_prompts.push(("Press Enter when done: ".into(), true));
+
+        if is_retry {
+            auth_instructions.push_str(WEB_AUTH_NOT_CONFIRMED_MESSAGE);
+        }
+
+        WebApprovalRoundOutcome::Continue
     }
 
     fn get_remaining_auth_methods(&self, kinds: HashSet<CredentialKind>) -> MethodSet {
@@ -2414,12 +3481,17 @@ impl ServerSession {
     }
 
     /// Adds nothing to the auth state, and a miss is not a failed login.
-    /// Does no login protection checks
-    async fn try_validate_public_key_offer(&self, username: &str, key: &PublicKey) -> Result<bool> {
+    /// Does no login protection checks. The key is looked up for the account of
+    /// the current auth state
+    async fn try_validate_public_key_offer(&self, key: &PublicKey) -> Result<bool> {
+        let Some((state, _)) = &self.auth_state else {
+            return Ok(false);
+        };
+        let user_id = state.lock().await.user_info().id;
         Ok(self
             .services
             .config_provider
-            .validate_public_key_offer(username, &key.algorithm(), &key.public_key_bytes())
+            .validate_public_key_offer(user_id, &key.algorithm(), &key.public_key_bytes())
             .await?)
     }
 
@@ -2471,12 +3543,20 @@ impl ServerSession {
                     .get_auth_state(username, target_name, credential_type)
                     .await;
                 let Some(state_arc) = unless_refused(state_arc)? else {
-                    self.probe = ProbeState::Settled;
+                    self.forget_refused_probe();
                     return Ok(AuthResult::Rejected);
                 };
                 let mut state = state_arc.lock().await;
 
                 if let Some(credential) = credential {
+                    // The fingerprint of the key the client signed with, taken
+                    // before the credential is consumed.
+                    let presented_fingerprint = match &credential {
+                        AuthCredential::PublicKey {
+                            public_key_bytes, ..
+                        } => public_key_fingerprint(public_key_bytes),
+                        _ => None,
+                    };
                     let outcome = submit_credential(
                         &mut state,
                         credential,
@@ -2492,6 +3572,18 @@ impl ServerSession {
                     // A wrong key is not a login attempt. Clients try each of their keys
                     if outcome.is_valid() || credential_type.is_some() {
                         self.probe = ProbeState::Settled;
+                    }
+
+                    // The state is locked since the submission, so the last
+                    // matched key row is the one it just matched.
+                    if outcome.is_valid()
+                        && let Some(fingerprint) = presented_fingerprint
+                        && let Some(row_id) = state.matched_public_key_ids().last().copied()
+                    {
+                        self.step_up.authenticated_pubkeys.push(AuthenticatedKey {
+                            row_id,
+                            fingerprint,
+                        });
                     }
                 }
 
@@ -2515,6 +3607,127 @@ impl ServerSession {
                             .login_protection
                             .clear_failed_attempts(&remote_ip, &user_info.username)
                             .await;
+
+                        // Step-up freshness gate (per-pubkey). If the config
+                        // has `step_up_interval.ssh` set and a pubkey matched,
+                        // require a `WebUserApproval` handshake at most every
+                        // `interval`. A real WebUserApproval already present in
+                        // valid_credentials (the user just finished the web
+                        // approval in the keyboard-interactive loop) satisfies
+                        // the gate and lets us stamp `last_sso_at` below.
+                        //
+                        // The matched row comes from upstream's
+                        // `StoredCredential`. Every matched row must be fresh,
+                        // and a key sign-in with no matched row is stale, so
+                        // we force a fresh handshake rather than silently pass.
+                        //
+                        // Snapshot what the gate needs and drop the AuthState
+                        // guard before taking the config lock, so AuthState
+                        // stays the innermost lock in this module.
+                        // The same key listed twice is still one key.
+                        let mut matched_pubkey_ids = state.matched_public_key_ids();
+                        matched_pubkey_ids.sort_unstable();
+                        matched_pubkey_ids.dedup();
+                        let valid_kinds = state.valid_credential_kinds();
+                        // A `WebUserApproval` that the grace-period bypass
+                        // injected from a remembered approval is not proof that
+                        // this attempt did an SSO handshake, so it must not
+                        // satisfy the gate or move the clock below.
+                        let approval_was_bypassed = state.web_approval_from_grace_bypass();
+                        let approver_sso_at = state.web_approval_sso_at();
+                        drop(state);
+
+                        let step_up_config = {
+                            let cfg = self.services.config.lock().await;
+                            cfg.store.step_up_interval.clone()
+                        };
+                        let step_up_ssh = step_up_config.as_ref().and_then(|s| s.ssh);
+                        // Set, with the fingerprints of the keys it was
+                        // decided on, when `step_up_interval.exempt_users`
+                        // lets this key sign-in skip the check below.
+                        let mut exempt_fingerprints: Option<Vec<String>> = None;
+                        let approval_stamp = step_up_ssh.and_then(|interval| {
+                            web_approval_step_up_stamp(
+                                valid_kinds.contains(&CredentialKind::WebUserApproval),
+                                approval_was_bypassed,
+                                approver_sso_at,
+                                interval,
+                                OffsetDateTime::now_utc(),
+                            )
+                        });
+                        if let (Some(interval), Some(step_up_config)) =
+                            (step_up_ssh, step_up_config.as_ref())
+                        {
+                            let has_stepup = approval_stamp.is_some();
+                            let pubkey_used = valid_kinds.contains(&CredentialKind::PublicKey);
+                            // The exemption is looked at only for a key
+                            // sign-in that would otherwise face the check; it
+                            // reads the user's credentials from the database
+                            // and logs why it did not apply. The fingerprints
+                            // it returns are kept to end the connection if a
+                            // reload stops listing it or a key changes.
+                            if pubkey_used && !has_stepup {
+                                // Deliberate defence in depth: the exemption
+                                // check re-verifies the same condition inside
+                                // `presented_keys_match_rows` (step_up.rs).
+                                if !presented_keys_recorded(
+                                    &matched_pubkey_ids,
+                                    &self.step_up.authenticated_pubkeys,
+                                ) {
+                                    debug!(
+                                        username = %user_info.username,
+                                        "step-up exemption not considered: no presented key \
+                                         fingerprint recorded for a matched key"
+                                    );
+                                } else if let StepUpExemption::Applies(fingerprints) =
+                                    ssh_step_up_exemption(
+                                        &self.services.db,
+                                        step_up_config,
+                                        user_info.id,
+                                        &user_info.username,
+                                        &matched_pubkey_ids,
+                                        &self.step_up.authenticated_pubkeys,
+                                        target_name,
+                                    )
+                                    .await?
+                                {
+                                    exempt_fingerprints = Some(fingerprints);
+                                }
+                            }
+                            if pubkey_used && !has_stepup && exempt_fingerprints.is_none() {
+                                // Every matched key must be fresh; no matched
+                                // key at all is stale.
+                                let mut all_fresh = !matched_pubkey_ids.is_empty();
+                                for pubkey_id in &matched_pubkey_ids {
+                                    let last =
+                                        get_pubkey_last_sso_at(&self.services.db, *pubkey_id)
+                                            .await?;
+                                    all_fresh &=
+                                        is_fresh(last, interval, OffsetDateTime::now_utc());
+                                }
+                                if !all_fresh {
+                                    info!(
+                                        username = %user_info.username,
+                                        "SSH step-up required: pubkey last_sso_at is stale or missing"
+                                    );
+                                    // Flip the AuthState into step-up mode so
+                                    // verify() reports Need(WebUserApproval) to
+                                    // the browser approve page and to the
+                                    // approval-request forwarder. Without this
+                                    // the UI sees Accepted, hides the Authorize
+                                    // button, and SSH keyboard-interactive loops
+                                    // until the client gives up.
+                                    state_arc.lock().await.require_step_up();
+                                    return Ok(AuthResult::Need(
+                                        [CredentialKind::WebUserApproval].into_iter().collect(),
+                                    ));
+                                }
+                            }
+                        }
+
+                        // Re-acquire for the rest of the accept path.
+                        let state = state_arc.lock().await;
+
                         // The state is `Accepted` here, so this yields the sealed proof.
                         let Some(identity) = AuthorizedIdentity::from_auth_state(&state) else {
                             return Ok(AuthResult::Rejected);
@@ -2537,8 +3750,73 @@ impl ServerSession {
                             };
                             Some(authorization)
                         };
-                        self.authorized_identity = Some(identity);
-                        self._auth_accept(user_info.clone(), authorization).await?;
+                        // Refused when the user was removed, or their allowed
+                        // ranges changed to leave this address out, while the
+                        // sign-in was in progress.
+                        match self
+                            .admit_user_sign_in(identity, user_info.clone(), authorization)
+                            .await
+                        {
+                            Err(WarpgateError::UserNoLongerAdmitted) => {
+                                return Ok(AuthResult::Rejected);
+                            }
+                            admitted => admitted?,
+                        }
+                        self.authentication_type = Some("user");
+
+                        // Every key login is tracked, so step-up switched on
+                        // later still applies; the check does nothing while
+                        // step-up is off.
+                        if let Some(fingerprints) = exempt_fingerprints {
+                            info!(
+                                session = %self.id,
+                                remote_ip = %self.remote_address.ip(),
+                                username = %user_info.username,
+                                key_fingerprint = %fingerprints.join(","),
+                                target = %if target_name.is_empty() {
+                                    "unknown"
+                                } else {
+                                    target_name.as_str()
+                                },
+                                "SSH sign-in allowed by step-up exemption"
+                            );
+                            self.step_up.track_exemption(ExemptGrant {
+                                username: user_info.username.clone(),
+                                user_id: user_info.id,
+                                pubkey_ids: matched_pubkey_ids.clone(),
+                                fingerprints,
+                                target: target_name.clone(),
+                                granted_at: Instant::now(),
+                            });
+                        } else if valid_kinds.contains(&CredentialKind::PublicKey) {
+                            self.step_up.track_keys(matched_pubkey_ids.clone());
+                        }
+
+                        // Stamp last_sso_at on the matched pubkey rows only when
+                        // this accept was itself gated on a step-up - i.e. a
+                        // real WebUserApproval was presented alongside the
+                        // pubkey. Accepts that bypass the gate (step-up
+                        // disabled, or still within a fresh window) must NOT
+                        // refresh the clock, else the window gets silently
+                        // extended on every reconnect and step-up never fires.
+                        // That includes an approval injected by the web-approval
+                        // grace period: it was granted for an earlier attempt.
+                        if let Some(stamp) = approval_stamp {
+                            for pubkey_id in &matched_pubkey_ids {
+                                if let Err(error) =
+                                    update_pubkey_last_sso_at(&self.services.db, *pubkey_id, stamp)
+                                        .await
+                                {
+                                    warn!(
+                                        %error,
+                                        %pubkey_id,
+                                        username = %user_info.username,
+                                        "Failed to stamp pubkey last_sso_at"
+                                    );
+                                }
+                            }
+                        }
+
                         Ok(AuthResult::Accepted { user_info })
                     }
                     x => Ok(x),
@@ -2561,8 +3839,19 @@ impl ServerSession {
                             authorization.target().name
                         );
                         let user_info = authorization.user_info().clone();
-                        self._auth_accept(user_info.clone(), Some(authorization))
-                            .await?;
+                        // The ticket's use is already spent, so a sign-in
+                        // refused here has used one up. That is accepted: it
+                        // only happens while the user is being changed.
+                        match self
+                            ._auth_accept(user_info.clone(), Some(authorization))
+                            .await
+                        {
+                            Err(WarpgateError::UserNoLongerAdmitted) => {
+                                return Ok(AuthResult::Rejected);
+                            }
+                            accepted => accepted?,
+                        }
+                        self.authentication_type = Some("ticket");
 
                         Ok(AuthResult::Accepted { user_info })
                     }
@@ -2572,17 +3861,33 @@ impl ServerSession {
         }
     }
 
+    /// Completes a user's sign-in at the connection's handle, then records the
+    /// identity the target menu authorizes against. Any error, a refusal or
+    /// not, leaves the identity unset.
+    async fn admit_user_sign_in(
+        &mut self,
+        identity: AuthorizedIdentity,
+        user_info: AuthStateUserInfo,
+        authorization: Option<TargetAuthorization>,
+    ) -> Result<(), WarpgateError> {
+        self._auth_accept(user_info, authorization).await?;
+        self.authorized_identity = Some(identity);
+        Ok(())
+    }
+
     async fn _auth_accept(
         &mut self,
         user_info: AuthStateUserInfo,
         authorization: Option<TargetAuthorization>,
     ) -> Result<(), WarpgateError> {
-        self.user_info = Some(user_info.clone());
+        // The session's user is set only once the handle has admitted the
+        // sign-in.
         self.server_handle
             .lock()
             .await
             .set_user_info(user_info.clone())
             .await?;
+        self.user_info = Some(user_info);
 
         let Some(authorization) = authorization else {
             self.target = TargetSelection::Menu;
@@ -2626,12 +3931,42 @@ impl ServerSession {
             return Ok(());
         };
         debug!(channel=%channel_id, "Closing channel");
+        // A channel closed before its parked recording started leaves nothing
+        // behind: no recording is started for it when the gate opens, and the
+        // input held for it goes with the channel.
+        if let TargetSessionState::Awaiting { recordings, .. } = &mut self.target_session {
+            recordings.retain(|(parked, _)| *parked != channel_id);
+        }
         self.send_command(RCCommand::Channel(channel_id, ChannelOperation::Close))?;
         self.channels.close(channel_id);
         Ok(())
     }
 
-    fn _channel_eof(&self, server_channel_id: ServerChannelId) -> Result<()> {
+    /// The channel's input was refused (the client went past its window or
+    /// its queue). Ends the channel at the target without waiting for the
+    /// input queued before it; the target-side close that follows closes the
+    /// client's channel the usual way.
+    fn _channel_input_refused(&mut self, server_channel_id: ServerChannelId) {
+        if self.rc_state == RCState::Disconnected || self.session_handle.is_none() {
+            return;
+        }
+        let Ok(channel_id) = self.map_channel(server_channel_id) else {
+            debug!(channel=%server_channel_id.0, "Refused channel already closed");
+            return;
+        };
+        warn!(channel=%channel_id, "Closing the channel: its input was refused");
+        // As for a close: nothing held for the channel goes to the target, and
+        // no recording is started for it.
+        if let TargetSessionState::Awaiting { recordings, .. } = &mut self.target_session {
+            recordings.retain(|(parked, _)| *parked != channel_id);
+        }
+        if let Some(channel) = self.channels.get_mut(&channel_id) {
+            channel.audit.drop_held_input();
+        }
+        let _ = self.send_command(RCCommand::Channel(channel_id, ChannelOperation::Abort));
+    }
+
+    fn _channel_eof(&mut self, server_channel_id: ServerChannelId) -> Result<()> {
         if self.rc_state == RCState::Disconnected || self.session_handle.is_none() {
             debug!(channel=%server_channel_id.0, "Ignoring eof after backend shutdown");
             return Ok(());
@@ -2639,6 +3974,13 @@ impl ServerSession {
 
         let channel_id = self.map_channel(server_channel_id)?;
         debug!(channel=%channel_id, "EOF");
+        // Behind the input it ends, which is still held for its recording.
+        if let Some(channel_state) = self.channels.get_mut(&channel_id)
+            && channel_state.audit.holds_input()
+        {
+            channel_state.audit.hold_input(HeldInput::Eof);
+            return Ok(());
+        }
         let _ = self.send_command(RCCommand::Channel(channel_id, ChannelOperation::Eof));
         Ok(())
     }
@@ -2667,7 +4009,12 @@ impl ServerSession {
     /// Send a command and pass its result to `on_reply` in a separate task.
     /// The reply can take a round trip to the target, and the event loop
     /// must not wait for it: the client and the target's other channels
-    /// would stall
+    /// would stall.
+    ///
+    /// The wait is bounded ([`reply_limit`]): a target connection that has
+    /// stopped sending (russh#789) never answers a channel open, and without
+    /// a bound the client's open would hang silently for the life of the
+    /// session. Past the bound `on_reply` gets [`SshClientError::NoReply`].
     fn send_command_with_reply<F>(
         &self,
         command: RCCommand,
@@ -2675,12 +4022,30 @@ impl ServerSession {
     ) where
         F: Future<Output = ()> + Send,
     {
+        let kind = command_kind(&command);
+        let limit = reply_limit(&command);
+        let opening = opening_channel(&command);
+        let rc_tx = self.rc_tx.clone();
         let (tx, rx) = oneshot::channel();
         // A failed send drops `tx`, so `on_reply` gets an error
         let _ = self.rc_tx.send((command, Some(tx)));
         tokio::spawn(
             async move {
-                on_reply(rx.await.unwrap_or(Err(SshClientError::MpscError))).await;
+                let result = wait_for_reply(rx, limit).await;
+                if let Err(SshClientError::NoReply(_)) = result {
+                    warn!(
+                        command = kind,
+                        channel = ?opening,
+                        ?limit,
+                        "No reply from the target connection; failing the request"
+                    );
+                    // Should the open still complete later, close the
+                    // target-side channel it would leave behind.
+                    if let Some(id) = opening {
+                        let _ = rc_tx.send((RCCommand::Channel(id, ChannelOperation::Close), None));
+                    }
+                }
+                on_reply(result).await;
             }
             .in_current_span(),
         );
@@ -2740,6 +4105,7 @@ impl ServerSession {
             // (#2520). It goes only to a client that is still reading, and
             // only after `DISCONNECT_NOTICE_GAP`.
             let handle = flushed.then(|| self.session_handle.clone()).flatten();
+            let description = self.disconnect_description.clone();
             tokio::spawn(async move {
                 if let Some(handle) = handle {
                     tokio::time::sleep(DISCONNECT_NOTICE_GAP).await;
@@ -2747,7 +4113,7 @@ impl ServerSession {
                         DISCONNECT_FLUSH_TIMEOUT,
                         handle.disconnect(
                             russh::Disconnect::ByApplication,
-                            String::new(),
+                            description,
                             String::new(),
                         ),
                     )
@@ -2769,11 +4135,7 @@ impl Drop for ServerSession {
         // here because the listener ends an unauthenticated session by
         // dropping it. Not when it was evicted: a flood from other sources
         // would charge the victim's address and username
-        if self.user_info.is_none()
-            && !self.pre_auth.evicted()
-            && let ProbeState::Probe { username, method } =
-                std::mem::replace(&mut self.probe, ProbeState::Settled)
-        {
+        if let Some((username, method)) = self.take_failed_probe() {
             let login_protection = self.services.login_protection.clone();
             let remote_ip = self.remote_address.ip();
             tokio::spawn(async move {
@@ -2784,5 +4146,633 @@ impl Drop for ServerSession {
         }
         info!("Closed session");
         debug!("Dropped");
+    }
+}
+
+/// How long [`ServerSession::send_command_with_reply`] waits for the target
+/// connection to answer a command. A target answers a session channel open
+/// or a request within milliseconds; no reply after this long means the
+/// target connection has stopped sending.
+const TARGET_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A `direct-tcpip` or `direct-streamlocal` open is only answered once the
+/// target has connected onwards, which may take until its own TCP connect
+/// times out (about two minutes on Linux), so it gets longer.
+const TARGET_FORWARD_OPEN_TIMEOUT: Duration = Duration::from_secs(150);
+
+const fn reply_limit(command: &RCCommand) -> Duration {
+    match command {
+        RCCommand::Channel(
+            _,
+            ChannelOperation::OpenDirectTCPIP(_) | ChannelOperation::OpenDirectStreamlocal(_),
+        ) => TARGET_FORWARD_OPEN_TIMEOUT,
+        _ => TARGET_REPLY_TIMEOUT,
+    }
+}
+
+/// The channel a command opens, if it is a channel open.
+const fn opening_channel(command: &RCCommand) -> Option<Uuid> {
+    match command {
+        RCCommand::Channel(
+            id,
+            ChannelOperation::OpenShell
+            | ChannelOperation::OpenDirectTCPIP(_)
+            | ChannelOperation::OpenDirectStreamlocal(_),
+        ) => Some(*id),
+        _ => None,
+    }
+}
+
+/// What a command is, for logs: never its arguments (commands, environment
+/// values and paths stay out of the log).
+const fn command_kind(command: &RCCommand) -> &'static str {
+    match command {
+        RCCommand::Connect(_) => "connect",
+        RCCommand::CheckHostKey { .. } => "check host key",
+        RCCommand::Channel(_, operation) => match operation {
+            ChannelOperation::OpenShell => "open session channel",
+            ChannelOperation::OpenDirectTCPIP(_) => "open direct-tcpip channel",
+            ChannelOperation::OpenDirectStreamlocal(_) => "open direct-streamlocal channel",
+            ChannelOperation::OpenX11(..) => "open x11 channel",
+            ChannelOperation::RequestPty(_) => "pty request",
+            ChannelOperation::ResizePty(_) => "window change",
+            ChannelOperation::RequestShell => "shell request",
+            ChannelOperation::RequestEnv(..) => "env request",
+            ChannelOperation::RequestExec(_) => "exec request",
+            ChannelOperation::RequestX11(_) => "x11 request",
+            ChannelOperation::AgentForward => "agent forwarding request",
+            ChannelOperation::RequestSubsystem(_) => "subsystem request",
+            ChannelOperation::Data(_) | ChannelOperation::ExtendedData { .. } => "data",
+            ChannelOperation::Close => "close",
+            ChannelOperation::Abort => "abort",
+            ChannelOperation::Eof => "eof",
+            ChannelOperation::Signal(_) => "signal",
+        },
+        RCCommand::ForwardTCPIP(..) => "tcpip-forward",
+        RCCommand::CancelTCPIPForward(..) => "cancel-tcpip-forward",
+        RCCommand::StreamlocalForward(_) => "streamlocal-forward",
+        RCCommand::CancelStreamlocalForward(_) => "cancel-streamlocal-forward",
+        RCCommand::Disconnect => "disconnect",
+    }
+}
+
+/// Wait up to `limit` for the target connection's answer to a command. A
+/// dropped sender (the client task is gone) is an error, not a hang.
+async fn wait_for_reply(
+    reply: oneshot::Receiver<Result<(), SshClientError>>,
+    limit: Duration,
+) -> Result<(), SshClientError> {
+    match tokio::time::timeout(limit, reply).await {
+        Ok(result) => result.unwrap_or(Err(SshClientError::MpscError)),
+        Err(_) => Err(SshClientError::NoReply(limit)),
+    }
+}
+
+#[cfg(test)]
+mod recording_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    use time::OffsetDateTime;
+    use tokio::sync::{broadcast, oneshot};
+    use uuid::Uuid;
+    use warpgate_common::auth::{AuthResult, AuthStateUserInfo, CredentialKind};
+
+    use super::{
+        ChannelOperation, MAX_WEB_AUTH_WAITS, PendingKeyboardInteractiveAuth, RCCommand,
+        SshClientError, TARGET_FORWARD_OPEN_TIMEOUT, TARGET_REPLY_TIMEOUT, WebApprovalWait,
+        WebAuthStep, bump_waits, carry_forward, is_reserved_env_name, next_web_auth_step,
+        reply_limit, round_creates_wait, wait_for_reply, wait_for_state,
+    };
+
+    const INTERVAL: Duration = Duration::from_secs(3600);
+
+    fn at(secs: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(secs).unwrap()
+    }
+
+    /// A client cannot set the variables Warpgate injects about the user;
+    /// everything else a client sends still passes.
+    #[test]
+    fn client_env_requests_in_the_warpgate_namespace_are_refused() {
+        for name in [
+            "WARPGATE_USERNAME",
+            "WARPGATE_AUTHENTICATION_TYPE",
+            "WARPGATE_ANYTHING_ELSE",
+        ] {
+            assert!(is_reserved_env_name(name), "{name} must be dropped");
+        }
+        for name in ["LANG", "TERM", "LC_ALL", "MY_WARPGATE_USERNAME", "WARPGATE"] {
+            assert!(!is_reserved_env_name(name), "{name} must pass through");
+        }
+    }
+
+    /// The step-up gate and the `last_sso_at` stamp must both refuse an
+    /// approval that the grace-period bypass injected. Otherwise a user whose
+    /// credential policy lists `WebUserApproval` re-stamps `last_sso_at` on
+    /// every reconnect inside `web_approval_grace_period_seconds`, and the
+    /// step-up interval never fires again.
+    #[test]
+    fn a_bypassed_web_approval_neither_satisfies_step_up_nor_stamps_last_sso_at() {
+        let now = at(1_700_000_000);
+        let fresh = Some(now - time::Duration::seconds(60));
+
+        // A real approval from a fresh session: gate satisfied, stamp offered.
+        assert!(super::web_approval_step_up_stamp(true, false, fresh, INTERVAL, now).is_some());
+
+        // The same credential, injected by the grace-period bypass: neither.
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, true, fresh, INTERVAL, now),
+            None,
+            "a grace-period bypass must not count as a step-up handshake, or \
+             last_sso_at is re-stamped on every reconnect inside the window"
+        );
+
+        // No approval at all: the gate falls through to the freshness read.
+        assert_eq!(
+            super::web_approval_step_up_stamp(false, false, fresh, INTERVAL, now),
+            None
+        );
+        assert_eq!(
+            super::web_approval_step_up_stamp(false, true, fresh, INTERVAL, now),
+            None
+        );
+    }
+
+    /// A week-old web session may approve a login, but the approval neither
+    /// satisfies the step-up nor stamps the key.
+    #[test]
+    fn an_approval_from_a_stale_web_session_does_not_satisfy_step_up_or_stamp() {
+        let now = at(1_700_000_000);
+        let week_old = Some(now - time::Duration::days(7));
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, false, week_old, INTERVAL, now),
+            None
+        );
+        // Just past the interval is stale; exactly at it is still fresh.
+        let past = Some(now - time::Duration::seconds(3601));
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, false, past, INTERVAL, now),
+            None
+        );
+        let edge = Some(now - time::Duration::seconds(3600));
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, false, edge, INTERVAL, now),
+            edge
+        );
+    }
+
+    /// A session with no SSO stamp (password-only, or another user's whose
+    /// stamp the decision did not carry) proves nothing, however recent.
+    #[test]
+    fn an_approval_from_a_session_without_a_stamp_proves_nothing() {
+        let now = at(1_700_000_000);
+        assert_eq!(
+            super::web_approval_step_up_stamp(true, false, None, INTERVAL, now),
+            None
+        );
+    }
+
+    /// A fresh session satisfies the step-up, and the key is stamped with the
+    /// session's own time, never with the moment of the approval.
+    #[test]
+    fn a_fresh_web_session_stamps_the_key_with_its_own_time_not_now() {
+        let now = at(1_700_000_000);
+        let session_stamp = now - time::Duration::seconds(1800);
+        let stamp =
+            super::web_approval_step_up_stamp(true, false, Some(session_stamp), INTERVAL, now);
+        assert_eq!(stamp, Some(session_stamp));
+        assert_ne!(stamp, Some(now));
+    }
+
+    #[test]
+    fn rejected_public_key_auth_advertises_only_configured_methods() {
+        use russh::{MethodKind, MethodSet};
+
+        let configured_methods = MethodSet::from(&[MethodKind::PublicKey][..]);
+        let auth = super::reject_with_allowed_auth_methods(configured_methods.clone());
+
+        let russh::server::Auth::Reject {
+            proceed_with_methods: Some(advertised_methods),
+            ..
+        } = auth
+        else {
+            panic!("expected an authentication rejection with advertised methods");
+        };
+
+        assert_eq!(advertised_methods, configured_methods);
+        assert!(!advertised_methods.contains(&MethodKind::Password));
+        assert!(!advertised_methods.contains(&MethodKind::KeyboardInteractive));
+    }
+
+    fn accepted() -> AuthResult {
+        AuthResult::Accepted {
+            user_info: AuthStateUserInfo {
+                id: warpgate_common::UserId(Uuid::nil()),
+                username: "someone".to_owned(),
+            },
+        }
+    }
+
+    fn need_web_approval() -> AuthResult {
+        AuthResult::Need(
+            [CredentialKind::WebUserApproval]
+                .into_iter()
+                .collect::<HashSet<_>>(),
+        )
+    }
+
+    fn wait_bound_to(
+        identification_string: &str,
+        sender: &broadcast::Sender<AuthResult>,
+    ) -> WebApprovalWait {
+        WebApprovalWait {
+            receiver: Some(sender.subscribe()),
+            identification_string: identification_string.to_owned(),
+            deadline: None,
+            round: 7,
+            url_shown: true,
+            farewell: false,
+        }
+    }
+
+    /// I3: a wait is bound to one principal. `get_auth_state` mints a new
+    /// `AuthState` when the username changes, while a carried receiver still
+    /// points at the previous state's channel — so a mismatching state key must
+    /// discard the wait rather than let one principal's approval wake another's
+    /// session.
+    #[test]
+    fn unit_web_auth_state_id_mismatch_discards_the_wait() {
+        let (sender, _) = broadcast::channel::<AuthResult>(1);
+        let mine = "1A2B";
+        let theirs = "9F0E";
+
+        let kept = wait_for_state(Some(wait_bound_to(mine, &sender)), mine)
+            .expect("a wait bound to the current state must survive");
+        assert_eq!(kept.round, 7);
+        assert!(kept.receiver.is_some());
+
+        assert!(
+            wait_for_state(Some(kept), theirs).is_none(),
+            "a wait bound to a different auth state must be discarded"
+        );
+    }
+
+    /// I6: the wait counter lives on the connection, not on the wait, so the I3
+    /// discard path inherits it. If a mid-connection username switch reset the
+    /// budget, a client could alternate usernames to sustain waits — and each
+    /// restart allocates an `AuthState` the store retains for ten minutes.
+    #[test]
+    fn unit_web_auth_discard_path_inherits_the_wait_counter() {
+        let (sender, _) = broadcast::channel::<AuthResult>(1);
+
+        // Three waits already spent on this connection.
+        let mut used = 0u8;
+        for _ in 0..MAX_WEB_AUTH_WAITS {
+            let (next, capped) = bump_waits(used);
+            used = next;
+            assert!(!capped);
+        }
+
+        // A username switch discards the carried wait entirely...
+        assert!(wait_for_state(Some(wait_bound_to("1A2B", &sender)), "9F0E").is_none());
+
+        // ...and the wait it forces is charged against the inherited count.
+        let (used, capped) = bump_waits(used);
+        assert_eq!(used, MAX_WEB_AUTH_WAITS + 1);
+        assert!(capped, "a discard must not restart the wait budget");
+    }
+
+    /// One entry into `web_approval_round_auto`, charging the per-connection
+    /// budget exactly where the real round does.
+    fn round(
+        used: u8,
+        pending: Option<&WebApprovalWait>,
+        identification_string: &str,
+        totp_outstanding: bool,
+    ) -> (u8, bool) {
+        if round_creates_wait(pending, identification_string, totp_outstanding) {
+            bump_waits(used)
+        } else {
+            (used, false)
+        }
+    }
+
+    /// I6: the cap counts waits regardless of which block created them. The
+    /// TOTP-outstanding block creates a wait too — it subscribes and stores one —
+    /// so it must charge the budget. Without this a TOTP+web user gets an
+    /// uncharged wait, and repeated TOTP-outstanding rounds re-subscribe for
+    /// free.
+    #[test]
+    fn unit_web_auth_totp_outstanding_round_charges_the_budget() {
+        let (sender, _) = broadcast::channel::<AuthResult>(1);
+        let state = "1A2B";
+
+        // Each TOTP-outstanding round carries the previous round's wait, so the
+        // state key matches — the charge must not be skipped on that account.
+        let carried = wait_bound_to(state, &sender);
+
+        let mut used = 0u8;
+        for _ in 0..MAX_WEB_AUTH_WAITS {
+            let (next, capped) = round(used, Some(&carried), state, true);
+            assert!(
+                next > used,
+                "a TOTP-outstanding round must consume one from the budget"
+            );
+            used = next;
+            assert!(!capped);
+        }
+
+        let (used, capped) = round(used, Some(&carried), state, true);
+        assert_eq!(used, MAX_WEB_AUTH_WAITS + 1);
+        assert!(
+            capped,
+            "a TOTP-outstanding round past the cap must reject, not create a fourth wait"
+        );
+    }
+
+    /// A farewell round rejects without creating anything, so it must not charge
+    /// the budget.
+    #[test]
+    fn unit_web_auth_farewell_round_does_not_charge_the_budget() {
+        let (sender, _) = broadcast::channel::<AuthResult>(1);
+        let state = "1A2B";
+        let mut farewell = wait_bound_to(state, &sender);
+        farewell.farewell = true;
+
+        assert!(!round_creates_wait(Some(&farewell), state, false));
+        // Even with TOTP still outstanding, the farewell reject comes first.
+        assert!(!round_creates_wait(Some(&farewell), state, true));
+        assert_eq!(
+            round(MAX_WEB_AUTH_WAITS, Some(&farewell), state, true),
+            (MAX_WEB_AUTH_WAITS, false)
+        );
+    }
+
+    /// Rounds 2..N reuse the carried wait, so they charge nothing — the budget
+    /// bounds waits, not rounds.
+    #[test]
+    fn unit_web_auth_poll_round_does_not_charge_the_budget() {
+        let (sender, _) = broadcast::channel::<AuthResult>(1);
+        let state = "1A2B";
+        let carried = wait_bound_to(state, &sender);
+
+        assert!(!round_creates_wait(Some(&carried), state, false));
+        assert_eq!(round(1, Some(&carried), state, false), (1, false));
+
+        // A wait bound to another principal is discarded, which does create one.
+        assert!(round_creates_wait(Some(&carried), "9F0E", false));
+        // As does having no wait at all.
+        assert!(round_creates_wait(None, state, false));
+    }
+
+    /// I6: the cap counts **waits**, not rounds — three waits pass and the
+    /// fourth rejects. A per-round increment would reject real users at roughly
+    /// 30 s at the 10 s cadence, making the 2 m budget unreachable and the
+    /// farewell path dead code.
+    #[test]
+    fn unit_web_auth_wait_cap_permits_exactly_three_waits() {
+        assert_eq!(MAX_WEB_AUTH_WAITS, 3);
+        assert_eq!(bump_waits(0), (1, false));
+        assert_eq!(bump_waits(1), (2, false));
+        assert_eq!(bump_waits(2), (3, false));
+        assert_eq!(bump_waits(3), (4, true));
+    }
+
+    /// I6: the counter saturates rather than wrapping. Post-cap, every further
+    /// attempt still increments before rejecting, so a wrapping `u8` would hand
+    /// the client a fresh three-wait budget every ~256 attempts — silently,
+    /// since the release profile sets no `overflow-checks`.
+    #[test]
+    fn unit_web_auth_wait_cap_saturates_instead_of_wrapping() {
+        assert_eq!(bump_waits(u8::MAX), (u8::MAX, true));
+        assert_ne!(bump_waits(u8::MAX).0, 0);
+    }
+
+    /// I4: the wait — and therefore its live broadcast receiver — has to survive
+    /// being carried from one keyboard-interactive round to the next. The naive
+    /// implementation drops the receiver every round, so there are zero
+    /// subscribers at the moment `complete()` sends, `send()` returns `Err`,
+    /// warpgate discards it, and approval is only noticed at the next tick.
+    #[tokio::test]
+    async fn unit_web_auth_wait_receiver_survives_a_round() {
+        let (sender, _) = broadcast::channel::<AuthResult>(1);
+        let previous = PendingKeyboardInteractiveAuth {
+            otp_prompt_sent: true,
+            web_approval_wait: Some(WebApprovalWait {
+                receiver: Some(sender.subscribe()),
+                identification_string: "AAAA".to_owned(),
+                deadline: None,
+                round: 1,
+                url_shown: true,
+                farewell: false,
+            }),
+        };
+
+        let next = carry_forward(previous);
+
+        let carried = next
+            .web_approval_wait
+            .expect("the wait must be carried into the next round");
+        let mut receiver = carried
+            .receiver
+            .expect("the carried wait must still hold its receiver");
+
+        sender
+            .send(accepted())
+            .expect("the carried receiver must still be subscribed");
+        assert!(matches!(
+            receiver.recv().await,
+            Ok(AuthResult::Accepted { .. })
+        ));
+    }
+
+    /// I2: an `Accepted` verdict is the only thing that accepts, and it does so
+    /// unconditionally.
+    #[test]
+    fn unit_web_auth_accepted_verdict_accepts() {
+        let now = Instant::now();
+        assert_eq!(
+            next_web_auth_step(now, Some(now + Duration::from_secs(60)), true, &accepted()),
+            WebAuthStep::Accept
+        );
+    }
+
+    /// Accept wins over an expired budget: by the time a verdict of `Accepted`
+    /// exists, `_auth_accept`, `complete()` and the `last_sso_at` stamp have
+    /// already run, so rejecting on a stale deadline would discard a completed
+    /// authentication.
+    #[test]
+    fn unit_web_auth_accepted_beats_expired_deadline() {
+        let now = Instant::now();
+        assert_eq!(
+            next_web_auth_step(now, Some(now - Duration::from_secs(1)), true, &accepted()),
+            WebAuthStep::Accept
+        );
+    }
+
+    /// I2: the browser-reject sequence — `api_reject_auth` fires the same wake
+    /// signal as an approval, so a `Rejected` verdict must reject at once
+    /// rather than waiting out the budget.
+    #[test]
+    fn unit_web_auth_rejected_verdict_rejects_immediately() {
+        let now = Instant::now();
+        assert_eq!(
+            next_web_auth_step(
+                now,
+                Some(now + Duration::from_secs(60)),
+                true,
+                &AuthResult::Rejected
+            ),
+            WebAuthStep::Reject { message: None }
+        );
+    }
+
+    /// First zero-prompt round with budget left: poll again, carrying the URL.
+    #[test]
+    fn unit_web_auth_need_first_round_includes_url() {
+        let now = Instant::now();
+        assert_eq!(
+            next_web_auth_step(
+                now,
+                Some(now + Duration::from_secs(60)),
+                false,
+                &need_web_approval()
+            ),
+            WebAuthStep::PollAgain { include_url: true }
+        );
+    }
+
+    /// I5 / SC2: once the URL has been shown, later rounds must suppress it —
+    /// PuTTY and Paramiko print the instruction field on every round.
+    #[test]
+    fn unit_web_auth_need_later_round_suppresses_url() {
+        let now = Instant::now();
+        assert_eq!(
+            next_web_auth_step(
+                now,
+                Some(now + Duration::from_secs(60)),
+                true,
+                &need_web_approval()
+            ),
+            WebAuthStep::PollAgain { include_url: false }
+        );
+    }
+
+    /// A deadline that has not been set yet (the first zero-prompt round has
+    /// not happened) can never expire.
+    #[test]
+    fn unit_web_auth_need_without_deadline_polls_again() {
+        let now = Instant::now();
+        assert_eq!(
+            next_web_auth_step(now, None, false, &need_web_approval()),
+            WebAuthStep::PollAgain { include_url: true }
+        );
+    }
+
+    /// SC3: budget expiry rejects, and carries the not-confirmed text so it can
+    /// be delivered in a farewell round (`Auth::Reject` has no message field).
+    #[test]
+    fn unit_web_auth_need_expired_deadline_rejects_with_message() {
+        let now = Instant::now();
+        let step = next_web_auth_step(
+            now,
+            Some(now - Duration::from_secs(1)),
+            true,
+            &need_web_approval(),
+        );
+        let WebAuthStep::Reject {
+            message: Some(message),
+        } = step
+        else {
+            panic!("expected a Reject carrying a message, got {step:?}");
+        };
+        assert!(
+            message.contains("not confirmed"),
+            "farewell message should carry the not-confirmed text, got {message:?}"
+        );
+    }
+
+    /// Exact boundary: `now == deadline` is expired, matching the `now >= deadline`
+    /// test in the spec algorithm.
+    #[test]
+    fn unit_web_auth_need_exact_boundary_deadline_rejects() {
+        let now = Instant::now();
+        assert!(matches!(
+            next_web_auth_step(now, Some(now), true, &need_web_approval()),
+            WebAuthStep::Reject { message: Some(_) }
+        ));
+    }
+
+    /// A target connection that never answers (russh#789) fails the command
+    /// once the bound has passed instead of holding the open for good.
+    #[tokio::test]
+    async fn unit_command_reply_wait_ends_at_the_limit() {
+        let (_reply_tx, reply_rx) = oneshot::channel();
+        let limit = Duration::from_millis(50);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_reply(reply_rx, limit))
+            .await
+            .expect("the wait must end at its limit");
+
+        assert!(matches!(result, Err(SshClientError::NoReply(l)) if l == limit));
+    }
+
+    #[tokio::test]
+    async fn unit_command_reply_wait_returns_the_reply() {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        reply_tx.send(Ok(())).unwrap();
+
+        let result = wait_for_reply(reply_rx, Duration::from_secs(30)).await;
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn unit_command_reply_limit_is_longer_only_for_forwarded_opens() {
+        let id = Uuid::nil();
+        assert_eq!(
+            reply_limit(&RCCommand::Channel(id, ChannelOperation::OpenShell)),
+            TARGET_REPLY_TIMEOUT
+        );
+        assert_eq!(
+            reply_limit(&RCCommand::ForwardTCPIP("localhost".into(), 1)),
+            TARGET_REPLY_TIMEOUT
+        );
+        assert_eq!(
+            reply_limit(&RCCommand::Channel(
+                id,
+                ChannelOperation::OpenDirectStreamlocal("/tmp/socket".into())
+            )),
+            TARGET_FORWARD_OPEN_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn host_key_prompt_trusts_only_an_exact_y() {
+        assert_eq!(super::host_key_prompt_answer(b"y"), Some(true));
+        assert_eq!(super::host_key_prompt_answer(b"n"), Some(false));
+        for other in [&b""[..], b"Y", b"yes", b"y\n", b"yy", b"ls\n", b"\x03"] {
+            assert_eq!(
+                super::host_key_prompt_answer(other),
+                None,
+                "{other:?} must not answer the host-key prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn host_key_prompt_keeps_pty_input_from_the_target() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let active = AtomicBool::new(true);
+        assert!(super::host_key_prompt_consumes_input(true, &active));
+        // Forwarded input without a PTY (exec/scp payloads) is never held.
+        assert!(!super::host_key_prompt_consumes_input(false, &active));
+        active.store(false, Ordering::SeqCst);
+        assert!(!super::host_key_prompt_consumes_input(true, &active));
     }
 }

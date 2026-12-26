@@ -18,6 +18,8 @@
 //! - Input into a main-screen REPL (python, psql, …) is logged as a command.
 //! - Multi-command paste in a single burst captures only the first command.
 //! - A command that wraps past the bottom of the screen may be skipped.
+//! - After a history search (Ctrl-R) the text read is not the command alone; the
+//!   command is marked as `searched`.
 //! - Text right of the cursor containing a wide run of spaces is cut there.
 
 use warpgate_core::sane_terminal_size as sane_size;
@@ -25,6 +27,7 @@ use warpgate_core::sane_terminal_size as sane_size;
 const CR: u8 = 0x0d;
 const LF: u8 = 0x0a;
 const ETX: u8 = 0x03; // Ctrl-C
+const DC2: u8 = 0x12; // Ctrl-R
 
 /// Once a command is submitted, stop waiting for the terminating newline after
 /// this many output bytes, so a shell that never echoes one cannot wedge the
@@ -45,17 +48,32 @@ enum State {
     /// At or after a prompt, with no line edit in progress.
     Output,
     /// The user is editing a command line. `row`/`col` mark the cell where the
-    /// prompt ends and typed input begins.
-    Editing { row: u16, col: u16 },
+    /// prompt ends and typed input begins. `searched`: Ctrl-R was pressed.
+    Editing { row: u16, col: u16, searched: bool },
     /// Enter was pressed; waiting for the shell to echo the line terminator
     /// that guarantees the whole command has finished rendering.
-    Submitted { row: u16, col: u16, scanned: usize },
+    Submitted {
+        row: u16,
+        col: u16,
+        searched: bool,
+        scanned: usize,
+    },
     /// A resize invalidated the saved prompt boundary while the user was
     /// editing. Ignore the rest of this line rather than logging a suffix.
     Discarding,
     /// The invalidated line was submitted; waiting for its output terminator
     /// before detecting commands again.
     Discarded { scanned: usize },
+}
+
+/// A command line submitted at a prompt.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DetectedCommand {
+    pub text: String,
+    /// Ctrl-R was pressed while the line was edited. The shell then shows its
+    /// history search in place of the prompt until after Enter, so `text` can
+    /// start anywhere in the command.
+    pub searched: bool,
 }
 
 pub struct CommandDetector {
@@ -91,7 +109,11 @@ impl CommandDetector {
                 State::Output => {
                     if !self.parser.screen().alternate_screen() {
                         let (row, col) = self.parser.screen().cursor_position();
-                        self.state = State::Editing { row, col };
+                        self.state = State::Editing {
+                            row,
+                            col,
+                            searched: false,
+                        };
                         self.step_input(b);
                     }
                 }
@@ -103,7 +125,7 @@ impl CommandDetector {
     /// Feed target output. Returns a command when one has just been submitted
     /// and fully rendered.
     #[must_use]
-    pub fn on_output(&mut self, data: &[u8]) -> Option<String> {
+    pub fn on_output(&mut self, data: &[u8]) -> Option<DetectedCommand> {
         if matches!(self.state, State::Idle) {
             self.state = State::Output;
         }
@@ -122,7 +144,13 @@ impl CommandDetector {
             return None;
         }
 
-        let State::Submitted { row, col, scanned } = self.state else {
+        let State::Submitted {
+            row,
+            col,
+            searched,
+            scanned,
+        } = self.state
+        else {
             self.parser.process(data);
             return None;
         };
@@ -135,7 +163,7 @@ impl CommandDetector {
         if let Some(p) = data.iter().position(|&b| b == LF || b == CR) {
             let (before, after) = data.split_at(p);
             self.parser.process(before);
-            let command = self.extract(row, col);
+            let command = self.extract(row, col, searched);
             self.parser.process(after);
             self.state = State::Output;
             return command;
@@ -153,12 +181,17 @@ impl CommandDetector {
         }
 
         if scanned >= MAX_PENDING_OUTPUT {
-            let command = self.extract(row, col);
+            let command = self.extract(row, col, searched);
             self.state = State::Output;
             return command;
         }
 
-        self.state = State::Submitted { row, col, scanned };
+        self.state = State::Submitted {
+            row,
+            col,
+            searched,
+            scanned,
+        };
         None
     }
 
@@ -167,10 +200,18 @@ impl CommandDetector {
             State::Editing { .. } if b == ETX => {
                 self.state = State::Output;
             }
-            State::Editing { row, col } if b == CR || b == LF => {
+            State::Editing { row, col, .. } if b == DC2 => {
+                self.state = State::Editing {
+                    row,
+                    col,
+                    searched: true,
+                };
+            }
+            State::Editing { row, col, searched } if b == CR || b == LF => {
                 self.state = State::Submitted {
                     row,
                     col,
+                    searched,
                     scanned: 0,
                 };
             }
@@ -190,7 +231,7 @@ impl CommandDetector {
     /// cursor still counts as inside the input, so a shell that moves it to
     /// the end (zsh) is read exactly. A password prompt echoes nothing, so the
     /// range is empty.
-    fn extract(&self, row: u16, col: u16) -> Option<String> {
+    fn extract(&self, row: u16, col: u16, searched: bool) -> Option<DetectedCommand> {
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
         let mut last_row = row;
@@ -224,7 +265,10 @@ impl CommandDetector {
         if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed.to_string())
+            Some(DetectedCommand {
+                text: trimmed.to_string(),
+                searched,
+            })
         }
     }
 }
@@ -247,7 +291,11 @@ mod tests {
     /// Simulate pressing Enter: the shell echoes CR/LF, finalizing the line.
     fn enter(d: &mut CommandDetector) -> Option<String> {
         d.on_input(b"\r");
-        d.on_output(b"\r\n")
+        text(d.on_output(b"\r\n"))
+    }
+
+    fn text(command: Option<DetectedCommand>) -> Option<String> {
+        command.map(|command| command.text)
     }
 
     #[test]
@@ -300,6 +348,29 @@ mod tests {
         d.on_input(b"\x1b[A");
         assert!(d.on_output(b"git status").is_none());
         assert_eq!(enter(&mut d).as_deref(), Some("git status"));
+    }
+
+    #[test]
+    fn only_a_line_edited_with_a_history_search_is_marked() {
+        let mut d = CommandDetector::new(80, 24);
+        prompt(&mut d, "$ ");
+        d.on_input(b"\x12");
+        assert!(d.on_output(b"\r(reverse-i-search)`': ").is_none());
+        d.on_input(b"git");
+        assert!(
+            d.on_output(b"\r(reverse-i-search)`git': mysql -pgit")
+                .is_none()
+        );
+        d.on_input(b"\r");
+        assert!(d.on_output(b"\r\n").is_some_and(|command| command.searched));
+
+        prompt(&mut d, "$ ");
+        typed(&mut d, "ls");
+        d.on_input(b"\r");
+        assert!(
+            d.on_output(b"\r\n")
+                .is_some_and(|command| !command.searched)
+        );
     }
 
     #[test]
@@ -378,7 +449,10 @@ mod tests {
         d.on_input(b"\x1b[A");
         assert!(d.on_output(b"\x1b[A").is_none());
         d.on_input(b"\r");
-        assert_eq!(d.on_output(b"\n\r\n").as_deref(), Some("echo abcdefghij"));
+        assert_eq!(
+            text(d.on_output(b"\n\r\n")).as_deref(),
+            Some("echo abcdefghij")
+        );
     }
 
     #[test]
@@ -390,7 +464,7 @@ mod tests {
         // Echo of the command arrives first, without a terminator yet.
         assert!(d.on_output(b"ls").is_none());
         // The terminating newline arrives in a later chunk.
-        assert_eq!(d.on_output(b"\r\n").as_deref(), Some("ls"));
+        assert_eq!(text(d.on_output(b"\r\n")).as_deref(), Some("ls"));
     }
 
     #[test]

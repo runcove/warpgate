@@ -22,7 +22,6 @@ use warpgate_admin::api::cluster_proxy::{
 };
 use warpgate_admin::approvals::{Approver, PendingApproval, resolve_pending_approval};
 use warpgate_common::auth::{ApprovalKind, AuthCredential, AuthResult, AuthState, CredentialKind};
-use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{LoginRefusal, Secret, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::{AuthenticatedRequestContext, UnauthenticatedRequestContext};
 use warpgate_common_http::logging::get_client_ip_addr;
@@ -37,10 +36,11 @@ use super::common::{emit_unknown_authentication_failed_event, local_logout_disab
 use crate::api::auth_scheme::{AuthedSession, WebSessionUser};
 use crate::common::{
     SessionExt, authorize_session, get_auth_state_for_request,
-    get_or_create_auth_state_for_request, session_id_for_request,
+    get_or_create_auth_state_for_request, session_id_for_login,
 };
 use crate::session::SessionStore;
-use crate::session_storage::SharedSessionStorage;
+use crate::session_storage::{LoginSnapshot, SharedSessionStorage};
+use crate::step_up::StepUpSessionExt;
 pub struct Api;
 
 #[derive(Object)]
@@ -240,10 +240,17 @@ impl Api {
         ctx: Data<&UnauthenticatedRequestContext>,
         session_middleware: Data<&Arc<Mutex<SessionStore>>>,
     ) -> poem::Result<LogoutResponse> {
+        // A target-host session ends only itself: the user session it shares
+        // with the control-plane sign-in stays (see `crate::handoff`), even
+        // when the session also carries an authorization.
+        if session.get_bound_auth().is_some() {
+            session.purge();
+            return Ok(LogoutResponse::Success);
+        }
         if local_logout_disabled(session, &*ctx.services().config.lock().await) {
             return Ok(LogoutResponse::LocalLogoutDisabled);
         }
-        logout(session, &mut *session_middleware.lock().await);
+        logout(session, session_middleware.0, &ctx.services().db).await;
         Ok(LogoutResponse::Success)
     }
 
@@ -317,12 +324,13 @@ impl Api {
     ) -> poem::Result<AuthStateListResponse> {
         let services = ctx.services();
 
-        let RequestAuthorization::Session(SessionAuthorization::User { username, .. }) = &ctx.auth
+        let RequestAuthorization::Session(SessionAuthorization::User { user_id, .. }) = &ctx.auth
         else {
             return Ok(AuthStateListResponse::NotFound);
         };
 
         let requests = SAR::Entity::find()
+            .filter(SAR::Column::UserId.eq(*user_id))
             .filter(SAR::Column::Kind.eq(ApprovalKind::User))
             .filter(SAR::Column::Status.eq(SAR::ApprovalRequestStatus::Pending))
             .order_by_asc(SAR::Column::Started)
@@ -332,9 +340,7 @@ impl Api {
 
         let mut results = vec![];
         for request in requests {
-            if username_eq_ci(&request.username, username) {
-                results.push(request_to_auth_state(services, request).await?);
-            }
+            results.push(request_to_auth_state(services, request).await?);
         }
 
         Ok(AuthStateListResponse::Ok(Json(results)))
@@ -354,7 +360,7 @@ impl Api {
             return Ok(AuthStateResponse::NotFound);
         };
 
-        match SAR::find_user_approval(&ctx.services().db, user.username(), id).await? {
+        match SAR::find_user_approval(&ctx.services().db, user.user_id(), id).await? {
             Some(row) => request_to_auth_state(ctx.services(), row)
                 .await
                 .map(Json)
@@ -370,14 +376,20 @@ impl Api {
     )]
     async fn api_approve_auth(
         &self,
+        session: &Session,
         ctx: WebSessionUser,
         id: Path<Uuid>,
         body: Json<ApproveAuthRequest>,
     ) -> poem::Result<ApprovalActionResponse> {
+        // The approving session's own SSO stamp travels with the decision: an
+        // SSH step-up is met by it only when it is fresh, so a stale (e.g.
+        // password-only, week-old) session can approve a login but never
+        // vouch for a key.
         resolve_own_approval(
             &ctx,
             UserSessionId(*id),
             ApprovalDecision::Approved(body.scope),
+            session.get_last_sso_at(),
         )
         .await
     }
@@ -392,7 +404,7 @@ impl Api {
         ctx: AuthedSession,
         id: Path<Uuid>,
     ) -> poem::Result<ApprovalActionResponse> {
-        resolve_own_approval(&ctx, UserSessionId(*id), ApprovalDecision::Rejected).await
+        resolve_own_approval(&ctx, UserSessionId(*id), ApprovalDecision::Rejected, None).await
     }
 }
 
@@ -406,13 +418,13 @@ async fn resolve_own_approval(
     ctx: &AuthenticatedRequestContext,
     session_id: UserSessionId,
     decision: ApprovalDecision,
+    approver_sso_at: Option<OffsetDateTime>,
 ) -> poem::Result<ApprovalActionResponse> {
     let Some(user) = ctx.auth.as_full_user() else {
         return Ok(ApprovalActionResponse::NotFound);
     };
 
-    let Some(row) =
-        SAR::find_user_approval(&ctx.services().db, user.username(), session_id).await?
+    let Some(row) = SAR::find_user_approval(&ctx.services().db, user.user_id(), session_id).await?
     else {
         return Ok(ApprovalActionResponse::NotFound);
     };
@@ -420,7 +432,15 @@ async fn resolve_own_approval(
         return Ok(ApprovalActionResponse::NotFound);
     };
 
-    if !resolve_pending_approval(ctx, Approver::TheUserThemselves, pending, decision).await? {
+    if !resolve_pending_approval(
+        ctx,
+        Approver::TheUserThemselves,
+        pending,
+        decision,
+        approver_sso_at,
+    )
+    .await?
+    {
         return Ok(ApprovalActionResponse::NotFound);
     }
 
@@ -479,7 +499,7 @@ async fn serve_login(
     .await
     {
         Err(WarpgateError::UserNotFound(_)) => {
-            let session_id = session_id_for_request(req, ctx).await?;
+            let session_id = session_id_for_login(req, ctx).await?;
             emit_unknown_authentication_failed_event(
                 session_id,
                 client_ip,
@@ -492,7 +512,7 @@ async fn serve_login(
             )));
         }
         Err(WarpgateError::IpAddrNotAllowed(..)) => {
-            let session_id = session_id_for_request(req, ctx).await?;
+            let session_id = session_id_for_login(req, ctx).await?;
             emit_unknown_authentication_failed_event(
                 session_id,
                 client_ip,
@@ -545,7 +565,17 @@ async fn submit_and_finalize(
     match outcome.into_accepted() {
         Ok(user_info) => {
             let username = user_info.username.clone();
-            authorize_session(req, ctx, user_info).await?;
+            match authorize_session(req, ctx, user_info).await {
+                Ok(()) => {}
+                // The user was removed or renamed, or their allowed ranges
+                // changed to leave this address out, while the sign-in was in progress.
+                Err(WarpgateError::UserNoLongerAdmitted) => {
+                    return Ok(LoginResponse::Failure(Json(LoginFailureResponse::state(
+                        ApiAuthState::Failed,
+                    ))));
+                }
+                Err(error) => return Err(error.into()),
+            }
             state.emit_authenticated_event_once();
             if let Some(ip) = client_ip {
                 let _ = services
@@ -630,25 +660,48 @@ where
     Fut: Future<Output = poem::Result<R>>,
 {
     let owner = auth_state_owner(ctx, session.get_session_id()).await?;
+    run_login_step(req, session, owner, move |owner| {
+        proxy_or_serve_pending_login(ctx, req, owner, body, serve_local)
+    })
+    .await
+}
+
+/// [`on_login_owner`] once the owner is known: runs `step` against it - the
+/// forward to a peer, or the local login step - and after a forward adopts what
+/// the peer stored, rotating the cookie id with upstream's `SessionRotation`
+/// if the step logged the browser in ([`LoginSnapshot::login_changed_to`]).
+/// Separate from the owner lookup only so a test can drive it with a stand-in
+/// peer.
+async fn run_login_step<S, Fut, R>(
+    req: &Request,
+    session: &Session,
+    owner: Owner,
+    step: S,
+) -> poem::Result<R>
+where
+    S: FnOnce(Owner) -> Fut,
+    Fut: Future<Output = poem::Result<R>>,
+{
     let forwarded = matches!(owner, Owner::Remote(_));
-    let authed_before_hop = session.get_auth().is_some();
-    let result = proxy_or_serve_pending_login(ctx, req, owner, body, serve_local).await;
+    let before_hop = LoginSnapshot::of(session);
+    let result = step(owner).await;
 
     if forwarded {
         // The peer acts on the same browser session - and on success writes the
         // authorization into it - so take its version over the copy this node
-        // has been holding since before the hop.
+        // has been holding since before the hop. If that logged the session
+        // in, the cookie is rotated _here_, since cookies set by a forwarded
+        // request are not passed back to the client.
         let jar = <&CookieJar>::from_request_without_body(req).await?;
         let storage = Data::<&SharedSessionStorage>::from_request_without_body(req).await?;
         storage
             .adopt_stored(crate::common::storage_session_id(jar), session)
             .await?;
 
-        if !authed_before_hop && session.get_auth().is_some() {
-            // the forwarded request just got us logged in
-            if let Some(rotation) = crate::common::SessionRotation::for_request(req).await? {
-                rotation.apply(session).await?;
-            }
+        if before_hop.login_changed_to(&LoginSnapshot::of(session))
+            && let Some(rotation) = crate::common::SessionRotation::for_request(req).await?
+        {
+            rotation.apply(session).await?;
         }
     }
 
@@ -742,6 +795,7 @@ async fn serialize_auth_state_inner(
 pub fn api_get_web_auth_requests_stream(
     ws: WebSocket,
     Data(ctx): Data<&AuthenticatedRequestContext>,
+    keepalive: Option<Data<&warpgate_common_http::SessionKeepalive>>,
 ) -> anyhow::Result<impl IntoResponse> {
     let user_id = match &ctx.auth {
         RequestAuthorization::Session(SessionAuthorization::User { user_id, .. }) => *user_id,
@@ -751,6 +805,7 @@ pub fn api_get_web_auth_requests_stream(
     Ok(refresh_notification_stream(
         ws,
         ctx.services().cluster.subscribe(),
+        keepalive.and_then(|keepalive| keepalive.ends_at()),
         move |msg| match msg {
             ClusterNotification::WebAuthRequested {
                 session_id,
@@ -759,4 +814,224 @@ pub fn api_get_web_auth_requests_stream(
             _ => None,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    //! [`run_login_step`] driven under a session middleware over the shared
+    //! table. A step another node owns is forwarded to a stand-in peer, which
+    //! serves it with the browser's cookie the way a real peer does and stores
+    //! the login, and the cookie the browser gets back must then be a new one.
+    //! A step this node owns is served here and its login kept as served.
+    use poem::endpoint::BoxEndpoint;
+    use poem::session::{ServerSession, SessionStorage};
+    use poem::test::{TestClient, TestResponse};
+    use poem::{Endpoint, EndpointExt, Route, post};
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::DatabaseConnection;
+    use warpgate_common::UserId;
+    use warpgate_core::cluster::RemoteNode;
+
+    use super::*;
+    use crate::session::SESSION_ID_SESSION_KEY;
+    use crate::test_db::memory_db;
+
+    const ALICE: UserId = UserId(Uuid::from_u128(1));
+
+    async fn insert_user_session(db: &DatabaseConnection) -> UserSessionId {
+        let id = UserSessionId(Uuid::new_v4());
+        UserSession::Entity::insert(UserSession::ActiveModel {
+            id: Set(id),
+            username: Set(None),
+            user_id: Set(None),
+            remote_address: Set("127.0.0.1:443".into()),
+            started: Set(OffsetDateTime::now_utc()),
+            ended: Set(None),
+            protocol: Set("HTTP".into()),
+            node_id: Set(None),
+            auth_state_node_id: Set(None),
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// A node's session middleware over the shared table, with the session
+    /// cookie config production uses. Production also gives the cookie a max
+    /// age and its host attributes, which these tests neither add nor assert:
+    /// they compare cookie values only.
+    fn node(routes: Route, storage: SharedSessionStorage) -> impl Endpoint {
+        routes.data(storage.clone()).with(ServerSession::new(
+            crate::common::session_cookie_config(),
+            storage,
+        ))
+    }
+
+    fn cookie_pair(resp: &TestResponse) -> Option<String> {
+        resp.0
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(ToOwned::to_owned)
+    }
+
+    /// Starts a login on the browser session: its user session, no login yet.
+    #[handler]
+    fn start(session: &Session, user_session: Data<&UserSessionId>) -> String {
+        session.set(SESSION_ID_SESSION_KEY, *user_session.0);
+        "started".into()
+    }
+
+    /// The peer's side of the forwarded step: it logs the browser session in.
+    #[handler]
+    fn peer_step(session: &Session) -> String {
+        session.set_auth(SessionAuthorization::User {
+            user_id: ALICE,
+            username: "alice".into(),
+        });
+        "logged in".into()
+    }
+
+    type Peer = Arc<TestClient<BoxEndpoint<'static>>>;
+
+    /// This node's login step, owned by another node: forwarded, with the
+    /// browser's cookie, to the stand-in peer.
+    #[handler]
+    async fn step(req: &Request, session: &Session, peer: Data<&Peer>) -> poem::Result<String> {
+        let cookie = req
+            .header("cookie")
+            .expect("the browser sent its cookie")
+            .to_owned();
+        let owner = Owner::Remote(RemoteNode {
+            address: "peer.invalid:8888".into(),
+            tls_spki_sha256: None,
+        });
+        run_login_step(req, session, owner, |owner| async move {
+            assert!(
+                matches!(owner, Owner::Remote(_)),
+                "the step was not forwarded"
+            );
+            let resp = peer.0.post("/step").header("cookie", cookie).send().await;
+            resp.assert_status_is_ok();
+            Ok(resp.0.into_body().into_string().await.unwrap())
+        })
+        .await
+    }
+
+    /// This node's login step, owned by this node: served here, logging the
+    /// browser session in.
+    #[handler]
+    async fn local_step(req: &Request, session: &Session) -> poem::Result<String> {
+        run_login_step(req, session, Owner::Local, |owner| async move {
+            assert!(
+                matches!(owner, Owner::Local),
+                "the step was not served locally"
+            );
+            session.set_auth(SessionAuthorization::User {
+                user_id: ALICE,
+                username: "alice".into(),
+            });
+            Ok("logged in".to_string())
+        })
+        .await
+    }
+
+    /// The browser session stored under the cookie `pair` (`name=id`).
+    async fn stored_session(storage: &SharedSessionStorage, pair: &str) -> Session {
+        let (_, id) = pair.split_once('=').unwrap();
+        let session = Session::default();
+        let entries = storage
+            .load_session(id)
+            .await
+            .unwrap()
+            .expect("no browser session is stored under the cookie");
+        for (key, value) in entries {
+            session.set(&key, value);
+        }
+        session
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_login_step_rotates_the_cookie_id() {
+        let db = memory_db().await;
+        let user_session = insert_user_session(&db).await;
+        // Two nodes on one database, each with its own storage, as in a cluster.
+        let peer: Peer = Arc::new(TestClient::new(
+            node(
+                Route::new().at("/step", post(peer_step)),
+                SharedSessionStorage::new(db.clone()),
+            )
+            .map_to_response()
+            .boxed(),
+        ));
+        let storage = SharedSessionStorage::new(db.clone());
+        let cli = TestClient::new(node(
+            Route::new()
+                .at("/start", post(start.data(user_session)))
+                .at("/step", post(step.data(peer))),
+            storage.clone(),
+        ));
+
+        let resp = cli.post("/start").send().await;
+        resp.assert_status_is_ok();
+        let before = cookie_pair(&resp).expect("the login was given a cookie");
+
+        let resp = cli.post("/step").header("cookie", &before).send().await;
+        resp.assert_status_is_ok();
+        let after = cookie_pair(&resp).expect("no new cookie after the forwarded login");
+        assert_ne!(after, before);
+
+        // The pre-login id is retired, the login's user session is still
+        // open (removing the old id first would have ended it, being its only
+        // backing), and the new id carries the login.
+        let (_, before_id) = before.split_once('=').unwrap();
+        assert!(storage.load_session(before_id).await.unwrap().is_none());
+        let parent = UserSession::Entity::find_by_id(user_session)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("the login's user session row is gone");
+        assert!(
+            parent.ended.is_none(),
+            "the rotation ended the login's user session"
+        );
+        let session = stored_session(&storage, &after).await;
+        assert_eq!(session.get_auth().map(|auth| auth.user_id()), Some(ALICE));
+        assert_eq!(session.get_session_id(), Some(user_session));
+    }
+
+    /// A login step this node owns keeps the login it wrote: nothing is
+    /// adopted from storage after it, which would replace that login with the
+    /// stored pre-login row.
+    #[tokio::test]
+    async fn a_local_login_step_keeps_its_login() {
+        let db = memory_db().await;
+        let user_session = insert_user_session(&db).await;
+        let storage = SharedSessionStorage::new(db.clone());
+        let cli = TestClient::new(node(
+            Route::new()
+                .at("/start", post(start.data(user_session)))
+                .at("/step", post(local_step)),
+            storage.clone(),
+        ));
+
+        let resp = cli.post("/start").send().await;
+        resp.assert_status_is_ok();
+        let before = cookie_pair(&resp).expect("the login was given a cookie");
+
+        let resp = cli.post("/step").header("cookie", &before).send().await;
+        resp.assert_status_is_ok();
+        // Whichever cookie the browser now holds: a local step may rotate it
+        // (authorize_session does), and run_login_step must not care.
+        let held = cookie_pair(&resp).unwrap_or(before);
+        let session = stored_session(&storage, &held).await;
+        assert_eq!(
+            session.get_auth().map(|auth| auth.user_id()),
+            Some(ALICE),
+            "the local login did not stick"
+        );
+        assert_eq!(session.get_session_id(), Some(user_session));
+    }
 }

@@ -205,7 +205,12 @@
             >
                 Save
             </Button>
-            <Button class="modal-button" color="secondary" on:click={_cancel}>
+            <Button
+                type="button"
+                class="modal-button"
+                color="secondary"
+                on:click={_cancel}
+            >
                 Cancel
             </Button>
         </ModalFooter>

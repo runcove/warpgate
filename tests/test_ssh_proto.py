@@ -1,6 +1,8 @@
 from uuid import uuid4
+import hashlib
 import http.server
 import json
+import logging
 import os
 import paramiko
 import requests
@@ -10,12 +12,33 @@ import subprocess
 import tempfile
 import threading
 import time
+import warnings
 import pytest
 from textwrap import dedent
 
 from .api_client import admin_client, sdk
 from .conftest import ProcessManager, WarpgateProcess
-from .util import read_until, wait_port, alloc_port
+from .util import read_until, wait_port, alloc_port, target_host
+
+
+@pytest.fixture
+def stall_wg(processes: ProcessManager):
+    """A Warpgate whose config still sets the deprecated `channel_stall_timeout`
+    (2 s): the config must load, and the setting must have no effect, so no
+    channel is closed for a target that does not read."""
+    wg = processes.start_wg(config_patch={"ssh": {"channel_stall_timeout": "2s"}})
+    wait_port(wg.http_port, for_process=wg.process, recv=False)
+    wait_port(wg.ssh_port, for_process=wg.process)
+    yield wg
+
+
+@pytest.fixture
+def slow_stall_wg(processes: ProcessManager):
+    """Like `stall_wg`, with the deprecated setting at 5 s."""
+    wg = processes.start_wg(config_patch={"ssh": {"channel_stall_timeout": "5s"}})
+    wait_port(wg.http_port, for_process=wg.process, recv=False)
+    wait_port(wg.ssh_port, for_process=wg.process)
+    yield wg
 
 
 common_args = [
@@ -49,7 +72,7 @@ def setup_user_and_target(
     extra_config='',
     *,
     ssh_port=None,
-    host="localhost",
+    host=None,
     username="root",
     auth=None,
     jump_host=None,
@@ -60,6 +83,9 @@ def setup_user_and_target(
             extra_config=extra_config,
         )
         wait_port(ssh_port)
+    if host is None:
+        # localhost, or the pre-started sshd's host in CI (util.target_host)
+        host = target_host(ssh_port)
 
     url = f"https://localhost:{wg.http_port}"
     with admin_client(url) as api:
@@ -180,6 +206,145 @@ class UnansweringForwardTarget(paramiko.ServerInterface):
     def check_port_forward_request(self, address, port):
         self._hold_until_abandoned()
         return False
+
+
+def input_chunks(seed: bytes, total: int, chunk_size: int = 65536):
+    """`total` bytes (a multiple of `chunk_size`) in chunks that all differ and
+    differ between seeds, so a dropped, repeated, reordered or misdirected chunk
+    changes the SHA-256 of the whole stream."""
+    for index in range(total // chunk_size):
+        block = hashlib.sha256(seed + index.to_bytes(8, "big")).digest()
+        yield block * (chunk_size // len(block))
+
+
+def input_digest(seed: bytes, total: int) -> str:
+    digest = hashlib.sha256()
+    for chunk in input_chunks(seed, total):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_on_target(transport: paramiko.Transport, command: str, timeout: float):
+    channel = transport.open_session(timeout=timeout)
+    channel.settimeout(timeout)
+    channel.exec_command(command)
+    return channel
+
+
+def read_to_eof(channel: paramiko.Channel) -> bytes:
+    """Everything the channel sends until it ends; the channel's timeout is the
+    deadline."""
+    data = b""
+    while True:
+        chunk = channel.recv(65536)
+        if not chunk:
+            return data
+        data += chunk
+
+
+def exit_status_within(channel: paramiko.Channel, seconds: float) -> int:
+    """The channel's exit status, or a failure after `seconds`. Unlike
+    `recv_exit_status()`, which waits without limit, a channel that never reports
+    an exit fails fast here with a clear message."""
+    deadline = time.monotonic() + seconds
+    while not channel.exit_status_ready():
+        assert time.monotonic() < deadline, f"no exit status within {seconds} s"
+        time.sleep(0.1)
+    return channel.recv_exit_status()
+
+
+# The client socket's send buffer. Linux doubles the value, so the kernel holds
+# 128 KiB. Left to autotuning it would hold up to about 4 MiB of what the client
+# "sent", which would be a flaky term in the test's bound.
+CLIENT_SNDBUF = 64 * 1024
+
+
+def connect_with_small_sndbuf(port: int) -> socket.socket:
+    """A TCP connection to localhost:port whose send buffer is pinned before
+    connect, for paramiko.Transport(sock)."""
+    last = None
+    for family, kind, proto, _, addr in socket.getaddrinfo(
+        "localhost", port, type=socket.SOCK_STREAM
+    ):
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, CLIENT_SNDBUF)
+            sock.connect(addr)
+            return sock
+        except OSError as e:
+            sock.close()
+            last = e
+    raise last
+
+
+def start_delay_proxy(upstream, delay: float):
+    """A TCP proxy to `upstream` (host, port) that accepts a connection, waits
+    `delay` seconds and only then connects upstream and relays. A target behind
+    it takes `delay` seconds to complete its SSH handshake. Returns the port
+    and a function that stops it."""
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+
+    def pipe(source, destination):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                destination.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                destination.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def serve(client):
+        time.sleep(delay)
+        try:
+            remote = socket.create_connection(upstream, timeout=10)
+        except OSError:
+            client.close()
+            return
+        remote.settimeout(None)
+        threading.Thread(target=pipe, args=(client, remote), daemon=True).start()
+        pipe(remote, client)
+        client.close()
+        remote.close()
+
+    def accept_loop():
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(client,), daemon=True).start()
+
+    threading.Thread(target=accept_loop, daemon=True).start()
+    return listener.getsockname()[1], listener.close
+
+
+def wait_until_held(counters, deadline: float, quiet: float = 3.0, at_least: int = 1):
+    """Wait until the senders have sent at least `at_least` bytes in all and
+    then made no progress for `quiet` seconds, that is until every one of them
+    is blocked. This is the one fixed wait: a blocked write cannot be observed
+    from outside, only the absence of progress. `at_least` keeps a pause
+    before the input really starts flowing (the target still connecting) from
+    passing for a hold. Returns the total sent."""
+    last = -1
+    unchanged_since = time.monotonic()
+    while time.monotonic() < deadline:
+        total = sum(counters)
+        if total != last:
+            last = total
+            unchanged_since = time.monotonic()
+        elif total >= at_least and time.monotonic() - unchanged_since >= quiet:
+            return total
+        time.sleep(0.25)
+    raise AssertionError(f"the senders did not settle; {last} bytes sent so far")
 
 
 class Test:
@@ -851,6 +1016,165 @@ class Test:
         finally:
             transport.close()
 
+    def test_a_channel_closed_with_output_pending_does_not_stall_the_next(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        # The client closes a channel whose output it stopped reading, so
+        # Warpgate still holds data russh could not send. A new channel on the
+        # same connection must still work (russh#789: the peer-closed channel
+        # kept its pending data and gated every later write, so the next
+        # channel's exec never got a reply; OpenSSH ControlMaster hung).
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+        transport = paramiko.Transport(("localhost", shared_wg.ssh_port))
+        try:
+            transport.connect(
+                username=f"{user.username}:{ssh_target.name}", password="123"
+            )
+            first = transport.open_session()
+            first.exec_command("head -c 67108864 /dev/zero")
+            # Never recv(): paramiko's 2 MiB window shuts and Warpgate's
+            # writes towards the client pile up inside russh.
+            time.sleep(3)
+            first.close()  # CHANNEL_CLOSE from the client, output still pending
+
+            result = {}
+
+            def second_exec():
+                try:
+                    channel = transport.open_session(timeout=10)
+                    channel.settimeout(10)
+                    channel.exec_command("echo second")
+                    result["out"] = channel.makefile("rb").read()
+                except Exception as error:  # noqa: BLE001
+                    result["error"] = error
+
+            # paramiko's exec_command waits for the reply without a timeout.
+            worker = threading.Thread(target=second_exec, daemon=True)
+            worker.start()
+            worker.join(30)
+            assert not worker.is_alive(), (
+                "the next channel on the connection never got a reply"
+            )
+            assert "error" not in result, result.get("error")
+            assert result["out"] == b"second\n"
+        finally:
+            transport.close()
+
+    def test_a_flooding_session_does_not_hold_up_others(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        # Session A floods output and then stops reading it; like every session
+        # in this harness it is recorded. New sessions of the same user and
+        # target, and new channels on a connection opened before the flood,
+        # must keep answering promptly. Recording never waits for its disk
+        # queue (it leaves data out and marks a gap instead), so a flood cannot
+        # hold up its own session's loop, nor load the process into stalling
+        # anyone else's.
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+        username = f"{user.username}:{ssh_target.name}"
+
+        def connect():
+            transport = paramiko.Transport(("localhost", shared_wg.ssh_port))
+            transport.connect(username=username, password="123")
+            return transport
+
+        def answers_within(seconds, run):
+            result = {}
+
+            def worker():
+                try:
+                    result["status"] = run()
+                except Exception as error:  # noqa: BLE001
+                    result["error"] = error
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            thread.join(seconds)
+            assert not thread.is_alive(), f"no answer within {seconds} s"
+            assert "error" not in result, result.get("error")
+            assert result["status"] == 0
+
+        def exec_true(transport):
+            channel = transport.open_session(timeout=10)
+            channel.exec_command("true")
+            return channel.recv_exit_status()
+
+        long_lived = connect()
+        flooding = connect()
+        fresh = []
+        try:
+            flood = flooding.open_session()
+            flood.settimeout(30)
+            flood.exec_command("cat /dev/zero")
+            received = 0
+            while received < 10 * 1024 * 1024:
+                chunk = flood.recv(65536)
+                assert chunk, f"the flood ended after {received} bytes"
+                received += len(chunk)
+            # From here on A never reads again.
+
+            def new_session():
+                transport = connect()
+                fresh.append(transport)
+                return exec_true(transport)
+
+            for _ in range(5):
+                time.sleep(4)
+                answers_within(5, lambda: exec_true(long_lived))
+                answers_within(10, new_session)
+        finally:
+            for transport in [flooding, long_lived, *fresh]:
+                transport.close()
+
+    def test_input_waits_for_a_target_that_does_not_read(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        # The target runs a command that never reads its stdin, so once its
+        # own window fills, every further byte the client sends can only wait
+        # somewhere in Warpgate. Warpgate gives the channel's window back only
+        # as the target takes input, so the client is held back to about what
+        # the windows hold (a few MiB), not the whole upload.
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+
+        transport = paramiko.Transport(("localhost", shared_wg.ssh_port))
+        try:
+            transport.connect(
+                username=f"{user.username}:{ssh_target.name}", password="123"
+            )
+            channel = transport.open_session()
+            channel.exec_command("sleep 60")
+            channel.settimeout(0.5)
+
+            chunk = b"x" * 32768
+            sent = 0
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and sent < 256 * 1024 * 1024:
+                try:
+                    sent += channel.send(chunk)
+                except socket.timeout:
+                    pass
+
+            assert sent < 32 * 1024 * 1024, (
+                f"the client sent {sent} bytes to a target that reads none"
+            )
+        finally:
+            transport.close()
+
     # https://github.com/warp-tech/warpgate/issues/2498
     def test_direct_tcpip_stuck_open_does_not_block_siblings(
         self,
@@ -1309,3 +1633,551 @@ class Test:
 
         stdout, _ = ssh_client.communicate(timeout=timeout)
         assert b"123\n" == stdout
+
+    def _send_to_late_readers(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+        timeout,
+        channels: int,
+        per_channel: int,
+        held_at_least: int = 1,
+    ):
+        """Open `channels` sessions on one connection, each running a target
+        command that reads no input until a gate file exists, and send each its
+        own stream from a thread. Once every sender is blocked, open the gate
+        and collect what each target made of its input.
+
+        Returns (sent while held, total offered, digests the targets computed,
+        digests expected)."""
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+        # Generous: the whole transfer is a few tens of MiB on loopback.
+        deadline_s = max(timeout, 10) * 6
+        gate = f"/tmp/wg-input-gate-{uuid4()}"
+        # The gate is created through a session on the same target, over a
+        # second connection, so the test does not rely on sharing a filesystem
+        # with the target. The poll
+        # sleep belongs to the target command, not to the test.
+        reader = (
+            f"while [ ! -e {gate} ]; do sleep 0.2; done; sha256sum"
+        )
+
+        login = f"{user.username}:{ssh_target.name}"
+        readers_may_run = False
+        sessions = []
+        transport = paramiko.Transport(connect_with_small_sndbuf(shared_wg.ssh_port))
+        try:
+            transport.connect(username=login, password="123")
+            readers_may_run = True
+            for _ in range(channels):
+                sessions.append(run_on_target(transport, reader, deadline_s))
+            seeds = [f"channel-{i}-{uuid4()}".encode() for i in range(channels)]
+            counters = [0] * channels
+            errors = []
+
+            def send(index):
+                try:
+                    for chunk in input_chunks(seeds[index], per_channel):
+                        sessions[index].sendall(chunk)
+                        counters[index] += len(chunk)
+                    sessions[index].shutdown_write()
+                except Exception as e:
+                    errors.append(f"channel {index}: {e!r}")
+
+            senders = [
+                threading.Thread(target=send, args=(i,), daemon=True)
+                for i in range(channels)
+            ]
+            for sender in senders:
+                sender.start()
+
+            held = wait_until_held(
+                counters, time.monotonic() + deadline_s, at_least=held_at_least
+            )
+            assert not errors, errors
+            assert all(s.is_alive() for s in senders), (
+                "a sender finished while the targets read nothing"
+            )
+
+            # On a connection of its own: while Warpgate holds this
+            # connection's input it reads nothing more from its socket, so a
+            # channel open sent on it would wait behind the held data forever
+            # (runs 37714 and 37717 hung exactly there).
+            opener_transport = paramiko.Transport(
+                connect_with_small_sndbuf(shared_wg.ssh_port)
+            )
+            try:
+                opener_transport.connect(username=login, password="123")
+                opener = run_on_target(opener_transport, f"touch {gate}", deadline_s)
+                assert exit_status_within(opener, deadline_s) == 0
+            finally:
+                opener_transport.close()
+
+            end = time.monotonic() + deadline_s
+            for sender in senders:
+                sender.join(max(0.0, end - time.monotonic()))
+            assert not any(s.is_alive() for s in senders), (
+                f"input did not finish once the targets read: {counters}"
+            )
+            assert not errors, errors
+
+            digests = []
+            for session in sessions:
+                lines = read_to_eof(session).decode().split()
+                digests.append(lines[0] if lines else None)
+
+            expected = [input_digest(seed, per_channel) for seed in seeds]
+            return held, channels * per_channel, digests, expected
+        finally:
+            # Close the transport first: with channels held, closing each
+            # channel can wait on a connection that is not draining.
+            transport.close()
+            for session in sessions:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+            if readers_may_run:
+                # However the test ended, the readers' poll loops on the target
+                # must end and the gate file must not stay in its /tmp: touch the
+                # gate, give every loop time to see it (they poll every 0.2 s),
+                # then remove it. On a fresh connection, as the first may be
+                # wedged with blocked channels. Best effort, never masks the
+                # failure.
+                try:
+                    cleaner = paramiko.Transport(
+                        connect_with_small_sndbuf(shared_wg.ssh_port)
+                    )
+                    try:
+                        cleaner.connect(username=login, password="123")
+                        read_to_eof(
+                            run_on_target(
+                                cleaner,
+                                f"touch {gate}; sleep 1; rm -f {gate}",
+                                15,
+                            )
+                        )
+                    finally:
+                        cleaner.close()
+                except Exception:
+                    pass
+
+    def test_input_over_many_channels_is_held_per_channel(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+        timeout,
+        record_property,
+    ):
+        # Many channels on one connection, each sending to a target that reads
+        # nothing. Once the targets read, each gets exactly its own stream:
+        # nothing is lost and nothing crosses channels.
+        #
+        # What the client manages to send while the targets read nothing is
+        # not only Warpgate's own share: Warpgate forwards to the target as
+        # long as the target's channel window is open, and the window that
+        # frees is given back to the client (QueuedInput in russh_handler.rs is
+        # dropped once written; ChannelWriteHalf::data waits only for the
+        # target's window, client/channel_session.rs). Per channel, the target
+        # (stock alpine OpenSSH, tests/images/ssh-server) takes its session
+        # window of 2 MiB (CHAN_SES_WINDOW_DEFAULT) plus about 64 KiB of pipe
+        # buffer. All channels share ONE target connection
+        # (RemoteClient.session, client/mod.rs), so sshd's MaxSessions applies
+        # to all of them at once. The readers need 32 sessions on it (the gate
+        # opener has a connection of its own), but stock sshd allows 10, so the
+        # default target config (conftest.py start_ssh_server, and CI's
+        # pre-started target) sets MaxSessions 64.
+        #
+        #   CHANNEL_WINDOW          = 2 MiB   (russh_handler.rs)
+        #   downstream per channel  = 2 MiB + 64 KiB
+        #
+        #   held per channel:          32 x (2 + 2.0625)       = 130 MiB
+        #   bound = 130 MiB + 12 MiB slack                     = 142 MiB
+        #
+        # The slack is for the TCP buffers in the path. The client's send
+        # buffer is pinned (CLIENT_SNDBUF 64 KiB, doubled by Linux to 128 KiB),
+        # so what remains is Warpgate's receive side, autotuned up to about
+        # 6 MiB, plus a packet or two in flight: about 6.5 MiB of the 12 MiB.
+        #   per channel offered: 6 MiB (> 2 + 2.0625 + 1 margin), 192 MiB in all.
+        #
+        # So 142 MiB is above the correct case by 12 MiB and below what was
+        # offered by 50 MiB: no channel takes more than its window.
+        mib = 1024 * 1024
+        channels = 32
+        channel_window = 2 * mib
+        downstream = 2 * mib + 64 * 1024
+        slack = 12 * mib
+        per_channel = 6 * mib
+        bound = channels * (channel_window + downstream) + slack
+        assert per_channel >= channel_window + downstream + mib
+        assert channels * per_channel - bound >= 16 * mib, (
+            "the bound no longer separates a per-channel window from no limit"
+        )
+        # Every channel can send its whole window before it waits (the
+        # counters count whole 64 KiB chunks, so less one chunk): a total
+        # below that is a pause before the input started, not the hold.
+        held_at_least = channels * (channel_window - 65536)
+        held, offered, digests, expected = self._send_to_late_readers(
+            processes,
+            wg_c_ed25519_pubkey,
+            shared_wg,
+            timeout,
+            channels,
+            per_channel,
+            held_at_least,
+        )
+        print(f"held={held} offered={offered} bound={bound}")
+        record_property("held", held)
+        # Passing tests' output is not shown; a warning is, in the summary.
+        warnings.warn(f"input held while the targets read nothing: held={held} "
+                      f"offered={offered} bound={bound}")
+        assert held < bound, (
+            f"{held} of {offered} bytes were sent while the targets read none"
+        )
+        assert digests == expected
+
+    def test_a_stalled_target_holds_only_its_own_channel(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        stall_wg: WarpgateProcess,
+        timeout,
+    ):
+        self._stalled_channel_flow(
+            processes, wg_c_ed25519_pubkey, stall_wg, timeout, rekey=False
+        )
+
+    def test_a_rekey_during_a_stalled_channel_keeps_the_others_flowing(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        slow_stall_wg: WarpgateProcess,
+        timeout,
+    ):
+        # The same, with a key exchange forced by the client while the first
+        # channel is stalled: the others must still get every byte, in order.
+        # The stall is 5 s so that the key exchange starts inside it: the 1 s
+        # that `wait_until_held` spends confirming the sender is blocked counts
+        # against the stall, and with 2 s the exchange often began after the close.
+        self._stalled_channel_flow(
+            processes, wg_c_ed25519_pubkey, slow_stall_wg, timeout, rekey=True
+        )
+
+    def _stalled_channel_flow(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        wg: WarpgateProcess,
+        timeout,
+        rekey: bool,
+    ):
+        # One channel whose target reads nothing, and other channels on the
+        # SAME connection. The stuck channel's client is held back by that
+        # channel's window alone: Warpgate keeps reading the connection, so
+        # the others open, send, receive and finish while it stays open, and
+        # it is not closed however long its target does not read (the
+        # deprecated stall setting of `wg` has no effect).
+        user, ssh_target = setup_user_and_target(processes, wg, wg_c_ed25519_pubkey)
+        mib = 1024 * 1024
+        stuck_total = 24 * mib
+        other_total = 8 * mib
+        deadline_s = max(timeout, 10) * 6
+        login = f"{user.username}:{ssh_target.name}"
+        sent = [0]
+        errors = []
+        stuck = None
+        transport = paramiko.Transport(connect_with_small_sndbuf(wg.ssh_port))
+        try:
+            transport.connect(username=login, password="123")
+            # Long enough that the target never ends the channel itself
+            # before the checks below.
+            stuck = run_on_target(transport, "sleep 600", deadline_s)
+
+            def push():
+                try:
+                    for chunk in input_chunks(b"stuck", stuck_total):
+                        stuck.sendall(chunk)
+                        sent[0] += len(chunk)
+                    stuck.shutdown_write()
+                except Exception as e:
+                    errors.append(f"stuck channel: {e!r}")
+
+            pusher = threading.Thread(target=push, daemon=True)
+            pusher.start()
+            held = wait_until_held(sent, time.monotonic() + deadline_s, quiet=1.0)
+            assert held < stuck_total
+
+            if rekey:
+                # The key exchange runs while the stuck channel is held: the
+                # connection's reader is not stopped by it.
+                switches = []
+
+                class _Count(logging.Handler):
+                    def emit(self, record):
+                        if "Switch to new keys" in record.getMessage():
+                            switches.append(record)
+
+                logger = logging.getLogger("paramiko.transport")
+                counter, level = _Count(), logger.level
+                logger.addHandler(counter)
+                logger.setLevel(logging.DEBUG)
+                try:
+                    transport.renegotiate_keys()
+                finally:
+                    logger.removeHandler(counter)
+                    logger.setLevel(level)
+                assert switches, "the key exchange did not complete"
+
+            for index in range(3):
+                seed = f"other-{index}-{uuid4()}".encode()
+                other = run_on_target(transport, "sha256sum", deadline_s)
+                for chunk in input_chunks(seed, other_total):
+                    other.sendall(chunk)
+                other.shutdown_write()
+                lines = read_to_eof(other).decode().split()
+                assert lines and lines[0] == input_digest(seed, other_total), (
+                    f"channel {index} did not get its own stream through"
+                )
+                assert exit_status_within(other, deadline_s) == 0
+
+            # The stuck channel is still open and still held to its window:
+            # its sender is blocked, not cut off, and the connection is up.
+            assert pusher.is_alive(), "the stuck channel's sender was released"
+            assert sent[0] < stuck_total, "the stuck channel's input was all taken"
+            assert not errors, f"the stuck channel failed: {errors}"
+            assert not stuck.closed, "the stuck channel was closed"
+            assert transport.is_active()
+        finally:
+            # Transport first, so that closing the channel cannot wait on a
+            # connection that is not draining.
+            transport.close()
+            if stuck is not None:
+                try:
+                    stuck.close()
+                except Exception:
+                    pass
+
+    def test_a_healthy_channel_flows_beside_stuck_channels(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        stall_wg: WarpgateProcess,
+        timeout,
+    ):
+        # Many channels whose targets read nothing hold input in Warpgate
+        # between them, about 24 MiB, while none of them fills its own window
+        # (2 MiB). A healthy channel opened afterwards gets every byte through,
+        # and nothing is closed: each channel is held back by its own window
+        # only, never by the others'.
+        #
+        # Each stuck channel sends a fixed amount and then stops. The target
+        # takes 2 MiB + about 64 KiB per channel (its session window and pipe
+        # buffer, see test_input_over_many_channels_is_held_per_channel), so
+        # 3.5625 MiB sent leaves about 1.5 MiB of each channel in Warpgate.
+        user, ssh_target = setup_user_and_target(processes, stall_wg, wg_c_ed25519_pubkey)
+        mib = 1024 * 1024
+        stuck_channels = 16
+        stuck_total = 57 * 65536  # 3.5625 MiB
+        other_total = 8 * mib
+        deadline_s = max(timeout, 10) * 6
+        # The stuck targets read nothing and must outlive the test: one that
+        # exits closes its channel, and its sender then fails with "Socket is
+        # closed". A fixed 60 s (deadline_s at the default timeout) was
+        # shorter than the test where input passes slowly.
+        stuck_command = f"sleep {5 * deadline_s}"
+        login = f"{user.username}:{ssh_target.name}"
+        sent = [0] * stuck_channels
+        errors = []
+        channels = []
+        transport = paramiko.Transport(connect_with_small_sndbuf(stall_wg.ssh_port))
+        try:
+            transport.connect(username=login, password="123")
+
+            def push(index, channel):
+                try:
+                    for chunk in input_chunks(f"stuck-{index}".encode(), stuck_total):
+                        channel.sendall(chunk)
+                        sent[index] += len(chunk)
+                except Exception as e:
+                    errors.append(f"stuck channel {index}: {e!r}")
+
+            pushers = []
+            for index in range(stuck_channels):
+                channel = run_on_target(transport, stuck_command, deadline_s)
+                channels.append(channel)
+                pushers.append(
+                    threading.Thread(target=push, args=(index, channel), daemon=True)
+                )
+            for pusher in pushers:
+                pusher.start()
+            wait_until_held(sent, time.monotonic() + deadline_s, quiet=1.0)
+
+            seed = f"healthy-{uuid4()}".encode()
+            healthy = run_on_target(transport, "sha256sum", deadline_s)
+            channels.append(healthy)
+            for chunk in input_chunks(seed, other_total):
+                healthy.sendall(chunk)
+            healthy.shutdown_write()
+            lines = read_to_eof(healthy).decode().split()
+            assert lines and lines[0] == input_digest(seed, other_total), (
+                "the healthy channel did not get its own stream through"
+            )
+            assert exit_status_within(healthy, deadline_s) == 0
+
+            # Every stuck channel sent all it had (it fits in its window plus
+            # the target's), and none was closed.
+            for pusher in pushers:
+                pusher.join(deadline_s)
+            assert not any(p.is_alive() for p in pushers), (
+                "a stuck channel's sender is still blocked"
+            )
+            assert not errors, f"a stuck channel failed: {errors}"
+            stuck = channels[:stuck_channels]
+            closed = sum(1 for c in stuck if c.closed)
+            assert closed == 0, f"{closed} of {stuck_channels} stuck channels were closed"
+            assert transport.is_active()
+        finally:
+            # Transport first, so that closing a channel cannot wait on a
+            # connection that is not draining.
+            transport.close()
+            for channel in channels:
+                try:
+                    channel.close()
+                except Exception:
+                    pass
+
+    def test_input_waiting_for_a_connecting_target_is_never_a_stall(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        stall_wg: WarpgateProcess,
+        timeout,
+    ):
+        # `tar c . | ssh host 'tar x'`: the client sends more than a channel's
+        # window (2 MiB) while Warpgate is still connecting to the target,
+        # which here takes 6 s, three times the deprecated stall setting of
+        # `stall_wg` (2 s). Nothing may be closed: the command must get the
+        # whole stream.
+        real_port = processes.start_ssh_server(
+            trusted_keys=[wg_c_ed25519_pubkey.read_text()]
+        )
+        wait_port(real_port)
+        delay = 6.0
+        proxy_port, stop_proxy = start_delay_proxy(
+            (target_host(real_port), real_port), delay
+        )
+        try:
+            user, ssh_target = setup_user_and_target(
+                processes,
+                stall_wg,
+                wg_c_ed25519_pubkey,
+                ssh_port=proxy_port,
+                host="127.0.0.1",
+            )
+            mib = 1024 * 1024
+            total = 8 * mib
+            seed = f"connecting-{uuid4()}".encode()
+            deadline_s = max(timeout, 10) * 6
+            client = processes.start_ssh_client(
+                f"{user.username}:{ssh_target.name}@localhost",
+                "-p",
+                str(stall_wg.ssh_port),
+                *common_args,
+                "sha256sum",
+                password="123",
+            )
+            output = []
+            reader = threading.Thread(
+                target=lambda: output.append(client.stdout.read()), daemon=True
+            )
+            reader.start()
+
+            def feed():
+                try:
+                    for chunk in input_chunks(seed, total):
+                        client.stdin.write(chunk)
+                    client.stdin.close()
+                except Exception as e:
+                    output.append(f"feeding failed: {e!r}".encode())
+
+            started = time.monotonic()
+            feeder = threading.Thread(target=feed, daemon=True)
+            feeder.start()
+            reader.join(deadline_s)
+            assert not reader.is_alive(), "the command did not finish"
+            assert client.wait(timeout=deadline_s) == 0
+            assert time.monotonic() - started >= delay, "the target was not delayed"
+            lines = output[0].decode().split()
+            assert lines and lines[0] == input_digest(seed, total), (
+                "the stream was cut while the target was connecting"
+            )
+        finally:
+            stop_proxy()
+
+    def test_a_slow_reader_that_keeps_taking_input_is_never_closed(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        stall_wg: WarpgateProcess,
+        timeout,
+    ):
+        # The target takes 64 KiB every 0.1 s, so the upload takes far longer
+        # than the deprecated stall setting of `stall_wg` (2 s): nothing may be
+        # closed, nothing lost.
+        user, ssh_target = setup_user_and_target(
+            processes, stall_wg, wg_c_ed25519_pubkey
+        )
+        chunks = 112
+        total = chunks * 65536
+        deadline_s = max(timeout, 10) * 6
+        reader = (
+            f"f=$(mktemp); n=0; while [ $n -lt {chunks} ]; do "
+            "dd bs=65536 count=1 iflag=fullblock 2>/dev/null; sleep 0.1; "
+            'n=$((n+1)); done > "$f"; sha256sum < "$f"; wc -c < "$f"'
+        )
+        seed = f"slow-{uuid4()}".encode()
+        transport = paramiko.Transport(connect_with_small_sndbuf(stall_wg.ssh_port))
+        try:
+            transport.connect(
+                username=f"{user.username}:{ssh_target.name}", password="123"
+            )
+            channel = run_on_target(transport, reader, deadline_s)
+            started = time.monotonic()
+            for chunk in input_chunks(seed, total):
+                channel.sendall(chunk)
+            channel.shutdown_write()
+            lines = read_to_eof(channel).decode().split()
+            elapsed = time.monotonic() - started
+            assert lines and lines[0] == input_digest(seed, total), (
+                f"the target took {lines[-1:]} of {total} bytes"
+            )
+            assert elapsed > 6, f"the upload was not slow enough to matter: {elapsed}s"
+            assert transport.is_active()
+        finally:
+            transport.close()
+
+    def test_a_late_reader_gets_every_byte_in_order(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+        timeout,
+    ):
+        # The target starts reading only after the client has been held back.
+        # It must then receive the whole stream: the SHA-256 of what it read
+        # matches that of what was sent, which covers loss, repeats and order.
+        # The held-back assertion only proves the client was not allowed to send
+        # everything at once (input is not accepted without limit); the exact
+        # size of what is held is bounded by the per-channel test above.
+        per_channel = 24 * 1024 * 1024
+        held, offered, digests, expected = self._send_to_late_readers(
+            processes, wg_c_ed25519_pubkey, shared_wg, timeout, 1, per_channel
+        )
+        assert held < offered, (
+            f"the client was not held back: {held} of {offered} bytes sent early"
+        )
+        assert digests == expected

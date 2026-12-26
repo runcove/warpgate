@@ -13,7 +13,7 @@ use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument, debug, error, info, info_span, warn};
-use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
 use warpgate_common::{ListenEndpoint, Protocol, TargetVncOptions};
 use warpgate_core::recordings::DesktopRecorder;
 use warpgate_core::{Services, State, UserSessionStateInit, WarpgateServerHandle};
@@ -52,6 +52,7 @@ pub async fn bind_server(
             "VNC connection",
             listener,
             proxy_protocol,
+            FirstSpeaker::Server,
             services.login_protection.clone(),
             move |stream, remote_address, pre_auth| {
                 let tls_config = tls_config.clone();
@@ -231,6 +232,7 @@ async fn negotiate_and_authorize(
 
             let authorization = finalize_user_auth::<TargetVncOptions>(
                 services,
+                &interactive.state_id,
                 &identity,
                 &interactive.target_name,
             )
@@ -275,7 +277,8 @@ async fn negotiate_and_authorize(
     // Either way the session takes the same decode-and-re-encode path below, so the
     // interactive-auth / connecting screens (which render into the viewer framebuffer)
     // keep working and the viewer never needs a JPEG decoder.
-    let recorder = warpgate_desktop_auth::start_recording(services, &admitted.id(), "vnc").await;
+    let owner = warpgate_desktop_auth::recording_owner("vnc", &admitted);
+    let recorder = warpgate_desktop_auth::start_recording(services, &admitted.id(), owner).await?;
 
     // A single backend client connection decodes every update (Tight/JPEG included, see
     // PROXY_ENCODINGS); we both record it and re-encode it toward the viewer as RFB Raw.

@@ -1,0 +1,529 @@
+diff -ruN orig/src/server/encrypted.rs base/src/server/encrypted.rs
+--- orig/src/server/encrypted.rs	2026-12-24 23:16:26.395899341 +0000
++++ base/src/server/encrypted.rs	2026-12-24 23:16:26.573928465 +0000
+@@ -706,6 +706,55 @@
+         );
+     }
+ 
++    /// Warpgate: with `window_adjust_on_receipt` off, data received only
++    /// uses up the client's window, and only `Handle::grant_window` gives it
++    /// back; with it on (upstream's behaviour) it comes back at once.
++    #[tokio::test]
++    async fn window_comes_back_on_receipt_or_only_when_granted() {
++        for on_receipt in [true, false] {
++            let mut session = test_authenticated_session();
++            let config = Arc::get_mut(&mut session.common.config)
++                .expect("the test session's config is not shared");
++            config.window_adjust_on_receipt = on_receipt;
++            // Small enough for one packet to use most of it.
++            config.window_size = 16384;
++            let window = session.common.config.window_size;
++            let channel = insert_unconfirmed_server_open(&mut session);
++            let mut handler = ChannelCallbackProbe::default();
++            let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
++            for x in [channel.0, 100, 1 << 20, 32768] {
++                x.encode(&mut confirmation).unwrap();
++            }
++            session
++                .process_packet(&mut handler, &confirmation)
++                .await
++                .unwrap();
++
++            let sent = window / 4 * 3;
++            let mut data = vec![msg::CHANNEL_DATA];
++            channel.encode(&mut data).unwrap();
++            encode_string(&mut data, &vec![0; sent as usize]);
++            session.process_packet(&mut handler, &data).await.unwrap();
++
++            let left = |session: &Session| {
++                session
++                    .common
++                    .encrypted
++                    .as_ref()
++                    .unwrap()
++                    .sender_window_size(channel)
++            };
++            if on_receipt {
++                // Back up to the session's target window at once.
++                assert!(left(&session) >= window as usize);
++                continue;
++            }
++            assert_eq!(left(&session), (window - sent) as usize);
++            session.dispatch_msg(Msg::GrantWindow(channel, sent)).unwrap();
++            assert_eq!(left(&session), window as usize);
++        }
++    }
++
+     #[tokio::test]
+     async fn open_replies_for_established_channel_are_rejected() {
+         let mut session = test_authenticated_session();
+@@ -778,6 +827,92 @@
+         assert!(!handler.exec_called, "exec_request fired after channel_close");
+     }
+ 
++    /// The peer closes a channel that still has output queued behind a zero
++    /// window. Nothing the peer sends for that channel afterwards may reach
++    /// the handler: no data, no EOF, no window adjust.
++    #[tokio::test]
++    async fn no_handler_callback_fires_for_a_channel_after_peer_close_with_queued_output() {
++        let mut session = test_authenticated_session();
++        let channel = insert_unconfirmed_server_open(&mut session);
++        let mut handler = ClosedChannelProbe::default();
++
++        let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
++        for x in [channel.0, 100, 0, 32768] {
++            x.encode(&mut confirmation).unwrap();
++        }
++        session
++            .process_packet(&mut handler, &confirmation)
++            .await
++            .unwrap();
++        session.data(channel, Bytes::from_static(b"queued")).unwrap();
++        assert!(session.common.has_any_pending_data());
++
++        let mut close = vec![msg::CHANNEL_CLOSE];
++        channel.encode(&mut close).unwrap();
++        session.process_packet(&mut handler, &close).await.unwrap();
++        assert!(!session.common.is_established_channel(channel));
++        assert!(!session.common.has_any_pending_data());
++
++        let mut data = vec![msg::CHANNEL_DATA];
++        channel.encode(&mut data).unwrap();
++        "late".encode(&mut data).unwrap();
++        let mut eof = vec![msg::CHANNEL_EOF];
++        channel.encode(&mut eof).unwrap();
++        let mut adjust = vec![msg::CHANNEL_WINDOW_ADJUST];
++        channel.encode(&mut adjust).unwrap();
++        4096u32.encode(&mut adjust).unwrap();
++        // The packets may be rejected or ignored; either way no callback may run.
++        for packet in [&data, &eof, &adjust] {
++            let _ = session.process_packet(&mut handler, packet).await;
++        }
++        assert!(!handler.data_called, "data fired after channel_close");
++        assert!(!handler.eof_called, "channel_eof fired after channel_close");
++        assert!(
++            !handler.window_adjusted_called,
++            "window_adjusted fired after channel_close"
++        );
++    }
++
++    #[derive(Default)]
++    struct ClosedChannelProbe {
++        data_called: bool,
++        eof_called: bool,
++        window_adjusted_called: bool,
++    }
++
++    impl Handler for ClosedChannelProbe {
++        type Error = Error;
++
++        async fn data(
++            &mut self,
++            _channel: ChannelId,
++            _data: &[u8],
++            _session: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.data_called = true;
++            Ok(())
++        }
++
++        async fn channel_eof(
++            &mut self,
++            _channel: ChannelId,
++            _session: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.eof_called = true;
++            Ok(())
++        }
++
++        async fn window_adjusted(
++            &mut self,
++            _channel: ChannelId,
++            _new_size: u32,
++            _session: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.window_adjusted_called = true;
++            Ok(())
++        }
++    }
++
+     #[derive(Default)]
+     struct ChannelCallbackProbe {
+         exec_called: bool,
+@@ -1630,7 +1765,16 @@
+                     .is_some_and(|chan| !chan.is_closed());
+ 
+                 if let Some(ref mut enc) = self.common.encrypted {
+-                    match enc.data_received(channel_num, &data, target, read)? {
++                    let received = if !self.common.config.window_adjust_on_receipt {
++                        // Warpgate: the application gives the window back once
++                        // it has taken the data (`Handle::grant_window`), not
++                        // the channel's reads.
++                        enc.consume_window(channel_num, data.len());
++                        DataReceived::Accepted
++                    } else {
++                        enc.data_received(channel_num, &data, target, read)?
++                    };
++                    match received {
+                         DataReceived::Dropped => return Ok(()),
+                         DataReceived::Accepted => {}
+                         DataReceived::WindowAdjusted => {
+diff -ruN orig/src/session.rs base/src/session.rs
+--- orig/src/session.rs	2026-12-24 23:16:26.441899341 +0000
++++ base/src/session.rs	2026-12-24 23:16:26.580899341 +0000
+@@ -451,6 +451,43 @@
+         Ok(false)
+     }
+ 
++    /// Warpgate: counts `len` received bytes against the window the peer
++    /// was granted, without granting any back (see
++    /// `server::Config::window_adjust_on_receipt`). Data beyond the window is
++    /// ignored here, as in [`Self::adjust_window_size`]; the application is the
++    /// one granting the window, so it is the one to refuse it.
++    pub(crate) fn consume_window(&mut self, channel: ChannelId, len: usize) {
++        if let Some(channel) = self.channels.get_mut(&channel) {
++            if let Ok(len) = u32::try_from(len) {
++                if len <= channel.sender_window_size {
++                    channel.sender_window_size -= len;
++                }
++            }
++        }
++    }
++
++    /// Warpgate: grants the peer `amount` more bytes of window on `channel`
++    /// with a `CHANNEL_WINDOW_ADJUST`. A channel that is gone is ignored.
++    pub(crate) fn grant_window(&mut self, channel: ChannelId, amount: u32) -> Result<(), crate::Error> {
++        if amount == 0 {
++            return Ok(());
++        }
++        if let Some(channel) = self.channels.get_mut(&channel) {
++            // The window may not exceed 2^32 - 1 (RFC 4254 section 5.2).
++            let amount = amount.min(u32::MAX - channel.sender_window_size);
++            if amount == 0 {
++                return Ok(());
++            }
++            push_packet!(self.write, {
++                self.write.push(msg::CHANNEL_WINDOW_ADJUST);
++                channel.recipient_channel.encode(&mut self.write)?;
++                amount.encode(&mut self.write)?;
++            });
++            channel.sender_window_size += amount;
++        }
++        Ok(())
++    }
++
+     fn flush_channel(
+         write: &mut Vec<u8>,
+         channel: &mut ChannelParams,
+@@ -1132,6 +1169,46 @@
+         assert!(!enc.data_read(ChannelId(11), Some(1), 1024).unwrap());
+     }
+ 
++    // close_from_peer (the peer's CHANNEL_CLOSE)
++
++    /// russh#789: a channel whose data is waiting for window, which the peer
++    /// then closes, must not stay pending (it would gate every channel's
++    /// outbound queue for good).
++    #[test]
++    fn peer_close_drops_window_blocked_data_and_answers_at_once() {
++        let channel_id = ChannelId(7);
++        let mut encrypted = test_encrypted();
++        // Window 0: the pending "hello" can never be flushed.
++        encrypted.channels.insert(
++            channel_id,
++            test_channel_windowed(channel_id, 44, 0, false, false),
++        );
++        assert!(encrypted.has_any_pending_data());
++
++        encrypted.close_from_peer(channel_id).unwrap();
++
++        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
++        assert!(!encrypted.channels.contains_key(&channel_id));
++        assert!(!encrypted.has_any_pending_data());
++    }
++
++    /// Our own close was deferred behind pending data; the peer's close
++    /// must still release it.
++    #[test]
++    fn peer_close_releases_a_close_deferred_behind_pending_data() {
++        let channel_id = ChannelId(8);
++        let mut encrypted = test_encrypted();
++        encrypted.channels.insert(
++            channel_id,
++            test_channel_windowed(channel_id, 45, 0, true, true),
++        );
++
++        encrypted.close_from_peer(channel_id).unwrap();
++
++        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
++        assert!(!encrypted.channels.contains_key(&channel_id));
++    }
++
+     // flush_pending (single-channel path)
+ 
+     #[test]
+diff -ruN orig/src/kex/dh/groups.rs base/src/kex/dh/groups.rs
+--- orig/src/kex/dh/groups.rs	2026-12-24 23:16:26.257899341 +0000
++++ base/src/kex/dh/groups.rs	2026-12-24 23:16:26.563717747 +0000
+@@ -369,32 +369,4 @@
+             assert!(key >= BigUint::from(2u8) && key < BigUint::from(11u8));
+         }
+     }
+-
+-    /// Times the DH work of one `server_dh` call for each group
+-    /// `cargo test -p russh --release dh_exchange_timing -- --ignored --nocapture`
+-    #[test]
+-    #[ignore]
+-    fn dh_exchange_timing() {
+-        for (name, group) in [
+-            ("group14", &DH_GROUP14),
+-            ("group15", &DH_GROUP15),
+-            ("group16", &DH_GROUP16),
+-            ("group17", &DH_GROUP17),
+-            ("group18", &DH_GROUP18),
+-        ] {
+-            let mut peer = DH::new(group);
+-            peer.generate_private_key();
+-            let peer_public = peer.generate_public_key();
+-
+-            let rounds = 5;
+-            let start = std::time::Instant::now();
+-            for _ in 0..rounds {
+-                let mut dh = DH::new(group);
+-                dh.generate_private_key();
+-                dh.generate_public_key();
+-                dh.compute_shared_secret(peer_public.clone());
+-            }
+-            println!("{name}: {:?} per exchange", start.elapsed() / rounds);
+-        }
+-    }
+ }
+diff -ruN orig/src/server/mod.rs base/src/server/mod.rs
+--- orig/src/server/mod.rs	2026-12-24 23:16:26.376899341 +0000
++++ base/src/server/mod.rs	2026-12-24 23:16:26.574899341 +0000
+@@ -105,6 +105,13 @@
+     pub keepalive_max: usize,
+     /// If active, invoke `set_nodelay(true)` on client sockets; disabled by default (i.e. Nagle's algorithm is active).
+     pub nodelay: bool,
++    /// Warpgate: when `true` (the default, upstream's behaviour) the client's
++    /// channel window is given back as soon as its data is received. When
++    /// `false` received data only uses up the window, and the application
++    /// gives it back with [`Handle::grant_window`] once the data has really
++    /// been taken, so a client cannot send more than the application can hold
++    /// and the read loop never has to stop to hold it back.
++    pub window_adjust_on_receipt: bool,
+ }
+ 
+ impl Default for Config {
+@@ -133,6 +140,7 @@
+             keepalive_interval: None,
+             keepalive_max: 3,
+             nodelay: false,
++            window_adjust_on_receipt: true,
+         }
+     }
+ }
+@@ -161,6 +169,7 @@
+             .field("inactivity_timeout", &self.inactivity_timeout)
+             .field("keepalive_interval", &self.keepalive_interval)
+             .field("keepalive_max", &self.keepalive_max)
++            .field("window_adjust_on_receipt", &self.window_adjust_on_receipt)
+             .finish()
+     }
+ }
+diff -ruN orig/src/server/session.rs base/src/server/session.rs
+--- orig/src/server/session.rs	2026-12-24 23:16:26.383899341 +0000
++++ base/src/server/session.rs	2026-12-24 23:16:26.576899341 +0000
+@@ -89,6 +89,8 @@
+         language_tag: String,
+     },
+     Channel(ChannelId, ChannelMsg),
++    /// Warpgate: see [`Handle::grant_window`].
++    GrantWindow(ChannelId, u32),
+     ChannelOpenReply {
+         pending: PendingChannelOpen,
+         result: Result<(), ChannelOpenFailure>,
+@@ -163,6 +165,17 @@
+             .map_err(|_| ())
+     }
+ 
++    /// Warpgate: gives the client `amount` more bytes of window on channel
++    /// `id`, for a server whose `Config::window_adjust_on_receipt` is `false`.
++    /// Not async and never waits: it goes through the unbounded priority
++    /// queue, which the session reads even while its outgoing data waits for
++    /// the client's window, so it can be called from `Drop`.
++    pub fn grant_window(&self, id: ChannelId, amount: u32) -> Result<(), ()> {
++        self.priority_sender
++            .send(Msg::GrantWindow(id, amount))
++            .map_err(|_| ())
++    }
++
+     /// Send success to the session referenced by this handler.
+     pub async fn channel_success(&self, id: ChannelId) -> Result<(), ()> {
+         self.sender
+@@ -506,7 +519,7 @@
+     /// Dispatch a single message received on the session's internal channel
+     /// (sent via [`Handle`]). Shared by the `select!` receiver arm and the
+     /// pre-`select!` backlog drain so the two can't drift apart.
+-    fn dispatch_msg(&mut self, msg: Msg) -> Result<(), Error> {
++    pub(crate) fn dispatch_msg(&mut self, msg: Msg) -> Result<(), Error> {
+         match msg {
+             Msg::Channel(id, ChannelMsg::Data { data }) => {
+                 self.data(id, data)?;
+@@ -543,6 +556,11 @@
+             ) => {
+                 self.exit_signal_request(id, signal_name, core_dumped, &error_message, &lang_tag)?;
+             }
++            Msg::GrantWindow(id, amount) => {
++                if let Some(enc) = self.common.encrypted.as_mut() {
++                    enc.grant_window(id, amount)?;
++                }
++            }
+             Msg::Channel(id, ChannelMsg::WindowAdjusted { new_size }) => {
+                 debug!("window adjusted to {new_size:?} for channel {id:?}");
+             }
+@@ -793,7 +811,10 @@
+                 }
+                 Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+                     let target = self.target_window_size;
+-                    if let Some(ref mut enc) = self.common.encrypted
++                    // Warpgate: with `window_adjust_on_receipt` off only
++                    // `Handle::grant_window` gives the window back.
++                    if self.common.config.window_adjust_on_receipt
++                        && let Some(ref mut enc) = self.common.encrypted
+                         && enc.data_read(channel, bytes, target)?
+                     {
+                         let window = handler.adjust_window(channel, self.target_window_size);
+--- orig/tests/test_window_grant.rs	1970-01-01 00:00:00.000000000 +0000
++++ base/tests/test_window_grant.rs	1970-01-01 00:00:00.000000000 +0000
+@@ -0,0 +1,130 @@
++//! Warpgate: with `server::Config::window_adjust_on_receipt` off, reading a
++//! channel gives the client no window back; only `Handle::grant_window` does.
++
++use std::sync::Arc;
++use std::time::Duration;
++
++use russh::keys::PublicKeyOrCertificate;
++use russh::server::{self, Auth, Msg, Session};
++use russh::{Channel, ChannelMsg, client};
++use ssh_key::PrivateKey;
++use tokio::sync::mpsc;
++use tokio::time::timeout;
++
++/// The server's receive window, below the maximum packet size so that the
++/// client's writable size is the window itself
++const WINDOW: u32 = 1024;
++const SENT: usize = 512;
++const GRANT: u32 = 128;
++
++/// Hands every opened channel and a session handle to the test
++struct Server {
++    opened: mpsc::UnboundedSender<(Channel<Msg>, server::Handle)>,
++}
++
++impl server::Handler for Server {
++    type Error = anyhow::Error;
++
++    async fn auth_none(&mut self, _: &str) -> anyhow::Result<Auth> {
++        Ok(Auth::Accept)
++    }
++
++    async fn channel_open_session(
++        &mut self,
++        channel: Channel<Msg>,
++        reply: server::ChannelOpenHandle,
++        session: &mut Session,
++    ) -> anyhow::Result<()> {
++        reply.accept().await;
++        let _ = self.opened.send((channel, session.handle()));
++        Ok(())
++    }
++}
++
++struct Client;
++
++impl client::Handler for Client {
++    type Error = anyhow::Error;
++
++    async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
++        Ok(true)
++    }
++}
++
++/// Lets the server act on what it has been handed, then makes sure the client
++/// has processed everything the server sent before its ping reply
++async fn settle(client: &client::Handle<Client>) -> anyhow::Result<()> {
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    client.send_ping().await?;
++    client.send_ping().await?;
++    Ok(())
++}
++
++#[tokio::test]
++async fn reading_gives_no_window_back_without_window_adjust_on_receipt() -> anyhow::Result<()> {
++    timeout(Duration::from_secs(10), async {
++        let (server_io, client_io) = tokio::io::duplex(65536);
++        let (opened_sender, mut opened) = mpsc::unbounded_channel();
++        let mut config = server::Config::default();
++        config.keys = vec![PrivateKey::random(
++            &mut rand::rng(),
++            ssh_key::Algorithm::Ed25519,
++        )?];
++        config.window_size = WINDOW;
++        config.window_adjust_on_receipt = false;
++        let (server, client) = tokio::join!(
++            server::run_stream(
++                Arc::new(config),
++                server_io,
++                Server {
++                    opened: opened_sender
++                }
++            ),
++            client::connect_stream(Arc::new(client::Config::default()), client_io, Client),
++        );
++        tokio::spawn(server?);
++        let mut client = client?;
++        assert!(client.authenticate_none("user").await?.success());
++
++        let outgoing = client.channel_open_session().await?;
++        let (mut incoming, handle) = opened.recv().await.expect("server is running");
++        let id = incoming.id();
++        let window = WINDOW as usize;
++        assert_eq!(outgoing.writable_packet_size().await, window);
++
++        outgoing.data_bytes(vec![0u8; SENT]).await?;
++        let mut left = SENT;
++        while left > 0 {
++            match incoming.wait().await.expect("channel is open") {
++                ChannelMsg::Data { data } => left -= data.len(),
++                _ => continue,
++            }
++        }
++        // The server has read every byte: its reads give nothing back.
++        settle(&client).await?;
++        assert_eq!(
++            outgoing.writable_packet_size().await,
++            window - SENT,
++            "reading the channel gave the client window back"
++        );
++
++        // Only the grant does, and exactly by its amount.
++        handle.grant_window(id, GRANT).expect("session is running");
++        settle(&client).await?;
++        assert_eq!(
++            outgoing.writable_packet_size().await,
++            window - SENT + GRANT as usize
++        );
++
++        // Nobody reads the channel any more: still nothing given back.
++        drop(incoming);
++        settle(&client).await?;
++        assert_eq!(
++            outgoing.writable_packet_size().await,
++            window - SENT + GRANT as usize,
++            "dropping the channel gave the client window back"
++        );
++        Ok(())
++    })
++    .await?
++}

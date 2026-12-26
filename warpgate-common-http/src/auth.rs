@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv6Addr};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
-use warpgate_common::{Protocol, TargetId, UserId, WarpgateError};
+use warpgate_common::{Protocol, TargetId, UserId, WarpgateError, is_loopback_ip};
 use warpgate_core::AuthorizedIdentity;
 use warpgate_db_entities::Parameters;
 
@@ -27,6 +28,12 @@ fn now_unix() -> u64 {
 
 pub fn stamp_session_auth_time(session: &Session) {
     session.set(AUTH_TIME_SESSION_KEY, now_unix());
+}
+
+/// Forget when the session signed in. Used when a ticket replaces the
+/// session's authorization, so no sign-in time outlives the user sign-in.
+pub fn clear_session_auth_time(session: &Session) {
+    session.remove(AUTH_TIME_SESSION_KEY);
 }
 
 /// Checks web_auth_max_age_seconds policy
@@ -114,6 +121,7 @@ pub enum RequestAuthorization {
 pub struct UnauthenticatedRequestContext {
     services: warpgate_core::Services,
     should_trust_x_forwarded: bool,
+    client_ip_header: Option<String>,
     /// Request-scoped cache of the global parameters row, loaded at most once
     /// per request on first access. The base context injected at startup is
     /// shared across requests, so [`Self::for_request`] gives each request its
@@ -124,16 +132,17 @@ pub struct UnauthenticatedRequestContext {
 /// Provided to API handlers as Data<>
 impl UnauthenticatedRequestContext {
     pub async fn new(services: warpgate_core::Services) -> Self {
-        let should_trust_x_forwarded = services
-            .config
-            .lock()
-            .await
-            .store
-            .http
-            .trust_x_forwarded_headers;
+        let (should_trust_x_forwarded, client_ip_header) = {
+            let config = services.config.lock().await;
+            (
+                config.store.http.trust_x_forwarded_headers,
+                config.store.http.client_ip_header.clone(),
+            )
+        };
         Self {
             services,
             should_trust_x_forwarded,
+            client_ip_header,
             parameters: Arc::new(OnceCell::new()),
         }
     }
@@ -144,6 +153,7 @@ impl UnauthenticatedRequestContext {
         Self {
             services: self.services.clone(),
             should_trust_x_forwarded: self.should_trust_x_forwarded,
+            client_ip_header: self.client_ip_header.clone(),
             parameters: Arc::new(OnceCell::new()),
         }
     }
@@ -183,7 +193,7 @@ impl UnauthenticatedRequestContext {
     }
 
     pub fn trusted_client_ip(&self, req: &Request) -> Option<String> {
-        trusted_client_ip(req, raw_remote_ip(req), self.should_trust_x_forwarded)
+        trusted_client_ip(req, raw_remote_ip(req), self.client_ip_header.as_deref())
     }
 
     /// Returns the trusted hostname only (port stripped),
@@ -287,23 +297,27 @@ impl RequestAuthorization {
     }
 }
 
-/// Whether `host` is `localhost` or a loopback IP literal (for development/testing
-/// scenarios). Parsed rather than prefix-matched: `127.example.org` is a DNS name
-/// anyone can register.
+/// Whether a hostname (no port) is exactly `localhost` or a loopback IP
+/// literal: 127.0.0.0/8, `::1` (bracketed or not) or 127.0.0.0/8 in
+/// IPv4-mapped form. A name that merely starts with `127.` is not.
 pub fn is_localhost_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip = match host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        Some(v6) => v6.parse::<Ipv6Addr>().map(IpAddr::V6),
+        None => host.parse::<IpAddr>(),
+    };
+    ip.is_ok_and(is_loopback_ip)
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn localhost_hosts_are_loopback_only() {
-        use super::is_localhost_host;
         for host in [
             "localhost",
             "LocalHost",
@@ -328,7 +342,40 @@ mod tests {
     use uuid::Uuid;
     use warpgate_common::{TargetId, UserId};
 
-    use super::{RequestAuthorization, SessionAuthorization};
+    use super::{RequestAuthorization, SessionAuthorization, is_localhost_host};
+
+    #[test]
+    fn unit_is_localhost_host_accepts_localhost_and_loopback_literals() {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "127.1.2.3",
+            "[::1]",
+            "::1",
+            "[::ffff:127.0.0.1]",
+        ] {
+            assert!(is_localhost_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn unit_is_localhost_host_refuses_names_that_only_look_local() {
+        for host in [
+            "127.evil.com",
+            "127.0.0.1.evil.com",
+            "localhost.evil.com",
+            "evil.example",
+            "127.1",
+            "0.0.0.0",
+            "[::]",
+            "203.0.113.10",
+            "[::ffff:203.0.113.10]",
+            "[127.0.0.1]",
+            "",
+        ] {
+            assert!(!is_localhost_host(host), "{host}");
+        }
+    }
 
     fn ticket() -> RequestAuthorization {
         RequestAuthorization::Session(SessionAuthorization::Ticket {

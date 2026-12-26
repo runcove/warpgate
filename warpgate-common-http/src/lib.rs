@@ -7,6 +7,12 @@ mod keepalive;
 pub mod logging;
 pub mod mtls_acceptor;
 mod request;
+pub use request::{trusted_host_header, trusted_proto};
+/// For tests in this and other crates (feature `test-util`).
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_log;
+pub mod ticket_query;
 mod tls_connection_info;
 
 use std::time::Duration;
@@ -14,19 +20,21 @@ use std::time::Duration;
 pub use auth::{AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization};
 use bytes::{Bytes, BytesMut};
 pub use cluster_tls::{ClusterPeer, cluster_peer, cluster_peer_extension, is_cluster_peer_request};
-use futures::StreamExt;
 use futures::stream::BoxStream;
-pub use keepalive::{SessionKeepalive, SessionKeepaliveGuard};
+use futures::{StreamExt, TryStreamExt};
+pub use keepalive::{SessionKeepalive, SessionKeepaliveGuard, session_ended_at};
 use poem::error::ReadBodyError;
 use poem::http::{HeaderMap, HeaderName, HeaderValue, header};
 use poem::{Body, Request};
+pub use request::PlainHttpListener;
 pub use tls_connection_info::{
     TlsConnectionInfo, tls_connection_info, tls_connection_info_extension,
 };
 use warpgate_common::WarpgateError;
 pub use warpgate_common::http_headers::{
-    X_WARPGATE_CLUSTER_CLIENT_IP, X_WARPGATE_CLUSTER_IDENTITY, X_WARPGATE_CLUSTER_IDENTITY_TOKEN,
-    X_WARPGATE_CLUSTER_NODE, X_WARPGATE_TICKET, X_WARPGATE_TOKEN,
+    X_WARPGATE_CLUSTER_CLIENT_HOST, X_WARPGATE_CLUSTER_CLIENT_IP, X_WARPGATE_CLUSTER_CLIENT_PROTO,
+    X_WARPGATE_CLUSTER_IDENTITY, X_WARPGATE_CLUSTER_IDENTITY_TOKEN, X_WARPGATE_CLUSTER_NODE,
+    X_WARPGATE_TICKET, X_WARPGATE_TOKEN,
 };
 
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -72,17 +80,23 @@ pub enum UpstreamBody {
 
 /// Buffers a response body of at most `limit` bytes. A longer body is returned
 /// as a stream that starts with the bytes already read, so at most `limit`
-/// bytes plus one chunk are held in memory.
+/// bytes plus one chunk are held in memory. Its errors carry no URL: the
+/// query of the address they were sent to is the caller's.
 pub async fn buffer_response(
     mut response: reqwest::Response,
     limit: usize,
 ) -> reqwest::Result<UpstreamBody> {
     let mut head = BytesMut::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         if head.len().saturating_add(chunk.len()) > limit {
             let read = futures::stream::iter([Ok(head.freeze()), Ok(chunk)]);
             return Ok(UpstreamBody::Streamed(
-                read.chain(response.bytes_stream()).boxed(),
+                read.chain(response.bytes_stream().map_err(reqwest::Error::without_url))
+                    .boxed(),
             ));
         }
         head.extend_from_slice(&chunk);

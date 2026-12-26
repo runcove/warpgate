@@ -7,9 +7,11 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures::stream::{FuturesOrdered, StreamExt};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, debug, info_span, warn};
-use warpgate_common::{TargetOptions, UserSessionId, WarpgateError};
-use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
+use tracing::{Instrument, debug, info_span};
+use warpgate_common::{TargetOptions, TargetSessionId, UserSessionId, WarpgateError};
+use warpgate_core::recordings::{
+    DesktopRecorder, DesktopRecordingMetadata, RecordingOwner, SessionRecordings,
+};
 use warpgate_core::{
     AdmittedTarget, DesktopClientHandles, DesktopConnectionError, DesktopEvent, Services,
     TargetAuthorization,
@@ -119,7 +121,18 @@ async fn run_session(
     .await;
 }
 
-/// connect & start recording
+/// Whether a backend's raw tiles are re-encoded as JPEG before they reach the browser.
+///
+/// Both backends hand us decoded BGRA: the RDP helper only ever emits raw, and the VNC
+/// client decodes every Tight/ZRLE rect it receives, so a lossless rect (text, UI)
+/// arrives as raw pixels at 4 bytes each. Shipping those to the browser as-is cost
+/// 6.4 MB per full 1600x1000 frame, about 20x what Xvnc sent. The JPEG path stays
+/// sharp: a region is re-sent losslessly once it settles ([`DirtyTracker`]).
+const fn encodes_jpeg(kind: TargetKind) -> bool {
+    matches!(kind, TargetKind::Vnc | TargetKind::Rdp)
+}
+
+/// Start recording, then connect.
 async fn connect(
     session: &WebDesktopSession,
     services: &Services,
@@ -127,57 +140,99 @@ async fn connect(
     size: Option<(u16, u16)>,
 ) -> Result<(DesktopClientHandles, Option<Arc<DesktopRecorder>>, bool), WarpgateError> {
     let target_session_id = admitted.id();
-    let (handles, encode_jpeg) = match session.target_kind() {
-        TargetKind::Vnc => {
-            // Tight already picks JPEG for photographic tiles and keeps text and UI
-            // lossless, so re-encoding what it deliberately sent as raw would only
-            // degrade it.
-            (
-                warpgate_protocol_vnc::connect(
-                    &admitted.narrow()?,
-                    services.secret_backends.clone(),
-                ),
-                false,
-            )
-        }
-        TargetKind::Rdp => {
+    let kind = *session.target_kind();
+    if !matches!(kind, TargetKind::Vnc | TargetKind::Rdp) {
+        return Err(WarpgateError::InvalidTarget);
+    }
+    let owner = RecordingOwner {
+        protocol: "web-desktop",
+        user: admitted.user_info().username.clone(),
+        target: admitted.target().name.clone(),
+    };
+    let (handles, recorder) = record_then_dial(
+        &services.recordings,
+        &owner,
+        &target_session_id,
+        || match kind {
+            TargetKind::Vnc => Ok(warpgate_protocol_vnc::connect(
+                &admitted.narrow()?,
+                services.secret_backends.clone(),
+            )),
             // Connect at the viewer's measured size when known, so the desktop fits the
             // browser from the first frame; the DVC resize path handles later changes.
-            let handles = warpgate_protocol_rdp::connect(
+            _ => Ok(warpgate_protocol_rdp::connect(
                 admitted.narrow()?,
                 size.unwrap_or(warpgate_protocol_rdp::DEFAULT_SIZE),
                 services.secret_backends.clone(),
-            );
-            // The RDP helper only ever emits raw BGRA.
-            (handles, true)
-        }
-        _ => return Err(WarpgateError::InvalidTarget),
-    };
-
-    // Start a desktop recording (no-op if recording is disabled in config). Shared
-    // (Arc) between the session — which records viewer input — and the event loop,
-    // which records framebuffer updates; the recording finalises when both drop.
-    let recorder: Option<Arc<DesktopRecorder>> = match services
-        .recordings
-        .start::<DesktopRecorder, _>(&target_session_id, DesktopRecordingMetadata::Desktop)
-        .await
-    {
-        Ok(Some(recorder)) => {
-            recorder.track_logon_state(handles.logon_state.clone());
-            Some(Arc::new(recorder))
-        }
-        Ok(None) => None,
-        Err(error) => {
-            warn!(%error, "Failed to start desktop recording");
-            None
-        }
-    };
+            )),
+        },
+    )
+    .await?;
 
     session.bind_backend(DesktopBackend {
         input_tx: handles.input_tx.clone(),
         recorder: recorder.clone(),
     });
-    Ok((handles, recorder, encode_jpeg))
+    Ok((handles, recorder, encodes_jpeg(kind)))
+}
+
+/// Start a desktop recording (no-op if recording is disabled in config), then `dial` the
+/// backend with its stored credentials. A recording that fails to start while unrecorded
+/// sessions are refused ends here, before the backend is dialled. The recorder is shared
+/// (Arc) between the session — which records viewer input — and the event loop, which
+/// records framebuffer updates; the recording finalises when both drop.
+async fn record_then_dial(
+    recordings: &SessionRecordings,
+    owner: &RecordingOwner,
+    target_session_id: &TargetSessionId,
+    dial: impl FnOnce() -> Result<DesktopClientHandles, WarpgateError>,
+) -> Result<(DesktopClientHandles, Option<Arc<DesktopRecorder>>), WarpgateError> {
+    let started = recordings
+        .start_for::<DesktopRecorder, _>(
+            owner,
+            target_session_id,
+            DesktopRecordingMetadata::Desktop,
+        )
+        .await;
+    dial_recorded(recordings, started, dial).await
+}
+
+/// [`record_then_dial`] once the recording has started (or failed to, logged by
+/// `start_for`). When unrecorded sessions are refused, the recording's first write
+/// is waited for, so a recording that cannot be written (a full disk) ends the
+/// session before the backend is dialled; that failure is logged by the recorder.
+async fn dial_recorded(
+    recordings: &SessionRecordings,
+    started: warpgate_core::recordings::Result<Option<DesktopRecorder>>,
+    dial: impl FnOnce() -> Result<DesktopClientHandles, WarpgateError>,
+) -> Result<(DesktopClientHandles, Option<Arc<DesktopRecorder>>), WarpgateError> {
+    let required = recordings.refuses_unrecorded_sessions();
+    let recorder = match started {
+        Ok(Some(recorder)) if required => {
+            if let Err(error) = recorder.write_header().await {
+                recorder.write_failed(&error);
+                return Err(WarpgateError::SessionNotRecorded);
+            }
+            Some(recorder)
+        }
+        Ok(recorder) => recorder,
+        Err(_) if required => return Err(WarpgateError::SessionNotRecorded),
+        Err(_) => None,
+    };
+    let handles = dial()?;
+    if let Some(recorder) = &recorder {
+        recorder.track_logon_state(handles.logon_state.clone());
+    }
+    Ok((handles, recorder.map(Arc::new)))
+}
+
+/// Whether `error` is a failed recording write that ends the session
+/// ([`WarpgateError::SessionRecordingFailed`]).
+const fn is_recording_failure(error: &DesktopConnectionError) -> bool {
+    matches!(
+        error,
+        DesktopConnectionError::Warpgate(WarpgateError::SessionRecordingFailed)
+    )
 }
 
 /// Record an event, then send it. Both the live stream and refinements go out this way, so
@@ -185,7 +240,9 @@ async fn connect(
 /// re-encoded tile's original pixels, letting the recorder composite without a decode.
 ///
 /// A backend state change becomes a session phase; an error is remembered and returned so
-/// the session can end with it.
+/// the session can end with it. A failed recording write is reported once by the
+/// recorder; when unrecorded sessions are refused it is
+/// [`WarpgateError::SessionRecordingFailed`] and the event is not sent.
 async fn emit(
     session: &WebDesktopSession,
     recorder: Option<&DesktopRecorder>,
@@ -199,8 +256,12 @@ async fn emit(
             }
             _ => recorder.write_event(&event).await,
         };
-        if let Err(error) = result {
-            warn!(%error, "Failed to record desktop event");
+        if let Err(error) = result
+            && recorder.write_failed(&error)
+        {
+            return Err(Arc::new(DesktopConnectionError::Warpgate(
+                WarpgateError::SessionRecordingFailed,
+            )));
         }
     }
     match event {
@@ -295,8 +356,11 @@ async fn relay_events(
                     }
                     _ => {}
                 }
-                if let Err(err) = emit(session, recorder.as_deref(), event, raw.as_ref()).await {
-                    final_result = Err(err);
+                match emit(session, recorder.as_deref(), event, raw.as_ref()).await {
+                    // Ends the session: nothing more reaches the viewer unrecorded.
+                    Err(err) if is_recording_failure(&err) => return Err(err),
+                    Err(err) => final_result = Err(err),
+                    Ok(()) => (),
                 }
             }
             // Gated on an empty pipeline: a refinement snapshots the composited
@@ -308,7 +372,11 @@ async fn relay_events(
                     // `None`: the region left the surface (resize) or failed to encode.
                     if let Some(event) = session.refinement(rect).await {
                         debug!(?rect, "Refining settled region");
-                        let _ = emit(session, recorder.as_deref(), event, None).await;
+                        if let Err(err) = emit(session, recorder.as_deref(), event, None).await
+                            && is_recording_failure(&err)
+                        {
+                            return Err(err);
+                        }
                     } else {
                         debug!(?rect, "Settled region no longer refinable");
                     }
@@ -319,4 +387,313 @@ async fn relay_events(
     // Backend ended; dropping `recorder` here finalises the recording.
     drop(recorder);
     final_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recording whose start fails for real: recordings on, `--recordings-keep-group-read`
+    /// with files secured, and the session's directory under the recordings root a
+    /// symlink, which the start refuses to follow.
+    mod unrecorded {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use sea_orm::ActiveValue::Set;
+        use sea_orm::{ActiveModelTrait, Database, IntoActiveModel};
+        use uuid::Uuid;
+        use warpgate_common::{GlobalParams, NodeId};
+        use warpgate_db_entities::Parameters::{
+            self, ConfigMigrationValues, RecordingsDiskConfig, RecordingsStorageConfig,
+            set_config_migration_values,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        use super::*;
+
+        async fn failing_recordings(
+            dir: &std::path::Path,
+            id: &TargetSessionId,
+            refuse: bool,
+        ) -> SessionRecordings {
+            set_config_migration_values(ConfigMigrationValues::default());
+            let db = Database::connect("sqlite::memory:").await.unwrap();
+            migrate_database(&db).await.unwrap();
+            let root = dir.join("recordings");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(dir.join("elsewhere"), root.join(id.to_string())).unwrap();
+            let mut parameters = Parameters::Entity::get(&db)
+                .await
+                .unwrap()
+                .into_active_model();
+            parameters.recordings_enable = Set(true);
+            parameters.recordings_storage = Set(serde_json::to_string(
+                &RecordingsStorageConfig::Disk(RecordingsDiskConfig {
+                    path: "recordings".into(),
+                }),
+            )
+            .unwrap());
+            parameters.update(&db).await.unwrap();
+            let params = GlobalParams::new(dir.join("warpgate.yaml"), true)
+                .unwrap()
+                .with_recordings_keep_group_read(true)
+                .with_refuse_unrecorded_sessions(refuse);
+            SessionRecordings::new(db, &params, NodeId(Uuid::from_u128(1)))
+        }
+
+        /// Whether the backend was dialled, and the outcome.
+        async fn dial_with_failing_recording(refuse: bool) -> (bool, Result<(), WarpgateError>) {
+            let dir = tempfile::tempdir().unwrap();
+            let id = TargetSessionId(Uuid::new_v4());
+            let recordings = failing_recordings(dir.path(), &id, refuse).await;
+            let dialled = AtomicBool::new(false);
+            let owner = RecordingOwner {
+                protocol: "web-desktop",
+                user: "alice".into(),
+                target: "desktop".into(),
+            };
+            let result = record_then_dial(&recordings, &owner, &id, || {
+                dialled.store(true, Ordering::SeqCst);
+                // The dial's own outcome does not matter here.
+                Err(WarpgateError::InvalidTarget)
+            })
+            .await
+            .map(|_| ());
+            (dialled.load(Ordering::SeqCst), result)
+        }
+
+        #[tokio::test]
+        async fn a_refused_desktop_session_never_dials_the_backend() {
+            let (dialled, result) = dial_with_failing_recording(true).await;
+            assert!(
+                !dialled,
+                "the backend was dialled with its stored credentials"
+            );
+            assert!(matches!(result, Err(WarpgateError::SessionNotRecorded)));
+        }
+
+        #[tokio::test]
+        async fn with_refusal_off_the_desktop_session_dials_unrecorded() {
+            let (dialled, result) = dial_with_failing_recording(false).await;
+            assert!(dialled);
+            assert!(matches!(result, Err(WarpgateError::InvalidTarget)));
+        }
+    }
+
+    /// A recording whose files cannot be written (a full disk). Required: the
+    /// session is refused before the backend is dialled; otherwise it dials.
+    #[cfg(target_os = "linux")]
+    mod unwritable {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use sea_orm::ActiveValue::Set;
+        use sea_orm::{ActiveModelTrait, Database, IntoActiveModel};
+        use uuid::Uuid;
+        use warpgate_common::{GlobalParams, NodeId, TargetId};
+        use warpgate_core::recordings::test_support;
+        use warpgate_db_entities::Parameters::{
+            self, ConfigMigrationValues, RecordingsDiskConfig, RecordingsStorageConfig,
+            set_config_migration_values,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        use super::*;
+
+        #[tokio::test]
+        async fn a_desktop_recording_that_cannot_be_written_follows_the_setting_at_start() {
+            for required in [true, false] {
+                test_support::log_events();
+                let dir = tempfile::tempdir().unwrap();
+                set_config_migration_values(ConfigMigrationValues::default());
+                let db = Database::connect("sqlite::memory:").await.unwrap();
+                migrate_database(&db).await.unwrap();
+                let mut parameters = Parameters::Entity::get(&db)
+                    .await
+                    .unwrap()
+                    .into_active_model();
+                parameters.recordings_enable = Set(true);
+                parameters.recordings_storage = Set(serde_json::to_string(
+                    &RecordingsStorageConfig::Disk(RecordingsDiskConfig {
+                        path: "recordings".into(),
+                    }),
+                )
+                .unwrap());
+                parameters.update(&db).await.unwrap();
+                let id = TargetSessionId(Uuid::new_v4());
+                warpgate_db_entities::TargetSession::ActiveModel {
+                    id: Set(id),
+                    user_session_id: Set(warpgate_common::UserSessionId(Uuid::new_v4())),
+                    target_snapshot: Set("{}".into()),
+                    target_id: Set(TargetId(Uuid::new_v4())),
+                    started: Set(time::OffsetDateTime::now_utc()),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await
+                .unwrap();
+                let params = GlobalParams::new(dir.path().join("warpgate.yaml"), false)
+                    .unwrap()
+                    .with_refuse_unrecorded_sessions(required);
+                let recordings = SessionRecordings::new(db, &params, NodeId(Uuid::from_u128(1)));
+                let owner = RecordingOwner {
+                    protocol: "web-desktop",
+                    user: "alice".into(),
+                    target: "desktop".into(),
+                };
+                let started = recordings
+                    .start_for::<DesktopRecorder, _>(&owner, &id, DesktopRecordingMetadata::Desktop)
+                    .await;
+                assert!(
+                    test_support::fail_open_recording_files(&dir.path().join("recordings")) >= 2
+                );
+                let dialled = AtomicBool::new(false);
+                let result = dial_recorded(&recordings, started, || {
+                    dialled.store(true, Ordering::SeqCst);
+                    Err(WarpgateError::InvalidTarget)
+                })
+                .await
+                .map(|_| ());
+                if required {
+                    assert!(!dialled.load(Ordering::SeqCst), "the backend was dialled");
+                    assert!(matches!(result, Err(WarpgateError::SessionNotRecorded)));
+                    let lines = test_support::failed_recording_lines(&id);
+                    assert_eq!(lines.len(), 1, "{lines:?}");
+                    assert_eq!(lines[0]["protocol"], "web-desktop");
+                    assert_eq!(lines[0]["stage"], "write");
+                } else {
+                    assert!(dialled.load(Ordering::SeqCst));
+                    assert!(matches!(result, Err(WarpgateError::InvalidTarget)));
+                }
+            }
+        }
+    }
+
+    /// A recording that fails mid-session, as a full disk would, on the event path to
+    /// the viewer.
+    #[cfg(target_os = "linux")]
+    mod failing_mid_session {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use std::time::Duration;
+
+        use warpgate_core::LogonState;
+
+        use super::*;
+        use crate::session::tests::desktop_failing_mid_session;
+
+        /// An event the recorder writes at once, told apart by its width.
+        const fn resize(n: u16) -> DesktopEvent {
+            DesktopEvent::Resize {
+                width: n,
+                height: 1,
+            }
+        }
+
+        /// The widths of the resizes the viewer was sent, in order.
+        async fn sent(session: &WebDesktopSession) -> Vec<u16> {
+            session
+                .drain_buffer()
+                .await
+                .into_iter()
+                .filter_map(|m| match m {
+                    ServerMessage::Resize { width, .. } => Some(width),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Required: `emit` returns `SessionRecordingFailed` for the event whose write
+        /// failed, and that event is not sent to the viewer. Otherwise every event is
+        /// sent and the failure is only logged.
+        #[tokio::test]
+        async fn an_event_whose_recording_fails_follows_the_setting() {
+            for required in [true, false] {
+                let h = desktop_failing_mid_session(required).await;
+                let mut emitted = 0;
+                for n in 1..=1000 {
+                    let result = emit(&h.session, Some(&h.recorder), resize(n), None).await;
+                    match result {
+                        Ok(()) => emitted = n,
+                        Err(error) if is_recording_failure(&error) => {
+                            assert!(required, "failed with the setting off");
+                            break;
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                    if !required && h.failures() > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(h.failures() > 0, "the recording never failed");
+                assert_eq!(
+                    sent(&h.session).await,
+                    (1..=emitted).collect::<Vec<_>>(),
+                    "only the events before the failed write were sent"
+                );
+                if !required {
+                    for n in 2000..2003 {
+                        emit(&h.session, Some(&h.recorder), resize(n), None)
+                            .await
+                            .unwrap();
+                    }
+                    assert_eq!(sent(&h.session).await, vec![2000, 2001, 2002]);
+                }
+                h.assert_one_failure_line(required);
+            }
+        }
+
+        /// Required: the relay ends with `SessionRecordingFailed` while the backend is
+        /// still sending, and the viewer is sent nothing after the event whose write
+        /// failed.
+        #[tokio::test]
+        async fn the_relay_ends_with_the_session_recording_failed_when_required() {
+            let h = desktop_failing_mid_session(true).await;
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel(1);
+            let (input_tx, _inputs) = tokio::sync::mpsc::channel(1);
+            let (abort_tx, _abort) = tokio::sync::mpsc::unbounded_channel();
+            let handles = DesktopClientHandles {
+                event_rx,
+                input_tx,
+                abort_tx,
+                logon_state: LogonState::logged_on(),
+            };
+            let fed = AtomicU16::new(0);
+            let feed = async {
+                for n in 1..=1000 {
+                    if event_tx.send(resize(n)).await.is_err() {
+                        return;
+                    }
+                    fed.store(n, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            let relay = relay_events(&h.session, handles, Some(h.recorder.clone()), false);
+            let result = tokio::select! {
+                result = relay => result,
+                () = feed => unreachable!(),
+            };
+            assert!(
+                matches!(&result, Err(error) if is_recording_failure(error)),
+                "{result:?}"
+            );
+            let sent = sent(&h.session).await;
+            let fed = fed.load(Ordering::SeqCst);
+            assert!(
+                sent.len() < usize::from(fed),
+                "every event fed was sent: {sent:?}"
+            );
+            assert_eq!(sent, (1..=sent.len() as u16).collect::<Vec<_>>());
+            h.assert_one_failure_line(true);
+        }
+    }
+
+    #[test]
+    fn vnc_tiles_are_jpeg_encoded_like_rdp() {
+        // VNC once shipped its decoded rects raw: ~100 MB on the websocket for 4.9 MiB
+        // from Xvnc.
+        assert!(encodes_jpeg(TargetKind::Vnc));
+        assert!(encodes_jpeg(TargetKind::Rdp));
+    }
 }

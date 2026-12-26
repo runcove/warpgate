@@ -488,3 +488,113 @@ pub async fn list_ticket_requests(
 
     Ok(query.all(db_conn).await?)
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use sea_orm::{Database, DatabaseConnection};
+    use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+    use warpgate_db_entities::Target::TargetKind;
+    use warpgate_db_entities::User;
+    use warpgate_db_migrations::migrate_database;
+
+    use super::*;
+
+    async fn approved_request(db: &DatabaseConnection) -> (Uuid, UserId) {
+        let user_id = UserId(Uuid::new_v4());
+        User::ActiveModel {
+            id: Set(user_id),
+            username: Set(format!("user-{user_id}")),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({})),
+            rate_limit_bytes_per_second: Set(None),
+            ldap_server_id: Set(None),
+            ldap_object_uuid: Set(None),
+            allowed_ip_ranges: Set(serde_json::Value::Null),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let target_id = TargetId(Uuid::new_v4());
+        Target::ActiveModel {
+            id: Set(target_id),
+            name: Set(format!("web-{target_id}")),
+            description: Set(String::new()),
+            kind: Set(TargetKind::Http),
+            options: Set(serde_json::json!({})),
+            rate_limit_bytes_per_second: Set(None),
+            group_id: Set(None),
+            ticket_max_duration_seconds: Set(None),
+            ticket_requests_disabled: Set(false),
+            ticket_require_approval: Set(true),
+            ticket_max_uses: Set(None),
+            require_approval: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let id = Uuid::new_v4();
+        TicketRequest::ActiveModel {
+            id: Set(id),
+            user_id: Set(user_id),
+            target_id: Set(target_id),
+            requested_duration_seconds: Set(Some(3600)),
+            description: Set(String::new()),
+            status: Set(TicketRequestStatus::Approved),
+            resolved_by_user_id: Set(None),
+            ticket_id: Set(None),
+            created: Set(OffsetDateTime::now_utc()),
+            resolved_at: Set(Some(OffsetDateTime::now_utc())),
+            deny_reason: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        (id, user_id)
+    }
+
+    /// Two activations of one approved request that both pass the "no ticket
+    /// yet" read before either commits: the claim in the minting transaction
+    /// refuses the second, and its ticket is rolled back with it. In both
+    /// orders, exactly one ticket exists afterwards.
+    #[tokio::test]
+    async fn two_activations_of_one_request_mint_one_ticket() {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        for _ in 0..2 {
+            let (request_id, user_id) = approved_request(&db).await;
+            let (first, second) = tokio::join!(
+                activate_ticket_request(&db, request_id, user_id),
+                activate_ticket_request(&db, request_id, user_id),
+            );
+            let (won, lost) = match (first, second) {
+                (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+                (first, _) => panic!(
+                    "expected exactly one activation to succeed (first ok: {})",
+                    first.is_ok()
+                ),
+            };
+            assert!(
+                matches!(lost, ActivateTicketRequestError::AlreadyActivated),
+                "{lost:?}"
+            );
+            let tickets = Ticket::Entity::find()
+                .filter(Ticket::Column::UserId.eq(user_id))
+                .count(&db)
+                .await
+                .unwrap();
+            assert_eq!(tickets, 1);
+            assert!(won.request.ticket_id.is_some());
+
+            // A later activation is refused too
+            let again = activate_ticket_request(&db, request_id, user_id).await;
+            assert!(matches!(
+                again,
+                Err(ActivateTicketRequestError::AlreadyActivated)
+            ));
+        }
+    }
+}

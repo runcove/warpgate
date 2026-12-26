@@ -1,158 +1,70 @@
+use std::ops::ControlFlow;
+use std::time::Duration;
+
 use anyhow::Result;
-use bytes::Bytes;
-use russh::Channel;
 use russh::client::Msg;
+use russh::{Channel, ChannelReadHalf, ChannelWriteHalf};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
+use tokio_util::sync::CancellationToken;
 use tracing::*;
 use uuid::Uuid;
 use warpgate_common::UserSessionId;
+use warpgate_common::helpers::logging::variant_name;
 
+use super::channel_pump::{TargetWriter, pump, send_output};
 use super::error::SshClientError;
 use crate::{ChannelOperation, RCEvent};
 
 pub struct SessionChannel {
-    client_channel: Channel<Msg>,
+    read_half: ChannelReadHalf,
+    write_half: ChannelWriteHalf<Msg>,
     channel_id: Uuid,
     ops_rx: UnboundedReceiver<ChannelOperation>,
+    abort: CancellationToken,
     events_tx: Sender<RCEvent>,
     session_id: UserSessionId,
     closed: bool,
 }
 
 impl SessionChannel {
-    pub const fn new(
+    pub fn new(
         client_channel: Channel<Msg>,
         channel_id: Uuid,
         ops_rx: UnboundedReceiver<ChannelOperation>,
+        abort: CancellationToken,
         events_tx: Sender<RCEvent>,
         session_id: UserSessionId,
     ) -> Self {
+        let (read_half, write_half) = client_channel.split();
         Self {
-            client_channel,
+            read_half,
+            write_half,
             channel_id,
             ops_rx,
+            abort,
             events_tx,
             session_id,
             closed: false,
         }
     }
 
+    /// The client's operations and the target's events run as two directions
+    /// of one [`pump`], so a write that waits for the target's window never
+    /// stops its output being read.
     pub async fn run(mut self) -> Result<(), SshClientError> {
-        loop {
-            tokio::select! {
-                incoming_data = self.ops_rx.recv() => {
-                    match incoming_data {
-                        Some(ChannelOperation::Data(data)) => {
-                            self.client_channel.data(&*data).await?;
-                        }
-                        Some(ChannelOperation::ExtendedData { ext, data }) => {
-                            self.client_channel.extended_data(ext, &*data).await?;
-                        }
-                        Some(ChannelOperation::RequestPty(request)) => {
-                            self.client_channel.request_pty(
-                                false,
-                                &request.term,
-                                request.col_width,
-                                request.row_height,
-                                request.pix_width,
-                                request.pix_height,
-                                &request.modes,
-                            ).await?;
-                        }
-                        Some(ChannelOperation::ResizePty(request)) => {
-                            self.client_channel.window_change(
-                                request.col_width,
-                                request.row_height,
-                                request.pix_width,
-                                request.pix_height,
-                            ).await?;
-                        },
-                        Some(ChannelOperation::RequestShell) => {
-                            self.client_channel.request_shell(true).await?;
-                        },
-                        Some(ChannelOperation::RequestEnv(name, value)) => {
-                            self.client_channel.set_env(false, name, value).await?;
-                        },
-                        Some(ChannelOperation::RequestExec(command)) => {
-                            self.client_channel.exec(true, command).await?;
-                        },
-                        Some(ChannelOperation::RequestSubsystem(name)) => {
-                            self.client_channel.request_subsystem(true, &name).await?;
-                        },
-                        Some(ChannelOperation::Eof) => {
-                            self.client_channel.eof().await?;
-                        },
-                        Some(ChannelOperation::Signal(signal)) => {
-                            self.client_channel.signal(signal).await?;
-                        },
-                        Some(ChannelOperation::OpenShell | ChannelOperation::OpenDirectTCPIP { .. } | ChannelOperation::OpenDirectStreamlocal { .. } | ChannelOperation::OpenX11 { .. }) => unreachable!(),
-                        Some(ChannelOperation::RequestX11(request)) => {
-                            self.client_channel.request_x11(
-                                false,
-                                request.single_conection,
-                                request.x11_auth_protocol,
-                                request.x11_auth_cookie,
-                                request.x11_screen_number,
-                            ).await?;
-                        },
-                        Some(ChannelOperation::AgentForward) => {
-                            self.client_channel.agent_forward(false).await?;
-                        }
-                        Some(ChannelOperation::Close)
-                        | None => break,
-                    }
-                }
-                channel_event = self.client_channel.wait() => {
-                    match channel_event {
-                        Some(russh::ChannelMsg::Data { data }) => {
-                            let bytes: &[u8] = &data;
-                            debug!("channel data: {bytes:?}");
-                            self.events_tx.send(RCEvent::Output(
-                                self.channel_id,
-                                Bytes::from(bytes.to_vec()),
-                            )).await.map_err(|_| SshClientError::MpscError)?;
-                        }
-                        Some(russh::ChannelMsg::Close) => {
-                            break;
-                        },
-                        // The client gets its replies from the russh handler, and
-                        // only shell/exec/subsystem ask the target for one, so this
-                        // is the target refusing to start the session.
-                        Some(russh::ChannelMsg::Failure) => {
-                            warn!(channel=%self.channel_id, "Target refused to start the session");
-                            break;
-                        },
-                        Some(russh::ChannelMsg::Eof) => {
-                            self.events_tx.send(RCEvent::Eof(self.channel_id)).await.map_err(|_| SshClientError::MpscError)?;
-                        }
-                        Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
-                            self.events_tx.send(RCEvent::ExitStatus(self.channel_id, exit_status)).await.map_err(|_| SshClientError::MpscError)?;
-                        }
-                        Some(russh::ChannelMsg::ExitSignal {
-                            core_dumped, error_message, lang_tag, signal_name
-                        }) => {
-                            self.events_tx.send(RCEvent::ExitSignal {
-                                channel: self.channel_id, core_dumped, error_message, lang_tag, signal_name
-                            }).await.map_err(|_| SshClientError::MpscError)?;
-                        },
-                        Some(russh::ChannelMsg::Success | russh::ChannelMsg::WindowAdjusted { .. } | russh::ChannelMsg::XonXoff { .. }) => { }
-                        Some(russh::ChannelMsg::ExtendedData { data, ext }) => {
-                            let data: &[u8] = &data;
-                            self.events_tx.send(RCEvent::ExtendedData {
-                                channel: self.channel_id,
-                                data: Bytes::from(data.to_vec()),
-                                ext,
-                            }).await.map_err(|_| SshClientError::MpscError)?;
-                        }
-                        Some(msg) => {
-                            warn!("unhandled channel message: {:?}", msg);
-                        }
-                        None => {
-                            break
-                        },
-                    }
-                }
-            }
+        pump(
+            &self.write_half,
+            &mut self.ops_rx,
+            &self.abort,
+            forward_target_events(&mut self.read_half, &self.events_tx, self.channel_id),
+        )
+        .await?;
+        if self.abort.is_cancelled() {
+            // Input still queued will never be written: drop it now so it
+            // gives its share of the budget back instead of holding it for the
+            // time the target-side close may take.
+            while self.ops_rx.try_recv().is_ok() {}
+            close_target_side(&self.write_half, self.channel_id).await;
         }
         self.close_and_wait().await;
         Ok(())
@@ -180,9 +92,166 @@ impl SessionChannel {
     }
 }
 
+impl TargetWriter for ChannelWriteHalf<Msg> {
+    async fn apply(&self, operation: ChannelOperation) -> Result<ControlFlow<()>, SshClientError> {
+        match operation {
+            ChannelOperation::Data(data) => {
+                self.data(&*data).await?;
+            }
+            ChannelOperation::ExtendedData { ext, data } => {
+                self.extended_data(ext, &*data).await?;
+            }
+            ChannelOperation::RequestPty(request) => {
+                self.request_pty(
+                    false,
+                    &request.term,
+                    request.col_width,
+                    request.row_height,
+                    request.pix_width,
+                    request.pix_height,
+                    &request.modes,
+                )
+                .await?;
+            }
+            ChannelOperation::ResizePty(request) => {
+                self.window_change(
+                    request.col_width,
+                    request.row_height,
+                    request.pix_width,
+                    request.pix_height,
+                )
+                .await?;
+            }
+            ChannelOperation::RequestShell => {
+                self.request_shell(true).await?;
+            }
+            ChannelOperation::RequestEnv(name, value) => {
+                self.set_env(false, name, value).await?;
+            }
+            ChannelOperation::RequestExec(command) => {
+                self.exec(true, command).await?;
+            }
+            ChannelOperation::RequestSubsystem(name) => {
+                self.request_subsystem(true, &name).await?;
+            }
+            ChannelOperation::Eof => {
+                self.eof().await?;
+            }
+            ChannelOperation::Signal(signal) => {
+                self.signal(signal).await?;
+            }
+            ChannelOperation::OpenShell
+            | ChannelOperation::OpenDirectTCPIP { .. }
+            | ChannelOperation::OpenDirectStreamlocal { .. }
+            | ChannelOperation::OpenX11 { .. } => unreachable!(),
+            ChannelOperation::RequestX11(request) => {
+                self.request_x11(
+                    false,
+                    request.single_conection,
+                    request.x11_auth_protocol,
+                    request.x11_auth_cookie,
+                    request.x11_screen_number,
+                )
+                .await?;
+            }
+            ChannelOperation::AgentForward => {
+                self.agent_forward(false).await?;
+            }
+            ChannelOperation::Close | ChannelOperation::Abort => {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+/// Passes on what the target sends until it closes the channel.
+async fn forward_target_events(
+    read_half: &mut ChannelReadHalf,
+    events_tx: &Sender<RCEvent>,
+    channel_id: Uuid,
+) -> Result<(), SshClientError> {
+    loop {
+        match read_half.wait().await {
+            Some(russh::ChannelMsg::Data { data }) => {
+                let bytes: &[u8] = &data;
+                debug!(length = bytes.len(), "channel data");
+                send_output(events_tx, data, |piece| RCEvent::Output(channel_id, piece)).await?;
+            }
+            Some(russh::ChannelMsg::Close) | None => return Ok(()),
+            // The client gets its replies from the russh handler, and only
+            // shell/exec/subsystem ask the target for one, so this is the
+            // target refusing to start the session.
+            Some(russh::ChannelMsg::Failure) => {
+                warn!(channel=%channel_id, "Target refused to start the session");
+                return Ok(());
+            }
+            Some(russh::ChannelMsg::Eof) => {
+                events_tx
+                    .send(RCEvent::Eof(channel_id))
+                    .await
+                    .map_err(|_| SshClientError::MpscError)?;
+            }
+            Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                events_tx
+                    .send(RCEvent::ExitStatus(channel_id, exit_status))
+                    .await
+                    .map_err(|_| SshClientError::MpscError)?;
+            }
+            Some(russh::ChannelMsg::ExitSignal {
+                core_dumped,
+                error_message,
+                lang_tag,
+                signal_name,
+            }) => {
+                events_tx
+                    .send(RCEvent::ExitSignal {
+                        channel: channel_id,
+                        core_dumped,
+                        error_message,
+                        lang_tag,
+                        signal_name,
+                    })
+                    .await
+                    .map_err(|_| SshClientError::MpscError)?;
+            }
+            Some(
+                russh::ChannelMsg::Success
+                | russh::ChannelMsg::WindowAdjusted { .. }
+                | russh::ChannelMsg::XonXoff { .. },
+            ) => {}
+            Some(russh::ChannelMsg::ExtendedData { data, ext }) => {
+                send_output(events_tx, data, |piece| RCEvent::ExtendedData {
+                    channel: channel_id,
+                    data: piece,
+                    ext,
+                })
+                .await?;
+            }
+            Some(msg) => {
+                warn!("unhandled channel message: {}", variant_name(&msg));
+            }
+        }
+    }
+}
+
 impl Drop for SessionChannel {
     fn drop(&mut self) {
         let () = self.close();
         info!(channel=%self.channel_id, session=%self.session_id, "Closed");
+    }
+}
+
+/// Closes the target's end of a channel that was aborted, which no longer has
+/// an operation loop to do it. Bounded, as the target may not be answering.
+pub(super) async fn close_target_side(write_half: &ChannelWriteHalf<Msg>, channel_id: Uuid) {
+    match tokio::time::timeout(Duration::from_secs(5), write_half.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            debug!(channel=%channel_id, %error, "Could not close the aborted channel at the target")
+        }
+        Err(_) => {
+            debug!(channel=%channel_id, "Closing the aborted channel at the target timed out")
+        }
     }
 }

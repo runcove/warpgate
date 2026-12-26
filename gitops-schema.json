@@ -513,6 +513,31 @@
           "default": {},
           "type": "object"
         },
+        "path_allowlist": {
+          "description": "When set, the proxy forwards a request to this target only if its\npath equals one of these entries exactly, byte for byte: nothing is\ndecoded or normalised, so any other spelling is refused with 403. The\nmatch is on the path alone; the query string is ignored. Only GET and\nHEAD are forwarded (a WebSocket upgrade is a GET); any other method is\nrefused with 405. Each entry starts with `/` and holds no `?`, `#`,\n`%` or `//`. Default unset: every path and method is forwarded.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "public": {
+          "default": false,
+          "description": "When `true`, the target is served on its own host (`external_host`)\nwithout a Warpgate login. An anonymous visitor is proxied with no\nidentity headers, on a session that is never stored; an API or admin\ntoken is refused with 401. A target that requires admin approval is not\nserved this way, and neither is one with no host of its own. Turning\nthis off ends the requests it let through. Default `false`.",
+          "type": "boolean"
+        },
+        "signed_statement": {
+          "default": false,
+          "description": "When `true`, every request Warpgate proxies to this target on a signed-in\nsession carries a short-lived signed statement of who the session is and\nwhen it last did single sign-on (header `x-warpgate-session-freshness`).\nTwo cases get none: a target bound to a host (`external_host` set)\noutside Warpgate's own host and its subdomains (where the session\ncookie is sent), and a ticket session (a ticket is a credential for one\ntarget, not a sign-in).\nThe keys that verify it are published at `/@warpgate/api/statement-keys`.\nDefault `false`.",
+          "type": "boolean"
+        },
+        "single_websocket": {
+          "default": false,
+          "description": "When `true`, one WebSocket at a time is served on this target,\nwhatever its path: a second signed-in user is refused with 409, and\nthe same user opening another socket replaces the first.",
+          "type": "boolean"
+        },
         "tls": {
           "$ref": "#/$defs/Tls",
           "default": {
@@ -521,9 +546,26 @@
             "verify": true
           }
         },
+        "unix_socket": {
+          "description": "Absolute path of a Unix socket to reach the target through, in place\nof a TCP connection to the host in `url`, which still gives the `Host`\nheader and the scheme. Only served when `http.plain_http_on_loopback`\nis on. At each connection the socket and its directory must be owned\nby the account Warpgate runs as, the directory must not be accessible\nto group or others (mode 0700), and neither may be a symlink. Every\ndirectory above it must be a real directory (the path may not go\nthrough a symlink) owned by root or that account, and writable by\ngroup or others only when root-owned and sticky, as `/tmp` is. For\nWebSocket requests the process serving the socket must also run as\nthat account.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "url": {
           "default": "",
           "type": "string"
+        },
+        "websocket_paths": {
+          "description": "The only paths a WebSocket upgrade is served on, matched exactly as\n`path_allowlist` is. When `path_allowlist` is set and this is unset, no\nupgrade is served at all, so a route the upstream adds later is refused\nwithout anyone listing it. A path here needs no `path_allowlist` entry;\na plain request to it still does. Same entry rules. Default unset.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "type": "object",
@@ -843,6 +885,17 @@
             }
           ],
           "default": null
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": null,
+          "description": "Custom environment variables to inject into downstream SSH sessions",
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "host": {
           "type": "string"

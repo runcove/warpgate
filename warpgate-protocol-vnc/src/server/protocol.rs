@@ -416,7 +416,14 @@ where
             }
             other => bail!("unexpected client message type {other}"),
         };
-        if events.send(event).await.is_err() {
+        // Waiting for room must not outlive the session: a stop ends the reader even
+        // while the queue is full.
+        let sent = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            sent = events.send(event) => sent,
+        };
+        if sent.is_err() {
             break; // consumer gone
         }
     }
@@ -447,5 +454,27 @@ mod tests {
         drop(events_rx);
         drop(viewer);
         assert!(reader.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_reader_waiting_for_room_ends_on_stop() {
+        let (mut viewer, gateway) = tokio::io::duplex(1024);
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let reader = tokio::spawn(read_client_messages(gateway, events_tx, stop_rx));
+
+        // FramebufferUpdateRequest: type 3 and nine bytes. The second one waits for
+        // room in the one-slot queue, which nobody drains.
+        let request = [3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for _ in 0..4 {
+            viewer.write_all(&request).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("stop ends a reader waiting for room")
+            .unwrap()
+            .unwrap();
     }
 }

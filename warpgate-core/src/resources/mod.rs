@@ -14,7 +14,7 @@ use sea_orm::prelude::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, TryGetable,
 };
-use warpgate_common::{ProviderId, RowId, UserSessionId, WarpgateError};
+use warpgate_common::{InvalidPathEntry, ProviderId, RowId, UserSessionId, WarpgateError};
 use warpgate_resources::ResourceKind;
 
 use crate::db::is_unique_violation;
@@ -29,6 +29,12 @@ pub enum ResourceError {
     NotFound,
     #[error("a target's protocol cannot be changed after creation")]
     ProtocolChange,
+    #[error("header names starting with `x-warpgate-` are reserved")]
+    ReservedHeader,
+    #[error("a public target cannot take one websocket at a time: anyone could take its only slot")]
+    PublicSingleWebsocket,
+    #[error("{0}")]
+    InvalidPathEntry(#[from] InvalidPathEntry),
     #[error("the role is already assigned")]
     RoleAlreadyAssigned,
     #[error("managed by {}", .0.label())]
@@ -179,12 +185,12 @@ fn name_taken(err: DbErr) -> ResourceError {
 
 #[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod tests {
-    use sea_orm::{Database, DatabaseConnection, EntityTrait};
+    use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, EntityTrait, Set};
     use serde_json::json;
     use uuid::Uuid;
-    use warpgate_common::{ProviderId, TargetId};
+    use warpgate_common::{ProviderId, RoleId, TargetGroupId, TargetId};
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
-    use warpgate_db_entities::{Target, TargetRoleAssignment};
+    use warpgate_db_entities::{KnownHost, Target, TargetRoleAssignment};
     use warpgate_db_migrations::migrate_database;
 
     use super::roles::RoleDataRequest;
@@ -234,6 +240,197 @@ pub(crate) mod tests {
             .len()
     }
 
+    /// A migrated on-disk database in WAL mode, as in production, with a busy
+    /// timeout far longer than any wait in these tests so they wait rather than
+    /// flake. In-memory SQLite has no write lock to contend for.
+    async fn file_db() -> (DatabaseConnection, tempfile::TempDir) {
+        use sea_orm::SqlxSqliteConnector;
+        use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let dir = tempfile::tempdir().unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("db.sqlite3"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(30));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+        migrate_database(&db).await.unwrap();
+        (db, dir)
+    }
+
+    /// Runs `work` while another connection holds the database's write lock,
+    /// releases the lock after a pause, and checks that `work` waited for it.
+    ///
+    /// This proves a delete takes the write lock before it reads. A transaction
+    /// that reads first and then writes cannot wait for the writer: SQLite fails
+    /// the upgrade at once with "database is locked", whatever the busy timeout,
+    /// so `work` would finish early with an error instead of staying pending
+    /// until the lock is released.
+    async fn waits_for_the_write_lock<F>(db: &DatabaseConnection, work: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut holder = db.get_sqlite_connection_pool().acquire().await.unwrap();
+        sea_orm::sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let task = tokio::spawn(work);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "the delete must wait for the write lock"
+        );
+
+        sea_orm::sqlx::query("COMMIT")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        task.await.unwrap();
+    }
+
+    /// Whether the host key of `shared.example:22` is still known after one of
+    /// two targets, the one at that address, is deleted.
+    async fn host_key_survives_with_sibling_at(host: &str, port: u16) -> bool {
+        let db = db().await;
+        let at = |name, host: &str, port: u16| {
+            target(name, json!({"ssh": {"host": host, "port": port}}))
+        };
+        let deleted = targets::create(&db, Actor::Admin, &at("a", "shared.example", 22))
+            .await
+            .unwrap()
+            .skip_audit();
+        targets::create(&db, Actor::Admin, &at("b", host, port))
+            .await
+            .unwrap()
+            .skip_audit();
+        KnownHost::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            host: Set("shared.example".into()),
+            port: Set(22),
+            key_type: Set("ssh-ed25519".into()),
+            key_base64: Set("AAAA".into()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let _ = targets::delete(&db, Actor::Admin, deleted.id)
+            .await
+            .unwrap();
+        !KnownHost::Entity::find().all(&db).await.unwrap().is_empty()
+    }
+
+    #[tokio::test]
+    async fn deleting_an_ssh_target_keeps_the_host_key_a_sibling_still_uses() {
+        assert!(host_key_survives_with_sibling_at("shared.example", 22).await);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_ssh_target_drops_the_host_key_nobody_else_uses() {
+        // A sibling on another port or host does not share the host key.
+        assert!(!host_key_survives_with_sibling_at("shared.example", 2222).await);
+        assert!(!host_key_survives_with_sibling_at("other.example", 22).await);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_target_waits_for_the_write_lock() {
+        let (db, _dir) = file_db().await;
+        let web = targets::create(&db, Actor::Admin, &ssh("web"))
+            .await
+            .unwrap()
+            .skip_audit();
+
+        let deleting = db.clone();
+        let id = web.id;
+        waits_for_the_write_lock(&db, async move {
+            let _ = targets::delete(&deleting, Actor::Admin, id).await.unwrap();
+        })
+        .await;
+
+        assert!(
+            Target::Entity::find_by_id(web.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_role_waits_for_the_write_lock() {
+        let (db, _dir) = file_db().await;
+        let dba = roles::create(&db, Actor::Admin, &role("dba", None))
+            .await
+            .unwrap()
+            .skip_audit();
+
+        let deleting = db.clone();
+        let id = dba.id;
+        waits_for_the_write_lock(&db, async move {
+            let _ = roles::delete(&deleting, Actor::Admin, id).await.unwrap();
+        })
+        .await;
+
+        assert!(
+            warpgate_db_entities::Role::Entity::find_by_id(dba.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_group_waits_for_the_write_lock() {
+        let (db, _dir) = file_db().await;
+        let group = TargetGroupDataRequest {
+            name: "prod".into(),
+            description: None,
+            color: None,
+        };
+        let prod = target_groups::create(&db, Actor::Admin, &group)
+            .await
+            .unwrap()
+            .skip_audit();
+
+        let deleting = db.clone();
+        let id = prod.id;
+        waits_for_the_write_lock(&db, async move {
+            let _ = target_groups::delete(&deleting, Actor::Admin, id)
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert!(
+            warpgate_db_entities::TargetGroup::Entity::find_by_id(prod.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_missing_target_role_or_group_is_not_found() {
+        let (db, _dir) = file_db().await;
+
+        let result = targets::delete(&db, Actor::Admin, TargetId(Uuid::new_v4())).await;
+        assert!(matches!(result, Err(ResourceError::NotFound)));
+        let result = roles::delete(&db, Actor::Admin, RoleId(Uuid::new_v4())).await;
+        assert!(matches!(result, Err(ResourceError::NotFound)));
+        let result = target_groups::delete(&db, Actor::Admin, TargetGroupId(Uuid::new_v4())).await;
+        assert!(matches!(result, Err(ResourceError::NotFound)));
+    }
+
     #[tokio::test]
     async fn targets() {
         let db = db().await;
@@ -269,6 +466,102 @@ pub(crate) mod tests {
         assert_eq!(assignments(&db).await, 0);
         let result = targets::delete(&db, Actor::Admin, web.id).await;
         assert!(matches!(result, Err(ResourceError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn a_bad_path_entry_is_refused_on_create_and_update() {
+        let db = db().await;
+        let http = |option: &str, entry: &str| {
+            target(
+                "desktop",
+                json!({"http": {"url": "http://desktop", option: [entry]}}),
+            )
+        };
+        let good = http("path_allowlist", "/client.js");
+        let created = targets::create(&db, Actor::Admin, &good)
+            .await
+            .unwrap()
+            .skip_audit();
+
+        for option in ["path_allowlist", "websocket_paths"] {
+            let bad = http(option, "//ws");
+            let refused = |result| match result {
+                Err(ResourceError::InvalidPathEntry(refusal)) => refusal.option == option,
+                _ => false,
+            };
+            assert!(refused(
+                targets::create(&db, Actor::Admin, &bad).await.map(|_| ())
+            ));
+            assert!(refused(
+                targets::update(&db, Actor::Admin, created.id, &bad)
+                    .await
+                    .map(|_| ())
+            ));
+        }
+    }
+
+    /// Any visitor could take the one websocket of a public target, and an
+    /// anonymous one has no user to hold it under.
+    #[tokio::test]
+    async fn a_public_target_with_a_single_websocket_is_refused_on_create_and_update() {
+        let db = db().await;
+        let http = |public: bool, single_websocket: bool| {
+            target(
+                "app",
+                json!({"http": {
+                    "url": "http://app",
+                    "public": public,
+                    "single_websocket": single_websocket,
+                }}),
+            )
+        };
+        let bad = http(true, true);
+        assert!(matches!(
+            targets::create(&db, Actor::Admin, &bad).await.map(|_| ()),
+            Err(ResourceError::PublicSingleWebsocket)
+        ));
+        let created = targets::create(&db, Actor::Admin, &http(true, false))
+            .await
+            .unwrap()
+            .skip_audit();
+        assert!(matches!(
+            targets::update(&db, Actor::Admin, created.id, &bad)
+                .await
+                .map(|_| ()),
+            Err(ResourceError::PublicSingleWebsocket)
+        ));
+        targets::update(&db, Actor::Admin, created.id, &http(false, true))
+            .await
+            .unwrap()
+            .skip_audit();
+    }
+
+    /// The check is here, not in the admin API, so that a provider's targets
+    /// cannot replace Warpgate's identity headers either.
+    #[tokio::test]
+    async fn a_reserved_header_is_refused_on_create_and_update() {
+        let db = db().await;
+        let http = |header: &str| {
+            target(
+                "app",
+                json!({"http": {"url": "http://app", "headers": {header: "v"}}}),
+            )
+        };
+        let created = targets::create(&db, Actor::Admin, &http("x-other"))
+            .await
+            .unwrap()
+            .skip_audit();
+        let bad = http("X-Warpgate-Username");
+        assert!(matches!(
+            targets::create(&db, Actor::Admin, &bad).await.map(|_| ()),
+            Err(ResourceError::ReservedHeader)
+        ));
+        assert!(matches!(
+            targets::update(&db, Actor::Admin, created.id, &bad)
+                .await
+                .map(|_| ()),
+            Err(ResourceError::ReservedHeader)
+        ));
     }
 
     #[tokio::test]

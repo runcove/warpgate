@@ -11,7 +11,7 @@ use warpgate_core::logging::CredentialChange;
 use warpgate_db_entities::{PublicKeyCredential, User};
 
 use super::common::audit_credential;
-use super::{AdminContext, guard_user_mutation};
+use super::{AdminContext, guard_user_mutation, guard_user_removal};
 
 async fn check_user_ldap_linked(
     db: &DatabaseConnection,
@@ -43,6 +43,11 @@ struct ExistingPublicKeyCredential {
     label: String,
     date_added: Option<OffsetDateTime>,
     last_used: Option<OffsetDateTime>,
+    /// Timestamp of the last step-up SSO refresh that stamped this credential.
+    /// `None` if the credential has never been gated on a fresh SSO - either
+    /// step-up is disabled, the user hasn't reconnected since the feature
+    /// shipped, or the feature is disabled globally.
+    last_sso_at: Option<OffsetDateTime>,
     openssh_public_key: String,
 }
 
@@ -58,6 +63,7 @@ impl From<PublicKeyCredential::Model> for ExistingPublicKeyCredential {
             id: credential.id,
             date_added: credential.date_added,
             last_used: credential.last_used,
+            last_sso_at: credential.last_sso_at,
             label: credential.label,
             openssh_public_key: credential.openssh_public_key,
         }
@@ -225,12 +231,26 @@ impl DetailApi {
             return Ok(UpdatePublicKeyCredentialResponse::Forbidden(Json(msg)));
         }
 
+        let new_key = UserPublicKeyCredential::try_from(&*body)?;
+        // The row id survives an in-place update, and with it the step-up SSO
+        // stamp. A replacement key must not inherit the old key's freshness,
+        // so new key material clears it; a label-only edit keeps it.
+        let key_replaced = PublicKeyCredential::Entity::find_by_id(id.0)
+            .filter(PublicKeyCredential::Column::UserId.eq(*user_id))
+            .one(db)
+            .await?
+            .is_none_or(|existing| existing.openssh_public_key != *new_key.key.expose_secret());
+        let mut values = PublicKeyCredential::ActiveModel {
+            date_added: Set(Some(OffsetDateTime::now_utc())),
+            label: Set(body.label.clone()),
+            ..<_>::from(new_key)
+        };
+        if key_replaced {
+            values.last_sso_at = Set(None);
+        }
+
         let updated = PublicKeyCredential::Entity::update_many()
-            .set(PublicKeyCredential::ActiveModel {
-                date_added: Set(Some(OffsetDateTime::now_utc())),
-                label: Set(body.label.clone()),
-                ..<_>::from(UserPublicKeyCredential::try_from(&*body)?)
-            })
+            .set(values)
             .filter(PublicKeyCredential::Column::Id.eq(id.0))
             .filter(PublicKeyCredential::Column::UserId.eq(*user_id))
             .exec(db)
@@ -263,7 +283,7 @@ impl DetailApi {
         path = "/users/:user_id/credentials/public-keys/:id",
         method = "delete",
         operation_id = "delete_public_key_credential",
-        transform = "guard_user_mutation"
+        transform = "guard_user_removal"
     )]
     async fn api_delete(
         &self,

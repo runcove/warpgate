@@ -1143,9 +1143,9 @@ class TestKubernetesIntegration:
         assert _log_value(entry, "namespace") == "default"
         assert _log_value(entry, "pod") == pod_name
         assert _log_value(entry, "target_name") == target_name
-        # The whole argv, not just its last element: kubectl sends one
-        # `command=` query parameter per element.
-        assert json.loads(_log_value(entry, "command")) == ["ls", "-la"]
+        # The program and the length of the whole command, not its arguments.
+        assert _log_value(entry, "command") == "ls"
+        assert _log_value(entry, "command_length") == str(len("ls -la"))
 
     @pytest.mark.asyncio
     async def test_kubectl_debug_audit_event(
@@ -1402,7 +1402,8 @@ class TestKubernetesIntegration:
                 url,
                 user.username,
                 "KubernetesExecStarted1",
-                command=json.dumps(command, separators=(",", ":")),
+                command=command[0],
+                command_length=str(len(" ".join(command))),
             )
 
         resp = requests.post(
@@ -1421,13 +1422,13 @@ class TestKubernetesIntegration:
         # The API server resolves `..` after decoding the path, so this is the
         # same endpoint.
         resp = requests.post(
-            f"{proxy}/logs%2F..%2Frun/default/{pod_name}/alpine?cmd=echo+dot-dot",
+            f"{proxy}/logs%2F..%2Frun/default/{pod_name}/alpine?cmd=echo+up-and-over",
             headers=auth,
             verify=False,
         )
         assert resp.status_code == 200, resp.text[:300]
-        assert resp.text == "dot-dot\n"
-        exec_event(["echo", "dot-dot"])
+        assert resp.text == "up-and-over\n"
+        exec_event(["echo", "up-and-over"])
 
         # A refused request gets a rejection event, not an exec event.
         resp = requests.post(

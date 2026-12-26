@@ -8,16 +8,17 @@ use poem::session::{Session, SessionStorage};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    ColumnTrait, Condition, DatabaseConnection, DbBackend, DbErr, EntityTrait, PaginatorTrait,
+    QueryFilter, RuntimeErr,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
-use tracing::error;
-use warpgate_common::{UserSessionId, WarpgateError};
+use tracing::{error, warn};
+use warpgate_common::{UserId, UserSessionId, WarpgateError};
 use warpgate_db_entities::{HttpSession, UserSession, begin_write};
 
 use crate::SsoLoginState;
-use crate::common::SessionExt;
+use crate::common::{BOUND_AUTH_SESSION_KEY, SessionExt};
 use crate::session::SESSION_ID_SESSION_KEY;
 
 /// The database-backed [`SessionStorage`] behind poem's session middleware:
@@ -27,6 +28,57 @@ use crate::session::SESSION_ID_SESSION_KEY;
 pub struct SharedSessionStorage {
     db: DatabaseConnection,
     recently_loaded: Arc<std::sync::Mutex<RecentlyLoaded>>,
+    /// How long a signed-in browser session lasts after its sign-in
+    /// (`http.session_lifetime`), however it is used meanwhile.
+    session_lifetime: Duration,
+}
+
+/// When `session` signed in, as [`stamp_signed_in`] recorded it; `None` for
+/// one that has not.
+pub fn session_signed_in_at(session: &Session) -> Option<OffsetDateTime> {
+    session
+        .get::<i64>(HttpSession::SIGNED_IN_AT_DATA_KEY)
+        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+}
+
+/// Records that `session` signs in now, unless it already carries a sign-in
+/// time: a session's lifetime counts from its first sign-in, and only a new
+/// sign-in (on a session cleared of the old one, see
+/// [`forget_signed_in`]) starts it again.
+pub fn stamp_signed_in(session: &Session) {
+    if session_signed_in_at(session).is_none() {
+        set_signed_in_at(session, OffsetDateTime::now_utc());
+    }
+}
+
+/// Records `at` as `session`'s sign-in time: a target-host session takes its
+/// control-plane session's.
+pub fn set_signed_in_at(session: &Session, at: OffsetDateTime) {
+    session.set(HttpSession::SIGNED_IN_AT_DATA_KEY, at.unix_timestamp());
+}
+
+/// Forgets `session`'s sign-in time, before a new sign-in stamps its own.
+pub fn forget_signed_in(session: &Session) {
+    session.remove(HttpSession::SIGNED_IN_AT_DATA_KEY);
+}
+
+/// When a session signed in at `signed_in_at` ends.
+pub fn session_ends_at(signed_in_at: OffsetDateTime, lifetime: Duration) -> OffsetDateTime {
+    signed_in_at.saturating_add(time::Duration::try_from(lifetime).unwrap_or(time::Duration::MAX))
+}
+
+fn signed_in_at_of(entries: &BTreeMap<String, Value>) -> Option<OffsetDateTime> {
+    entries
+        .get(HttpSession::SIGNED_IN_AT_DATA_KEY)
+        .and_then(Value::as_i64)
+        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+}
+
+/// Whether the stored entries are signed in: they carry a user or ticket
+/// authorization, or a target-host session's.
+fn is_signed_in(entries: &BTreeMap<String, Value>) -> bool {
+    entries.contains_key(crate::common::AUTH_SESSION_KEY)
+        || entries.contains_key(crate::common::BOUND_AUTH_SESSION_KEY)
 }
 
 /// Storage ids this node has served through `load_session`. `update_session`
@@ -71,6 +123,36 @@ impl RecentlyLoaded {
     }
 }
 
+/// A browser session's user session and login, as this node held them before
+/// forwarding a login step to a peer: what `run_login_step` compares the
+/// peer's result against to decide on upstream's `SessionRotation`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LoginSnapshot {
+    session_id: Option<UserSessionId>,
+    user_id: Option<UserId>,
+}
+
+impl LoginSnapshot {
+    pub fn of(session: &Session) -> Self {
+        Self {
+            session_id: session.get_session_id(),
+            user_id: session.get_auth().map(|auth| auth.user_id()),
+        }
+    }
+
+    /// Whether a forwarded login step that turned `self` into `after` logged
+    /// the browser session in, so its storage id must be rotated: a login is
+    /// present afterwards and its user session or its user changed. Upstream
+    /// rotates only when no login existed before the hop; a stale cookie that
+    /// still carries one is given a fresh session at the login entry point
+    /// (see [`crate::session::SessionStore::handle_for_login`]) and then
+    /// logged in under the same storage id, which must be rotated like any
+    /// other login.
+    pub fn login_changed_to(&self, after: &Self) -> bool {
+        after.user_id.is_some() && after != self
+    }
+}
+
 const SESSION_TOUCH_SESSION_KEY: &str = "touched_at";
 const SESSION_TOUCH_DEBOUNCE_SECONDS: i64 = 60;
 
@@ -88,12 +170,42 @@ pub fn mark_session_active(session: &Session) {
     }
 }
 
+/// Whether `error` is SQLite reporting lock contention (`SQLITE_BUSY` or
+/// `SQLITE_LOCKED`, including their extended codes).
+fn is_sqlite_busy(backend: DbBackend, error: &WarpgateError) -> bool {
+    if backend != DbBackend::Sqlite {
+        return false;
+    }
+    let WarpgateError::DatabaseError(
+        DbErr::Conn(RuntimeErr::SqlxError(error))
+        | DbErr::Exec(RuntimeErr::SqlxError(error))
+        | DbErr::Query(RuntimeErr::SqlxError(error)),
+    ) = error
+    else {
+        return false;
+    };
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+}
+
 impl SharedSessionStorage {
     pub fn new(db: DatabaseConnection) -> Self {
         Self {
             db,
             recently_loaded: Arc::new(std::sync::Mutex::new(RecentlyLoaded::new())),
+            session_lifetime: warpgate_common::HttpConfig::default().session_lifetime,
         }
+    }
+
+    /// The same storage, ending each signed-in session `lifetime` after its
+    /// sign-in.
+    #[must_use]
+    pub const fn with_session_lifetime(mut self, lifetime: Duration) -> Self {
+        self.session_lifetime = lifetime;
+        self
     }
 
     fn record_loaded(&self, id: &str) {
@@ -143,13 +255,21 @@ impl SharedSessionStorage {
         let now = OffsetDateTime::now_utc();
         let expired = Condition::any()
             .add(HttpSession::Column::Expires.lt(now))
-            .add(HttpSession::Column::Updated.lt(now - max_age));
+            .add(HttpSession::Column::Updated.lt(now - max_age))
+            .add(HttpSession::Column::SignedInAt.lte(signed_in_before(now, self.session_lifetime)));
         let rows = HttpSession::Entity::find()
             .filter(expired.clone())
             .all(&self.db)
             .await?;
         for row in rows {
             if let Err(error) = self.remove_stored_row(&row.id, Some((now, max_age))).await {
+                if is_sqlite_busy(self.db.get_database_backend(), &error) {
+                    // Contention with another writer that outlasted the busy
+                    // timeout. Every further row would wait as long again, so
+                    // stop here: the rest are still expired on the next sweep.
+                    warn!(%error, id = %row.id, "Database busy, will retry removing expired browser sessions on the next sweep");
+                    break;
+                }
                 error!(%error, id = %row.id, "Could not remove an expired browser session");
             }
         }
@@ -172,8 +292,17 @@ impl SharedSessionStorage {
         Ok(())
     }
 
-    fn row_is_expired(row: &HttpSession::Model, now: OffsetDateTime, max_age: Duration) -> bool {
-        row.expires.is_some_and(|expires| expires < now) || row.updated < now - max_age
+    fn row_is_expired(
+        row: &HttpSession::Model,
+        now: OffsetDateTime,
+        max_age: Duration,
+        lifetime: Duration,
+    ) -> bool {
+        row.expires.is_some_and(|expires| expires < now)
+            || row.updated < now - max_age
+            || row
+                .signed_in_at
+                .is_some_and(|at| session_ends_at(at, lifetime) <= now)
     }
 
     /// Removes one browser-session backing. The parent row serializes this with
@@ -184,6 +313,18 @@ impl SharedSessionStorage {
         session_id: &str,
         only_if_expired: Option<(OffsetDateTime, Duration)>,
     ) -> Result<(), WarpgateError> {
+        // The write lock taken below is only worth waiting for when there is
+        // a row to remove: after `rotate_session_id`, poem removes the old id,
+        // whose row is already gone. A row that disappears after this read is
+        // caught by the reads inside the transaction.
+        if self.db.get_database_backend() == DbBackend::Sqlite
+            && HttpSession::Entity::find_by_id(session_id.to_owned())
+                .one(&self.db)
+                .await?
+                .is_none()
+        {
+            return Ok(());
+        }
         let transaction = begin_write(&self.db).await?;
         let Some(initial) = HttpSession::Entity::find_by_id(session_id.to_owned())
             .one(&transaction)
@@ -209,7 +350,7 @@ impl SharedSessionStorage {
             return Ok(());
         };
         if let Some((now, max_age)) = only_if_expired
-            && !Self::row_is_expired(&current, now, max_age)
+            && !Self::row_is_expired(&current, now, max_age, self.session_lifetime)
         {
             transaction.commit().await?;
             return Ok(());
@@ -238,6 +379,19 @@ impl SharedSessionStorage {
             warpgate_core::user_sessions::settle(ended, &self.db).await;
         }
         Ok(())
+    }
+
+    /// Whether the user session `id` exists and has not ended. `None`, a
+    /// browser session naming no user session, is not open.
+    async fn login_is_open(&self, id: Option<UserSessionId>) -> poem::Result<bool> {
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        Ok(UserSession::Entity::find_by_id(id)
+            .one(&self.db)
+            .await
+            .map_err(InternalServerError)?
+            .is_some_and(|row| row.ended.is_none()))
     }
 
     fn user_session_id_of(entries: &BTreeMap<String, Value>) -> Option<UserSessionId> {
@@ -274,6 +428,11 @@ impl SharedSessionStorage {
     }
 }
 
+/// The latest sign-in time a session can have and still have ended by `now`.
+fn signed_in_before(now: OffsetDateTime, lifetime: Duration) -> OffsetDateTime {
+    now.saturating_sub(time::Duration::try_from(lifetime).unwrap_or(time::Duration::MAX))
+}
+
 impl SessionStorage for SharedSessionStorage {
     async fn load_session<'a>(
         &'a self,
@@ -294,8 +453,34 @@ impl SessionStorage for SharedSessionStorage {
             return Ok(None);
         }
 
-        let entries: BTreeMap<String, Value> =
+        let mut entries: BTreeMap<String, Value> =
             serde_json::from_str(&model.data).map_err(InternalServerError)?;
+        if is_signed_in(&entries) {
+            // A session signed in before its sign-in time was recorded takes
+            // the stored one (its user session's start), or else this load's.
+            let signed_in_at = match signed_in_at_of(&entries).or(model.signed_in_at) {
+                Some(at) => at,
+                None => OffsetDateTime::now_utc(),
+            };
+            if session_ends_at(signed_in_at, self.session_lifetime) <= OffsetDateTime::now_utc() {
+                // Past its fixed lifetime: loads as nothing, on every node,
+                // whatever its use. The sweep removes the row.
+                return Ok(None);
+            }
+            entries
+                .entry(HttpSession::SIGNED_IN_AT_DATA_KEY.to_owned())
+                .or_insert_with(|| Value::from(signed_in_at.unix_timestamp()));
+        }
+        if entries.contains_key(BOUND_AUTH_SESSION_KEY)
+            && !self
+                .login_is_open(Self::user_session_id_of(&entries))
+                .await?
+        {
+            // A target-host session counts only while the sign-in it was
+            // handed off from is open; once that ends it loads as nothing,
+            // on every node.
+            return Ok(None);
+        }
         self.record_loaded(session_id);
         Ok(Some(entries))
     }
@@ -326,7 +511,9 @@ impl SessionStorage for SharedSessionStorage {
             }
         };
 
+        let signed_in_at = signed_in_at_of(entries).filter(|_| is_signed_in(entries));
         let model = HttpSession::ActiveModel {
+            signed_in_at: Set(signed_in_at),
             id: Set(session_id.to_owned()),
             expires: Set(expires.map(|d| now + d)),
             data: Set(data),
@@ -374,6 +561,7 @@ impl SessionStorage for SharedSessionStorage {
                             HttpSession::Column::SsoProvider,
                             HttpSession::Column::SsoSubject,
                             HttpSession::Column::SsoSid,
+                            HttpSession::Column::SignedInAt,
                         ])
                         .to_owned(),
                 )
@@ -398,9 +586,10 @@ impl SessionStorage for SharedSessionStorage {
 mod tests {
     use sea_orm::Database;
     use uuid::Uuid;
-    use warpgate_common::UserId;
+    use warpgate_common_http::SessionAuthorization;
 
     use super::*;
+    use crate::test_db::{HOLD, TempDb, file_db};
 
     async fn storage() -> SharedSessionStorage {
         warpgate_db_entities::Parameters::set_config_migration_values(
@@ -409,6 +598,18 @@ mod tests {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         warpgate_db_migrations::migrate_database(&db).await.unwrap();
         SharedSessionStorage::new(db)
+    }
+
+    async fn file_storage(busy_timeout: Duration) -> (SharedSessionStorage, TempDb) {
+        let (db, temp) = file_db(busy_timeout).await;
+        (SharedSessionStorage::new(db), temp)
+    }
+
+    async fn hold_write_lock(
+        storage: &SharedSessionStorage,
+        hold: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::test_db::hold_write_lock(&storage.db, hold).await
     }
 
     fn entries(auth: &str) -> BTreeMap<String, Value> {
@@ -466,11 +667,17 @@ mod tests {
     #[tokio::test]
     async fn roundtrip_returns_entries_verbatim() {
         let s = storage().await;
-        s.update_session("id1", &entries("stamp"), Some(Duration::from_secs(3600)))
+        // Signed in, so carrying its sign-in time as a signed-in session does.
+        let mut stored = entries("stamp");
+        stored.insert(
+            HttpSession::SIGNED_IN_AT_DATA_KEY.to_owned(),
+            Value::from(OffsetDateTime::now_utc().unix_timestamp()),
+        );
+        s.update_session("id1", &stored, Some(Duration::from_secs(3600)))
             .await
             .unwrap();
         let loaded = s.load_session("id1").await.unwrap().unwrap();
-        assert_eq!(loaded, entries("stamp"));
+        assert_eq!(loaded, stored);
     }
 
     #[tokio::test]
@@ -512,6 +719,64 @@ mod tests {
         s.adopt_stored(Some("id1".into()), &session).await.unwrap();
 
         assert_eq!(session.status(), poem::session::SessionStatus::Purged);
+    }
+
+    const ALICE: UserId = UserId(Uuid::from_u128(1));
+    const BOB: UserId = UserId(Uuid::from_u128(2));
+
+    /// A browser session backing `id`, logged in as `user_id`.
+    fn logged_in(id: UserSessionId, user_id: UserId) -> Session {
+        let session = Session::default();
+        session.set(SESSION_ID_SESSION_KEY, id);
+        session.set_auth(SessionAuthorization::User {
+            user_id,
+            username: user_id.to_string(),
+        });
+        session
+    }
+
+    fn changed(before: &Session, after: &Session) -> bool {
+        LoginSnapshot::of(before).login_changed_to(&LoginSnapshot::of(after))
+    }
+
+    /// A stale cookie still logged in under a closed session, whose forwarded
+    /// login replaced that session and logged the replacement in: the login
+    /// existed before the hop, but it is a new one on a new session.
+    #[test]
+    fn a_forwarded_login_on_a_replaced_session_changes_the_login() {
+        let closed = UserSessionId(Uuid::new_v4());
+        let replacement = UserSessionId(Uuid::new_v4());
+        assert!(changed(
+            &logged_in(closed, ALICE),
+            &logged_in(replacement, ALICE)
+        ));
+    }
+
+    /// The same browser session, logged in as someone else by the step.
+    #[test]
+    fn a_forwarded_login_as_another_user_changes_the_login() {
+        let id = UserSessionId(Uuid::new_v4());
+        assert!(changed(&logged_in(id, ALICE), &logged_in(id, BOB)));
+    }
+
+    /// A first login, the only case upstream's own rule covers.
+    #[test]
+    fn a_forwarded_first_login_changes_the_login() {
+        let id = UserSessionId(Uuid::new_v4());
+        let session = Session::default();
+        session.set(SESSION_ID_SESSION_KEY, id);
+        assert!(changed(&session, &logged_in(id, ALICE)));
+    }
+
+    /// A step that left the login as it was, such as a state poll from a
+    /// logged-in browser, or one that left no login, changes nothing.
+    #[test]
+    fn a_forwarded_step_that_logged_no_one_in_changes_nothing() {
+        let id = UserSessionId(Uuid::new_v4());
+        assert!(!changed(&logged_in(id, ALICE), &logged_in(id, ALICE)));
+        let anonymous = Session::default();
+        anonymous.set(SESSION_ID_SESSION_KEY, id);
+        assert!(!changed(&anonymous, &anonymous));
     }
 
     #[tokio::test]
@@ -660,6 +925,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_waits_for_a_concurrent_writer() {
+        let (s, _temp) = file_storage(Duration::from_secs(30)).await;
+        let id = insert_user_session(&s).await;
+        let data = entries_for_user_session(id);
+        s.update_session("id1", &data, Some(Duration::from_secs(3600)))
+            .await
+            .unwrap();
+
+        let writer = hold_write_lock(&s, HOLD).await;
+        let started = Instant::now();
+        s.remove_session("id1").await.unwrap();
+        assert!(started.elapsed() >= HOLD / 2, "removal did not contend");
+        writer.await.unwrap();
+
+        assert!(s.load_session("id1").await.unwrap().is_none());
+        assert!(
+            UserSession::Entity::find_by_id(id)
+                .one(&s.db)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_absent_id_does_not_wait_for_a_concurrent_writer() {
+        let (s, _temp) = file_storage(Duration::from_secs(30)).await;
+
+        let writer = hold_write_lock(&s, HOLD).await;
+        let started = Instant::now();
+        s.remove_session("absent").await.unwrap();
+        let elapsed = started.elapsed();
+        writer.await.unwrap();
+
+        assert!(elapsed < HOLD / 2, "removal waited {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn gc_waits_for_a_concurrent_writer() {
+        let (s, _temp) = file_storage(Duration::from_secs(30)).await;
+        HttpSession::Entity::insert(expired_row("orphan"))
+            .exec(&s.db)
+            .await
+            .unwrap();
+        let id = insert_user_session(&s).await;
+        let mut backed = expired_row("backed");
+        backed.user_session_id = Set(Some(id));
+        HttpSession::Entity::insert(backed)
+            .exec(&s.db)
+            .await
+            .unwrap();
+
+        let writer = hold_write_lock(&s, HOLD).await;
+        let started = Instant::now();
+        s.gc(Duration::from_secs(86400)).await.unwrap();
+        let elapsed = started.elapsed();
+        writer.await.unwrap();
+
+        for id in ["orphan", "backed"] {
+            assert!(
+                HttpSession::Entity::find_by_id(id.to_string())
+                    .one(&s.db)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{id} survived GC"
+            );
+        }
+        assert!(elapsed >= HOLD / 2, "GC did not contend");
+        assert!(
+            UserSession::Entity::find_by_id(id)
+                .one(&s.db)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_stops_at_the_first_busy_row() {
+        // The lock is held for longer than three removals would take to time
+        // out one after another.
+        const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
+        let (s, _temp) = file_storage(BUSY_TIMEOUT).await;
+        for id in ["a", "b", "c"] {
+            HttpSession::Entity::insert(expired_row(id))
+                .exec(&s.db)
+                .await
+                .unwrap();
+        }
+
+        let writer = hold_write_lock(&s, BUSY_TIMEOUT * 5).await;
+        let started = Instant::now();
+        s.gc(Duration::from_secs(86400)).await.unwrap();
+        let elapsed = started.elapsed();
+        writer.await.unwrap();
+
+        assert!(
+            elapsed < BUSY_TIMEOUT * 2,
+            "GC kept going after a busy row: {elapsed:?}"
+        );
+        for id in ["a", "b", "c"] {
+            assert!(
+                HttpSession::Entity::find_by_id(id.to_string())
+                    .one(&s.db)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{id} removed while the database was busy"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn contention_past_the_busy_timeout_is_reported_as_busy() {
+        let (s, _temp) = file_storage(Duration::ZERO).await;
+        s.update_session("id1", &entries("a"), Some(Duration::from_secs(3600)))
+            .await
+            .unwrap();
+
+        let writer = hold_write_lock(&s, HOLD).await;
+        let error = s.remove_stored_row("id1", None).await.unwrap_err();
+        writer.await.unwrap();
+
+        assert!(
+            is_sqlite_busy(s.db.get_database_backend(), &error),
+            "{error}"
+        );
+        assert!(!is_sqlite_busy(
+            s.db.get_database_backend(),
+            &WarpgateError::SessionEnd
+        ));
+    }
+
+    #[tokio::test]
     async fn gc_age_fallback_sweeps_stale_null_expires() {
         let s = storage().await;
         let stale = OffsetDateTime::now_utc() - Duration::from_secs(3600);
@@ -686,5 +1090,115 @@ mod tests {
         assert!(s.load_session("stale").await.unwrap().is_none());
         // Recently written → kept.
         assert!(s.load_session("fresh").await.unwrap().is_some());
+    }
+
+    const LIFETIME: Duration = Duration::from_secs(3600);
+
+    /// Signed-in entries whose sign-in was `ago` before now.
+    fn signed_in_entries(ago: Duration) -> BTreeMap<String, Value> {
+        let mut m = entries("user");
+        let at = OffsetDateTime::now_utc() - ago;
+        m.insert(
+            HttpSession::SIGNED_IN_AT_DATA_KEY.to_owned(),
+            Value::from(at.unix_timestamp()),
+        );
+        m
+    }
+
+    /// A session in use every minute (each use writes it back, renewing
+    /// `updated`) still ends a fixed time after its sign-in: just inside the
+    /// lifetime it loads; just past it, though written a moment ago, it loads
+    /// as nothing and the sweep removes it.
+    #[tokio::test]
+    async fn a_session_in_constant_use_ends_at_its_lifetime() {
+        let s = storage().await.with_session_lifetime(LIFETIME);
+
+        let inside = signed_in_entries(LIFETIME - Duration::from_secs(60));
+        s.update_session("inside", &inside, None).await.unwrap();
+        assert!(s.load_session("inside").await.unwrap().is_some());
+
+        let past = signed_in_entries(LIFETIME + Duration::from_secs(1));
+        s.update_session("past", &past, None).await.unwrap();
+        assert!(s.load_session("past").await.unwrap().is_none());
+        // Written a moment ago, so the idle limit keeps it; the lifetime
+        // does not.
+        s.update_session("past", &past, None).await.unwrap();
+        s.gc(Duration::from_secs(86400)).await.unwrap();
+        assert!(
+            HttpSession::Entity::find_by_id("past".to_owned())
+                .one(&s.db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            HttpSession::Entity::find_by_id("inside".to_owned())
+                .one(&s.db)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// The sign-in time is stored with the session: a node started later
+    /// (another storage over the same database) refuses it as well.
+    #[tokio::test]
+    async fn the_lifetime_holds_across_a_restart() {
+        let s = storage().await.with_session_lifetime(LIFETIME);
+        let past = signed_in_entries(LIFETIME + Duration::from_secs(1));
+        s.update_session("past", &past, None).await.unwrap();
+        let row = HttpSession::Entity::find_by_id("past".to_owned())
+            .one(&s.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.signed_in_at.is_some());
+
+        let restarted = SharedSessionStorage::new(s.db.clone()).with_session_lifetime(LIFETIME);
+        assert!(restarted.load_session("past").await.unwrap().is_none());
+    }
+
+    /// A session stored before its sign-in time was kept in its data takes
+    /// the stored column's (the migration fills it from the user session's
+    /// start); one with neither starts its lifetime at this load.
+    #[tokio::test]
+    async fn a_session_without_a_recorded_sign_in_time() {
+        let s = storage().await.with_session_lifetime(LIFETIME);
+        let now = OffsetDateTime::now_utc();
+        let legacy = |id: &str, signed_in_at: Option<OffsetDateTime>| HttpSession::ActiveModel {
+            id: Set(id.to_owned()),
+            expires: Set(None),
+            data: Set(serde_json::to_string(&entries("user")).unwrap()),
+            updated: Set(now),
+            user_session_id: Set(None),
+            signed_in_at: Set(signed_in_at),
+            ..Default::default()
+        };
+        HttpSession::Entity::insert(legacy("old", Some(now - LIFETIME * 2)))
+            .exec_without_returning(&s.db)
+            .await
+            .unwrap();
+        HttpSession::Entity::insert(legacy("unknown", None))
+            .exec_without_returning(&s.db)
+            .await
+            .unwrap();
+
+        assert!(s.load_session("old").await.unwrap().is_none());
+        let loaded = s.load_session("unknown").await.unwrap().unwrap();
+        let stamped = signed_in_at_of(&loaded).expect("stamped at load");
+        assert!((now - stamped).whole_seconds().abs() <= 5);
+    }
+
+    /// A session that never signed in has no lifetime to end.
+    #[tokio::test]
+    async fn a_session_not_signed_in_has_no_lifetime() {
+        let s = storage()
+            .await
+            .with_session_lifetime(Duration::from_secs(1));
+        let mut anonymous = BTreeMap::new();
+        anonymous.insert("touched_at".to_owned(), Value::from(0));
+        s.update_session("anon", &anonymous, None).await.unwrap();
+        let loaded = s.load_session("anon").await.unwrap().unwrap();
+        assert!(signed_in_at_of(&loaded).is_none());
     }
 }

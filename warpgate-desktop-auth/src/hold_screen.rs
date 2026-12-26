@@ -197,6 +197,8 @@ where
 
         let awaiting_web = matches!(prompt, AuthPrompt::WebApproval { .. });
         if let AuthPrompt::WebApproval { url, .. } = &prompt {
+            // The login deadline is shorter than this wait on a person
+            state.lock().await.awaiting_web_approval(*TIMEOUT);
             painter.present_web_approval_url(url.as_deref()).await?;
         }
 

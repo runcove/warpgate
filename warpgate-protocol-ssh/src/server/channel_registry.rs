@@ -11,12 +11,11 @@
 use std::collections::HashMap;
 
 use russh::ChannelOpenFailure;
-use russh::server::ChannelOpenHandle;
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 use warpgate_core::recordings::ConnectionRecorder;
 
-use super::session::TrafficRecording;
+use super::russh_handler::ClientOpenReply;
 use crate::RCEvent;
 use crate::channel_audit::ChannelAudit;
 use crate::common::{PtyRequest, ServerChannelId};
@@ -70,9 +69,11 @@ impl PendingOpen {
 struct ClientOpen {
     /// Dropping the handle refuses the open, so removing the channel is
     /// enough to refuse the client
-    handle: ChannelOpenHandle,
-    /// Set for port forwards. The recording starts when the target accepts
-    recording: Option<TrafficRecording>,
+    handle: ClientOpenReply,
+    /// Set for port forwards: the recorder started before the open went to the
+    /// target (`None` inside when recording is off). It must be taken before the
+    /// open is accepted
+    recording: Option<Option<ConnectionRecorder>>,
 }
 
 /// A deferred target-side event and its outbound slot
@@ -94,6 +95,9 @@ pub struct Channel {
     /// an OpenSSH ControlMaster closes on EOF and would miss it (#2872).
     awaits_exit: bool,
     held_eof: bool,
+    /// A session channel that has had no shell, exec or subsystem request yet,
+    /// so nothing it carries can be recorded.
+    awaits_request: bool,
 }
 
 impl Channel {
@@ -114,22 +118,51 @@ impl Channel {
             traffic_recorder: None,
             awaits_exit,
             held_eof: false,
+            awaits_request: awaits_exit,
         }
+    }
+
+    /// Whether a session channel has had no shell, exec or subsystem request yet.
+    pub const fn awaits_request(&self) -> bool {
+        self.awaits_request
+    }
+
+    /// The channel's shell, exec or subsystem request has arrived.
+    pub const fn request_made(&mut self) {
+        self.awaits_request = false;
     }
 
     pub async fn record_input(&mut self, data: &[u8]) -> anyhow::Result<()> {
         self.audit.on_input(data).await?;
-        if let Some(recorder) = self.traffic_recorder.as_mut() {
-            recorder.write_tx(data).await?;
+        if let Some(recorder) = self.traffic_recorder.as_mut()
+            && let Err(error) = recorder.write_tx(data).await
+        {
+            self.traffic_write_failed(error)?;
         }
         Ok(())
     }
 
     pub async fn record_output(&mut self, data: &[u8]) -> anyhow::Result<()> {
         self.audit.on_output(data).await?;
-        if let Some(recorder) = self.traffic_recorder.as_mut() {
-            recorder.write_rx(data).await?;
+        if let Some(recorder) = self.traffic_recorder.as_mut()
+            && let Err(error) = recorder.write_rx(data).await
+        {
+            self.traffic_write_failed(error)?;
         }
+        Ok(())
+    }
+
+    /// A forward's traffic recording failed a write. The failure is reported once
+    /// with the pinned line; it is returned, closing the session, only when
+    /// unrecorded sessions are refused. Otherwise the forward goes on unrecorded.
+    fn traffic_write_failed(&mut self, error: anyhow::Error) -> anyhow::Result<()> {
+        let Some(recorder) = self.traffic_recorder.as_ref() else {
+            return Ok(());
+        };
+        if recorder.write_failed(&error) {
+            return Err(error);
+        }
+        self.traffic_recorder = None;
         Ok(())
     }
 
@@ -245,8 +278,8 @@ impl ChannelRegistry {
         &mut self,
         server_id: ServerChannelId,
         session: bool,
-        handle: ChannelOpenHandle,
-        recording: Option<TrafficRecording>,
+        handle: ClientOpenReply,
+        recording: Option<Option<ConnectionRecorder>>,
     ) -> Uuid {
         let uuid = Uuid::new_v4();
         let open = PendingOpen::Client(Box::new(ClientOpen { handle, recording }));
@@ -264,7 +297,7 @@ impl ChannelRegistry {
             .or_insert_with(|| Channel::new(id, None, false, PendingOpen::Server));
     }
 
-    pub fn take_pending_recording(&mut self, id: Uuid) -> Option<TrafficRecording> {
+    pub fn take_pending_recording(&mut self, id: Uuid) -> Option<Option<ConnectionRecorder>> {
         match &mut self.channels.get_mut(&id)?.state {
             ChannelState::Opening {
                 open: PendingOpen::Client(open),
@@ -370,6 +403,17 @@ impl ChannelRegistry {
     /// Number of client-initiated opens the target has not answered
     pub fn pending_client_opens(&self) -> usize {
         self.channels.values().filter(|c| c.awaits_target()).count()
+    }
+
+    /// A session channel the client opened and the target confirmed, without
+    /// a russh open handle (tests cannot make one)
+    #[cfg(test)]
+    pub fn insert_open_session(&mut self, server_id: ServerChannelId) -> Uuid {
+        let uuid = Uuid::new_v4();
+        let mut channel = Channel::new(uuid, Some(server_id), true, PendingOpen::Server);
+        channel.state = ChannelState::Open { pty: false };
+        self.channels.insert(uuid, channel);
+        uuid
     }
 }
 

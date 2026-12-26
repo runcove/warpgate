@@ -69,6 +69,7 @@ impl WebSshClientManager {
         let session = Arc::new(WebSshSession::new(
             session_id,
             user_id,
+            username.clone(),
             target_name.clone(),
             target_kind,
             server_handle,

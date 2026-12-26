@@ -11,13 +11,15 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tracing::{debug, info};
 use url::Url;
+use uuid::Uuid;
 
 use super::{
     ApprovalKind, AuthCredential, CredentialKind, CredentialPolicy, CredentialPolicyResponse,
-    StoredCredential, ValidCredential,
+    StoredCredential, StoredCredentialKind, ValidCredential,
 };
 use crate::helpers::logging::format_related_ids;
 use crate::helpers::net::PreAuth;
+use crate::helpers::username::username_key;
 use crate::{Protocol, User, UserId, UserSessionId, WarpgateError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +211,8 @@ impl WebApprovalIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WebApprovalMatchKey {
+    // compared by equality; not in the digest, a stored row has it in a column
+    user_id: UserId,
     // compared by "scope is narrower", so it cannot be a part of the digest
     scope: WebApprovalScopeKey,
     // compared by equality
@@ -221,11 +225,12 @@ impl WebApprovalMatchKey {
         kind: ApprovalKind,
         remote_ip: IpAddr,
         protocol: Protocol,
-        username: &str,
+        user: &AuthStateUserInfo,
         target_name: &str,
         remember_by: &RememberApprovalBy,
     ) -> Option<Self> {
         Some(Self {
+            user_id: user.id,
             scope: if target_name.is_empty() {
                 // currenrly, only the SSH menu can do this
                 WebApprovalScopeKey::Untargeted
@@ -236,10 +241,14 @@ impl WebApprovalMatchKey {
                 kind,
                 remote_ip,
                 protocol,
-                username: username.to_lowercase(),
+                username: username_key(&user.username),
                 other_credentials: remember_by.credentials()?.clone(),
             },
         })
+    }
+
+    pub const fn user_id(&self) -> UserId {
+        self.user_id
     }
 
     pub const fn identity(&self) -> &WebApprovalIdentity {
@@ -274,10 +283,39 @@ pub struct AuthState {
     last_result: Option<AuthResult>,
     state_change_signal: broadcast::Sender<AuthResult>,
     authenticated_event_emitted: bool,
-    /// The connection's unauthenticated phase. The first valid credential ends
-    /// it. `None` for sessions that are not a single connection
+    /// The connection's unauthenticated phase, to extend it for an approval
+    /// wait. No credential ends it, not even the last one: the protocol may
+    /// still ask for more (a step-up), so it ends when the session gets its
+    /// user. `None` for sessions that are not a single connection
     pre_auth: Option<PreAuth>,
+    /// True when a step-up gate has decided the current credentials are
+    /// insufficient and a `WebUserApproval` must arrive before `verify()`
+    /// reports `Accepted`. Without this flag the browser's
+    /// `/api/auth/state/:id` poll would see `Accepted` (because the pubkey
+    /// already validated) and the UI would hide the Authorize button.
+    /// Cleared in `add_web_user_approval` when one lands.
+    pending_step_up: bool,
+    /// True when the `WebUserApproval` in `valid_credentials` was not collected
+    /// by this attempt at all, but injected by the grace-period bypass from an
+    /// approval remembered for an *earlier* attempt
+    /// (`Services::try_web_approval_bypass`). Such an approval proves nothing
+    /// about SSO freshness, so the SSH step-up gate must neither treat it as
+    /// satisfying the gate nor stamp `last_sso_at` from it - otherwise chained
+    /// reconnects inside the grace window slide the step-up window forward
+    /// forever with no SSO handshake ever happening.
+    /// Cleared again by a real `add_web_user_approval`.
+    web_approval_from_grace_bypass: bool,
+    /// The SSO stamp of the web session that gave the `WebUserApproval`, when
+    /// that session was the same user's and had one. The SSH step-up gate
+    /// accepts the approval as a fresh SSO handshake only if this is within
+    /// the step-up interval, and stamps the key with this time, never with the
+    /// time of the approval. `None` for an approval from a session without a
+    /// stamp (e.g. a password-only one), however recent.
+    web_approval_sso_at: Option<OffsetDateTime>,
 }
+
+/// Time to end an expired approval wait in the protocol's own way
+const APPROVAL_WAIT_MARGIN: Duration = Duration::from_secs(30);
 
 fn generate_identification_string() -> String {
     let mut s = String::new();
@@ -315,6 +353,9 @@ impl AuthState {
             state_change_signal,
             authenticated_event_emitted: false,
             pre_auth,
+            pending_step_up: false,
+            web_approval_from_grace_bypass: false,
+            web_approval_sso_at: None,
         };
         this.maybe_update_verification_state();
         this
@@ -360,7 +401,7 @@ impl AuthState {
                 ApprovalKind::User,
                 ip,
                 self.protocol,
-                &self.user_info.username,
+                &self.user_info,
                 &self.target_name,
                 &self.remembered_by(),
             )
@@ -375,21 +416,63 @@ impl AuthState {
         &self.identification_string
     }
 
+    /// Mark this state as requiring a `WebUserApproval` step-up. The SSH
+    /// handler calls this when `step_up_interval.ssh` is set and the matched
+    /// pubkey's `last_sso_at` is stale. After this flag is set, `verify()`
+    /// reports `Need({WebUserApproval})` until a real one arrives - which is
+    /// what the browser approve UI and the pending-request listing both key
+    /// off. Fires the state-change signal so listening UIs get the new status.
+    pub fn require_step_up(&mut self) {
+        if !self.pending_step_up {
+            self.pending_step_up = true;
+            self.maybe_update_verification_state();
+        }
+    }
+
+    /// Whether a step-up gate has fired on this state and is still waiting for
+    /// its `WebUserApproval`.
+    ///
+    /// A step-up `Need` means "prove *this* credential just did a fresh SSO
+    /// handshake". It is deliberately distinguishable from a policy-raised
+    /// `Need(WebUserApproval)` so that the web-approval grace-period bypass
+    /// (`Services::try_web_approval_bypass`) can refuse to satisfy it from a
+    /// remembered approval on another session - which would defeat the
+    /// per-credential freshness guarantee the gate exists to provide.
+    #[must_use]
+    pub const fn is_step_up_pending(&self) -> bool {
+        self.pending_step_up
+    }
+
+    /// The row ids of the stored public keys validated so far in this
+    /// attempt. The SSH step-up gate reads and stamps `last_sso_at` on the
+    /// matched row; more than one id is unexpected and the gate treats it
+    /// as stale.
+    #[must_use]
+    pub fn matched_public_key_ids(&self) -> Vec<Uuid> {
+        self.valid_credentials
+            .iter()
+            .filter_map(ValidCredential::stored)
+            .filter(|stored| stored.kind() == StoredCredentialKind::PublicKey)
+            .map(StoredCredential::id)
+            .collect()
+    }
+
     /// Runs `validate` on the credential and records it only if it passes.
     /// This is the sole path for adding a credential that requires validation,
     /// so a credential in `valid_credentials` is validated by construction.
     ///
-    /// validate() should return None for rejected credentials
+    /// validate() is given the id of the account this attempt is for, and
+    /// should return None for rejected credentials
     pub async fn submit_credential<F, Fut>(
         &mut self,
         credential: AuthCredential,
         validate: F,
     ) -> Result<SubmitOutcome, WarpgateError>
     where
-        F: FnOnce(String, AuthCredential) -> Fut,
+        F: FnOnce(UserId, AuthCredential) -> Fut,
         Fut: Future<Output = Result<Option<StoredCredential>, WarpgateError>>,
     {
-        if let Some(stored) = validate(self.user_info.username.clone(), credential.clone()).await? {
+        if let Some(stored) = validate(self.user_info.id, credential.clone()).await? {
             Ok(SubmitOutcome::Valid(
                 self.add_valid_credential(ValidCredential::Stored(stored)),
             ))
@@ -401,24 +484,85 @@ impl AuthState {
 
     /// Records a web user approval. Unlike other credential kinds, the act of
     /// approval is itself the validation, so there is nothing to check.
+    ///
+    /// This is the *real* approval path - a human just approved this attempt -
+    /// so it also clears the step-up flag and any earlier bypass marking.
+    ///
+    /// Carries no SSO stamp, so it never satisfies a step-up gate on its own;
+    /// see [`Self::add_web_user_approval_with_sso_at`].
     pub fn add_web_user_approval(&mut self) -> AuthResult {
+        self.add_web_user_approval_with_sso_at(None)
+    }
+
+    /// Like [`Self::add_web_user_approval`], for an approval given from a web
+    /// session whose own SSO stamp is `sso_at` (`None` if it has none or is
+    /// another user's).
+    pub fn add_web_user_approval_with_sso_at(
+        &mut self,
+        sso_at: Option<OffsetDateTime>,
+    ) -> AuthResult {
+        self.pending_step_up = false;
+        self.web_approval_from_grace_bypass = false;
+        self.web_approval_sso_at = sso_at;
         self.add_valid_credential(ValidCredential::WebUserApproval)
+    }
+
+    /// The SSO stamp of the web session that approved this attempt, if any.
+    #[must_use]
+    pub const fn web_approval_sso_at(&self) -> Option<OffsetDateTime> {
+        self.web_approval_sso_at
     }
 
     fn add_valid_credential(&mut self, credential: ValidCredential) -> AuthResult {
         self.valid_credentials.push(credential);
-        if let Some(pre_auth) = &self.pre_auth {
-            pre_auth.credential_accepted();
-        }
         self.maybe_update_verification_state()
     }
 
     /// Gives the user `window` to approve the login out of band before the
-    /// connection is closed as unauthenticated
+    /// connection is closed as unauthenticated, within the limits of
+    /// [`PreAuth::awaiting_approval`]. Every protocol calls it when it starts
+    /// to wait for the approval: an earlier factor does not end the deadline.
+    /// The deadline falls `APPROVAL_WAIT_MARGIN` after the window, so that
+    /// the protocol's own timeout can still tell the client
     pub fn awaiting_web_approval(&self, window: Duration) {
         if let Some(pre_auth) = &self.pre_auth {
-            pre_auth.awaiting_approval(window);
+            pre_auth.awaiting_approval(window + APPROVAL_WAIT_MARGIN);
         }
+    }
+
+    /// Records a web user approval that came from the grace-period bypass
+    /// rather than from a human approving *this* attempt.
+    ///
+    /// Behaves exactly like [`Self::add_web_user_approval`] for policy
+    /// purposes - the credential is present and the policy is satisfied - but
+    /// marks the state so the SSH step-up gate can tell the two apart. See
+    /// [`Self::web_approval_from_grace_bypass`].
+    pub fn add_web_user_approval_via_grace_bypass(&mut self) -> AuthResult {
+        self.web_approval_from_grace_bypass = true;
+        self.web_approval_sso_at = None;
+        self.add_valid_credential(ValidCredential::WebUserApproval)
+    }
+
+    /// Whether the `WebUserApproval` credential on this state (if any) was
+    /// injected by the grace-period bypass instead of being collected by this
+    /// attempt.
+    ///
+    /// The SSH step-up gate reads this to refuse to count a bypassed approval
+    /// as a fresh SSO handshake: it neither satisfies the freshness gate nor
+    /// stamps `last_sso_at`.
+    #[must_use]
+    pub const fn web_approval_from_grace_bypass(&self) -> bool {
+        self.web_approval_from_grace_bypass
+    }
+
+    /// Whether a web approval collected by *this* attempt is present, as
+    /// opposed to none or only one injected by the grace-period bypass.
+    #[must_use]
+    pub fn has_real_web_approval(&self) -> bool {
+        !self.web_approval_from_grace_bypass
+            && self
+                .valid_credentials
+                .contains(&ValidCredential::WebUserApproval)
     }
 
     pub fn reject(&mut self) {
@@ -437,7 +581,10 @@ impl AuthState {
         self.state_change_signal.subscribe()
     }
 
-    fn valid_credential_kinds(&self) -> HashSet<CredentialKind> {
+    /// The set of credential kinds that have been validated so far during
+    /// this auth attempt.
+    #[must_use]
+    pub fn valid_credential_kinds(&self) -> HashSet<CredentialKind> {
         self.valid_credentials
             .iter()
             .map(ValidCredential::kind)
@@ -523,6 +670,13 @@ impl AuthState {
     fn current_verification_state(&self) -> AuthResult {
         if self.force_rejected {
             return AuthResult::Rejected;
+        }
+        if self.pending_step_up && !self.has_real_web_approval() {
+            // A step-up gate has fired but no real WebUserApproval has landed
+            // yet. Short-circuit the policy so the browser's approve page
+            // renders the Authorize button and the approval wakes the SSH
+            // session.
+            return AuthResult::Need(HashSet::from([CredentialKind::WebUserApproval]));
         }
         match self
             .policy
@@ -707,7 +861,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_valid_credential_ends_the_pre_auth_phase() {
+    async fn a_missing_second_factor_keeps_the_connection_counted() {
         let pre_auth = PreAuth::for_test();
         let mut state = make_connection_state(
             &[CredentialKind::Password, CredentialKind::Totp],
@@ -726,7 +880,22 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome.result(), AuthResult::Need(_)));
-        assert!(pre_auth.is_over());
+        assert!(!pre_auth.is_over());
+    }
+
+    /// SSH can still ask for a step-up once the policy is satisfied, so the
+    /// phase ends when the session gets its user, not here.
+    #[tokio::test]
+    async fn a_satisfied_policy_alone_does_not_end_the_pre_auth_phase() {
+        let pre_auth = PreAuth::for_test();
+        let mut state = make_connection_state(&[CredentialKind::Password], Some(pre_auth.clone()));
+
+        let outcome = state
+            .submit_credential(password(), |_, _| async { Ok(Some(stored_credential(1))) })
+            .await
+            .unwrap();
+        assert!(matches!(outcome.result(), AuthResult::Accepted { .. }));
+        assert!(!pre_auth.is_over());
     }
 
     #[tokio::test]
@@ -802,5 +971,98 @@ mod tests {
             rx.recv().await.unwrap(),
             AuthResult::Accepted { .. }
         ));
+    }
+
+    #[test]
+    fn unit_require_step_up_overrides_accepted_verdict() {
+        // Without the override, a policy-satisfied state verifies as Accepted
+        // and the browser approve page hides the Authorize button. With
+        // require_step_up() the verdict flips to Need(WebUserApproval) until
+        // one lands, which is the contract the approve flow relies on.
+        let mut state = make_state(&[CredentialKind::WebUserApproval]);
+        let _ = state.add_web_user_approval();
+        assert!(matches!(state.verify(), AuthResult::Accepted { .. }));
+
+        // A fresh state on the same policy, gated by a step-up.
+        let mut state = make_state(&[CredentialKind::WebUserApproval]);
+        state.require_step_up();
+        assert!(state.is_step_up_pending());
+        let AuthResult::Need(needed) = state.verify() else {
+            panic!("expected Need");
+        };
+        assert!(needed.contains(&CredentialKind::WebUserApproval));
+
+        let _ = state.add_web_user_approval();
+        assert!(!state.is_step_up_pending());
+        assert!(
+            matches!(state.verify(), AuthResult::Accepted { .. }),
+            "WebUserApproval must clear the step-up flag"
+        );
+    }
+
+    /// An approval injected by the grace-period bypass is not a fresh SSO: it
+    /// cannot satisfy a pending step-up, and it is reported as bypassed so the
+    /// gate neither passes on it nor stamps from it.
+    #[test]
+    fn unit_bypassed_approval_does_not_satisfy_a_pending_step_up() {
+        let mut state = make_state(&[CredentialKind::WebUserApproval]);
+        let _ = state.add_web_user_approval_via_grace_bypass();
+        assert!(state.web_approval_from_grace_bypass());
+        assert!(!state.has_real_web_approval());
+        // For the policy alone, a bypassed approval still counts.
+        assert!(matches!(state.verify(), AuthResult::Accepted { .. }));
+
+        state.require_step_up();
+        assert!(matches!(state.verify(), AuthResult::Need(_)));
+
+        let _ = state.add_web_user_approval();
+        assert!(!state.web_approval_from_grace_bypass());
+        assert!(state.has_real_web_approval());
+        assert!(matches!(state.verify(), AuthResult::Accepted { .. }));
+    }
+
+    /// An approval carries the approving session's SSO stamp, or none; a plain
+    /// approval, a bypass and a later real approval each reset it.
+    #[test]
+    fn unit_web_approval_carries_the_approving_sessions_sso_stamp() {
+        let at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let mut state = make_state(&[CredentialKind::WebUserApproval]);
+        assert_eq!(state.web_approval_sso_at(), None);
+
+        let _ = state.add_web_user_approval_with_sso_at(Some(at));
+        assert_eq!(state.web_approval_sso_at(), Some(at));
+        assert!(state.has_real_web_approval());
+
+        let _ = state.add_web_user_approval();
+        assert_eq!(state.web_approval_sso_at(), None);
+
+        let _ = state.add_web_user_approval_with_sso_at(Some(at));
+        let _ = state.add_web_user_approval_via_grace_bypass();
+        assert_eq!(state.web_approval_sso_at(), None);
+    }
+
+    /// The gate addresses the exact public-key row that matched, which now
+    /// comes from upstream's `StoredCredential` rather than a copy of ours.
+    #[tokio::test]
+    async fn unit_matched_public_key_ids_lists_only_public_key_rows() {
+        let mut state = make_state(&[CredentialKind::Password, CredentialKind::PublicKey]);
+        let key_row = Uuid::new_v4();
+        let _ = state
+            .submit_credential(password(), |_, _| async { Ok(Some(stored_credential(1))) })
+            .await
+            .unwrap();
+        assert!(state.matched_public_key_ids().is_empty());
+
+        let _ = state
+            .submit_credential(password(), move |_, _| async move {
+                Ok(Some(StoredCredential::new(
+                    StoredCredentialKind::PublicKey,
+                    key_row,
+                    StoredCredentialFingerprint::of_stored_verifier([2; 32].as_slice()),
+                )))
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.matched_public_key_ids(), vec![key_row]);
     }
 }

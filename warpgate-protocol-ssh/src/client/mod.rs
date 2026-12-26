@@ -1,5 +1,6 @@
 mod certificate;
 mod channel_direct_tcpip;
+mod channel_pump;
 mod channel_session;
 mod error;
 mod handler;
@@ -25,9 +26,11 @@ use tokio::sync::mpsc::{
 };
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::*;
 use uuid::Uuid;
 use warpgate_aws::AwsError;
+use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::{
     FromTargetOptions, PostQuantumService, SSHTargetAuth, SshCryptoLevel, TargetId,
     TargetSSHOptions, UserFacingReason, UserSessionId, WarpgateError, io_connect_reason,
@@ -225,6 +228,8 @@ pub async fn resolve_approved_ssh_chain(
 pub enum RCEvent {
     State(RCState),
     Output(Uuid, Bytes),
+    /// The target opened the channel, so input for it is now being written.
+    Opened(Uuid),
     Eof(Uuid),
     Close(Uuid),
     Error(SshClientError),
@@ -273,6 +278,8 @@ impl RCEvent {
             | Self::Error(_)
             | Self::ConnectionError(_)
             | Self::HopConnected
+            // Handled at once: it must not wait for the open it reports.
+            | Self::Opened(_)
             | Self::Done
             | Self::HostKeyReceived(..)
             | Self::HostKeyUnknown(..)
@@ -353,11 +360,49 @@ struct Connector {
     requested_by: Option<String>,
 }
 
+/// How the session reaches one channel's operation loop.
+struct ChannelPipe {
+    /// Operations, applied to the target in the order they arrive.
+    ops: UnboundedSender<ChannelOperation>,
+    /// Cancelled to end the channel without waiting for earlier operations.
+    abort: CancellationToken,
+}
+
+impl ChannelPipe {
+    fn new() -> (Self, UnboundedReceiver<ChannelOperation>, CancellationToken) {
+        let (ops, ops_rx) = unbounded_channel();
+        let abort = CancellationToken::new();
+        (
+            Self {
+                ops,
+                abort: abort.clone(),
+            },
+            ops_rx,
+            abort,
+        )
+    }
+}
+
+/// Holds `op` until the target connection is up. A channel closed or aborted
+/// before then is never opened at the target: its queued operations, an exec
+/// or shell request among them, are dropped rather than replayed.
+pub(crate) fn queue_channel_op(
+    pending: &mut Vec<(Uuid, ChannelOperation)>,
+    channel_id: Uuid,
+    op: ChannelOperation,
+) {
+    if matches!(op, ChannelOperation::Close | ChannelOperation::Abort) {
+        pending.retain(|(queued, _)| *queued != channel_id);
+    } else {
+        pending.push((channel_id, op));
+    }
+}
+
 pub struct RemoteClient {
     id: UserSessionId,
     tx: Sender<RCEvent>,
     session: Option<Arc<Handle<ClientHandler>>>,
-    channel_pipes: Arc<Mutex<HashMap<Uuid, UnboundedSender<ChannelOperation>>>>,
+    channel_pipes: Arc<Mutex<HashMap<Uuid, ChannelPipe>>>,
     pending_ops: Vec<(Uuid, ChannelOperation)>,
     pending_forwards: Vec<(String, u32)>,
     pending_streamlocal_forwards: Vec<String>,
@@ -371,6 +416,11 @@ pub struct RemoteClient {
     services: Services,
 }
 
+/// How many events the queue toward the client holds. It counts events, not
+/// bytes: target output is queued in pieces of at most
+/// [`channel_pump::TARGET_OUTPUT_PIECE`] bytes to bound what it holds.
+const EVENT_QUEUE_CAPACITY: usize = 1024;
+
 pub struct RemoteClientHandles {
     pub event_rx: Receiver<RCEvent>,
     pub command_tx: UnboundedSender<(RCCommand, Option<RCCommandReply>)>,
@@ -379,7 +429,7 @@ pub struct RemoteClientHandles {
 
 impl RemoteClient {
     pub fn create(id: UserSessionId, services: Services) -> io::Result<RemoteClientHandles> {
-        let (event_tx, event_rx) = channel(1024);
+        let (event_tx, event_rx) = channel(EVENT_QUEUE_CAPACITY);
         let (command_tx, mut command_rx) = unbounded_channel();
         let (abort_tx, abort_rx) = unbounded_channel();
 
@@ -478,7 +528,13 @@ impl RemoteClient {
         reply: &mut Option<RCCommandReply>,
     ) -> Result<(), SshClientError> {
         if self.state != RCState::Connected {
-            self.pending_ops.push((channel_id, op));
+            let aborted = matches!(op, ChannelOperation::Abort);
+            queue_channel_op(&mut self.pending_ops, channel_id, op);
+            if aborted {
+                // The channel never reaches the target: its client is told
+                // it is closed, as it would be by the target.
+                let _ = self.tx.send(RCEvent::Close(channel_id)).await;
+            }
             return Ok(());
         }
 
@@ -501,8 +557,12 @@ impl RemoteClient {
             }
             op => {
                 let mut channel_pipes = self.channel_pipes.lock().await;
-                if let Some(tx) = channel_pipes.get(&channel_id) {
-                    if tx.send(op).is_err() {
+                if matches!(op, ChannelOperation::Abort) {
+                    if let Some(pipe) = channel_pipes.remove(&channel_id) {
+                        pipe.abort.cancel();
+                    }
+                } else if let Some(pipe) = channel_pipes.get(&channel_id) {
+                    if pipe.ops.send(op).is_err() {
                         channel_pipes.remove(&channel_id);
                     }
                 } else {
@@ -521,7 +581,7 @@ impl RemoteClient {
                     loop {
                         tokio::select! {
                             Some(event) = self.inner_event_rx.recv() => {
-                                debug!(event=?event, "event");
+                                debug!(event=%variant_name(&event), "event");
                                 if self.handle_event(event).await? {
                                     break
                                 }
@@ -628,10 +688,10 @@ impl RemoteClient {
     ) -> Result<Uuid, SshClientError> {
         let id = Uuid::new_v4();
 
-        let (tx, rx) = unbounded_channel();
-        self.channel_pipes.lock().await.insert(id, tx);
+        let (pipe, rx, abort) = ChannelPipe::new();
+        self.channel_pipes.lock().await.insert(id, pipe);
 
-        let session_channel = SessionChannel::new(channel, id, rx, self.tx.clone(), self.id);
+        let session_channel = SessionChannel::new(channel, id, rx, abort, self.tx.clone(), self.id);
 
         self.child_tasks.push(
             tokio::task::Builder::new()
@@ -787,10 +847,13 @@ fn preferred_algos(level: SshCryptoLevel) -> Preferred {
     };
 
     if level == SshCryptoLevel::AllowLegacy {
-        algos
-            .kex
-            .to_mut()
-            .extend([kex::DH_GEX_SHA1, kex::DH_G14_SHA1, kex::DH_G1_SHA1]);
+        // russh leaves group 16 out of its defaults because of its CPU cost
+        algos.kex.to_mut().extend([
+            kex::DH_G16_SHA512,
+            kex::DH_GEX_SHA1,
+            kex::DH_G14_SHA1,
+            kex::DH_G1_SHA1,
+        ]);
         algos.key.to_mut().push(russh::keys::Algorithm::Dsa);
         algos.cipher.to_mut().extend([
             russh::cipher::AES_256_CBC,
@@ -811,14 +874,13 @@ fn preferred_algos(level: SshCryptoLevel) -> Preferred {
 impl Connector {
     async fn build_ssh_config(&self, ssh_options: &TargetSSHOptions) -> Arc<russh::client::Config> {
         let ssh_config = { self.services.config.lock().await.store.ssh.clone() };
-        let mut config = russh::client::Config {
-            preferred: preferred_algos(ssh_options.crypto_level),
-            nodelay: true,
-            // Extra time for the "closing due to inactivity" message to be sent
-            inactivity_timeout: Some(ssh_config.inactivity_timeout + Duration::from_secs(10)),
-            keepalive_interval: ssh_config.keepalive_interval,
-            ..Default::default()
-        };
+        // `Config` is `#[non_exhaustive]`, so fields are set on the default
+        let mut config = russh::client::Config::default();
+        config.preferred = preferred_algos(ssh_options.crypto_level);
+        config.nodelay = true;
+        // Extra time for the "closing due to inactivity" message to be sent
+        config.inactivity_timeout = Some(ssh_config.inactivity_timeout + Duration::from_secs(10));
+        config.keepalive_interval = ssh_config.keepalive_interval;
         if ssh_options.crypto_level == SshCryptoLevel::AllowLegacy
             && let Ok(gex) = russh::client::GexParams::new(2048, 2048, 8192)
         {
@@ -1319,10 +1381,10 @@ impl RemoteClient {
             return Ok(());
         };
 
-        let (ops_tx, ops_rx) = unbounded_channel();
+        let (pipe, ops_rx, abort) = ChannelPipe::new();
         // Registered before the open completes so that operations arriving for
         // this channel meanwhile are buffered instead of reported as unknown.
-        self.channel_pipes.lock().await.insert(channel_id, ops_tx);
+        self.channel_pipes.lock().await.insert(channel_id, pipe);
 
         let channel_pipes = self.channel_pipes.clone();
         let events_tx = self.tx.clone();
@@ -1364,13 +1426,14 @@ impl RemoteClient {
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(()));
             }
+            let _ = events_tx.send(RCEvent::Opened(channel_id)).await;
 
             if is_session {
-                SessionChannel::new(channel, channel_id, ops_rx, events_tx, session_id)
+                SessionChannel::new(channel, channel_id, ops_rx, abort, events_tx, session_id)
                     .run()
                     .await
             } else {
-                DirectTCPIPChannel::new(channel, channel_id, ops_rx, events_tx, session_id)
+                DirectTCPIPChannel::new(channel, channel_id, ops_rx, abort, events_tx, session_id)
                     .run()
                     .await
             }
@@ -1517,10 +1580,69 @@ mod tests {
     use uuid::Uuid;
     use warpgate_common::{SshCryptoLevel, TargetId, UserFacingReason};
 
-    use super::{ConnectionError, preferred_algos, resolve_chain_ids};
+    use super::{ConnectionError, preferred_algos, queue_channel_op, resolve_chain_ids};
+    use crate::common::ChannelOperation;
 
     fn target_id() -> TargetId {
         TargetId(Uuid::new_v4())
+    }
+
+    /// Closing one channel before the target connection is up drops only that
+    /// channel's queued operations; every other channel keeps its own, in order.
+    #[test]
+    fn queue_channel_op_close_drops_only_the_closed_channels_ops() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut pending = vec![];
+        queue_channel_op(&mut pending, a, ChannelOperation::RequestShell);
+        queue_channel_op(&mut pending, b, ChannelOperation::RequestExec("one".into()));
+        queue_channel_op(&mut pending, a, ChannelOperation::Eof);
+        queue_channel_op(&mut pending, b, ChannelOperation::Eof);
+        queue_channel_op(&mut pending, b, ChannelOperation::RequestExec("two".into()));
+
+        queue_channel_op(&mut pending, a, ChannelOperation::Close);
+
+        assert!(
+            pending.iter().all(|(channel, _)| *channel == b),
+            "the closed channel's ops are dropped: {pending:?}"
+        );
+        assert!(matches!(
+            pending.as_slice(),
+            [
+                (_, ChannelOperation::RequestExec(one)),
+                (_, ChannelOperation::Eof),
+                (_, ChannelOperation::RequestExec(two)),
+            ] if one == "one" && two == "two"
+        ));
+
+        // A close is not itself queued, and a close for a channel with nothing
+        // queued leaves the others alone.
+        queue_channel_op(&mut pending, a, ChannelOperation::Close);
+        assert_eq!(pending.len(), 3);
+    }
+
+    /// A channel aborted before the target connection is up (its input was
+    /// refused) never starts its command: the exec and the input queued for
+    /// it are dropped, not replayed once connected, and the abort is not
+    /// queued either. Other channels keep theirs.
+    #[test]
+    fn queue_channel_op_abort_drops_the_aborted_channels_ops() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut pending = vec![];
+        queue_channel_op(&mut pending, a, ChannelOperation::OpenShell);
+        queue_channel_op(&mut pending, a, ChannelOperation::RequestExec("rm".into()));
+        queue_channel_op(&mut pending, b, ChannelOperation::RequestShell);
+        queue_channel_op(
+            &mut pending,
+            a,
+            ChannelOperation::Data(bytes::Bytes::from_static(b"cut")),
+        );
+
+        queue_channel_op(&mut pending, a, ChannelOperation::Abort);
+
+        assert!(
+            matches!(pending.as_slice(), [(channel, ChannelOperation::RequestShell)] if *channel == b),
+            "{pending:?}"
+        );
     }
 
     #[test]
@@ -1540,6 +1662,8 @@ mod tests {
         assert!(insecure.cipher.starts_with(&secure.cipher));
         assert!(insecure.mac.starts_with(&secure.mac));
         assert!(insecure.kex.contains(&russh::kex::DH_G1_SHA1));
+        assert!(insecure.kex.contains(&russh::kex::DH_G16_SHA512));
+        assert!(!secure.kex.contains(&russh::kex::DH_G16_SHA512));
         assert!(!secure.kex.contains(&russh::kex::DH_G1_SHA1));
         assert!(insecure.mac.contains(&russh::mac::HMAC_SHA1));
     }

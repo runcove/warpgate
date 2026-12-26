@@ -15,7 +15,7 @@ use session::PostgresSession;
 use session_handle::PostgresSessionHandle;
 use socket2::{Socket, TcpKeepalive};
 use tracing::{Instrument, error, info, warn};
-use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
 use warpgate_common::{ListenEndpoint, Protocol};
 use warpgate_core::{ProtocolServer, Services, State, UserSessionStateInit};
 use warpgate_tls::{PostQuantumPreferringServerConfig, TlsCertificateAndPrivateKey};
@@ -60,6 +60,7 @@ impl ProtocolServer for PostgresProtocolServer {
                 "PostgreSQL connection",
                 listener,
                 proxy_protocol,
+                FirstSpeaker::Client,
                 services.login_protection.clone(),
                 move |stream, remote_address, pre_auth| {
                     let tls_config = tls_config.clone();

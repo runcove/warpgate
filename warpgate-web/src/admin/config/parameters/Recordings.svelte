@@ -468,7 +468,8 @@
                 <HelpText>
                     Legacy SCP works over an exec channel and would be normally
                     recorded like any other command. Disable to prevent SCP
-                    recordings from wasting storage space.
+                    recordings from wasting storage space. Has no effect when
+                    recording is required: SCP is then recorded regardless.
                 </HelpText>
             </Section>
         {/if}

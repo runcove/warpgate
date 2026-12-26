@@ -12,6 +12,8 @@
 use std::borrow::Cow;
 
 use serde::Deserialize;
+use warpgate_common::helpers::logging::{argv_length, argv_program};
+use warpgate_common_http::logging::redacted_path;
 use warpgate_core::logging::{AuditEvent, KubernetesAuditSubject};
 
 use crate::recording::SessionRecordingMetadata;
@@ -632,6 +634,11 @@ impl StreamKind {
 }
 
 impl StreamOperation {
+    /// A port-forward: raw TCP, which is audited but never recorded.
+    pub const fn is_port_forward(&self) -> bool {
+        matches!(self.kind, StreamKind::PortForward { .. })
+    }
+
     /// The recording to open for this operation, if it produces a terminal
     /// stream. Port forwarding carries raw TCP rather than a terminal, so it is
     /// audited but not recorded here.
@@ -658,8 +665,8 @@ impl StreamOperation {
 
     pub fn audit_event(&self, subject: &KubernetesAuditSubject) -> AuditEvent {
         let subject = subject.clone();
-        let namespace = self.pod.namespace.clone();
-        let pod = self.pod.pod.clone();
+        let namespace = redacted_path(&self.pod.namespace);
+        let pod = redacted_path(&self.pod.pod);
         match &self.kind {
             StreamKind::Exec {
                 container,
@@ -671,7 +678,8 @@ impl StreamOperation {
                 namespace,
                 pod,
                 container: container.clone(),
-                command: json_array(command),
+                command: argv_program(command).to_owned(),
+                command_length: argv_length(command),
                 tty: *tty,
                 stdin: *stdin,
             },
@@ -698,8 +706,8 @@ impl StreamOperation {
     pub fn rejection_event(&self, subject: &KubernetesAuditSubject, status: u16) -> AuditEvent {
         AuditEvent::KubernetesStreamRejected {
             subject: subject.clone(),
-            namespace: self.pod.namespace.clone(),
-            pod: self.pod.pod.clone(),
+            namespace: redacted_path(&self.pod.namespace),
+            pod: redacted_path(&self.pod.pod),
             subresource: self.kind.subresource().to_owned(),
             status,
         }
@@ -763,12 +771,13 @@ impl MutatingOperation {
                 .iter()
                 .map(|container| AuditEvent::KubernetesDebugContainerCreated {
                     subject: subject.clone(),
-                    namespace: pod.namespace.clone(),
-                    pod: pod.pod.clone(),
+                    namespace: redacted_path(&pod.namespace),
+                    pod: redacted_path(&pod.pod),
                     debug_container: container.name.clone(),
                     image: container.image.clone(),
                     target_container: container.target_container.clone(),
-                    command: json_array(&container.command),
+                    command: argv_program(&container.command).to_owned(),
+                    command_length: argv_length(&container.command),
                     tty: container.tty,
                     response_status,
                 })
@@ -780,8 +789,8 @@ impl MutatingOperation {
                     // answered 201, e.g. a server-side apply of a missing pod.
                     created: matches!(self, Self::PodCreated { .. })
                         || response_status == Some(201),
-                    namespace: namespace.clone(),
-                    pod: summary.name.clone(),
+                    namespace: redacted_path(namespace),
+                    pod: redacted_path(&summary.name),
                     images: json_array(&summary.images),
                     node_name: summary.node_name.clone(),
                     host_pid: summary.host_pid,
@@ -793,9 +802,12 @@ impl MutatingOperation {
             Self::Unclassifiable(request) => vec![AuditEvent::KubernetesUnknownRequest {
                 subject: subject.clone(),
                 method: request.method.clone(),
-                path: bounded(&request.path),
-                namespace: bounded(&request.namespace),
-                pod: request.pod.as_deref().map(bounded),
+                path: bounded(&redacted_path(&request.path)),
+                namespace: bounded(&redacted_path(&request.namespace)),
+                pod: request
+                    .pod
+                    .as_deref()
+                    .map(|pod| bounded(&redacted_path(pod))),
                 content_type: request.content_type.as_deref().map(bounded),
                 body_length: request.body_length,
                 reason: request.reason,
@@ -914,6 +926,9 @@ mod tests {
         assert_eq!(ports, &vec!["5432".to_owned(), "8080".to_owned()]);
         // Raw TCP, not a terminal: audited, but nothing to record.
         assert!(operation.recording_metadata().is_none());
+        assert!(operation.is_port_forward());
+        assert!(!stream("/db-0/exec?command=sh").unwrap().is_port_forward());
+        assert!(!stream("/db-0/attach").unwrap().is_port_forward());
         assert_eq!(operation.kind.subresource(), "portforward");
     }
 
@@ -1037,6 +1052,63 @@ mod tests {
             operation.audit_event(&subject()),
             AuditEvent::KubernetesExecStarted { .. }
         ));
+    }
+
+    #[test]
+    fn a_command_is_logged_as_its_program_and_length() {
+        use warpgate_common::helpers::logging::WITHHELD;
+
+        let events = warpgate_core::recordings::test_support::log_events();
+        let exec = stream("/exec-7f9/exec?command=/bin/sh&command=-c&command=echo+marker-k8s");
+        exec.unwrap().audit_event(&subject()).emit();
+        let body = br#"{"spec":{"ephemeralContainers":[{"name":"d","image":"busybox",
+            "command":["sleep"],"args":["marker-k8s"]}]}}"#;
+        let debug = mutating("PATCH", "/debug-7f9/ephemeralcontainers", body).unwrap();
+        for event in debug.audit_events(&subject(), Some(200)) {
+            event.emit();
+        }
+        // Not a program on the list.
+        let exec = stream("/other-7f9/exec?command=./marker-k8s.sh&command=x");
+        exec.unwrap().audit_event(&subject()).emit();
+
+        let events = events.lock().unwrap();
+        let logged = |pod: &str| {
+            let event = events
+                .iter()
+                .find(|values| values.get("pod").is_some_and(|name| name == pod))
+                .unwrap();
+            (event["command"].clone(), event["command_length"].clone())
+        };
+        assert_eq!(logged("exec-7f9"), ("sh".to_owned(), "26".to_owned()));
+        assert_eq!(logged("debug-7f9"), ("sleep".to_owned(), "16".to_owned()));
+        assert_eq!(logged("other-7f9"), (WITHHELD.to_owned(), "17".to_owned()));
+        assert!(!format!("{events:?}").contains("marker-k8s"));
+    }
+
+    /// A `name=value` typed where the path has a name keeps its value out of the
+    /// audit log, in the fields taken from the path as well.
+    #[test]
+    fn a_value_in_the_path_is_not_logged() {
+        let events = warpgate_core::recordings::test_support::log_events();
+        let exec = stream("/KEY_7f9%3Dmarker-path/exec?command=ls").unwrap();
+        exec.audit_event(&subject()).emit();
+        exec.rejection_event(&subject(), 403).emit();
+        let unread = mutating("PATCH", "/KEY_7f9=marker-path", b"not json").unwrap();
+        for event in unread.audit_events(&subject(), None) {
+            event.emit();
+        }
+
+        let events = events.lock().unwrap();
+        let logged = events
+            .iter()
+            .filter(|values| {
+                values
+                    .get("pod")
+                    .is_some_and(|pod| pod == "KEY_7f9=redacted")
+            })
+            .count();
+        assert_eq!(logged, 3);
+        assert!(!format!("{events:?}").contains("marker-path"));
     }
 
     #[test]

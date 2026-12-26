@@ -4,6 +4,8 @@ use warpgate_common::auth::{AuthCredential, AuthState, SubmitOutcome};
 use crate::ConfigProvider;
 use crate::login_protection::LoginProtectionService;
 
+pub mod step_up;
+
 /// The label under which a wrong credential of this kind counts toward
 /// brute-force protection. `None` for kinds that fail in normal use. An SSH
 /// client tries each of its keys
@@ -26,13 +28,13 @@ pub async fn submit_credential<C: ConfigProvider>(
     login_protection: &LoginProtectionService,
 ) -> Result<SubmitOutcome, WarpgateError> {
     login_protection
-        .ensure_login_allowed(state.remote_ip(), &state.user_info().username)
+        .ensure_account_allowed(state.remote_ip(), state.user_info().id)
         .await?;
 
     let credential_type = rate_limited_credential_type(&credential);
     let outcome = state
-        .submit_credential(credential, |username, credential| async move {
-            cp.validate_credential(&username, &credential).await
+        .submit_credential(credential, |user_id, credential| async move {
+            cp.validate_credential(user_id, &credential).await
         })
         .await?;
 

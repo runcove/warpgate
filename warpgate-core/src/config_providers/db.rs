@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use data_encoding::BASE64;
-use sea_orm::sea_query::{Expr, ExprTrait, Func, IntoIden, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, IntoIden, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     EntityTrait, ModelTrait, QueryFilter, QueryOrder, Set,
@@ -11,22 +11,23 @@ use time::OffsetDateTime;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use warpgate_common::auth::{
-    AllCredentialsPolicy, AnySingleCredentialPolicy, AuthCredential, CredentialKind,
-    CredentialPolicy, MfaEnforcementPolicy, PerProtocolCredentialPolicy, SsoIdentity,
-    StoredCredential, StoredCredentialFingerprint, StoredCredentialKind,
+    AllCredentialsPolicy, AnySingleCredentialPolicy, AuthCredential, AuthStateUserInfo,
+    CredentialKind, CredentialPolicy, MfaEnforcementPolicy, PerProtocolCredentialPolicy,
+    SsoIdentity, StoredCredential, StoredCredentialFingerprint, StoredCredentialKind,
 };
 use warpgate_common::helpers::hash::{hash_secret, verify_password_hash};
 use warpgate_common::helpers::otp::verify_totp;
 use warpgate_common::{
     PostQuantumPolicy, PostQuantumService, Protocol, Target, TargetId, User, UserAuthCredential,
     UserId, UserPublicKeyCredential, UserRequireCredentialsPolicy, UserSsoCredential,
-    WarpgateError,
+    WarpgateError, host_binding_conflict,
 };
 use warpgate_db_entities as entities;
 use warpgate_sso::SsoProviderConfig;
 
 use super::{ConfigProvider, ValidatedApiToken, connectable_target};
 use crate::CachedParameter;
+use crate::login_protection::LoginProtectionService;
 
 pub struct DatabaseConfigProvider {
     db: DatabaseConnection,
@@ -294,14 +295,13 @@ impl DatabaseConfigProvider {
 
     async fn user_for_login(
         &self,
-        username: &str,
+        user_id: UserId,
     ) -> Result<Option<entities::User::Model>, WarpgateError> {
-        let user_model = entities::User::Entity::find()
-            .filter(entities::User::Entity::username_eq_ci(username))
+        let user_model = entities::User::Entity::find_by_id(user_id)
             .one(&self.db)
             .await?;
         if user_model.is_none() {
-            error!("Selected user not found: {}", username);
+            error!("Selected user not found: {user_id}");
         }
         Ok(user_model)
     }
@@ -349,7 +349,7 @@ impl DatabaseConfigProvider {
         credential: UserSsoCredential,
         preferred_username: String,
         default_credential_policy: Option<serde_json::Value>,
-    ) -> Result<Option<String>, WarpgateError> {
+    ) -> Result<Option<AuthStateUserInfo>, WarpgateError> {
         // Check for LDAP servers with auto-linking enabled
         let ldap_servers: Vec<entities::LdapServer::Model> = entities::LdapServer::Entity::find()
             .filter(entities::LdapServer::Column::Enabled.eq(true))
@@ -395,12 +395,7 @@ impl DatabaseConfigProvider {
             }
         }
 
-        let existing_user = entities::User::Entity::find()
-            .filter(entities::User::Entity::username_eq_ci(&preferred_username))
-            .one(db)
-            .await?;
-
-        if existing_user.is_some() {
+        if entities::User::Entity::username_taken(db, &preferred_username, None).await? {
             error!(
                 "Cannot auto-create SSO user with username {preferred_username} because it already exists and does not have a matching SSO credential."
             );
@@ -414,7 +409,7 @@ impl DatabaseConfigProvider {
             serde_json::to_value(parameters.default_credential_policy()?)?
         };
 
-        let user = entities::User::ActiveModel {
+        let values = entities::User::ActiveModel {
             id: Set(UserId(Uuid::new_v4())),
             username: Set(preferred_username.clone()),
             description: Set("".into()),
@@ -424,9 +419,8 @@ impl DatabaseConfigProvider {
             ldap_object_uuid: Set(ldap_object_uuid),
             allowed_ip_ranges: Set(serde_json::Value::Null),
             ..Default::default()
-        }
-        .insert(db)
-        .await?;
+        };
+        let user = LoginProtectionService::insert_new_user(db, values).await?;
 
         let default_roles = entities::Role::Entity::grant_default_roles(db, user.id).await?;
 
@@ -461,7 +455,10 @@ impl DatabaseConfigProvider {
             );
         }
 
-        Ok(Some(preferred_username))
+        Ok(Some(AuthStateUserInfo {
+            id: user.id,
+            username: user.username,
+        }))
     }
 }
 
@@ -521,6 +518,13 @@ impl ConfigProvider for DatabaseConfigProvider {
         users
     }
 
+    async fn resolve_user(&self, username: &str) -> Result<Option<User>, WarpgateError> {
+        entities::User::Entity::resolve_username(&self.db, username)
+            .await?
+            .map(TryInto::try_into)
+            .transpose()
+    }
+
     async fn list_targets(&self) -> Result<Vec<Target>, WarpgateError> {
         let db = &self.db;
 
@@ -550,10 +554,23 @@ impl ConfigProvider for DatabaseConfigProvider {
         Ok(self.connectable::<Vec<_>>(target).await?.pop())
     }
 
+    /// The target bound to `hostname`, its port included, in any letter case.
+    /// A binding whose hostname another target shares (at any port) is
+    /// refused with an error rather than served: such rows predate the admin
+    /// API's check ([`warpgate_common::host_binding_conflict`]).
     async fn get_target_by_hostname(
         &self,
         hostname: &str,
     ) -> Result<Option<Target>, WarpgateError> {
+        /// A row's `external_host` binding, if it has one.
+        fn binding(target: &entities::Target::Model) -> Option<&str> {
+            target
+                .options
+                .pointer("/http/external_host")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+        }
+
         let db = &self.db;
 
         let hostname_query = match db.get_database_backend() {
@@ -570,28 +587,45 @@ impl ConfigProvider for DatabaseConfigProvider {
             }
         };
 
-        let target = entities::Target::Entity::find()
-            .filter(hostname_query.eq(hostname))
-            .one(db)
+        // Every bound target, so a shared hostname is seen whatever its port
+        // or case; the match is picked out below.
+        let bound = entities::Target::Entity::find()
+            .filter(hostname_query.is_not_null())
+            .all(db)
             .await?;
 
-        Ok(self.connectable::<Vec<_>>(target).await?.pop())
+        let Some(target) = bound.iter().find(|target| {
+            binding(target).is_some_and(|binding| binding.eq_ignore_ascii_case(hostname))
+        }) else {
+            return Ok(None);
+        };
+
+        let others = bound
+            .iter()
+            .filter(|other| other.id != target.id)
+            .filter_map(|other| Some((other.name.as_str(), binding(other)?)));
+        if let Some(conflict) = host_binding_conflict(hostname, None, others) {
+            warn!(target = %target.name, %conflict, "Refusing a target's host binding");
+            return Err(WarpgateError::InconsistentState(format!(
+                "target {} is not served: {conflict}",
+                target.name
+            )));
+        }
+
+        Ok(self
+            .connectable::<Vec<_>>(Some(target.clone()))
+            .await?
+            .pop())
     }
 
     async fn get_credential_policy(
         &self,
-        username: &str,
+        user_id: UserId,
         supported_credential_types: &[CredentialKind],
     ) -> Result<Option<Box<dyn CredentialPolicy + Sync + Send>>, WarpgateError> {
         let db = &self.db;
 
-        let user_model = entities::User::Entity::find()
-            .filter(entities::User::Entity::username_eq_ci(username))
-            .one(db)
-            .await?;
-
-        let Some(user_model) = user_model else {
-            error!("Selected user not found: {}", username);
+        let Some(user_model) = self.user_for_login(user_id).await? else {
             return Ok(None);
         };
 
@@ -696,12 +730,12 @@ impl ConfigProvider for DatabaseConfigProvider {
         }
     }
 
-    async fn username_for_sso_credential(
+    async fn user_for_sso_credential(
         &self,
         client_credential: &AuthCredential,
         preferred_username: Option<String>,
         sso_config: SsoProviderConfig,
-    ) -> Result<Option<String>, WarpgateError> {
+    ) -> Result<Option<AuthStateUserInfo>, WarpgateError> {
         let db = &self.db;
 
         let AuthCredential::Sso {
@@ -722,13 +756,34 @@ impl ConfigProvider for DatabaseConfigProvider {
             .await?;
 
         if let Some(cred) = cred {
+            // No account is created either: the unique index compares the same
+            // way as the lookup, so its credential could not be stored.
+            if !cred.holds_identity(client_provider, identity) {
+                warn!(
+                    credential = %cred.id,
+                    provider = %client_provider,
+                    "SSO sign-in refused: the credential found has a subject that differs from the sign-in's in letter case"
+                );
+                return Ok(None);
+            }
             if let SsoIdentity::Email { subject, .. } = identity {
                 record_sso_subject(db, &cred, client_provider, subject).await?;
             }
             let user = cred.find_related(entities::User::Entity).one(db).await?;
 
             if let Some(user) = user {
-                return Ok(Some(user.username));
+                // An account whose name fits another one too cannot sign in,
+                // whatever the credential.
+                if entities::User::Entity::resolve_username(db, &user.username)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                return Ok(Some(AuthStateUserInfo {
+                    id: user.id,
+                    username: user.username,
+                }));
             }
         }
 
@@ -756,12 +811,12 @@ impl ConfigProvider for DatabaseConfigProvider {
 
     async fn validate_credential(
         &self,
-        username: &str,
+        user_id: UserId,
         client_credential: &AuthCredential,
     ) -> Result<Option<StoredCredential>, WarpgateError> {
         let db = &self.db;
 
-        let Some(user_model) = self.user_for_login(username).await? else {
+        let Some(user_model) = self.user_for_login(user_id).await? else {
             return Ok(None);
         };
 
@@ -826,6 +881,7 @@ impl ConfigProvider for DatabaseConfigProvider {
                 .order_by_asc(entities::SsoCredential::Column::Id)
                 .one(db)
                 .await?
+                .filter(|c| c.holds_identity(client_provider, identity))
                 .map(|c| {
                     StoredCredential::new(
                         StoredCredentialKind::Sso,
@@ -846,76 +902,17 @@ impl ConfigProvider for DatabaseConfigProvider {
 
     async fn validate_public_key_offer(
         &self,
-        username: &str,
+        user_id: UserId,
         kind: &russh::keys::Algorithm,
         public_key_bytes: &[u8],
     ) -> Result<bool, WarpgateError> {
-        let Some(user_model) = self.user_for_login(username).await? else {
+        let Some(user_model) = self.user_for_login(user_id).await? else {
             return Ok(false);
         };
         Ok(self
             .match_public_key(&user_model, kind, public_key_bytes, LdapKeySync::OnMiss)
             .await?
             .is_some())
-    }
-
-    async fn authorize_target(
-        &self,
-        username: &str,
-        target_name: &str,
-    ) -> Result<bool, WarpgateError> {
-        let authorized = active_role_assignment_query()
-            .inner_join(
-                entities::User::Entity,
-                Expr::col((
-                    entities::UserRoleAssignment::Entity,
-                    entities::UserRoleAssignment::Column::UserId,
-                ))
-                .equals((entities::User::Entity, entities::User::Column::Id)),
-            )
-            .inner_join(
-                entities::Target::Entity,
-                Expr::col((
-                    entities::TargetRoleAssignment::Entity,
-                    entities::TargetRoleAssignment::Column::TargetId,
-                ))
-                .equals((entities::Target::Entity, entities::Target::Column::Id)),
-            )
-            .and_where(
-                Expr::expr(Func::lower(Expr::col((
-                    entities::User::Entity,
-                    entities::User::Column::Username,
-                ))))
-                .eq(username.to_lowercase()),
-            )
-            .and_where(
-                Expr::col((entities::Target::Entity, entities::Target::Column::Name))
-                    .eq(target_name),
-            )
-            .exists(&self.db)
-            .await?;
-
-        if !authorized {
-            // Cold path: distinguish a missing user/target from missing role
-            // grants for diagnosability.
-            if entities::User::Entity::find()
-                .filter(entities::User::Entity::username_eq_ci(username))
-                .one(&self.db)
-                .await?
-                .is_none()
-            {
-                error!("Selected user not found: {username}");
-            } else if entities::Target::Entity::find()
-                .filter(entities::Target::Column::Name.eq(target_name))
-                .one(&self.db)
-                .await?
-                .is_none()
-            {
-                warn!("Selected target not found: {target_name}");
-            }
-        }
-
-        Ok(authorized)
     }
 
     async fn authorize_target_by_id(
@@ -956,17 +953,13 @@ impl ConfigProvider for DatabaseConfigProvider {
 
     async fn apply_sso_role_mappings(
         &self,
-        username: &str,
+        user: &AuthStateUserInfo,
         managed_role_names: Option<Vec<String>>,
         assigned_role_names: Vec<String>,
-    ) -> Result<(), WarpgateError> {
+    ) -> Result<bool, WarpgateError> {
         let db = &self.db;
-
-        let user = entities::User::Entity::find()
-            .filter(entities::User::Entity::username_eq_ci(username))
-            .one(db)
-            .await?
-            .ok_or_else(|| WarpgateError::UserNotFound(username.into()))?;
+        let mut role_removed = false;
+        let username = &user.username;
 
         let managed_role_names = match managed_role_names {
             Some(x) => x,
@@ -1007,27 +1000,23 @@ impl ConfigProvider for DatabaseConfigProvider {
                     let mut model: entities::UserRoleAssignment::ActiveModel = assignment.into();
                     model.revoked_at = Set(Some(OffsetDateTime::now_utc()));
                     model.update(db).await?;
+                    role_removed = true;
                 }
                 _ => (),
             }
         }
 
-        Ok(())
+        Ok(role_removed)
     }
 
     async fn apply_sso_admin_role_mappings(
         &self,
-        username: &str,
+        user: &AuthStateUserInfo,
         managed_admin_role_names: Option<Vec<String>>,
         assigned_admin_role_names: Vec<String>,
     ) -> Result<(), WarpgateError> {
         let db = &self.db;
-
-        let user = entities::User::Entity::find()
-            .filter(entities::User::Entity::username_eq_ci(username))
-            .one(db)
-            .await?
-            .ok_or_else(|| WarpgateError::UserNotFound(username.into()))?;
+        let username = &user.username;
 
         let managed_admin_role_names = match managed_admin_role_names {
             Some(x) => x,
@@ -1172,12 +1161,14 @@ mod tests {
     use sea_orm::{ActiveModelTrait, Database};
     use warpgate_common::auth::{CredentialPolicyResponse, StoredCredentials};
     use warpgate_common::helpers::hash::hash_password;
+    use warpgate_common::{LoginRefusal, RoleId, UserSessionId};
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
     use warpgate_db_migrations::migrate_database;
 
     use super::*;
+    use crate::approvals::tests::delivery::test_services;
 
-    async fn user_with_password(db: &DatabaseConnection, username: &str, password: &str) {
+    async fn user_with_password(db: &DatabaseConnection, username: &str, password: &str) -> UserId {
         let user = entities::User::ActiveModel {
             id: Set(UserId(Uuid::new_v4())),
             username: Set(username.to_owned()),
@@ -1197,6 +1188,7 @@ mod tests {
         .insert(db)
         .await
         .unwrap();
+        user.id
     }
 
     async fn user_with_key(db: &DatabaseConnection, key: &str) -> (UserId, Uuid) {
@@ -1217,6 +1209,7 @@ mod tests {
             label: Set("from LDAP".to_owned()),
             date_added: Set(Some(OffsetDateTime::UNIX_EPOCH)),
             last_used: Set(Some(OffsetDateTime::UNIX_EPOCH)),
+            last_sso_at: Set(None),
             openssh_public_key: Set(key.to_owned()),
         }
         .insert(db)
@@ -1313,6 +1306,7 @@ mod tests {
             label: Set(String::new()),
             date_added: Set(None),
             last_used: Set(None),
+            last_sso_at: Set(None),
             openssh_public_key: Set(key.to_owned()),
         }
         .insert(db)
@@ -1456,11 +1450,8 @@ mod tests {
 
         let provider = DatabaseConfigProvider::without_policy(&db);
         let offered = offered_key(key);
-        let for_alice = provider
-            .validate_credential("alice", &offered)
-            .await
-            .unwrap();
-        let for_bob = provider.validate_credential("bob", &offered).await.unwrap();
+        let for_alice = provider.validate_credential(alice, &offered).await.unwrap();
+        let for_bob = provider.validate_credential(bob, &offered).await.unwrap();
 
         let for_alice = for_alice.expect("alice's key is accepted");
         let for_bob = for_bob.expect("bob's key is accepted");
@@ -1489,7 +1480,7 @@ mod tests {
 
         let provider = DatabaseConfigProvider::without_policy(&db);
         let before = provider
-            .validate_credential("alice", &offered_key(old))
+            .validate_credential(user_id, &offered_key(old))
             .await
             .unwrap()
             .expect("the enrolled key is accepted");
@@ -1505,7 +1496,7 @@ mod tests {
         .unwrap();
 
         let after = provider
-            .validate_credential("alice", &offered_key(new))
+            .validate_credential(user_id, &offered_key(new))
             .await
             .unwrap()
             .expect("the replacement is accepted");
@@ -1530,12 +1521,12 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        user_with_password(&db, "alice", "same-password").await;
+        let alice = user_with_password(&db, "alice", "same-password").await;
 
         let provider = DatabaseConfigProvider::without_policy(&db);
         let submitted = AuthCredential::Password("same-password".to_string().into());
         let before = provider
-            .validate_credential("alice", &submitted)
+            .validate_credential(alice, &submitted)
             .await
             .unwrap()
             .expect("the password is accepted");
@@ -1557,7 +1548,7 @@ mod tests {
         .unwrap();
 
         let after = provider
-            .validate_credential("alice", &submitted)
+            .validate_credential(alice, &submitted)
             .await
             .unwrap()
             .expect("the password is still accepted");
@@ -1583,19 +1574,19 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        user_with_password(&db, "alice", "same-password").await;
-        user_with_password(&db, "bob", "same-password").await;
+        let alice_id = user_with_password(&db, "alice", "same-password").await;
+        let bob_id = user_with_password(&db, "bob", "same-password").await;
 
         let provider = DatabaseConfigProvider::without_policy(&db);
         let submitted = AuthCredential::Password("same-password".to_string().into());
 
         let alice = provider
-            .validate_credential("alice", &submitted)
+            .validate_credential(alice_id, &submitted)
             .await
             .unwrap()
             .expect("the password should be accepted");
         let bob = provider
-            .validate_credential("bob", &submitted)
+            .validate_credential(bob_id, &submitted)
             .await
             .unwrap()
             .expect("the password should be accepted");
@@ -1608,7 +1599,7 @@ mod tests {
         assert_eq!(
             alice,
             provider
-                .validate_credential("alice", &submitted)
+                .validate_credential(alice_id, &submitted)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -1617,7 +1608,7 @@ mod tests {
         assert_eq!(
             provider
                 .validate_credential(
-                    "alice",
+                    alice_id,
                     &AuthCredential::Password("wrong".to_string().into())
                 )
                 .await
@@ -1694,9 +1685,10 @@ mod tests {
         }))
         .unwrap();
         DatabaseConfigProvider::without_policy(db)
-            .username_for_sso_credential(login, None, config)
+            .user_for_sso_credential(login, None, config)
             .await
             .unwrap()
+            .map(|user| user.username)
     }
 
     async fn assert_lookups(db: &DatabaseConnection, cases: &[(AuthCredential, Option<&str>)]) {
@@ -1820,7 +1812,7 @@ mod tests {
     #[tokio::test]
     async fn sso_validate_credential_follows_match_by() {
         let db = sso_db().await;
-        user_with_sso(
+        let credential = user_with_sso(
             &db,
             "alice",
             Some("keycloak"),
@@ -1839,7 +1831,10 @@ mod tests {
                 false,
             ),
         ] {
-            let result = provider.validate_credential("alice", &login).await.unwrap();
+            let result = provider
+                .validate_credential(credential.user_id, &login)
+                .await
+                .unwrap();
             assert_eq!(result.is_some(), valid, "{login:?}");
         }
     }
@@ -1849,17 +1844,17 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        user_named(&db, "sso-only").await;
-        user_with_password(&db, "has-password", "password").await;
+        let sso_only = user_named(&db, "sso-only").await;
+        let has_password = user_with_password(&db, "has-password", "password").await;
 
         let provider = DatabaseConfigProvider::without_policy(&db);
-        for (username, expected) in [
-            ("sso-only", CredentialKind::WebUserApproval),
-            ("has-password", CredentialKind::Password),
+        for (username, user_id, expected) in [
+            ("sso-only", sso_only, CredentialKind::WebUserApproval),
+            ("has-password", has_password, CredentialKind::Password),
         ] {
             let policy = provider
                 .get_credential_policy(
-                    username,
+                    user_id,
                     &[CredentialKind::Password, CredentialKind::WebUserApproval],
                 )
                 .await
@@ -1872,6 +1867,418 @@ mod tests {
                 panic!("expected Need for {username}");
             };
             assert_eq!(needed, [expected].into_iter().collect(), "user: {username}");
+        }
+    }
+
+    const KEYS: [&str; 2] = [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKp8kMhTHrJRfKPQD5vJ3vRZ0F3sZbXQ0m5vZ8xJvVQe",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB2vQ8kZ0F3sZbXQ0m5vZ8xJvVQeKp8kMhTHrJRfKPQD",
+    ];
+
+    /// Names that are one name in different case, in both creation orders.
+    const PAIRS: [[&str; 2]; 4] = [
+        ["alice", "Alice"],
+        ["Alice", "alice"],
+        ["émile", "Émile"],
+        ["Émile", "émile"],
+    ];
+
+    fn password(value: &str) -> AuthCredential {
+        AuthCredential::Password(value.to_string().into())
+    }
+
+    /// Signs in as `username` with one credential, as every protocol does. The
+    /// account signed in to, or `None` for a refused credential.
+    async fn sign_in(
+        services: &crate::Services,
+        username: &str,
+        credential: AuthCredential,
+    ) -> Result<Option<UserId>, WarpgateError> {
+        let state = services
+            .create_auth_state(
+                &UserSessionId(Uuid::new_v4()),
+                username,
+                Protocol::Ssh,
+                "",
+                &[CredentialKind::Password, CredentialKind::PublicKey],
+                None,
+                None,
+            )
+            .await?;
+        let outcome = crate::auth::submit_credential(
+            &mut *state.lock().await,
+            credential,
+            services.config_provider.as_ref(),
+            &services.login_protection,
+        )
+        .await?;
+        Ok(outcome.into_accepted().ok().map(|user| user.id))
+    }
+
+    #[tokio::test]
+    async fn a_name_that_fits_two_accounts_signs_in_to_neither() {
+        for pair in PAIRS {
+            let db = sso_db().await;
+            for (name, key) in pair.into_iter().zip(KEYS) {
+                let id = user_with_password(&db, name, &format!("password of {name}")).await;
+                add_key(&db, id, key).await;
+            }
+            let services = test_services(&db).await;
+
+            for typed in pair {
+                for (owner, key) in pair.into_iter().zip(KEYS) {
+                    for credential in [password(&format!("password of {owner}")), offered_key(key)]
+                    {
+                        let result = sign_in(&services, typed, credential).await;
+                        // The same answer as for a name nobody has.
+                        assert!(
+                            matches!(&result, Err(WarpgateError::UserNotFound(name)) if name == typed),
+                            "{typed:?} with a credential of {owner:?}: {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A credential that names its account by id, such as an API token, still
+    /// gets an auth state for an account whose name fits two.
+    #[tokio::test]
+    async fn an_account_known_by_id_needs_no_name_of_its_own() {
+        let db = sso_db().await;
+        let id = user_with_password(&db, "Émile", "one").await;
+        user_with_password(&db, "émile", "other").await;
+        let services = test_services(&db).await;
+        let user = entities::User::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let state = services
+            .create_auth_state_for_user(
+                &UserSessionId(Uuid::new_v4()),
+                &user.try_into().unwrap(),
+                Protocol::Kubernetes,
+                "cluster",
+                &[CredentialKind::WebUserApproval],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.lock().await.user_info().id, id);
+    }
+
+    #[tokio::test]
+    async fn a_single_account_signs_in_under_any_spelling() {
+        for (name, spellings) in [
+            ("Alice", ["Alice", "alice", "ALICE"]),
+            ("Émile", ["Émile", "émile", "ÉMILE"]),
+        ] {
+            let db = sso_db().await;
+            let id = user_with_password(&db, name, "right").await;
+            add_key(&db, id, KEYS[0]).await;
+            // Not the same name: the accent makes another letter.
+            user_with_password(&db, "emile", "other").await;
+            let services = test_services(&db).await;
+
+            for typed in spellings {
+                for credential in [password("right"), offered_key(KEYS[0])] {
+                    assert_eq!(
+                        sign_in(&services, typed, credential).await.unwrap(),
+                        Some(id),
+                        "{typed:?}"
+                    );
+                }
+                for credential in [password("other"), offered_key(KEYS[1])] {
+                    assert_eq!(
+                        sign_in(&services, typed, credential).await.unwrap(),
+                        None,
+                        "{typed:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn sso_provider(auto_create_users: bool) -> SsoProviderConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "idp",
+            "provider": {
+                "type": "custom",
+                "client_id": "client",
+                "client_secret": "unused",
+                "issuer_url": "https://idp.example.com",
+                "scopes": [],
+                "role_mappings": null,
+                "admin_role_mappings": null,
+                "roles_claim": null,
+                "admin_roles_claim": null,
+            },
+            "return_domain_whitelist": null,
+            "auto_create_users": auto_create_users,
+        }))
+        .unwrap()
+    }
+
+    async fn add_sso(db: &DatabaseConnection, user_id: UserId, email: &str) {
+        entities::SsoCredential::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(user_id),
+            provider: Set(Some("idp".into())),
+            email: Set(Some(email.to_owned())),
+            subject: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    /// An SSO sign-in resolves one account by its credential, refuses it if
+    /// its name fits another too, and maps roles by the account's id.
+    #[tokio::test]
+    async fn sso_goes_by_the_account_of_the_credential() {
+        for pair in PAIRS {
+            let db = sso_db().await;
+            let first = user_named(&db, pair[0]).await;
+            add_sso(&db, first, "first@example.com").await;
+            let provider = DatabaseConfigProvider::without_policy(&db);
+            let credential = by_email("idp", "first@example.com", "sub-first");
+            let resolve =
+                || provider.user_for_sso_credential(&credential, None, sso_provider(false));
+
+            let user = resolve().await.unwrap().expect("the only account so named");
+            assert_eq!((user.id, user.username.as_str()), (first, pair[0]));
+
+            let second = user_named(&db, pair[1]).await;
+            assert!(resolve().await.unwrap().is_none(), "{pair:?}");
+
+            let role_id = RoleId(Uuid::new_v4());
+            entities::Role::ActiveModel {
+                id: Set(role_id),
+                name: Set("ops".into()),
+                description: Set(String::new()),
+                is_default: Set(false),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            for (id, username) in [(first, pair[0]), (second, pair[1])] {
+                let user = AuthStateUserInfo {
+                    id,
+                    username: username.into(),
+                };
+                provider
+                    .apply_sso_role_mappings(&user, None, vec!["ops".into()])
+                    .await
+                    .unwrap();
+                let holders: Vec<UserId> = entities::UserRoleAssignment::Entity::find_active()
+                    .all(&db)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|assignment| assignment.user_id)
+                    .collect();
+                assert_eq!(holders, [id], "{pair:?}");
+                assert!(
+                    provider
+                        .apply_sso_role_mappings(&user, None, vec![])
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sso_does_not_create_an_account_whose_name_is_taken() {
+        for [existing, preferred] in PAIRS {
+            let db = sso_db().await;
+            user_named(&db, existing).await;
+            let result = DatabaseConfigProvider::without_policy(&db)
+                .user_for_sso_credential(
+                    &by_email("idp", "new@example.com", "sub-new"),
+                    Some(preferred.into()),
+                    sso_provider(true),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(WarpgateError::NameTaken)),
+                "{preferred:?} next to {existing:?}"
+            );
+        }
+    }
+
+    /// An account SSO creates does not start with what was counted under its
+    /// name before.
+    #[tokio::test]
+    async fn sso_creates_an_account_without_old_failed_attempts() {
+        let db = sso_db().await;
+        entities::FailedLoginAttempt::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            username: Set("carol".into()),
+            remote_ip: Set("192.0.2.1".into()),
+            protocol: Set("HTTP".into()),
+            credential_type: Set("password".into()),
+            timestamp: Set(OffsetDateTime::now_utc()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let user = DatabaseConfigProvider::without_policy(&db)
+            .user_for_sso_credential(
+                &by_email("idp", "carol@example.com", "sub-carol"),
+                Some("Carol".into()),
+                sso_provider(true),
+            )
+            .await
+            .unwrap()
+            .expect("the account is created");
+        assert_eq!(user.username, "Carol");
+        assert!(
+            entities::FailedLoginAttempt::Entity::find()
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A sign-in in progress meets the lockout of its account, also when the
+    /// account has another name by then.
+    #[tokio::test]
+    async fn a_sign_in_of_a_renamed_account_meets_its_lockout() {
+        let db = sso_db().await;
+        let id = user_with_password(&db, "alice", "right").await;
+        let services = test_services(&db).await;
+        let mut params: entities::Parameters::ActiveModel =
+            entities::Parameters::Entity::get(&db).await.unwrap().into();
+        params.login_protection_enabled = Set(true);
+        params.update(&db).await.unwrap();
+        let state = services
+            .create_auth_state(
+                &UserSessionId(Uuid::new_v4()),
+                "alice",
+                Protocol::Ssh,
+                "",
+                &[CredentialKind::Password],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        entities::User::ActiveModel {
+            id: Set(id),
+            username: Set("carol".into()),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+        entities::UserLockout::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            username: Set("carol".into()),
+            locked_at: Set(OffsetDateTime::now_utc()),
+            expires_at: Set(None),
+            reason: Set("test".into()),
+            failed_attempt_count: Set(3),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let outcome = crate::auth::submit_credential(
+            &mut *state.lock().await,
+            password("right"),
+            services.config_provider.as_ref(),
+            &services.login_protection,
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(WarpgateError::LoginRefused(LoginRefusal::UserLocked))
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    async fn bound_target(db: &DatabaseConnection, name: &str, external_host: &str) {
+        entities::Target::ActiveModel {
+            id: Set(TargetId(Uuid::new_v4())),
+            name: Set(name.to_owned()),
+            description: Set(String::new()),
+            kind: Set(entities::Target::TargetKind::Http),
+            options: Set(serde_json::json!({
+                "http": { "url": "http://127.0.0.1:1", "external_host": external_host }
+            })),
+            rate_limit_bytes_per_second: Set(None),
+            group_id: Set(None),
+            ticket_max_duration_seconds: Set(None),
+            ticket_requests_disabled: Set(false),
+            ticket_require_approval: Set(false),
+            ticket_max_uses: Set(None),
+            require_approval: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    /// A stored binding whose hostname another target shares, at any port or
+    /// in any case, is refused at lookup rather than one row being served.
+    #[tokio::test]
+    async fn a_shared_hostname_is_refused_at_lookup() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        bound_target(&db, "alone", "alone.example.com:3000").await;
+        bound_target(&db, "a", "shared.example.com:3000").await;
+        bound_target(&db, "b", "SHARED.example.com:8080").await;
+        let provider = DatabaseConfigProvider::without_policy(&db);
+
+        let alone = provider
+            .get_target_by_hostname("alone.example.com:3000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(alone.name, "alone");
+        // The host as a client may spell it; another port is another binding.
+        assert!(
+            provider
+                .get_target_by_hostname("ALONE.example.com:3000")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            provider
+                .get_target_by_hostname("alone.example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            provider
+                .get_target_by_hostname("nothing.example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for host in [
+            "shared.example.com:3000",
+            "SHARED.example.com:8080",
+            "shared.example.com:8080",
+        ] {
+            assert!(
+                matches!(
+                    provider.get_target_by_hostname(host).await,
+                    Err(WarpgateError::InconsistentState(_))
+                ),
+                "{host}"
+            );
         }
     }
 }

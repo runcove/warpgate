@@ -41,6 +41,7 @@ pub async fn ws_handler(
 
     let registry = ClientManager::clone(&manager);
     let session_keepalive = session_keepalive.map(|x| x.guard());
+    let session_ends_at = session_keepalive.as_ref().and_then(|x| x.ends_at());
 
     Ok(ws.on_upgrade(move |socket| async move {
         session.replay_phase().await;
@@ -50,6 +51,7 @@ pub async fn ws_handler(
             &session,
             registry,
             socket,
+            session_ends_at,
             |msg| Message::Text(serde_json::to_string(msg).unwrap_or_default()),
             move |text| {
                 let session = input_session.clone();

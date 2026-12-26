@@ -5,6 +5,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
 use warpgate_common::WarpgateError;
+use warpgate_common::helpers::username::username_key;
 use warpgate_db_entities::{IpBlock, UserLockout};
 
 /// Information about a blocked IP.
@@ -90,7 +91,7 @@ impl LoginProtectionCache {
         for lockout in lockouts {
             if lockout_active(lockout.expires_at, now) {
                 locked_users.insert(
-                    lockout.username.to_lowercase(),
+                    username_key(&lockout.username),
                     UserLockInfo {
                         username: lockout.username,
                         locked_at: lockout.locked_at,
@@ -121,7 +122,7 @@ impl LoginProtectionCache {
         self.locked_users
             .read()
             .await
-            .get(&username.to_lowercase())
+            .get(&username_key(username))
             .filter(|info| lockout_active(info.expires_at, now))
             .cloned()
     }
@@ -136,7 +137,7 @@ impl LoginProtectionCache {
         self.locked_users
             .write()
             .await
-            .insert(username.to_lowercase(), info);
+            .insert(username_key(&username), info);
     }
 
     /// Remove a block from the cache.
@@ -149,7 +150,7 @@ impl LoginProtectionCache {
         self.locked_users
             .write()
             .await
-            .remove(&username.to_lowercase());
+            .remove(&username_key(username));
     }
 
     /// Drop expired entries from the cache.

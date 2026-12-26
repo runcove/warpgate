@@ -39,6 +39,17 @@ pub fn build_client(options: &TargetHTTPOptions) -> Result<reqwest::Client> {
         client = client.https_only(true);
     }
 
+    if let Some(path) = &options.unix_socket {
+        #[cfg(unix)]
+        {
+            client = client.unix_socket(std::path::PathBuf::from(path));
+        }
+        #[cfg(not(unix))]
+        {
+            anyhow::bail!("Unix socket {path} is not supported on this platform");
+        }
+    }
+
     client.build().context("Could not build HTTP target client")
 }
 
@@ -56,6 +67,8 @@ fn follows_redirect(tls_mode: TlsMode, previous: &[Url], next: &Url) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     fn url(s: &str) -> Url {
@@ -74,6 +87,58 @@ mod tests {
             .unwrap();
             build_client(&options).unwrap();
         }
+    }
+
+    /// How many clients the cache builds for one target whose options are, in
+    /// order, `options`.
+    async fn builds(options: &[TargetHTTPOptions]) -> usize {
+        let cache = HttpClientCache::new(Duration::MAX);
+        let built = AtomicUsize::new(0);
+        for options in options {
+            cache
+                .get_or_build(&"target".to_owned(), options, || async {
+                    built.fetch_add(1, Ordering::SeqCst);
+                    build_client(options)
+                })
+                .await
+                .unwrap();
+        }
+        built.load(Ordering::SeqCst)
+    }
+
+    fn options(url: &str) -> TargetHTTPOptions {
+        serde_json::from_value(serde_json::json!({ "url": url })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reuses_client_for_unchanged_target() {
+        let options = options("https://example.com");
+        assert_eq!(builds(&[options.clone(), options]).await, 1);
+    }
+
+    #[tokio::test]
+    async fn rebuilds_client_when_target_configuration_changes() {
+        let options = [
+            options("https://example.com"),
+            options("https://example.org"),
+        ];
+        assert_eq!(builds(&options).await, 2);
+    }
+
+    /// A client built for one socket never serves another.
+    #[tokio::test]
+    async fn rebuilds_client_when_unix_socket_changes() {
+        let with_socket = |path: Option<&str>| TargetHTTPOptions {
+            unix_socket: path.map(str::to_owned),
+            ..options("http://app.local")
+        };
+        let options = [
+            with_socket(None),
+            with_socket(Some("/run/a/app.sock")),
+            with_socket(Some("/run/a/app.sock")),
+            with_socket(Some("/run/b/app.sock")),
+        ];
+        assert_eq!(builds(&options).await, 3);
     }
 
     #[test]
