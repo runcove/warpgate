@@ -37,3 +37,6 @@ warpgate-common-http = { path = "../warpgate-common-http", default-features = fa
 warpgate-core = { path = "../warpgate-core", default-features = false }
 warpgate-db-entities = { path = "../warpgate-db-entities", default-features = false }
 warpgate-tls = { path = "../warpgate-tls", default-features = false }
+
+[dev-dependencies]
+warpgate-common-http = { path = "../warpgate-common-http", default-features = false, features = ["test-util"] }

@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::*;
 use uuid::Uuid;
 use warpgate_aws::AwsError;
+use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::{
     SSHTargetAuth, TargetOptionsVariant, TargetSSHOptions, UserFacingReason, UserSessionId,
     WarpgateError, io_connect_reason,
@@ -552,7 +553,7 @@ impl RemoteClient {
                     loop {
                         tokio::select! {
                             Some(event) = self.inner_event_rx.recv() => {
-                                debug!(event=?event, "event");
+                                debug!(event=%variant_name(&event), "event");
                                 if self.handle_event(event).await? {
                                     break
                                 }

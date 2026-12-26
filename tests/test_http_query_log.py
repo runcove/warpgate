@@ -17,7 +17,7 @@ import requests
 from websocket import create_connection
 
 from .api_client import admin_client, sdk
-from .conftest import ProcessManager
+from .conftest import SERVE_UNBOUND_HTTP_TARGETS, ProcessManager
 from .test_http_common import *  # noqa
 from .test_http_error_disclosure import _start_wg_with_log
 from .util import alloc_port
@@ -65,7 +65,9 @@ class TestHTTPQueryLog:
         processes: ProcessManager,
         tmp_path: Path,
     ):
-        wg, log_path = _start_wg_with_log(processes, tmp_path, {})
+        wg, log_path = _start_wg_with_log(
+            processes, tmp_path, SERVE_UNBOUND_HTTP_TARGETS
+        )
         url = f"https://localhost:{wg.http_port}"
         with admin_client(url) as api:
             role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid4()}"))

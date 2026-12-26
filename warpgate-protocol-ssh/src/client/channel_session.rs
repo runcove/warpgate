@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::*;
 use uuid::Uuid;
 use warpgate_common::UserSessionId;
+use warpgate_common::helpers::logging::variant_name;
 
 use super::channel_pump::{TargetWriter, pump, send_output};
 use super::error::SshClientError;
@@ -174,7 +175,7 @@ async fn forward_target_events(
         match read_half.wait().await {
             Some(russh::ChannelMsg::Data { data }) => {
                 let bytes: &[u8] = &data;
-                debug!("channel data: {bytes:?}");
+                debug!(length = bytes.len(), "channel data");
                 send_output(events_tx, data, |piece| RCEvent::Output(channel_id, piece)).await?;
             }
             Some(russh::ChannelMsg::Close) | None => return Ok(()),
@@ -229,7 +230,7 @@ async fn forward_target_events(
                 .await?;
             }
             Some(msg) => {
-                warn!("unhandled channel message: {:?}", msg);
+                warn!("unhandled channel message: {}", variant_name(&msg));
             }
         }
     }

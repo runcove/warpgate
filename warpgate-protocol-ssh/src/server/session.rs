@@ -28,6 +28,7 @@ use warpgate_common::auth::{
     RememberApprovalBy,
 };
 use warpgate_common::eventhub::{EventHub, EventSender};
+use warpgate_common::helpers::logging::{WITHHELD, command_program, known_program, variant_name};
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
     Secret, TargetOptions, TargetSSHOptions, TargetSessionId, UserFacingReason, UserSessionId,
@@ -3556,7 +3557,9 @@ mod tests {
                             assert!(asked.is_none(), "{case}: sent to the target: {asked:?}");
                             assert!(!accepted, "{case}: the client is told it failed");
                             assert!(awaits, "{case}: the channel still awaits a request");
-                            assert_eq!(lines, [format!("{name:?}")], "{case}");
+                            // A name outside the known list is not logged.
+                            let logged = if name == "sftp" { name } else { "<withheld>" };
+                            assert_eq!(lines, [format!("{logged:?}")], "{case}");
                         } else {
                             assert!(
                                 matches!(
@@ -3620,7 +3623,7 @@ mod tests {
                     assert_eq!(
                         refused_subsystem_lines(after),
                         if required {
-                            vec![format!("{:?}", "after-the-gate")]
+                            vec![format!("{:?}", "<withheld>")]
                         } else {
                             vec![]
                         }
@@ -3668,10 +3671,13 @@ mod tests {
                 assert!(!closed(&r.s), "the session goes on");
             }
 
-            /// What the recordings under `root` hold for each stream, in order.
+            /// The data items in the recordings under `root`, in order; `true`
+            /// marks an exec's command.
             #[cfg(target_os = "linux")]
-            fn recorded_streams(root: &std::path::Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-                use warpgate_core::recordings::{TerminalRecordingItem, TerminalRecordingStreamId};
+            fn recorded_items(
+                root: &std::path::Path,
+            ) -> Vec<(TerminalRecordingStreamId, Vec<u8>, bool)> {
+                use warpgate_core::recordings::TerminalRecordingItem;
 
                 fn files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
                     for entry in std::fs::read_dir(dir).unwrap() {
@@ -3685,22 +3691,312 @@ mod tests {
                 }
                 let mut paths = vec![];
                 files(root, &mut paths);
-                let (mut input, mut output, mut error) = (vec![], vec![], vec![]);
+                let mut items = vec![];
                 for path in paths {
                     let text = std::fs::read_to_string(path).unwrap();
                     for line in text.lines() {
-                        if let Ok(TerminalRecordingItem::Data { stream, data, .. }) =
-                            serde_json::from_str(line)
+                        if let Ok(TerminalRecordingItem::Data {
+                            stream,
+                            data,
+                            command,
+                            ..
+                        }) = serde_json::from_str(line)
                         {
-                            match stream {
-                                TerminalRecordingStreamId::Input => input.extend(&data[..]),
-                                TerminalRecordingStreamId::Output => output.extend(&data[..]),
-                                TerminalRecordingStreamId::Error => error.extend(&data[..]),
+                            items.push((stream, data.to_vec(), command));
+                        }
+                    }
+                }
+                items
+            }
+
+            /// What the recordings under `root` hold for each stream, in order,
+            /// without the commands.
+            #[cfg(target_os = "linux")]
+            fn recorded_streams(root: &std::path::Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+                let (mut input, mut output, mut error) = (vec![], vec![], vec![]);
+                for (stream, data, _) in recorded_items(root).into_iter().filter(|item| !item.2) {
+                    match stream {
+                        TerminalRecordingStreamId::Input => input.extend(data),
+                        TerminalRecordingStreamId::Output => output.extend(data),
+                        TerminalRecordingStreamId::Error => error.extend(data),
+                    }
+                }
+                (input, output, error)
+            }
+
+            /// The events logged so far that contain `text`, in any field.
+            #[cfg(target_os = "linux")]
+            fn events_containing(text: &str) -> Vec<String> {
+                warpgate_core::recordings::test_support::log_events()
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|values| format!("{values:?}"))
+                    .filter(|event| event.contains(text))
+                    .collect()
+            }
+
+            /// The `command` and `command_length` logged with `message` for
+            /// `channel`.
+            #[cfg(target_os = "linux")]
+            fn logged_command(channel: Uuid, message: &str) -> Vec<(String, String)> {
+                let channel = channel.to_string();
+                warpgate_core::recordings::test_support::log_events()
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|values| values.get("channel") == Some(&channel))
+                    .filter(|values| values.get("message").is_some_and(|m| m.contains(message)))
+                    .map(|values| (values["command"].clone(), values["command_length"].clone()))
+                    .collect()
+            }
+
+            /// An exec's command is logged as `program` and its length, and its
+            /// recording starts with the whole of it, ahead of any input. With
+            /// `gated`, the recording waits for an approval first.
+            #[cfg(target_os = "linux")]
+            async fn exec_command_is_recorded_and_not_logged(
+                gated: bool,
+                command: &'static str,
+                program: &str,
+                marker: &str,
+            ) {
+                for required in [true, false] {
+                    let mut r = if gated {
+                        gated_shell(required).await
+                    } else {
+                        connected_shell(required).await
+                    };
+                    request_exec(&mut r, command).await;
+                    client_sends(&mut r, b"typed").await;
+                    if gated {
+                        assert_eq!(r.s.session.pending_recordings.len(), 1, "parked");
+                        gate_opens(&mut r).await;
+                    }
+                    assert_eq!(recorded_input(&mut r).await, b"typed");
+                    assert_eq!(
+                        recorded_items(&r.root),
+                        [
+                            (
+                                TerminalRecordingStreamId::Input,
+                                command.as_bytes().to_vec(),
+                                true
+                            ),
+                            (TerminalRecordingStreamId::Input, b"typed".to_vec(), false),
+                        ],
+                        "required: {required}"
+                    );
+                    assert_eq!(
+                        logged_command(r.channel, "Exec command"),
+                        [(program.to_owned(), command.len().to_string())]
+                    );
+                }
+                let events = events_containing(marker);
+                assert!(events.is_empty(), "{events:?}");
+            }
+
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn an_exec_command_is_recorded_and_not_logged() {
+                exec_command_is_recorded_and_not_logged(
+                    false,
+                    "/usr/bin/curl -H 'X-Key: marker-direct'",
+                    "curl",
+                    "marker-direct",
+                )
+                .await;
+            }
+
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn an_exec_command_at_an_approval_gate_is_recorded_and_not_logged() {
+                exec_command_is_recorded_and_not_logged(
+                    true,
+                    "KEY=marker-gated /usr/bin/curl -H 'X-Key: marker-gated'",
+                    WITHHELD,
+                    "marker-gated",
+                )
+                .await;
+            }
+
+            /// A recording that waits for the target selection menu starts with the
+            /// whole command, and the menu's keystrokes are not in it.
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn an_exec_command_ahead_of_the_target_menu_is_recorded_and_not_logged() {
+                const COMMAND: &str = "./deploy.sh marker-menu";
+                let mut r = gated_shell(true).await;
+                r.s.session.target = TargetSelection::Menu;
+                request_exec(&mut r, COMMAND).await;
+                client_sends(&mut r, b"menu-key").await;
+                assert_eq!(r.s.session.pending_recordings.len(), 1, "parked");
+
+                gate_opens(&mut r).await;
+                client_sends(&mut r, b"typed").await;
+                assert_eq!(recorded_input(&mut r).await, b"typed");
+                assert_eq!(
+                    recorded_items(&r.root),
+                    [
+                        (
+                            TerminalRecordingStreamId::Input,
+                            COMMAND.as_bytes().to_vec(),
+                            true
+                        ),
+                        (TerminalRecordingStreamId::Input, b"typed".to_vec(), false),
+                    ]
+                );
+                assert_eq!(
+                    logged_command(r.channel, "Exec command"),
+                    [(WITHHELD.to_owned(), COMMAND.len().to_string())]
+                );
+                let events = events_containing("marker-menu");
+                assert!(events.is_empty(), "{events:?}");
+            }
+
+            /// A recording whose first write to fail is the command itself follows
+            /// the rule for failed recordings: required, the session is closed;
+            /// otherwise it goes on unrecorded. Either way there is one failure
+            /// line, and the command is not in the log.
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn a_command_that_cannot_be_recorded_is_a_failed_recording() {
+                for required in [true, false] {
+                    let mut r = gated_shell(required).await;
+                    request_exec(&mut r, "curl marker-unwritten").await;
+                    r.s.session.pending_recordings.clear();
+                    r.s.session.target = TargetSelection::Connected;
+                    r.s.session.target_session_id = Some(r.id);
+
+                    // A recorder that has stopped: its next write is the command.
+                    let recordings = r.s.session.services.recordings.clone();
+                    let recorder = recordings
+                        .start_for::<TerminalRecorder, _>(
+                            &r.s.session.recording_owner,
+                            &r.id,
+                            None,
+                            SshRecordingMetadata::Exec { channel: 1 },
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    r.fail_recording();
+                    let mut stopped = false;
+                    for _ in 0..1000 {
+                        if recorder
+                            .write(TerminalRecordingStreamId::Input, b"probe")
+                            .await
+                            .is_err()
+                        {
+                            stopped = true;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    assert!(stopped, "the recorder stopped");
+
+                    let flow =
+                        r.s.session
+                            .attach_terminal_recording(r.channel, Ok(Some(recorder)))
+                            .await;
+                    assert_eq!(flow.is_break(), required);
+                    if required {
+                        r.assert_closed_for_failure();
+                    } else {
+                        assert!(!closed(&r.s), "the session goes on");
+                    }
+                    r.assert_one_failure_line(required);
+                    assert_eq!(
+                        logged_command(r.channel, "Exec command"),
+                        [("curl".to_owned(), "21".to_owned())]
+                    );
+                }
+                let events = events_containing("marker-unwritten");
+                assert!(events.is_empty(), "{events:?}");
+            }
+
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn an_unrecorded_scp_command_is_not_logged() {
+                let mut r = connected_shell(false).await;
+                exec_with_record_scp_off(&mut r, b"scp -t /tmp/marker-scp", b"in", b"out").await;
+                assert_eq!(
+                    logged_command(r.channel, "Exec command"),
+                    [("scp".to_owned(), "22".to_owned())]
+                );
+                assert!(!events_containing("Not recording SCP exec session").is_empty());
+                let events = events_containing("marker-scp");
+                assert!(events.is_empty(), "{events:?}");
+            }
+
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn a_command_that_is_not_utf8_is_not_logged() {
+                let mut r = connected_shell(false).await;
+                let result =
+                    r.s.session
+                        .handle_server_handler_event(ServerHandlerEvent::ExecRequest(
+                            r.ch,
+                            Bytes::from_static(b"curl marker-bytes \xff"),
+                            oneshot::channel().0,
+                        ))
+                        .await;
+                assert!(result.is_err());
+                assert!(drain(&mut r.sent).is_empty(), "nothing reaches the target");
+                assert_eq!(
+                    logged_command(r.channel, "invalid UTF-8"),
+                    [(WITHHELD.to_owned(), "19".to_owned())]
+                );
+                let events = events_containing("marker-bytes");
+                assert!(events.is_empty(), "{events:?}");
+            }
+
+            /// Environment values, an unknown subsystem's name and client data stay
+            /// out of the log at every level.
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn what_a_client_sends_a_channel_is_not_logged() {
+                let mut r = connected_shell(false).await;
+                // `log_events` holds nothing below INFO.
+                let log = warpgate_common_http::test_log::capture();
+                client_sends(&mut r, b"marker-sent data").await;
+                for event in [
+                    ServerHandlerEvent::EnvRequest(
+                        r.ch,
+                        "LC_KEY".into(),
+                        "marker-sent value".into(),
+                        oneshot::channel().0,
+                    ),
+                    ServerHandlerEvent::SubsystemRequest(
+                        r.ch,
+                        "marker-sent subsystem".into(),
+                        oneshot::channel().0,
+                    ),
+                ] {
+                    let handling = r.s.session.handle_server_handler_event(event);
+                    tokio::pin!(handling);
+                    loop {
+                        tokio::select! {
+                            result = &mut handling => {
+                                result.unwrap();
+                                break;
+                            }
+                            Some((_, reply)) = r.sent.recv() => {
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(Ok(()));
+                                }
                             }
                         }
                     }
                 }
-                (input, output, error)
+                let log = log.text();
+                for expected in [
+                    "length=16",
+                    "name=LC_KEY value_length=17",
+                    "Requesting subsystem <withheld>",
+                ] {
+                    assert!(log.contains(expected), "{expected}: {log}");
+                }
+                assert!(!log.contains("marker-sent"), "{log}");
             }
 
             /// An exec is recorded whatever it runs: an SFTP server started as a
@@ -5822,7 +6118,7 @@ impl ServerSession {
                     } else {
                         e
                     };
-                    debug!(event=?e, "Event");
+                    debug!(event=%variant_name(&e), "Event");
                     let span = self.make_logging_span();
                     if let Err(err) = self.handle_remote_event(e).instrument(span).await {
                         error!("Client event handler error: {:?}", err);
@@ -5839,7 +6135,7 @@ impl ServerSession {
                         && self.channels.uuid_for(ch).is_none()
                         && self.channels.has_opening()
                     {
-                        debug!(channel=%ch.0, event=?e, "Deferring event until the channel open resolves");
+                        debug!(channel=%ch.0, event=%variant_name(&e), "Deferring event until the channel open resolves");
                         self.deferred_server_events.push(e);
                         return Ok(());
                     }
@@ -6915,9 +7211,14 @@ impl ServerSession {
     ) -> Result<bool> {
         let channel_id = self.map_channel(server_channel_id)?;
         let command = std::str::from_utf8(&data).inspect_err(|_| {
-            error!(channel=%channel_id, ?data, "Requested exec - invalid UTF-8");
+            error!(channel=%channel_id, command=%WITHHELD, command_length=data.len(), "Requested exec - invalid UTF-8");
         })?;
-        info!(channel=%channel_id, command=%command, "Exec command");
+        info!(
+            channel=%channel_id,
+            command=%command_program(command),
+            command_length=command.len(),
+            "Exec command"
+        );
 
         let should_record = if is_scp_transfer(command) {
             let db = &self.services.db;
@@ -6934,7 +7235,7 @@ impl ServerSession {
                 true
             } else {
                 if !should_record {
-                    info!(channel=%channel_id, "Not recording SCP exec session, command was '{command}'");
+                    info!(channel=%channel_id, "Not recording SCP exec session");
                 }
                 should_record
             }
@@ -6942,6 +7243,9 @@ impl ServerSession {
             true
         };
 
+        if should_record && let Some(channel_state) = self.channels.get_mut(&channel_id) {
+            channel_state.audit.set_exec_command(command.to_string());
+        }
         // The recording starts before anything reaches the target, so a
         // refused session is never dialled and never runs the command.
         if should_record
@@ -7007,7 +7311,8 @@ impl ServerSession {
     }
 
     /// [`Self::start_terminal_recording`] once the recording has started (or
-    /// failed to): seeds it with the channel's terminal size and, when unrecorded
+    /// failed to): seeds it with the channel's terminal size, the command of an
+    /// exec and the input held so far and, when unrecorded
     /// sessions are refused, waits for its first writes to reach the files, so a
     /// recording that cannot be written closes the session before anything of
     /// the channel reaches the target.
@@ -7017,12 +7322,12 @@ impl ServerSession {
         started: warpgate_core::recordings::Result<Option<TerminalRecorder>>,
     ) -> ControlFlow<()> {
         let required = self.services.recordings.refuses_unrecorded_sessions();
-        // Input held while the recording waited for its target session; dropped
-        // with the recording if it did not start.
-        let pending_input = self
+        // The exec's command, and input held while the recording waited for its
+        // target session; dropped with the recording if it did not start.
+        let (exec_command, pending_input) = self
             .channels
             .get_mut(&channel_id)
-            .map(|c| c.audit.take_pending_input())
+            .map(|c| (c.audit.take_exec_command(), c.audit.take_pending_input()))
             .unwrap_or_default();
         let recorder = match started {
             Ok(Some(recorder)) => {
@@ -7037,6 +7342,10 @@ impl ServerSession {
                             .await
                     }
                     None => Ok(()),
+                };
+                let seeded = match (seeded, exec_command) {
+                    (Ok(()), Some(command)) => recorder.write_command(command.as_bytes()).await,
+                    (seeded, _) => seeded,
                 };
                 let seeded = match seeded {
                     Ok(()) if !pending_input.is_empty() => {
@@ -7243,7 +7552,7 @@ impl ServerSession {
             warn!(channel=%channel_id, %name, "Dropping a client-sent environment variable in Warpgate's reserved WARPGATE_ namespace");
             return Ok(());
         }
-        debug!(channel=%channel_id, %name, %value, "Environment");
+        debug!(channel=%channel_id, %name, value_length=value.len(), "Environment");
         self.send_command_and_wait(RCCommand::Channel(
             channel_id,
             ChannelOperation::RequestEnv(name, value),
@@ -7404,12 +7713,12 @@ impl ServerSession {
             warn!(
                 session = %self.id,
                 channel = %channel_id,
-                subsystem = ?name,
+                subsystem = ?known_program(&name),
                 "Refusing a subsystem request: recording is required and a subsystem cannot be recorded"
             );
             return Ok(false);
         }
-        info!(channel=%channel_id, "Requesting subsystem {}", &name);
+        info!(channel=%channel_id, "Requesting subsystem {}", known_program(&name));
         self.end_request_wait(channel_id);
         let _ = self.maybe_connect_remote().await;
         self.send_command_and_wait(RCCommand::Channel(
@@ -7422,7 +7731,7 @@ impl ServerSession {
 
     async fn _data(&mut self, server_channel_id: ServerChannelId, data: Bytes) -> Result<()> {
         let channel_id = self.map_channel(server_channel_id)?;
-        debug!(channel=%server_channel_id.0, ?data, "Data");
+        debug!(channel=%server_channel_id.0, length=data.len(), "Data");
         // Once closed for its recording, nothing more reaches the target, whatever
         // is still queued ahead of the disconnect: the failed recorder is gone, so
         // this data would otherwise pass unrecorded.
@@ -7518,7 +7827,7 @@ impl ServerSession {
         data: Bytes,
     ) -> Result<()> {
         let channel_id = self.map_channel(server_channel_id)?;
-        debug!(channel=%server_channel_id.0, ?data, "Data");
+        debug!(channel=%server_channel_id.0, length=data.len(), "Data");
         // Extended data from the client is never recorded, at any point of the
         // channel: with unrecorded sessions refused it is dropped. OpenSSH's
         // server discards it on a session channel anyway.

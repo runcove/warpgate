@@ -117,7 +117,7 @@ impl ConnectionRecorder {
     }
 
     pub async fn write_rx(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        debug!("connection {:?} data rx {:?}", self.params, data);
+        debug!("connection {:?} data rx: {} bytes", self.params, data.len());
         let seq_rx = self.seq_rx;
         self.seq_rx = self.seq_rx.wrapping_add(data.len() as u32);
         self.write_packet(
@@ -136,7 +136,7 @@ impl ConnectionRecorder {
     }
 
     pub async fn write_tx(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        debug!("connection {:?} data tx {:?}", self.params, data);
+        debug!("connection {:?} data tx: {} bytes", self.params, data.len());
         let seq_tx = self.seq_tx;
         self.seq_tx = self.seq_tx.wrapping_add(data.len() as u32);
         self.write_packet(

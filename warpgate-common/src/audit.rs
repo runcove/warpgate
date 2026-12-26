@@ -152,8 +152,11 @@ pub enum AuditEvent {
         /// omits it for single-container pods and lets the API server choose,
         /// and guessing here would put an unverified name in the audit log.
         container: Option<String>,
-        /// argv as a JSON array.
+        /// The program's name when it is a known one, otherwise `<withheld>`;
+        /// empty when the client named no command.
         command: String,
+        /// The length of the whole command in bytes.
+        command_length: usize,
         tty: bool,
         stdin: bool,
     },
@@ -198,8 +201,11 @@ pub enum AuditEvent {
         image: String,
         /// The container whose namespaces the debug container joins.
         target_container: Option<String>,
-        /// argv as a JSON array.
+        /// The program's name when it is a known one, otherwise `<withheld>`;
+        /// empty when the client named no command.
         command: String,
+        /// The length of the whole command in bytes.
+        command_length: usize,
         tty: bool,
         /// `None` if the cluster sent no response. The container may still
         /// have been added.
@@ -590,6 +596,7 @@ impl AuditEvent {
                 pod,
                 container,
                 command,
+                command_length,
                 tty,
                 stdin,
             } => {
@@ -609,6 +616,7 @@ impl AuditEvent {
                     pod = %pod,
                     container = container.as_deref(),
                     command = %command,
+                    command_length = %command_length,
                     tty = %tty,
                     stdin = %stdin,
                     "Kubernetes exec"
@@ -689,6 +697,7 @@ impl AuditEvent {
                 image,
                 target_container,
                 command,
+                command_length,
                 tty,
                 response_status,
             } => {
@@ -707,6 +716,7 @@ impl AuditEvent {
                     image = %image,
                     target_container = target_container.as_deref(),
                     command = %command,
+                    command_length = %command_length,
                     tty = %tty,
                     response_status = response_status.map(tracing::field::display),
                     "Kubernetes debug container"

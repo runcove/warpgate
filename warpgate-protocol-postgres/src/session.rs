@@ -15,6 +15,7 @@ use tokio::time;
 use tracing::{debug, error, info, info_span, warn};
 use url::Url;
 use warpgate_common::auth::{AuthSelector, redacted_selector};
+use warpgate_common::helpers::logging::{statement_kind, variant_name};
 use warpgate_common::{
     PostgresProtocolVersion, Protocol, Secret, TargetPostgresOptions, UserSessionId, WarpgateError,
 };
@@ -503,25 +504,43 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
     }
 
     fn maybe_log_client_msg(msg: &PgWireFrontendMessage) {
-        debug!(?msg, "C->S message");
+        debug!(msg=%variant_name(msg), "C->S message");
         match msg {
             PgWireFrontendMessage::Parse(query) => {
-                info!(query_name=?query.name, query=query.query, "Preparing query");
+                // The client chooses the name, so only its length is logged.
+                info!(
+                    query_name_length=query.name.as_deref().map(str::len),
+                    query=%statement_kind(&query.query),
+                    query_length=query.query.len(),
+                    "Preparing query"
+                );
             }
             PgWireFrontendMessage::Execute(query) => {
-                info!(query_name=?query.name, "Executing prepared query");
+                info!(
+                    query_name_length = query.name.as_deref().map(str::len),
+                    "Executing prepared query"
+                );
             }
             PgWireFrontendMessage::Query(query) => {
-                info!(query=%query.query, "Query");
+                info!(query=%statement_kind(&query.query), query_length=query.query.len(), "Query");
             }
             _ => (),
         }
     }
 
     fn maybe_log_server_msg(msg: &PgWireBackendMessage) {
-        debug!(?msg, "S->C message");
+        debug!(msg=%variant_name(msg), "S->C message");
         if let PgWireBackendMessage::ErrorResponse(error) = msg {
-            info!(?error, "PostgreSQL error");
+            // The message and the other fields can quote the statement.
+            let field = |wanted: u8| {
+                let (_, value) = error.fields.iter().find(|(code, _)| *code == wanted)?;
+                Some(value.as_str())
+            };
+            info!(
+                severity = field(b'S'),
+                code = field(b'C'),
+                "PostgreSQL error"
+            );
         }
     }
 }
@@ -559,7 +578,60 @@ fn parse_idle_timeout(value: Option<&str>) -> IdlePolicy {
 mod tests {
     use std::time::Duration;
 
-    use super::{DEFAULT_IDLE_TIMEOUT, IdlePolicy, parse_idle_timeout};
+    use pgwire::messages::extendedquery::{Execute, Parse};
+    use pgwire::messages::response::ErrorResponse;
+    use pgwire::messages::simplequery::Query;
+    use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
+    use tokio::net::TcpStream;
+    use warpgate_common_http::test_log::logged;
+
+    use super::{DEFAULT_IDLE_TIMEOUT, IdlePolicy, PostgresSession, parse_idle_timeout};
+
+    #[test]
+    fn a_statement_is_logged_as_its_kind_and_length() {
+        const STATEMENT: &str = "ALTER ROLE bob PASSWORD 'marker'";
+        for (message, expected) in [
+            (
+                PgWireFrontendMessage::Query(Query::new(STATEMENT.into())),
+                "query=ALTER query_length=32",
+            ),
+            (
+                PgWireFrontendMessage::Parse(Parse::new(None, STATEMENT.into(), vec![])),
+                "query=ALTER query_length=32",
+            ),
+            (
+                PgWireFrontendMessage::Parse(Parse::new(
+                    Some("marker_1".into()),
+                    STATEMENT.into(),
+                    vec![],
+                )),
+                "query_name_length=8 query=ALTER query_length=32",
+            ),
+            (
+                PgWireFrontendMessage::Execute(Execute::new(Some("marker_1".into()), 0)),
+                "query_name_length=8",
+            ),
+        ] {
+            let lines = logged(|| PostgresSession::<TcpStream>::maybe_log_client_msg(&message));
+            assert!(lines.contains(expected), "{lines}");
+            assert!(!lines.contains("marker"), "{lines}");
+        }
+    }
+
+    #[test]
+    fn a_target_error_is_logged_without_its_message() {
+        let error = PgWireBackendMessage::ErrorResponse(ErrorResponse::new(vec![
+            (b'S', "ERROR".into()),
+            (b'C', "42601".into()),
+            (b'M', "syntax error at or near \"marker\"".into()),
+        ]));
+        let lines = logged(|| PostgresSession::<TcpStream>::maybe_log_server_msg(&error));
+        assert!(
+            lines.contains("severity=\"ERROR\" code=\"42601\""),
+            "{lines}"
+        );
+        assert!(!lines.contains("marker"), "{lines}");
+    }
 
     #[test]
     fn explicit_zero_disables() {

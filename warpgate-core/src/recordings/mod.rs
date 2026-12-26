@@ -17,6 +17,7 @@ use warpgate_common::helpers::fs::{
     KEEP_FOR_DIRECTORY, create_recording_directories, secure_directory,
     secure_recordings_root_by_masking,
 };
+use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::{GlobalParams, TargetSessionId};
 use warpgate_db_entities::Recording::{self, RecordingKind};
 mod desktop;
@@ -498,7 +499,7 @@ impl SessionRecordings {
                 e
             } else {
                 use sea_orm::ActiveValue::Set;
-                info!(%name, ?metadata, path=?folder, "Recording session {}", id);
+                info!(%name, metadata=%variant_name(&metadata), path=?folder, "Recording session {}", id);
                 let values = Recording::ActiveModel {
                     id: Set(Uuid::new_v4()),
                     started: Set(OffsetDateTime::now_utc()),

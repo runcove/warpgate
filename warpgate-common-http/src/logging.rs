@@ -88,11 +88,80 @@ fn is_loggable_key(key: &str) -> bool {
 /// its base64 padding), and one whose key does not read as a name.
 fn loggable_key(pair: &str) -> Option<String> {
     let (raw_key, value) = pair.split_once('=')?;
+    loggable_key_of(raw_key, value)
+}
+
+/// The rule of [`loggable_key`] for a pair already split.
+fn loggable_key_of(raw_key: &str, value: &str) -> Option<String> {
     if value.is_empty() || value.starts_with('=') {
         return None;
     }
     let (key, _) = form_urlencoded::parse(raw_key.as_bytes()).next()?;
     is_loggable_key(&key).then(|| key.into_owned())
+}
+
+/// Splits a path segment at its first `=`, plain or percent-encoded (`%3D`),
+/// also when encoded more than once (`%253D`).
+fn split_at_equals(segment: &str) -> Option<(&str, &str)> {
+    segment.char_indices().find_map(|(at, c)| {
+        let rest = &segment[at..];
+        let after = match c {
+            '=' => &rest[1..],
+            '%' => {
+                let mut code = &rest[1..];
+                while let Some(inner) = code.strip_prefix("25") {
+                    code = inner;
+                }
+                code.strip_prefix("3D")
+                    .or_else(|| code.strip_prefix("3d"))?
+            }
+            _ => return None,
+        };
+        Some((&segment[..at], after))
+    })
+}
+
+/// Whether what follows `segments` is a stored secret's name as an application
+/// takes it: they end in `secrets`. Somebody may have typed the value there, and
+/// a bare value looks like a name. The Kubernetes API (`/api/v1/.../secrets/x`)
+/// is left out: a wrong name there is an ordinary request, and its log needs it.
+fn ends_in_secrets(segments: &[&str]) -> bool {
+    segments.last() == Some(&"secrets") && !segments.windows(2).any(|two| two == ["api", "v1"])
+}
+
+/// Appends `path` for logs. What follows a `secrets` segment is replaced whole
+/// (see [`ends_in_secrets`]): `/api/vms/a/secrets/KEY/rotate` is logged as
+/// `/api/vms/a/secrets/redacted`. Elsewhere, a segment that reads `name=value` is a value typed
+/// where an application expects a name, so its value is replaced as a query
+/// value is. The value may hold a `/` of its own, so what follows is replaced
+/// too: `/names/KEY=a/b` is logged as `/names/KEY=redacted/redacted`.
+fn push_redacted_path(out: &mut String, path: &str) {
+    let mut start = 0;
+    let mut before = Vec::new();
+    for segment in path.split('/') {
+        let end = start + segment.len();
+        if ends_in_secrets(&before) && start < path.len() {
+            out.push_str(&path[..start]);
+            out.push_str(REDACTED);
+            return;
+        }
+        before.push(segment);
+        if let Some((raw_key, value)) = split_at_equals(segment) {
+            out.push_str(&path[..start]);
+            if let Some(key) = loggable_key_of(raw_key, value) {
+                out.push_str(&key);
+                out.push('=');
+            }
+            out.push_str(REDACTED);
+            if end < path.len() {
+                out.push('/');
+                out.push_str(REDACTED);
+            }
+            return;
+        }
+        start = end + 1;
+    }
+    out.push_str(path);
 }
 
 /// An address for logs, whether a request target or an upstream URL. Query
@@ -101,7 +170,9 @@ fn loggable_key(pair: &str) -> Option<String> {
 /// are kept: `/app?a=1&b=2` is logged as `/app?a=redacted&b=redacted`. A pair
 /// that may be a credential on its own is replaced whole (see
 /// [`loggable_key`]). Userinfo (`https://user:password@host/`) and a fragment
-/// are never logged; scheme, host and path are logged as they came in.
+/// are never logged. Scheme, host and path are logged as they came in, except
+/// for a `name=value` in the path and what follows `/secrets/` (see
+/// [`push_redacted_path`]).
 pub fn redacted_uri(uri: &Uri) -> String {
     let mut out = String::new();
     if let Some(scheme) = uri.scheme_str() {
@@ -117,7 +188,7 @@ pub fn redacted_uri(uri: &Uri) -> String {
         );
     }
     let path = uri.path();
-    out.push_str(path.split('#').next().unwrap_or_default());
+    push_redacted_path(&mut out, path.split('#').next().unwrap_or_default());
     if path.contains('#') {
         return out;
     }
@@ -192,6 +263,89 @@ mod tests {
         ] {
             let parsed: Uri = uri.parse().unwrap();
             assert_eq!(redacted_uri(&parsed), expected, "{uri}");
+        }
+    }
+
+    /// A value typed where an application expects a name stays out of the log,
+    /// however its `=` is encoded and whatever characters it holds.
+    #[test]
+    fn a_value_in_the_path_is_redacted() {
+        for (uri, expected) in [
+            (
+                "/api/vms/a/names/API_KEY=s3cret",
+                "/api/vms/a/names/API_KEY=redacted",
+            ),
+            ("/names/API_KEY%3Ds3cret", "/names/API_KEY=redacted"),
+            (
+                "/names/API_KEY%3ds3cret?a=1",
+                "/names/API_KEY=redacted?a=redacted",
+            ),
+            ("/names/API_KEY%253Ds3cret", "/names/API_KEY=redacted"),
+            ("/names/API_KEY%25253ds3cret", "/names/API_KEY=redacted"),
+            // the value holds a `=` or a `/` of its own
+            ("/names/K=s3cret=s3cret", "/names/K=redacted"),
+            ("/names/K=s3cret/s3cret/x", "/names/K=redacted/redacted"),
+            ("/names/K%3Ds3cret%2Fs3cret", "/names/K=redacted"),
+            // the part before the `=` does not read as a name, or may be a
+            // credential with its padding: the segment is replaced whole
+            ("/names/K%20=%20s3cret", "/names/redacted"),
+            ("/names/x%2Fs3cret=1", "/names/redacted"),
+            ("/app;sid=s3cret/x", "/redacted/redacted"),
+            ("/verify/s3cret=", "/verify/redacted"),
+            ("/verify/s3cret==", "/verify/redacted"),
+            (
+                "https://up.example:8443/K=s3cret",
+                "https://up.example:8443/K=redacted",
+            ),
+        ] {
+            let logged = redacted_uri(&uri.parse().unwrap());
+            assert!(!logged.contains("s3cret"), "{uri} logged as {logged}");
+            assert_eq!(logged, expected, "{uri}");
+        }
+    }
+
+    /// What is typed as a secret's name may be its value, with or without a
+    /// `=`: nothing after `/secrets/` is logged, except in the Kubernetes API.
+    #[test]
+    fn what_follows_secrets_in_the_path_is_redacted() {
+        for (uri, expected) in [
+            ("/api/vms/a/secrets/S3CRET", "/api/vms/a/secrets/redacted"),
+            (
+                "/api/users/bob/secrets/S3CRET/rotate?a=1",
+                "/api/users/bob/secrets/redacted?a=redacted",
+            ),
+            (
+                "/api/vms/v1/secrets/K%3DS3CRET/S3CRET",
+                "/api/vms/v1/secrets/redacted",
+            ),
+            (
+                "https://up.example:8443/secrets//S3CRET",
+                "https://up.example:8443/secrets/redacted",
+            ),
+        ] {
+            let logged = redacted_uri(&uri.parse().unwrap());
+            assert!(!logged.contains("S3CRET"), "{uri} logged as {logged}");
+            assert_eq!(logged, expected, "{uri}");
+        }
+        for uri in [
+            "/api/vms/a/secrets",
+            "/api/vms/a/secrets/",
+            "/api/vms/a/exec-with-secrets/x",
+            "/api/v1/namespaces/n/secrets/name",
+            "/target/api/v1/namespaces/n/secrets/name",
+        ] {
+            assert_eq!(redacted_uri(&uri.parse().unwrap()), uri);
+        }
+        assert_eq!(
+            redacted_uri(&"/api/v1/namespaces/n/secrets/K=v".parse().unwrap()),
+            "/api/v1/namespaces/n/secrets/K=redacted"
+        );
+    }
+
+    #[test]
+    fn a_path_without_a_value_is_logged_as_it_came_in() {
+        for uri in ["/", "/a//b/", "/a%20b/%C3%A9/%25/%253", "/x/3D/%2F", "*"] {
+            assert_eq!(redacted_uri(&uri.parse().unwrap()), uri);
         }
     }
 

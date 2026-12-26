@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 
 use serde::Deserialize;
+use warpgate_common::helpers::logging::{argv_length, argv_program};
 use warpgate_core::logging::{AuditEvent, KubernetesAuditSubject};
 
 use crate::recording::SessionRecordingMetadata;
@@ -677,7 +678,8 @@ impl StreamOperation {
                 namespace,
                 pod,
                 container: container.clone(),
-                command: json_array(command),
+                command: argv_program(command).to_owned(),
+                command_length: argv_length(command),
                 tty: *tty,
                 stdin: *stdin,
             },
@@ -774,7 +776,8 @@ impl MutatingOperation {
                     debug_container: container.name.clone(),
                     image: container.image.clone(),
                     target_container: container.target_container.clone(),
-                    command: json_array(&container.command),
+                    command: argv_program(&container.command).to_owned(),
+                    command_length: argv_length(&container.command),
                     tty: container.tty,
                     response_status,
                 })
@@ -1045,6 +1048,37 @@ mod tests {
             operation.audit_event(&subject()),
             AuditEvent::KubernetesExecStarted { .. }
         ));
+    }
+
+    #[test]
+    fn a_command_is_logged_as_its_program_and_length() {
+        use warpgate_common::helpers::logging::WITHHELD;
+
+        let events = warpgate_core::recordings::test_support::log_events();
+        let exec = stream("/exec-7f9/exec?command=/bin/sh&command=-c&command=echo+marker-k8s");
+        exec.unwrap().audit_event(&subject()).emit();
+        let body = br#"{"spec":{"ephemeralContainers":[{"name":"d","image":"busybox",
+            "command":["sleep"],"args":["marker-k8s"]}]}}"#;
+        let debug = mutating("PATCH", "/debug-7f9/ephemeralcontainers", body).unwrap();
+        for event in debug.audit_events(&subject(), Some(200)) {
+            event.emit();
+        }
+        // Not a program on the list.
+        let exec = stream("/other-7f9/exec?command=./marker-k8s.sh&command=x");
+        exec.unwrap().audit_event(&subject()).emit();
+
+        let events = events.lock().unwrap();
+        let logged = |pod: &str| {
+            let event = events
+                .iter()
+                .find(|values| values.get("pod").is_some_and(|name| name == pod))
+                .unwrap();
+            (event["command"].clone(), event["command_length"].clone())
+        };
+        assert_eq!(logged("exec-7f9"), ("sh".to_owned(), "26".to_owned()));
+        assert_eq!(logged("debug-7f9"), ("sleep".to_owned(), "16".to_owned()));
+        assert_eq!(logged("other-7f9"), (WITHHELD.to_owned(), "17".to_owned()));
+        assert!(!format!("{events:?}").contains("marker-k8s"));
     }
 
     #[test]

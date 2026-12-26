@@ -37,7 +37,7 @@ where
 /// Whether a log event is also written to the database's log table.
 ///
 /// The MySQL proxy logs every statement a client sends ("SQL", with the
-/// statement as a field). A busy client turns that into one database write
+/// statement's kind and length). A busy client turns that into one database write
 /// per statement: on one deployment it made the log table about 85% of the
 /// database and added constant write load to SQLite. Those lines still reach
 /// stdout; only this one per-statement event is kept out of the table,

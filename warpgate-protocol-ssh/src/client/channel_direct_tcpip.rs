@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::*;
 use uuid::Uuid;
 use warpgate_common::UserSessionId;
+use warpgate_common::helpers::logging::variant_name;
 
 use super::channel_pump::{TargetWriter, pump, send_output};
 use super::channel_session::close_target_side;
@@ -43,7 +44,7 @@ impl TargetWriter for DirectTCPIPWriter {
                 return Ok(ControlFlow::Break(()));
             }
             operation => {
-                warn!(client_channel=%self.channel_id, ?operation, session=%self.session_id, "unexpected client_channel operation");
+                warn!(client_channel=%self.channel_id, operation=%variant_name(&operation), session=%self.session_id, "unexpected client_channel operation");
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -133,7 +134,7 @@ async fn forward_target_events(
                     .map_err(|_| SshClientError::MpscError)?;
             }
             Some(operation) => {
-                warn!(client_channel=%channel_id, ?operation, session=%session_id, "unexpected client_channel operation");
+                warn!(client_channel=%channel_id, operation=%variant_name(&operation), session=%session_id, "unexpected client_channel operation");
             }
         }
     }

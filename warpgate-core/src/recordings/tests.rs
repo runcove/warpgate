@@ -284,6 +284,37 @@ fn exists(path: &Path) -> bool {
     path.try_exists().unwrap()
 }
 
+/// The line logged when a recording starts names the kind of its metadata, not
+/// what it holds, such as a command's arguments.
+#[tokio::test]
+async fn a_recording_start_is_logged_without_its_metadata() {
+    #[derive(Debug, Serialize)]
+    enum Metadata {
+        Exec { command: Vec<String> },
+    }
+
+    let events = test_support::log_events();
+    let h = Harness::new(None).await;
+    let metadata = Metadata::Exec {
+        command: vec!["sh".into(), "marker-metadata".into()],
+    };
+    let recording: Option<TwoFiles> = h
+        .recordings
+        .start(&h.session_id, None, metadata)
+        .await
+        .unwrap();
+    assert!(recording.is_some());
+
+    let message = format!("Recording session {}", h.session_id);
+    let events = events.lock().unwrap();
+    let line = events
+        .iter()
+        .find(|values| values.get("message") == Some(&message))
+        .unwrap();
+    assert_eq!(line.get("metadata").map(String::as_str), Some("Exec"));
+    assert!(!format!("{events:?}").contains("marker-metadata"));
+}
+
 /// Readers switch a recording to S3 as soon as it is ended, so a file that
 /// finishes first must not end it while another is still uploading.
 #[tokio::test]

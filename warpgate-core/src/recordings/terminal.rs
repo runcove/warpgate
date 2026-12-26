@@ -48,6 +48,10 @@ pub enum TerminalRecordingItem {
         stream: TerminalRecordingStreamId,
         #[serde(with = "warpgate_common::helpers::serde_base64")]
         data: Bytes,
+        /// Set on the item holding the command of an exec request. Its stream is
+        /// `Input`, which a reader that does not know this field does not show.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        command: bool,
     },
     PtyResize {
         time: f32,
@@ -120,6 +124,21 @@ impl TerminalRecorder {
     }
 
     pub async fn write(&self, stream: TerminalRecordingStreamId, data: &[u8]) -> Result<()> {
+        self.write_data(stream, data, false).await
+    }
+
+    /// Records the command of an exec request.
+    pub async fn write_command(&self, command: &[u8]) -> Result<()> {
+        self.write_data(TerminalRecordingStreamId::Input, command, true)
+            .await
+    }
+
+    async fn write_data(
+        &self,
+        stream: TerminalRecordingStreamId,
+        data: &[u8],
+        command: bool,
+    ) -> Result<()> {
         let mut st = self.state.lock().await;
 
         let time = self.get_time();
@@ -133,6 +152,7 @@ impl TerminalRecorder {
             time,
             stream,
             data: Bytes::from(data.to_vec()),
+            command,
         };
         self.write_data_item(&mut st, &item).await?;
         self.maybe_keyframe(&mut st, time).await?;
@@ -248,6 +268,13 @@ mod tests {
                 time: 2.0,
                 stream: TerminalRecordingStreamId::Error,
                 data: Bytes::from_static(b"boom"),
+                command: false,
+            },
+            TerminalRecordingItem::Data {
+                time: 2.0,
+                stream: TerminalRecordingStreamId::Input,
+                data: Bytes::from_static(b"ls -la"),
+                command: true,
             },
             TerminalRecordingItem::PtyResize {
                 time: 3.0,
@@ -263,5 +290,28 @@ mod tests {
                 "{json} round-tripped into a different variant"
             );
         }
+    }
+
+    /// The command is an `Input` item with one more field, so a reader without
+    /// that field reads it as input; other items are written without it.
+    #[test]
+    fn a_command_is_an_input_item_with_a_mark() {
+        let json = |stream, command| {
+            serde_json::to_value(TerminalRecordingItem::Data {
+                time: 0.0,
+                stream,
+                data: Bytes::from_static(b"ls"),
+                command,
+            })
+            .expect("serialize")
+        };
+        assert_eq!(
+            json(TerminalRecordingStreamId::Input, true),
+            serde_json::json!({"time": 0.0, "stream": "Input", "data": "bHM=", "command": true})
+        );
+        assert_eq!(
+            json(TerminalRecordingStreamId::Output, false),
+            serde_json::json!({"time": 0.0, "stream": "Output", "data": "bHM="})
+        );
     }
 }

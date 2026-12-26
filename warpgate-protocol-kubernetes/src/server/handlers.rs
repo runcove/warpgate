@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, warn};
 use url::Url;
+use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::helpers::websocket::pump_websocket;
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common::{TargetKubernetesOptions, TargetSessionId, WarpgateError};
@@ -1109,7 +1110,7 @@ async fn _handle_websocket_request_inner(
                     let recorder_tx = recorder_tx.clone();
                     let recording_failed = recording_failed.clone();
                     async move {
-                        tracing::debug!("Server: {:?}", msg);
+                        tracing::debug!("Server: {}, {} bytes", variant_name(&msg), msg.len());
                         record_stream_frame(
                             &recorder_tx,
                             &recording_failed,
@@ -1133,7 +1134,7 @@ async fn _handle_websocket_request_inner(
                     let recorder_tx = recorder_tx.clone();
                     let recording_failed = recording_failed.clone();
                     async move {
-                        tracing::debug!("Client: {:?}", msg);
+                        tracing::debug!("Client: {}, {} bytes", variant_name(&msg), msg.len());
                         record_stream_frame(
                             &recorder_tx,
                             &recording_failed,

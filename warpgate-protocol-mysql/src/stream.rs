@@ -52,7 +52,7 @@ where
     }
 
     pub async fn flush(&mut self) -> std::io::Result<()> {
-        trace!(outbound_buffer=?self.outbound_buffer, "sending");
+        trace!(length = self.outbound_buffer.len(), "sending");
         self.stream.write_all(&self.outbound_buffer[..]).await?;
         self.outbound_buffer = BytesMut::new();
         self.stream.flush().await?;
@@ -65,7 +65,7 @@ where
             {
                 let got_full_packet = self.codec.decode(&mut self.inbound_buffer, &mut payload)?;
                 if got_full_packet {
-                    trace!(?payload, "received");
+                    trace!(length = payload.len(), "received");
                     return Ok(Some(payload.freeze()));
                 }
             }
@@ -73,7 +73,7 @@ where
             if read_bytes == 0 {
                 return Ok(None);
             }
-            trace!(inbound_buffer=?self.inbound_buffer, "received chunk");
+            trace!(length = self.inbound_buffer.len(), "received chunk");
         }
     }
 

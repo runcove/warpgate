@@ -538,13 +538,66 @@ its HTTP status only, never with the upstream's headers or body.
   status and response body, and an admission webhook can put any text in
   that body.
 - **Debug logging carries content.** At debug level Warpgate logs more than
-  this section describes, including: every WebSocket frame the target and
-  Kubernetes proxies pass, contents included (for Kubernetes that includes
-  exec and attach stdin and stdout); the Kubernetes API server's response
+  this section describes, including: the Kubernetes API server's response
   headers, unredacted; and full redirect and SSO return URLs, query
   included. Everything above holds at info level and above.
-- **Path segments are logged as written.** Warpgate's own routes carry only
-  IDs there.
+- **Path segments are logged as written, except for a `name=value`.** Such a
+  segment, also with the `=` percent-encoded, is logged as `name=redacted`, and
+  whatever follows it in the path as `redacted`. The name is dropped too when it
+  does not look like a parameter name. A value typed without a name stays in
+  the log, so an application should keep credentials out of its paths.
+  Warpgate's own routes carry only IDs there.
+- **What follows `/secrets/` in a path is logged as `redacted`**, whatever it
+  is: somebody may have typed a secret's value where its name belongs. The
+  Kubernetes API (`/api/v1/`) is left out.
+
+## Commands and statements in the log
+
+No log line that Warpgate itself writes, at any level, holds a command's
+arguments, the text of an SQL statement, an environment value or the data of a
+session. There is no setting that logs them. What a line carries instead:
+
+- **`command`:** the program's name, when the command's first word is exactly
+  one of a fixed list of common programs (`PROGRAMS` in
+  `warpgate-common/src/helpers/logging.rs`), alone or as an absolute path such
+  as `/usr/bin/git`. Anything else is logged as `<withheld>`: a program that is
+  not on the list, your own scripts included, a line that starts with an
+  assignment (`NAME=value`), and a line typed after a history search (Ctrl-R).
+  This holds for lines typed in a shell, SSH exec, `scp`, and the Kubernetes
+  audit events `KubernetesExecStarted1` and `KubernetesDebugContainerCreated1`.
+  The name of an SSH subsystem follows the same list.
+- **`command_length`:** the length of the whole command in bytes.
+- **`query`:** the keyword an SQL statement starts with, when it is one of a
+  fixed list, otherwise `<withheld>`.
+- **`query_length`:** the length of the whole statement in bytes. A prepared
+  statement's name is logged as its length only, `query_name_length`.
+
+A PostgreSQL error is logged with its severity and code only. The full text of
+a command is in the session's recording:
+
+- **A command typed in a shell** is in the terminal recording as it was typed
+  and shown.
+- **The whole command of an SSH exec** is in its terminal recording: the first
+  data item of `data.ndjson` is the command, with `"stream": "Input"` and
+  `"command": true`. An earlier release plays such a recording as before and
+  does not show the command.
+- **A Kubernetes exec's whole command** is in its recording's metadata.
+- **SQL statements are in no recording,** because MySQL and PostgreSQL sessions
+  have none.
+
+### Limits
+
+- **A length is logged for every line typed.** At a prompt that echoes what is
+  typed, a password entered there is such a line, so `command_length` gives its
+  length. A prompt that echoes nothing logs nothing.
+- **A password that is exactly a name on the list is logged,** when it is typed
+  where a command is read.
+- **Lines written by libraries are not covered,** at debug level or below, except
+  those known to hold session data, which are never shown, whatever `RUST_LOG`
+  asks for: the `TRACE` lines of `tungstenite` and `tokio_tungstenite`, and the
+  `DEBUG` and `TRACE` lines of `sspi` and the `ironrdp` crates.
+- **A command that is not recorded is nowhere in full:** with recording off, or
+  for `scp` with `record_scp` off.
 
 ## Sessions whose recording fails: `--recordings-refuse-unrecorded-sessions`
 
@@ -663,10 +716,11 @@ recorded: the request is not passed to the target and is answered with a
 failure (OpenSSH's `sftp` client reports `subsystem request failed on
 channel 0` and exits), and Warpgate logs `Refusing a subsystem request:
 recording is required and a subsystem cannot be recorded` with the
-subsystem's name. This holds while an approval gate holds the session too:
-the request is refused when it is made, not kept for after the approval. The
-session itself stays open. `scp` in its SFTP mode (OpenSSH 9.0 and later by
-default) is such a request; `scp -O` is an exec and is recorded as one.
+subsystem's name, if it is on the list of known names. This holds while an
+approval gate holds the session too: the request is refused when it is made,
+not kept for after the approval. The session itself stays open. `scp` in its
+SFTP mode (OpenSSH 9.0 and later by default) is such a request; `scp -O` is an
+exec and is recorded as one.
 
 With the option on, a Kubernetes exec or attach stream that has a recording
 goes on only in a form the recording can hold, which is binary websocket
@@ -681,8 +735,7 @@ and the proxy logs `Refusing a Kubernetes stream: the client offers no
 subprotocol that can be recorded`. If the cluster answers with a subprotocol
 it was not asked for, or with none, the stream fails as it opens, before any
 frame passes; the cluster has accepted the stream by then, so an exec's
-command (which is in the recording's metadata and the audit event) may have
-started, with no input.
+command (which is in the recording's metadata) may have started, with no input.
 On a subprotocol that can be recorded, the stream is closed at the first
 text frame from either side, before that frame is passed on, and the proxy
 logs `Closing the Kubernetes stream: a text frame cannot be recorded`. Ping,

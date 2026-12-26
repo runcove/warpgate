@@ -6,11 +6,18 @@ use std::sync::{Arc, Mutex};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::DefaultGuard;
 use tracing::{Event, Metadata, Subscriber};
 
 /// Every field of every event, as `name=value` pairs.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<String>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        self.0.lock().map(|out| out.clone()).unwrap_or_default()
+    }
+}
 
 impl Visit for Captured {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -61,10 +68,33 @@ pub fn logged(f: impl Fn()) -> String {
             tracing::callsite::rebuild_interest_cache();
             f();
         });
-        let out = captured.0.lock().map(|out| out.clone()).unwrap_or_default();
+        let out = captured.text();
         if !out.is_empty() {
             return out;
         }
     }
     String::new()
+}
+
+/// What this thread logs while the value is alive; see [`capture`].
+pub struct Capture {
+    captured: Captured,
+    _guard: DefaultGuard,
+}
+
+impl Capture {
+    pub fn text(&self) -> String {
+        self.captured.text()
+    }
+}
+
+/// As [`logged`], for async code that stays on this thread. The process needs a
+/// global subscriber that wants every event, so that no call site is cached as
+/// unwanted.
+pub fn capture() -> Capture {
+    let captured = Captured::default();
+    Capture {
+        _guard: tracing::subscriber::set_default(captured.clone()),
+        captured,
+    }
 }
