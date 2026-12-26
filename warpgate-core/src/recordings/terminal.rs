@@ -4,10 +4,11 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+use tracing::warn;
 use warpgate_db_entities::Recording::RecordingKind;
 
 use super::{Recorder, Result};
-use crate::protocols::{TerminalScreen, sane_terminal_size};
+use crate::protocols::{ScreenRoom, TerminalScreen, sane_terminal_size};
 use crate::recordings::RecordingWriterOpener;
 use crate::recordings::writer::NDJsonRecordingWriter;
 
@@ -71,9 +72,11 @@ enum IndexEntry {
     End { time: f32 },
 }
 
-#[derive(Default)]
 struct RecorderState {
-    screen: TerminalScreen,
+    /// What snapshots are made of. Without it there are no more of them: the
+    /// recording is as complete, and playback seeks from the last one before,
+    /// or from the start.
+    screen: Option<TerminalScreen>,
     /// Current data.ndjson writer position
     offset: usize,
     bytes_since_keyframe: usize,
@@ -83,11 +86,41 @@ struct RecorderState {
     pty: bool,
 }
 
+impl Default for RecorderState {
+    fn default() -> Self {
+        Self {
+            screen: Some(TerminalScreen::default()),
+            offset: 0,
+            bytes_since_keyframe: 0,
+            last_keyframe_time: 0.0,
+            duration: 0.0,
+            pty: false,
+        }
+    }
+}
+
+impl RecorderState {
+    /// Ends the snapshots, as the screen no longer is what the client sees.
+    fn drop_screen(&mut self) {
+        self.screen = None;
+        warn!(
+            "The recording of this terminal goes on without snapshots of its screen, so seeking in it is slower: there is no room for the screen"
+        );
+    }
+}
+
 pub struct TerminalRecorder {
     data_writer: Arc<NDJsonRecordingWriter>,
     index_writer: Arc<NDJsonRecordingWriter>,
     started_at: Instant,
     state: Arc<Mutex<RecorderState>>,
+}
+
+fn sane_size(cols: u32, rows: u32) -> (u16, u16) {
+    sane_terminal_size(
+        u16::try_from(cols).unwrap_or(u16::MAX),
+        u16::try_from(rows).unwrap_or(u16::MAX),
+    )
 }
 
 impl TerminalRecorder {
@@ -106,6 +139,21 @@ impl TerminalRecorder {
         self.index_writer.write_empty_line().await?;
         self.index_writer.flush().await?;
         self.data_writer.flush().await
+    }
+
+    /// Counts the screen that snapshots are made of in `room` from now on: to be
+    /// called before anything is recorded. `size` is that of the terminal; a
+    /// channel without one needs no screen.
+    pub async fn count_screen(&self, size: Option<(u32, u32)>, room: Box<dyn ScreenRoom>) {
+        let mut st = self.state.lock().await;
+        st.screen = None;
+        if let Some((cols, rows)) = size {
+            let (cols, rows) = sane_size(cols, rows);
+            st.screen = TerminalScreen::counted(cols, rows, room);
+            if st.screen.is_none() {
+                st.drop_screen();
+            }
+        }
     }
 
     fn get_time(&self) -> f32 {
@@ -144,8 +192,10 @@ impl TerminalRecorder {
         let time = self.get_time();
         st.duration = st.duration.max(time);
 
-        if stream != TerminalRecordingStreamId::Input {
-            st.screen.feed(data);
+        if stream != TerminalRecordingStreamId::Input
+            && st.screen.as_mut().is_some_and(|screen| !screen.feed(data))
+        {
+            st.drop_screen();
         }
 
         let item = TerminalRecordingItem::Data {
@@ -164,11 +214,14 @@ impl TerminalRecorder {
         let time = self.get_time();
         st.duration = st.duration.max(time);
         st.pty = true;
-        let (cols, rows) = sane_terminal_size(
-            u16::try_from(cols).unwrap_or(u16::MAX),
-            u16::try_from(rows).unwrap_or(u16::MAX),
-        );
-        st.screen.resize(cols, rows);
+        let (cols, rows) = sane_size(cols, rows);
+        if st
+            .screen
+            .as_mut()
+            .is_some_and(|screen| !screen.resize(cols, rows))
+        {
+            st.drop_screen();
+        }
         let (cols, rows) = (u32::from(cols), u32::from(rows));
 
         let item = TerminalRecordingItem::PtyResize { time, rows, cols };
@@ -195,15 +248,15 @@ impl TerminalRecorder {
     }
 
     async fn write_keyframe(&self, st: &mut RecorderState, time: f32) -> Result<()> {
-        if !st.pty {
+        let Some(screen) = st.screen.as_ref().filter(|_| st.pty) else {
             return Ok(());
-        }
+        };
 
         // Index the checkpoint at the offset where this snapshot line will start
         let offset = st.offset;
         let item = TerminalRecordingItem::Snapshot {
             time,
-            snapshot: Bytes::from(st.screen.snapshot()),
+            snapshot: Bytes::from(screen.snapshot()),
         };
         self.write_data_item(st, &item).await?;
         st.bytes_since_keyframe = 0;

@@ -849,13 +849,127 @@ What the option does not cover:
   target before its recording has started. Input follows the same rule: while
   an SSH session waits for an approval gate, a shell or exec request on a session channel
   has its recording started only once the gate is approved, and what the
-  client sends on that channel during the wait is held, whether or not
+  client sends on that channel during the wait is held (up to 64 KiB, after
+  which the client waits to send more), whether or not
   recording is required. Once the recording has started it is written to the
   recording and passed to the target, in the order it was sent. With the
   option on, if the recording fails to start, none of it is passed to the
   target and the target is not dialled. A channel closed during the wait
   passes none of its held input, and its queued shell or exec request does
   not run.
+
+## Data waiting in Warpgate, and how much of it one user may have
+
+What an SSH client sends faster than its target takes it waits in Warpgate, and
+the client is held back per channel: a slow target never holds up the
+connection's other channels. When a client does not read, its target is held
+back in the same way, and no output is dropped. But output is sent to a client
+in one line for the whole connection: a channel the client does not read holds
+up the output of its other channels until the client reads it or closes it.
+
+When a target sends output and ends the connection, the client still gets all
+of that output, then the exit status, and only then the disconnect, however
+slowly it reads. Output is passed on in pieces of up to 32 KiB, and a client that
+takes less than one piece in 60 seconds is disconnected.
+
+- **After a client closes a channel**, the target still gets the input sent before
+  that, however long it takes, and then the close. Once the target has asked for
+  no more of it for 60 seconds, the rest is dropped and the channel is closed there
+  too, so a program that never reads its input does not go on. Warpgate logs one
+  warning for that channel. A target that reads very slowly and asks for more only
+  in large steps can look the same.
+- **Per channel:** up to 64 KiB to begin with. It grows to up to 2 MiB while
+  the target takes the input, so a large upload is not slowed down.
+- **Per connection:** 34 MiB in all, over every channel (at most 128), with the
+  requests that wait for a target. A connection with many busy channels gives
+  each a smaller part, never less than 64 KiB. No channel is closed for sending
+  what its window allows, with one exception: while a target takes nothing, input
+  that keeps switching between plain and extended data counts as a request for
+  each switch, and once there is no room for requests the channel is closed.
+- **Requests** (environment variables, window sizes and the like) that wait for
+  a target are refused past 512 KiB on a channel, or 2 MiB on a connection. They
+  count until they are written to the target. A command counts twice, for its
+  recording, so one of up to about 255 KiB can be run.
+- **Names:** a forwarded connection to a host name of more than 255 bytes, or to a
+  socket path of more than 4,096, is refused, and so is a terminal type of more
+  than 256 bytes. A login name (the user's and the target's) may have 1,024.
+- **The target menu**, shown to a user who names no target when
+  `ssh.default_target` is not set: one per connection,
+  in all its terminals, about 2.9 MiB. It draws at most 240 by 80 characters of
+  a larger terminal, and ends with the last terminal that shows it.
+- **Output, per channel and connection:** up to 64 KiB per channel to begin
+  with, growing to up to 2 MiB while the client reads, and up to 16 MiB of such
+  growth over a connection's channels.
+- **Remote forwards** (`ssh -R`) that wait for the target to be connected or to
+  answer: 128 on a connection, with names of up to 512 bytes. Past that a
+  request is refused, so the client reports that the forward failed.
+- **Channels the target opens** (remote forwards, X11, agent) that wait for the
+  client's answer: their addresses and paths may take 64 KiB on a connection,
+  each open counted as at least 512 bytes. An address may have 255 bytes, a
+  socket path 4,096. A channel past any of these is refused, as is every channel
+  a jump host opens.
+- **Packet size:** a channel whose other end, the client's or the target's, takes
+  packets of less than 1,024 bytes only (its maximum packet size) is refused.
+  Common SSH clients and servers take 16 KiB or more.
+- **Terminals:** the commands typed in a terminal are read from a copy of its
+  screen, and a terminal that is recorded has a second copy, for its recording.
+  Each counts for the user at its size: about 0.12 MiB for 80 columns by 24 rows,
+  1.1 MiB for 250 by 70, 16 MiB for the largest, and up to twice that once a
+  program inserts characters into its lines. A copy has at most 1,024 columns and
+  256 rows, and a recording shows no more of a larger terminal.
+- **How a program ended:** one exit status or signal and one end of output are
+  passed on per channel. A signal's name is cut to 64 bytes, its message to 256
+  and its language tag to 32.
+- **Per user:** 256 MiB for all of a user's SSH connections together, input and
+  output. **The limit counts per gateway node**: a user connected to two nodes
+  has it on each. Connections made with a ticket count for the user the ticket
+  was issued for, and those with one ticket may take at most a quarter of what
+  that user may have.
+
+What a user at the limit sees:
+
+- Connections and channels that are open go on. Their windows stay at, or go
+  back towards, 64 KiB each way, so large transfers are slower.
+- A new channel (a shell, a command, a forwarded connection) is refused, by the
+  client's side or the target's, with SSH's "resource shortage". The connection
+  stays open. Warpgate logs one warning, `Refusing new SSH channels`, with the
+  user's name and the limit; the next one comes only after a good part of the
+  memory was given back and the limit is reached again.
+- A new connection for which there is no room is closed right after sign-in, with
+  the message "too many connections". It is logged with the same warning. A
+  ticket keeps its use.
+- A connection for whose target menu there is no room shows "Too many
+  connections" and is closed. It is logged with the same warning.
+- A terminal for whose screen there is no room, when it starts or when it grows,
+  works as usual, but the commands typed in it are no longer detected, so they
+  are missing from the log. Warpgate logs one warning for that terminal,
+  `Commands are not detected in this terminal from now on`.
+- If there is no room for the copy of the screen that its recording uses, the
+  recording goes on and holds everything, but without snapshots of the screen from
+  then on, so jumping to a point in it takes longer. Warpgate logs one warning for
+  that recording, `The recording of this terminal goes on without snapshots`.
+- Other users are not affected.
+- Room comes back as channels and connections end. Input that was sent to a
+  target before its channel was closed counts until the target has taken it, or
+  it is given up as above, or the connection ends.
+
+Each connection sets aside about 1.5 MiB, each channel about 0.24 MiB and each
+jump host about 1.6 MiB, so one user can have about 145 connections with a
+channel each on one node, and fewer with terminals or while large transfers run.
+A connection that sends a request of more than 32 KiB (a very long command, say)
+sets aside four times what it is longer, for as long as it lasts.
+
+Not counted:
+
+- A session recording that waits for a slow disk: up to 1,024 pieces of output
+  per recorded channel, about 44 MiB if all are of the largest size, and a copy
+  of the screen for each time the terminal's size changed.
+- SSH sessions in the browser. They have the limits per channel and connection
+  only, and each keeps its last 2,048 pieces of output for a page that
+  reconnects, up to about 64 MiB. A user can have 100 of them. The copies of a
+  terminal's screen are of the same sizes as above, up to 32 MiB each.
+- The copy of the screen for the recording of a Kubernetes `exec` or `attach`:
+  the same sizes.
 
 ## Web targets need a hostname of their own
 
@@ -1227,6 +1341,14 @@ link to try again. The status stays `502`.
 - **A target that took the connection and then failed** (a TLS error, a broken
   answer) and a name that doesn't resolve keep the general error page. A 502
   the app itself sends is passed on.
+
+## A web target that closes idle connections
+
+Warpgate reuses a connection to a web target only within four seconds of its
+last use, so a machine that was paused for longer gets its first request on a
+new connection. If a reused connection breaks before the answer, a `GET` or
+`HEAD` without a body is sent once more on a new connection, so the target may
+see it twice; any other request is sent once and gets the `502`.
 
 ## One viewer per web target, and the paths it serves
 

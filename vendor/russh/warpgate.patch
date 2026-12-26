@@ -1,6 +1,313 @@
+diff -ruN orig/src/channels/mod.rs base/src/channels/mod.rs
+--- orig/src/channels/mod.rs	2026-12-26 10:47:18.000000000 +0000
++++ base/src/channels/mod.rs	2026-12-26 11:52:09.711404138 +0000
+@@ -236,6 +236,11 @@
+             .min(*self.window_size.value.lock().await) as usize
+     }
+ 
++    /// Warpgate: the maximum packet size the peer set for the channel.
++    pub fn max_packet_size(&self) -> u32 {
++        self.max_packet_size
++    }
++
+     pub fn id(&self) -> ChannelId {
+         self.id
+     }
+@@ -540,6 +545,11 @@
+         self.write_half.writable_packet_size().await
+     }
+ 
++    /// Warpgate: the maximum packet size the peer set for the channel.
++    pub fn max_packet_size(&self) -> u32 {
++        self.write_half.max_packet_size()
++    }
++
+     pub fn id(&self) -> ChannelId {
+         self.write_half.id()
+     }
+diff -ruN orig/src/client/encrypted.rs base/src/client/encrypted.rs
+--- orig/src/client/encrypted.rs	2026-12-26 11:44:06.589899341 +0000
++++ base/src/client/encrypted.rs	2026-12-26 11:44:06.657935507 +0000
+@@ -638,7 +638,18 @@
+                     .get(&channel_num)
+                     .is_some_and(|chan| !chan.is_closed());
+                 if let Some(ref mut enc) = self.common.encrypted {
+-                    match enc.data_received(channel_num, &data, target, read)? {
++                    // Warpgate: data that nobody reads any more is dropped, so
++                    // it is always given back on receipt.
++                    let received = if self.common.config.window_adjust_on_receipt || !read {
++                        enc.data_received(channel_num, &data, target, read)?
++                    } else if enc.data_queued(channel_num, data.len()) {
++                        // Warpgate: only `Handle::grant_window` gives it back.
++                        DataReceived::Accepted
++                    } else {
++                        debug!("channel {channel_num:?}: dropping data beyond the receive window");
++                        DataReceived::Dropped
++                    };
++                    match received {
+                         DataReceived::Dropped => return Ok(()),
+                         DataReceived::Accepted => {}
+                         DataReceived::WindowAdjusted => {
+@@ -673,7 +684,18 @@
+                     .get(&channel_num)
+                     .is_some_and(|chan| !chan.is_closed());
+                 if let Some(ref mut enc) = self.common.encrypted {
+-                    match enc.data_received(channel_num, &data, target, read)? {
++                    // Warpgate: data that nobody reads any more is dropped, so
++                    // it is always given back on receipt.
++                    let received = if self.common.config.window_adjust_on_receipt || !read {
++                        enc.data_received(channel_num, &data, target, read)?
++                    } else if enc.data_queued(channel_num, data.len()) {
++                        // Warpgate: only `Handle::grant_window` gives it back.
++                        DataReceived::Accepted
++                    } else {
++                        debug!("channel {channel_num:?}: dropping data beyond the receive window");
++                        DataReceived::Dropped
++                    };
++                    match received {
+                         DataReceived::Dropped => return Ok(()),
+                         DataReceived::Accepted => {}
+                         DataReceived::WindowAdjusted => {
+diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
+--- orig/src/client/mod.rs	2026-12-26 11:44:06.589899341 +0000
++++ base/src/client/mod.rs	2026-12-26 11:44:06.659899341 +0000
+@@ -238,6 +238,8 @@
+         language_tag: String,
+     },
+     Channel(ChannelId, ChannelMsg),
++    /// Warpgate: see [`Handle::grant_window`].
++    GrantWindow(ChannelId, u32),
+     ServerChannelOpenReply {
+         pending: crate::PendingChannelOpen,
+         result: Result<(), ChannelOpenFailure>,
+@@ -328,6 +330,7 @@
+ /// the request/response cycle.
+ pub struct Handle<H: Handler> {
+     sender: Sender<Msg>,
++    priority_sender: UnboundedSender<Msg>,
+     receiver: UnboundedReceiver<Reply>,
+     join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
+     channel_buffer_size: usize,
+@@ -346,6 +349,15 @@
+         self.sender.is_closed()
+     }
+ 
++    /// Warpgate: gives the server `amount` more bytes of window on channel
++    /// `id`, for a client whose `Config::window_adjust_on_receipt` is `false`.
++    /// Not async and never waits, as `server::Handle::grant_window`.
++    pub fn grant_window(&self, id: ChannelId, amount: u32) -> Result<(), ()> {
++        self.priority_sender
++            .send(Msg::GrantWindow(id, amount))
++            .map_err(|_| ())
++    }
++
+     /// Return the initial key-exchange context for OpenSSH agent session
+     /// binding.
+     ///
+@@ -1322,6 +1334,7 @@
+     );
+     session.begin_rekey()?;
+     let reads = session.reads_sender.clone();
++    let priority_sender = session.priority_sender.clone();
+     let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
+     let join = russh_util::runtime::spawn(session.run(stream, handler, Some(kex_done_signal)));
+ 
+@@ -1338,6 +1351,7 @@
+ 
+     Ok(Handle {
+         sender: handle_sender,
++        priority_sender,
+         receiver: handle_receiver,
+         join,
+         channel_buffer_size,
+@@ -1459,6 +1473,16 @@
+         }
+     }
+ 
++    /// Warpgate: drops what is kept here for channels that are over, also those
++    /// this side closed first, for which nothing else does.
++    fn forget_closed_channels(&mut self) {
++        if let Some(enc) = &self.common.encrypted
++            && self.channels.len() > enc.channels.len()
++        {
++            self.channels.retain(|id, _| enc.channels.contains_key(id));
++        }
++    }
++
+     async fn run_inner<H: Handler + Send, R: AsyncRead + AsyncWrite + Unpin + Send>(
+         &mut self,
+         stream_read: SshRead<ReadHalf<R>>,
+@@ -1492,6 +1516,7 @@
+ 
+         #[allow(clippy::panic)] // false positive in select! macro
+         while !self.common.disconnected {
++            self.forget_closed_channels();
+             self.common.received_data = false;
+             // Set whenever the keepalive timer elapses, even if no keepalive
+             // could be sent yet, so that the timer is always re-armed below.
+@@ -1568,7 +1593,11 @@
+                 }
+                 Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+                     let target = self.common.config.window_size;
+-                    if let Some(ref mut enc) = self.common.encrypted
++                    // Warpgate: with `window_adjust_on_receipt` off only
++                    // `Handle::grant_window` gives the window of a channel
++                    // that is still being read back.
++                    if (self.common.config.window_adjust_on_receipt || bytes.is_none())
++                        && let Some(ref mut enc) = self.common.encrypted
+                         && enc.data_read(channel, bytes, target)?
+                     {
+                         let window = handler.adjust_window(channel, self.target_window_size);
+@@ -1588,7 +1617,10 @@
+                     };
+ 
+                     // eagerly take all outgoing messages so writes are batched
+-                    while !self.kex.active() && !self.common.has_any_pending_data() {
++                    while !self.kex.active()
++                        && !self.common.has_any_pending_data()
++                        && !self.common.write_batch_full()
++                    {
+                         self.drain_priority_msgs()?;
+                         match self.receiver.try_recv() {
+                             Ok(next) => self.handle_msg(next)?,
+@@ -1613,7 +1645,10 @@
+                     }
+ 
+                     // eagerly take all outgoing messages so writes are batched
+-                    while !self.kex.active() && !self.common.has_any_pending_data() {
++                    while !self.kex.active()
++                        && !self.common.has_any_pending_data()
++                        && !self.common.write_batch_full()
++                    {
+                         self.drain_priority_msgs()?;
+                         match self.inbound_channel_receiver.try_recv() {
+                             Ok(next) => self.handle_msg(next)?,
+@@ -1793,6 +1828,11 @@
+                 description,
+                 language_tag,
+             } => self.disconnect(reason, &description, &language_tag)?,
++            Msg::GrantWindow(id, amount) => {
++                if let Some(enc) = self.common.encrypted.as_mut() {
++                    enc.grant_window(id, amount)?;
++                }
++            }
+             Msg::Channel(id, ChannelMsg::Data { data }) => self.data(id, data)?,
+             Msg::Channel(id, ChannelMsg::Eof) => {
+                 self.eof(id)?;
+@@ -2103,15 +2143,8 @@
+                 if kex.peer_kexinit_received() {
+                     return Err(crate::Error::Inconsistent.into());
+                 }
+-                // Only the payload of channel data counts against the receive
+-                // windows that the peer was granted
+-                let header = match msg_type {
+-                    msg::CHANNEL_DATA => 9,
+-                    msg::CHANNEL_EXTENDED_DATA => 13,
+-                    _ => 0,
+-                };
+-                let len = pkt.buffer.len().saturating_sub(header);
+-                session.pending_len = session.pending_len.saturating_add(len as u64);
++                let cost = msg::cost_in_rekey(msg_type, pkt.buffer.len(), session.pending_limit);
++                session.pending_len = session.pending_len.saturating_add(cost);
+                 if session.pending_len > session.pending_limit {
+                     return Err(crate::Error::Pending.into());
+                 }
+@@ -2584,6 +2617,7 @@
+         drop(sender);
+         let mut handle = Handle::<TestHandler> {
+             sender: handle_sender,
++            priority_sender: unbounded_channel().0,
+             receiver: replies,
+             join: russh_util::runtime::spawn(async { Ok(()) }),
+             channel_buffer_size: 8,
+@@ -3498,6 +3532,12 @@
+     pub gex: GexParams,
+     /// If active, invoke `set_nodelay(true)` on the ssh socket; disabled by default (i.e. Nagle's algorithm is active).
+     pub nodelay: bool,
++    /// Warpgate: as `server::Config::window_adjust_on_receipt`, for what the
++    /// server sends. When `false` a channel's window starts at `window_size`
++    /// and only [`Handle::grant_window`] gives any of it back; data beyond the
++    /// window is dropped, as it is when `true`. Once nobody reads the channel
++    /// any more its data is dropped, and given back on receipt as when `true`.
++    pub window_adjust_on_receipt: bool,
+ }
+ 
+ impl Default for Config {
+@@ -3521,6 +3561,7 @@
+             anonymous: false,
+             gex: Default::default(),
+             nodelay: false,
++            window_adjust_on_receipt: true,
+         }
+     }
+ }
+diff -ruN orig/src/kex/dh/groups.rs base/src/kex/dh/groups.rs
+--- orig/src/kex/dh/groups.rs	2026-12-26 11:44:06.598540809 +0000
++++ base/src/kex/dh/groups.rs	2026-12-26 11:44:06.662836500 +0000
+@@ -369,32 +369,4 @@
+             assert!(key >= BigUint::from(2u8) && key < BigUint::from(11u8));
+         }
+     }
+-
+-    /// Times the DH work of one `server_dh` call for each group
+-    /// `cargo test -p russh --release dh_exchange_timing -- --ignored --nocapture`
+-    #[test]
+-    #[ignore]
+-    fn dh_exchange_timing() {
+-        for (name, group) in [
+-            ("group14", &DH_GROUP14),
+-            ("group15", &DH_GROUP15),
+-            ("group16", &DH_GROUP16),
+-            ("group17", &DH_GROUP17),
+-            ("group18", &DH_GROUP18),
+-        ] {
+-            let mut peer = DH::new(group);
+-            peer.generate_private_key();
+-            let peer_public = peer.generate_public_key();
+-
+-            let rounds = 5;
+-            let start = std::time::Instant::now();
+-            for _ in 0..rounds {
+-                let mut dh = DH::new(group);
+-                dh.generate_private_key();
+-                dh.generate_public_key();
+-                dh.compute_shared_secret(peer_public.clone());
+-            }
+-            println!("{name}: {:?} per exchange", start.elapsed() / rounds);
+-        }
+-    }
+ }
+diff -ruN orig/src/msg.rs base/src/msg.rs
+--- orig/src/msg.rs	2026-12-26 11:44:06.613899341 +0000
++++ base/src/msg.rs	2026-12-26 11:44:06.681899341 +0000
+@@ -175,6 +175,24 @@
+     NEWKEYS,
+ ];
+ 
++/// Messages a peer may still send in a re-key we began, before it answers.
++/// Far more than are in flight on a slow line.
++const MAX_MESSAGES_IN_REKEY: u64 = 4096;
++
++/// Warpgate: what a message that arrives in a re-key counts, of `limit`. Only
++/// the payload of channel data counts against the receive windows that the
++/// peer was granted. Other messages may be answered, and the answers wait for
++/// the re-key's end, so each counts as a part of the limit however short it is.
++pub(crate) fn cost_in_rekey(msg: u8, len: usize, limit: u64) -> u64 {
++    let header = match msg {
++        CHANNEL_DATA => 9,
++        CHANNEL_EXTENDED_DATA => 13,
++        CHANNEL_WINDOW_ADJUST => 0,
++        _ => return (len as u64).max(limit.div_ceil(MAX_MESSAGES_IN_REKEY)),
++    };
++    len.saturating_sub(header) as u64
++}
++
+ pub(crate) fn is_kex_msg(msg: u8) -> bool {
+     ALL_KEX_MESSAGES.contains(&msg)
+ }
 diff -ruN orig/src/server/encrypted.rs base/src/server/encrypted.rs
---- orig/src/server/encrypted.rs	2026-12-24 23:16:26.395899341 +0000
-+++ base/src/server/encrypted.rs	2026-12-24 23:16:26.573928465 +0000
+--- orig/src/server/encrypted.rs	2026-12-26 11:44:06.616961144 +0000
++++ base/src/server/encrypted.rs	2026-12-26 11:44:06.681899341 +0000
 @@ -706,6 +706,55 @@
          );
      }
@@ -168,139 +475,9 @@ diff -ruN orig/src/server/encrypted.rs base/src/server/encrypted.rs
                          DataReceived::Dropped => return Ok(()),
                          DataReceived::Accepted => {}
                          DataReceived::WindowAdjusted => {
-diff -ruN orig/src/session.rs base/src/session.rs
---- orig/src/session.rs	2026-12-24 23:16:26.441899341 +0000
-+++ base/src/session.rs	2026-12-24 23:16:26.580899341 +0000
-@@ -451,6 +451,43 @@
-         Ok(false)
-     }
- 
-+    /// Warpgate: counts `len` received bytes against the window the peer
-+    /// was granted, without granting any back (see
-+    /// `server::Config::window_adjust_on_receipt`). Data beyond the window is
-+    /// ignored here, as in [`Self::adjust_window_size`]; the application is the
-+    /// one granting the window, so it is the one to refuse it.
-+    pub(crate) fn consume_window(&mut self, channel: ChannelId, len: usize) {
-+        if let Some(channel) = self.channels.get_mut(&channel) {
-+            if let Ok(len) = u32::try_from(len) {
-+                if len <= channel.sender_window_size {
-+                    channel.sender_window_size -= len;
-+                }
-+            }
-+        }
-+    }
-+
-+    /// Warpgate: grants the peer `amount` more bytes of window on `channel`
-+    /// with a `CHANNEL_WINDOW_ADJUST`. A channel that is gone is ignored.
-+    pub(crate) fn grant_window(&mut self, channel: ChannelId, amount: u32) -> Result<(), crate::Error> {
-+        if amount == 0 {
-+            return Ok(());
-+        }
-+        if let Some(channel) = self.channels.get_mut(&channel) {
-+            // The window may not exceed 2^32 - 1 (RFC 4254 section 5.2).
-+            let amount = amount.min(u32::MAX - channel.sender_window_size);
-+            if amount == 0 {
-+                return Ok(());
-+            }
-+            push_packet!(self.write, {
-+                self.write.push(msg::CHANNEL_WINDOW_ADJUST);
-+                channel.recipient_channel.encode(&mut self.write)?;
-+                amount.encode(&mut self.write)?;
-+            });
-+            channel.sender_window_size += amount;
-+        }
-+        Ok(())
-+    }
-+
-     fn flush_channel(
-         write: &mut Vec<u8>,
-         channel: &mut ChannelParams,
-@@ -1132,6 +1169,46 @@
-         assert!(!enc.data_read(ChannelId(11), Some(1), 1024).unwrap());
-     }
- 
-+    // close_from_peer (the peer's CHANNEL_CLOSE)
-+
-+    /// russh#789: a channel whose data is waiting for window, which the peer
-+    /// then closes, must not stay pending (it would gate every channel's
-+    /// outbound queue for good).
-+    #[test]
-+    fn peer_close_drops_window_blocked_data_and_answers_at_once() {
-+        let channel_id = ChannelId(7);
-+        let mut encrypted = test_encrypted();
-+        // Window 0: the pending "hello" can never be flushed.
-+        encrypted.channels.insert(
-+            channel_id,
-+            test_channel_windowed(channel_id, 44, 0, false, false),
-+        );
-+        assert!(encrypted.has_any_pending_data());
-+
-+        encrypted.close_from_peer(channel_id).unwrap();
-+
-+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
-+        assert!(!encrypted.channels.contains_key(&channel_id));
-+        assert!(!encrypted.has_any_pending_data());
-+    }
-+
-+    /// Our own close was deferred behind pending data; the peer's close
-+    /// must still release it.
-+    #[test]
-+    fn peer_close_releases_a_close_deferred_behind_pending_data() {
-+        let channel_id = ChannelId(8);
-+        let mut encrypted = test_encrypted();
-+        encrypted.channels.insert(
-+            channel_id,
-+            test_channel_windowed(channel_id, 45, 0, true, true),
-+        );
-+
-+        encrypted.close_from_peer(channel_id).unwrap();
-+
-+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
-+        assert!(!encrypted.channels.contains_key(&channel_id));
-+    }
-+
-     // flush_pending (single-channel path)
- 
-     #[test]
-diff -ruN orig/src/kex/dh/groups.rs base/src/kex/dh/groups.rs
---- orig/src/kex/dh/groups.rs	2026-12-24 23:16:26.257899341 +0000
-+++ base/src/kex/dh/groups.rs	2026-12-24 23:16:26.563717747 +0000
-@@ -369,32 +369,4 @@
-             assert!(key >= BigUint::from(2u8) && key < BigUint::from(11u8));
-         }
-     }
--
--    /// Times the DH work of one `server_dh` call for each group
--    /// `cargo test -p russh --release dh_exchange_timing -- --ignored --nocapture`
--    #[test]
--    #[ignore]
--    fn dh_exchange_timing() {
--        for (name, group) in [
--            ("group14", &DH_GROUP14),
--            ("group15", &DH_GROUP15),
--            ("group16", &DH_GROUP16),
--            ("group17", &DH_GROUP17),
--            ("group18", &DH_GROUP18),
--        ] {
--            let mut peer = DH::new(group);
--            peer.generate_private_key();
--            let peer_public = peer.generate_public_key();
--
--            let rounds = 5;
--            let start = std::time::Instant::now();
--            for _ in 0..rounds {
--                let mut dh = DH::new(group);
--                dh.generate_private_key();
--                dh.generate_public_key();
--                dh.compute_shared_secret(peer_public.clone());
--            }
--            println!("{name}: {:?} per exchange", start.elapsed() / rounds);
--        }
--    }
- }
 diff -ruN orig/src/server/mod.rs base/src/server/mod.rs
---- orig/src/server/mod.rs	2026-12-24 23:16:26.376899341 +0000
-+++ base/src/server/mod.rs	2026-12-24 23:16:26.574899341 +0000
+--- orig/src/server/mod.rs	2026-12-26 11:44:06.619899341 +0000
++++ base/src/server/mod.rs	2026-12-26 11:44:06.681899341 +0000
 @@ -105,6 +105,13 @@
      pub keepalive_max: usize,
      /// If active, invoke `set_nodelay(true)` on client sockets; disabled by default (i.e. Nagle's algorithm is active).
@@ -331,9 +508,27 @@ diff -ruN orig/src/server/mod.rs base/src/server/mod.rs
              .finish()
      }
  }
+@@ -1357,15 +1366,8 @@
+                 if kex.peer_kexinit_received() {
+                     return Err(crate::Error::Inconsistent.into());
+                 }
+-                // Only the payload of channel data counts against the receive
+-                // windows that the peer was granted
+-                let header = match msg_type {
+-                    msg::CHANNEL_DATA => 9,
+-                    msg::CHANNEL_EXTENDED_DATA => 13,
+-                    _ => 0,
+-                };
+-                let len = pkt.buffer.len().saturating_sub(header);
+-                session.pending_len = session.pending_len.saturating_add(len as u64);
++                let cost = msg::cost_in_rekey(msg_type, pkt.buffer.len(), session.pending_limit);
++                session.pending_len = session.pending_len.saturating_add(cost);
+                 if session.pending_len > session.pending_limit {
+                     return Err(crate::Error::Pending.into());
+                 }
 diff -ruN orig/src/server/session.rs base/src/server/session.rs
---- orig/src/server/session.rs	2026-12-24 23:16:26.383899341 +0000
-+++ base/src/server/session.rs	2026-12-24 23:16:26.576899341 +0000
+--- orig/src/server/session.rs	2026-12-26 11:44:06.620899341 +0000
++++ base/src/server/session.rs	2026-12-26 11:44:06.681899341 +0000
 @@ -89,6 +89,8 @@
          language_tag: String,
      },
@@ -382,7 +577,41 @@ diff -ruN orig/src/server/session.rs base/src/server/session.rs
              Msg::Channel(id, ChannelMsg::WindowAdjusted { new_size }) => {
                  debug!("window adjusted to {new_size:?} for channel {id:?}");
              }
-@@ -793,7 +811,10 @@
+@@ -640,6 +658,16 @@
+         Ok(())
+     }
+ 
++    /// Warpgate: drops what is kept here for channels that are over, also those
++    /// this side closed first, for which nothing else does.
++    fn forget_closed_channels(&mut self) {
++        if let Some(enc) = &self.common.encrypted
++            && self.channels.len() > enc.channels.len()
++        {
++            self.channels.retain(|id, _| enc.channels.contains_key(id));
++        }
++    }
++
+     pub(crate) async fn run<H, R>(
+         mut self,
+         mut stream: SshRead<R>,
+@@ -674,6 +702,7 @@
+ 
+         #[allow(clippy::panic)] // false positive in macro
+         while !self.common.disconnected {
++            self.forget_closed_channels();
+             self.common.received_data = false;
+             let mut sent_keepalive = false;
+ 
+@@ -703,7 +732,7 @@
+                     };
+                     self.dispatch_msg(msg)?;
+                     drained += 1;
+-                    if self.common.has_any_pending_data() {
++                    if self.common.has_any_pending_data() || self.common.write_batch_full() {
+                         break;
+                     }
+                 }
+@@ -793,7 +822,10 @@
                  }
                  Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
                      let target = self.target_window_size;
@@ -394,11 +623,291 @@ diff -ruN orig/src/server/session.rs base/src/server/session.rs
                          && enc.data_read(channel, bytes, target)?
                      {
                          let window = handler.adjust_window(channel, self.target_window_size);
+@@ -1905,6 +1937,39 @@
+         assert_eq!(handler.0, MAX_CHANNELS);
+     }
+ 
++    /// Warpgate: the answers to a client that leaves our re-key unanswered wait
++    /// here for its end, so it can't go on sending what we answer.
++    #[tokio::test]
++    async fn requests_are_limited_while_the_client_owes_its_kexinit() {
++        let mut session = authenticated_session();
++        allow_rekey(&mut session, crate::Limits::new(0, 0, Duration::from_secs(3600)));
++        session.flush().unwrap();
++        assert!(session.kex.active(), "the peer never answers this rekey");
++
++        // Of no type, which is refused at once
++        let mut open = vec![crate::msg::CHANNEL_OPEN];
++        "".encode(&mut open).unwrap();
++        for field in [0u32, 1024 * 1024, 32 * 1024] {
++            field.encode(&mut open).unwrap();
++        }
++        let mut sent = 0;
++        while sent < 10_000 {
++            let mut pkt = session
++                .maybe_decompress(&incoming_packet(open.clone()))
++                .unwrap();
++            if let Err(error) =
++                super::super::reply(&mut session, &mut AcceptSessions(0), &mut pkt).await
++            {
++                assert!(matches!(error, crate::Error::Pending), "{error}");
++                break;
++            }
++            sent += 1;
++        }
++        assert_eq!(sent, 4096);
++        let waiting = session.common.encrypted.as_ref().unwrap().write.len();
++        assert!(waiting < 512 * 1024, "{waiting}");
++    }
++
+     #[test]
+     fn no_rekey_deadline_when_the_kex_cannot_be_repeated() {
+         let mut session = authenticated_session();
+diff -ruN orig/src/session.rs base/src/session.rs
+--- orig/src/session.rs	2026-12-26 11:44:06.623899341 +0000
++++ base/src/session.rs	2026-12-26 11:44:06.681899341 +0000
+@@ -128,7 +128,18 @@
+     }
+ }
+ 
++/// Warpgate: how many bytes of outgoing packets are collected before they are
++/// written to the socket. Without it a peer that stops reading leaves behind
++/// as much as was queued while one batch was collected.
++const WRITE_BATCH_BYTES: usize = 32 * 1024;
++
+ impl<C> CommonSession<C> {
++    /// Warpgate: whether [`WRITE_BATCH_BYTES`] wait to be written.
++    pub(crate) fn write_batch_full(&self) -> bool {
++        let queued = self.encrypted.as_ref().map_or(0, |enc| enc.write.len());
++        queued + self.packet_writer.queued_len() >= WRITE_BATCH_BYTES
++    }
++
+     pub(crate) fn has_any_pending_data(&self) -> bool {
+         self.encrypted
+             .as_ref()
+@@ -412,7 +423,7 @@
+     /// dropped. Only the window bounds how much data gets queued.
+     /// https://tools.ietf.org/html/rfc4254#section-5.2
+     #[must_use]
+-    fn data_queued(&mut self, channel: ChannelId, len: usize) -> bool {
++    pub(crate) fn data_queued(&mut self, channel: ChannelId, len: usize) -> bool {
+         let Some(channel) = self.channels.get_mut(&channel) else {
+             return false;
+         };
+@@ -451,6 +462,43 @@
+         Ok(false)
+     }
+ 
++    /// Warpgate: counts `len` received bytes against the window the peer
++    /// was granted, without granting any back (see
++    /// `server::Config::window_adjust_on_receipt`). Data beyond the window is
++    /// ignored here, as in [`Self::adjust_window_size`]; the application is the
++    /// one granting the window, so it is the one to refuse it.
++    pub(crate) fn consume_window(&mut self, channel: ChannelId, len: usize) {
++        if let Some(channel) = self.channels.get_mut(&channel) {
++            if let Ok(len) = u32::try_from(len) {
++                if len <= channel.sender_window_size {
++                    channel.sender_window_size -= len;
++                }
++            }
++        }
++    }
++
++    /// Warpgate: grants the peer `amount` more bytes of window on `channel`
++    /// with a `CHANNEL_WINDOW_ADJUST`. A channel that is gone is ignored.
++    pub(crate) fn grant_window(&mut self, channel: ChannelId, amount: u32) -> Result<(), crate::Error> {
++        if amount == 0 {
++            return Ok(());
++        }
++        if let Some(channel) = self.channels.get_mut(&channel) {
++            // The window may not exceed 2^32 - 1 (RFC 4254 section 5.2).
++            let amount = amount.min(u32::MAX - channel.sender_window_size);
++            if amount == 0 {
++                return Ok(());
++            }
++            push_packet!(self.write, {
++                self.write.push(msg::CHANNEL_WINDOW_ADJUST);
++                channel.recipient_channel.encode(&mut self.write)?;
++                amount.encode(&mut self.write)?;
++            });
++            channel.sender_window_size += amount;
++        }
++        Ok(())
++    }
++
+     fn flush_channel(
+         write: &mut Vec<u8>,
+         channel: &mut ChannelParams,
+@@ -1132,6 +1180,46 @@
+         assert!(!enc.data_read(ChannelId(11), Some(1), 1024).unwrap());
+     }
+ 
++    // close_from_peer (the peer's CHANNEL_CLOSE)
++
++    /// russh#789: a channel whose data is waiting for window, which the peer
++    /// then closes, must not stay pending (it would gate every channel's
++    /// outbound queue for good).
++    #[test]
++    fn peer_close_drops_window_blocked_data_and_answers_at_once() {
++        let channel_id = ChannelId(7);
++        let mut encrypted = test_encrypted();
++        // Window 0: the pending "hello" can never be flushed.
++        encrypted.channels.insert(
++            channel_id,
++            test_channel_windowed(channel_id, 44, 0, false, false),
++        );
++        assert!(encrypted.has_any_pending_data());
++
++        encrypted.close_from_peer(channel_id).unwrap();
++
++        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
++        assert!(!encrypted.channels.contains_key(&channel_id));
++        assert!(!encrypted.has_any_pending_data());
++    }
++
++    /// Our own close was deferred behind pending data; the peer's close
++    /// must still release it.
++    #[test]
++    fn peer_close_releases_a_close_deferred_behind_pending_data() {
++        let channel_id = ChannelId(8);
++        let mut encrypted = test_encrypted();
++        encrypted.channels.insert(
++            channel_id,
++            test_channel_windowed(channel_id, 45, 0, true, true),
++        );
++
++        encrypted.close_from_peer(channel_id).unwrap();
++
++        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
++        assert!(!encrypted.channels.contains_key(&channel_id));
++    }
++
+     // flush_pending (single-channel path)
+ 
+     #[test]
+diff -ruN orig/src/sshbuffer.rs base/src/sshbuffer.rs
+--- orig/src/sshbuffer.rs	2026-12-26 11:44:06.623899341 +0000
++++ base/src/sshbuffer.rs	2026-12-26 11:44:06.681899341 +0000
+@@ -586,6 +586,11 @@
+         &mut self.write_buffer
+     }
+ 
++    /// Warpgate: the bytes waiting to be written to the socket.
++    pub(crate) fn queued_len(&self) -> usize {
++        self.write_buffer.buffer.len()
++    }
++
+     /// Payload bytes written since the current cipher was installed.
+     pub fn bytes_written(&self) -> usize {
+         self.write_buffer.bytes
+diff -ruN orig/tests/test_closed_channels.rs base/tests/test_closed_channels.rs
+--- orig/tests/test_closed_channels.rs	1970-01-01 00:00:00.000000000 +0000
++++ base/tests/test_closed_channels.rs	2026-12-26 11:44:06.693899341 +0000
+@@ -0,0 +1,97 @@
++//! Warpgate: a channel this side closed is forgotten, in both roles. Whoever
++//! still reads it sees its end, and nothing of it stays with the connection.
++
++use std::sync::Arc;
++use std::time::Duration;
++
++use russh::keys::PublicKeyOrCertificate;
++use russh::server::{self, Auth, Msg, Session};
++use russh::{Channel, ChannelMsg, client};
++use ssh_key::PrivateKey;
++use tokio::sync::mpsc;
++use tokio::time::timeout;
++
++const PATIENCE: Duration = Duration::from_secs(10);
++
++/// Hands every opened channel and a session handle to the test
++struct Server {
++    opened: mpsc::UnboundedSender<(Channel<Msg>, server::Handle)>,
++}
++
++impl server::Handler for Server {
++    type Error = anyhow::Error;
++
++    async fn auth_none(&mut self, _: &str) -> anyhow::Result<Auth> {
++        Ok(Auth::Accept)
++    }
++
++    async fn channel_open_session(
++        &mut self,
++        channel: Channel<Msg>,
++        reply: server::ChannelOpenHandle,
++        session: &mut Session,
++    ) -> anyhow::Result<()> {
++        reply.accept().await;
++        let _ = self.opened.send((channel, session.handle()));
++        Ok(())
++    }
++}
++
++struct Client;
++
++impl client::Handler for Client {
++    type Error = anyhow::Error;
++
++    async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
++        Ok(true)
++    }
++}
++
++type Opened = mpsc::UnboundedReceiver<(Channel<Msg>, server::Handle)>;
++
++async fn connect() -> anyhow::Result<(client::Handle<Client>, Opened)> {
++    let (near, far) = tokio::io::duplex(64 * 1024);
++    let (opened, channels) = mpsc::unbounded_channel();
++    let mut config = server::Config::default();
++    config.keys = vec![PrivateKey::random(
++        &mut rand::rng(),
++        ssh_key::Algorithm::Ed25519,
++    )?];
++    tokio::spawn(async move {
++        server::run_stream(Arc::new(config), far, Server { opened })
++            .await?
++            .await
++    });
++    let mut client = client::connect_stream(Arc::default(), near, Client).await?;
++    assert!(client.authenticate_none("user").await?.success());
++    Ok((client, channels))
++}
++
++/// Reads until the channel's end, which must come
++async fn ends<S: From<(russh::ChannelId, ChannelMsg)> + Send + Sync + 'static>(
++    channel: &mut Channel<S>,
++) {
++    timeout(PATIENCE, async { while channel.wait().await.is_some() {} })
++        .await
++        .expect("the closed channel is kept");
++}
++
++#[tokio::test]
++async fn a_client_forgets_a_channel_it_closed() -> anyhow::Result<()> {
++    let (client, _opened) = connect().await?;
++    let mut channel = client.channel_open_session().await?;
++    channel.close().await?;
++    ends(&mut channel).await;
++    Ok(())
++}
++
++#[tokio::test]
++async fn a_server_forgets_a_channel_it_closed() -> anyhow::Result<()> {
++    let (client, mut opened) = connect().await?;
++    let mut channel = client.channel_open_session().await?;
++    let (mut accepted, handle) = opened.recv().await.expect("a channel");
++    assert!(handle.close(accepted.id()).await.is_ok());
++    ends(&mut accepted).await;
++    ends(&mut channel).await;
++    Ok(())
++}
+diff -ruN orig/tests/test_window_grant.rs base/tests/test_window_grant.rs
 --- orig/tests/test_window_grant.rs	1970-01-01 00:00:00.000000000 +0000
-+++ base/tests/test_window_grant.rs	1970-01-01 00:00:00.000000000 +0000
-@@ -0,0 +1,130 @@
++++ base/tests/test_window_grant.rs	2026-12-26 11:44:06.693899341 +0000
+@@ -0,0 +1,191 @@
 +//! Warpgate: with `server::Config::window_adjust_on_receipt` off, reading a
 +//! channel gives the client no window back; only `Handle::grant_window` does.
++//! The same for `client::Config` and what the server sends.
 +
 +use std::sync::Arc;
 +use std::time::Duration;
@@ -523,6 +1032,66 @@ diff -ruN orig/src/server/session.rs base/src/server/session.rs
 +            window - SENT + GRANT as usize,
 +            "dropping the channel gave the client window back"
 +        );
++        Ok(())
++    })
++    .await?
++}
++
++#[tokio::test]
++async fn a_client_gives_the_server_window_back_only_when_granted() -> anyhow::Result<()> {
++    timeout(Duration::from_secs(10), async {
++        let (server_io, client_io) = tokio::io::duplex(65536);
++        let (opened_sender, mut opened) = mpsc::unbounded_channel();
++        let mut server_config = server::Config::default();
++        server_config.keys = vec![PrivateKey::random(
++            &mut rand::rng(),
++            ssh_key::Algorithm::Ed25519,
++        )?];
++        let mut config = client::Config::default();
++        config.window_size = WINDOW;
++        config.window_adjust_on_receipt = false;
++        let (server, client) = tokio::join!(
++            server::run_stream(
++                Arc::new(server_config),
++                server_io,
++                Server {
++                    opened: opened_sender
++                }
++            ),
++            client::connect_stream(Arc::new(config), client_io, Client),
++        );
++        tokio::spawn(server?);
++        let mut client = client?;
++        assert!(client.authenticate_none("user").await?.success());
++
++        let mut incoming = client.channel_open_session().await?;
++        let (outgoing, _handle) = opened.recv().await.expect("server is running");
++        let id = incoming.id();
++        let window = WINDOW as usize;
++
++        // The whole window, on both streams; the reads give nothing back.
++        outgoing.data_bytes(vec![0u8; window / 2]).await?;
++        outgoing.extended_data_bytes(1, vec![0u8; window / 2]).await?;
++        let mut left = window;
++        while left > 0 {
++            match incoming.wait().await.expect("channel is open") {
++                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
++                    left -= data.len()
++                }
++                _ => continue,
++            }
++        }
++        settle(&client).await?;
++        assert_eq!(outgoing.writable_packet_size().await, 0);
++
++        client.grant_window(id, GRANT).expect("session is running");
++        settle(&client).await?;
++        assert_eq!(outgoing.writable_packet_size().await, GRANT as usize);
++
++        // Nobody reads the channel any more: its data is dropped, and the
++        // server is not left waiting for window.
++        drop(incoming);
++        outgoing.data_bytes(vec![0u8; 4 * window]).await?;
 +        Ok(())
 +    })
 +    .await?

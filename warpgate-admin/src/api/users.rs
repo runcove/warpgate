@@ -3082,7 +3082,7 @@ mod user_rule_tests {
     }
 
     #[tokio::test]
-    async fn only_a_user_that_never_had_a_role_takes_a_first_role_unless_the_caller_created_it() {
+    async fn a_user_with_no_live_role_takes_a_role_and_loses_none_unless_the_caller_created_it() {
         let f = Fixture::new().await;
         let fresh = f.user("fresh", false).await;
         f.assert_all(&fresh, [false, false, true, false]).await;

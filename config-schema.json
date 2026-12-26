@@ -112,6 +112,7 @@
       "$ref": "#/$defs/SshConfig",
       "default": {
         "channel_stall_timeout": "15s",
+        "default_target": null,
         "enable": false,
         "external_host": null,
         "external_port": null,
@@ -560,6 +561,14 @@
           "type": "string",
           "default": "15s",
           "deprecated": true
+        },
+        "default_target": {
+          "description": "The target a user reaches when their SSH username names none\n(`ssh user@warpgate`). They need access to it like to any other. Unset\nor empty, they get the target menu.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "enable": {
           "type": "boolean",

@@ -4,8 +4,10 @@ mod channel_pump;
 mod channel_session;
 mod error;
 mod handler;
+mod output_progress;
+mod output_window;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -17,16 +19,24 @@ pub use error::SshClientError;
 use futures::future::BoxFuture;
 use futures::{FutureExt, pin_mut};
 use handler::ClientHandler;
+pub(crate) use handler::OPENS_WAITING;
+pub use handler::WaitingOpen;
+#[cfg(test)]
+pub(crate) use handler::{ClientHandler as TestedHandler, MAX_SOCKET_PATH};
+pub(crate) use output_progress::OutputProgress;
+use output_window::OutputWindow;
+pub(crate) use output_window::{CHANNEL_OUTPUT_COST, MAX_EXIT_TEXT};
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey};
-use russh::{MethodKind, Preferred, Sig, kex, mac};
+use russh::{ChannelOpenFailure, MethodKind, Preferred, Sig, kex, mac};
 use serde::Serialize;
 use tokio::sync::mpsc::{
     Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::*;
 use uuid::Uuid;
 use warpgate_aws::AwsError;
@@ -39,12 +49,26 @@ use warpgate_core::{AdmittedTarget, ConfigProvider, Services};
 
 use self::handler::ClientHandlerEvent;
 use super::{ChannelOperation, DirectTCPIPParams};
+use crate::connection_memory::{ChannelPlace, ConnectionMemory, SMALLEST_PACKET};
+use crate::server::INITIAL_WINDOW;
 use crate::{
     ForwardedStreamlocalParams, ForwardedTcpIpParams, load_client_keys,
     post_quantum_only_algorithms,
 };
 
 const MAX_KEYBOARD_INTERACTIVE_ROUNDS: usize = 10;
+
+/// The most forwarding requests of one connection that wait, for its target to
+/// be connected or to answer. Requests past it are refused.
+pub(crate) const MAX_WAITING_FORWARDS: usize = 128;
+
+/// The longest address or socket path a forwarding request may name: more than
+/// a host name (255) or a socket path (108) can have.
+pub(crate) const MAX_FORWARD_NAME: usize = 512;
+
+/// The window of the channel through a jump host that carries the connection
+/// to the next host. It is given back as that connection is read.
+pub(crate) const JUMP_HOST_WINDOW: u32 = 512 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionError {
@@ -88,6 +112,10 @@ pub enum ConnectionError {
     #[error("Certificate refused by Warpgate: {0}")]
     CertificateRefusedLocally(String),
 
+    /// The user's connections hold as much memory as one user may.
+    #[error("Too many SSH connections are open")]
+    TooManyConnections,
+
     #[error("SSH handshake timed out after {timeout:?}")]
     HandshakeTimeout { timeout: Duration },
 
@@ -104,6 +132,7 @@ impl UserFacingReason for ConnectionError {
             | Self::Aborted
             | Self::Authentication
             | Self::HandshakeTimeout { .. }
+            | Self::TooManyConnections
             | Self::JumpHostTargetNotFound => self.to_string(),
             Self::CertificateRefusedLocally(_) => "Certificate refused by Warpgate".into(),
             Self::Io(e) | Self::Ssh(russh::Error::IO(e)) => io_connect_reason(e).into(),
@@ -252,10 +281,12 @@ pub enum RCEvent {
     Done,
     HostKeyReceived(PublicKey, String, u16),
     HostKeyUnknown(PublicKey, String, u16, oneshot::Sender<bool>),
-    ForwardedTcpIp(Uuid, ForwardedTcpIpParams),
-    ForwardedStreamlocal(Uuid, ForwardedStreamlocalParams),
-    ForwardedAgent(Uuid),
-    X11(Uuid, String, u32),
+    /// The target opened a channel. The room its names take is held until the
+    /// client has answered.
+    ForwardedTcpIp(Uuid, ForwardedTcpIpParams, Option<WaitingOpen>),
+    ForwardedStreamlocal(Uuid, ForwardedStreamlocalParams, Option<WaitingOpen>),
+    ForwardedAgent(Uuid, Option<WaitingOpen>),
+    X11(Uuid, String, u32, Option<WaitingOpen>),
 }
 
 impl RCEvent {
@@ -285,7 +316,7 @@ impl RCEvent {
             | Self::HostKeyUnknown(..)
             | Self::ForwardedTcpIp(..)
             | Self::ForwardedStreamlocal(..)
-            | Self::ForwardedAgent(_)
+            | Self::ForwardedAgent(..)
             | Self::X11(..) => None,
         }
     }
@@ -298,6 +329,7 @@ pub type RCCommandReply = oneshot::Sender<Result<(), SshClientError>>;
 type ForwardRequest = (
     BoxFuture<'static, Result<(), russh::Error>>,
     Option<RCCommandReply>,
+    OwnedSemaphorePermit,
 );
 
 /// subset of ChannelOperation
@@ -342,6 +374,9 @@ enum InnerEvent {
     Connected(Result<Option<Connection>, ConnectionError>),
     /// The target refused a forward that was already acknowledged to the client
     ForwardFailed(SshClientError),
+    /// The connection to the target is over, and all its output was sent to
+    /// the client.
+    OutputSent,
 }
 
 struct Connection(Handle<ClientHandler>, UnboundedReceiver<ClientHandlerEvent>);
@@ -358,6 +393,7 @@ struct Connector {
     services: Services,
     /// Who to name in a certificate key ID when `id` is not a session.
     requested_by: Option<String>,
+    memory: Arc<ConnectionMemory>,
 }
 
 /// How the session reaches one channel's operation loop.
@@ -368,18 +404,52 @@ struct ChannelPipe {
     abort: CancellationToken,
 }
 
-impl ChannelPipe {
-    fn new() -> (Self, UnboundedReceiver<ChannelOperation>, CancellationToken) {
+/// The pipes of the channels whose task runs.
+#[derive(Clone, Default)]
+struct ChannelPipes(Arc<std::sync::Mutex<HashMap<Uuid, ChannelPipe>>>);
+
+impl ChannelPipes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, ChannelPipe>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A pipe for channel `id`: its entry lasts as long as what is returned.
+    fn add(&self, id: Uuid) -> PipeEnd {
         let (ops, ops_rx) = unbounded_channel();
         let abort = CancellationToken::new();
-        (
-            Self {
-                ops,
-                abort: abort.clone(),
+        let pipe = ChannelPipe {
+            ops,
+            abort: abort.clone(),
+        };
+        self.lock().insert(id, pipe);
+        PipeEnd {
+            entry: PipeEntry {
+                pipes: self.clone(),
+                id,
             },
             ops_rx,
             abort,
-        )
+        }
+    }
+}
+
+/// The end of a [`ChannelPipe`] that the channel's task has.
+struct PipeEnd {
+    entry: PipeEntry,
+    ops_rx: UnboundedReceiver<ChannelOperation>,
+    abort: CancellationToken,
+}
+
+/// Takes the channel's pipe out when dropped: held by the channel's task, so
+/// that it goes however that ends.
+struct PipeEntry {
+    pipes: ChannelPipes,
+    id: Uuid,
+}
+
+impl Drop for PipeEntry {
+    fn drop(&mut self) {
+        self.pipes.lock().remove(&self.id);
     }
 }
 
@@ -402,10 +472,12 @@ pub struct RemoteClient {
     id: UserSessionId,
     tx: Sender<RCEvent>,
     session: Option<Arc<Handle<ClientHandler>>>,
-    channel_pipes: Arc<Mutex<HashMap<Uuid, ChannelPipe>>>,
+    channel_pipes: ChannelPipes,
     pending_ops: Vec<(Uuid, ChannelOperation)>,
-    pending_forwards: Vec<(String, u32)>,
-    pending_streamlocal_forwards: Vec<String>,
+    pending_forwards: Vec<(String, u32, OwnedSemaphorePermit)>,
+    pending_streamlocal_forwards: Vec<(String, OwnedSemaphorePermit)>,
+    /// One for each forwarding request that waits ([`MAX_WAITING_FORWARDS`]).
+    forward_places: Arc<Semaphore>,
     forward_requests: UnboundedSender<ForwardRequest>,
     state: RCState,
     abort_rx: UnboundedReceiver<()>,
@@ -413,22 +485,44 @@ pub struct RemoteClient {
     inner_event_rx: UnboundedReceiver<InnerEvent>,
     inner_event_tx: UnboundedSender<InnerEvent>,
     child_tasks: Vec<JoinHandle<Result<(), SshClientError>>>,
+    /// Counts the running channel tasks among them.
+    channel_tasks: TaskTracker,
     services: Services,
+    memory: Arc<ConnectionMemory>,
 }
 
-/// How many events the queue toward the client holds. It counts events, not
-/// bytes: target output is queued in pieces of at most
-/// [`channel_pump::TARGET_OUTPUT_PIECE`] bytes to bound what it holds.
-const EVENT_QUEUE_CAPACITY: usize = 1024;
+/// How many events the queue toward the client holds. The output in them is
+/// counted with its channel (see [`output_window`]).
+pub(crate) const EVENT_QUEUE_CAPACITY: usize = 128;
 
 pub struct RemoteClientHandles {
     pub event_rx: Receiver<RCEvent>,
     pub command_tx: UnboundedSender<(RCCommand, Option<RCCommandReply>)>,
     pub abort_tx: UnboundedSender<()>,
+    #[cfg(test)]
+    pipes: ChannelPipes,
+}
+
+#[cfg(test)]
+impl RemoteClientHandles {
+    /// How many channels the client has an entry for.
+    pub fn channels(&self) -> usize {
+        self.pipes.lock().len()
+    }
 }
 
 impl RemoteClient {
+    /// A client whose connection has only its own limits.
     pub fn create(id: UserSessionId, services: Services) -> io::Result<RemoteClientHandles> {
+        Self::create_with(id, services, Arc::default())
+    }
+
+    /// A client that counts what it holds in `memory`.
+    pub(crate) fn create_with(
+        id: UserSessionId,
+        services: Services,
+        memory: Arc<ConnectionMemory>,
+    ) -> io::Result<RemoteClientHandles> {
         let (event_tx, event_rx) = channel(EVENT_QUEUE_CAPACITY);
         let (command_tx, mut command_rx) = unbounded_channel();
         let (abort_tx, abort_rx) = unbounded_channel();
@@ -440,16 +534,19 @@ impl RemoteClient {
             id,
             tx: event_tx,
             session: None,
-            channel_pipes: Arc::new(Mutex::new(HashMap::new())),
+            channel_pipes: ChannelPipes::default(),
             pending_ops: vec![],
             pending_forwards: vec![],
             pending_streamlocal_forwards: vec![],
+            forward_places: Arc::new(Semaphore::new(MAX_WAITING_FORWARDS)),
             forward_requests,
             state: RCState::NotInitialized,
             inner_event_rx,
             inner_event_tx: inner_event_tx.clone(),
             child_tasks: vec![],
+            channel_tasks: TaskTracker::new(),
             services,
+            memory,
             abort_rx,
             connecting: None,
         };
@@ -475,12 +572,16 @@ impl RemoteClient {
                 ))?,
         );
 
+        #[cfg(test)]
+        let pipes = this.channel_pipes.clone();
         this.start()?;
 
         Ok(RemoteClientHandles {
             event_rx,
             command_tx,
             abort_tx,
+            #[cfg(test)]
+            pipes,
         })
     }
 
@@ -488,10 +589,10 @@ impl RemoteClient {
         self.session = None;
         for (id, op) in self.pending_ops.drain(..) {
             if matches!(op, ChannelOperation::OpenShell) {
-                let _ = self.tx.try_send(RCEvent::Close(id));
+                let _ = self.tx.send(RCEvent::Close(id)).await;
             }
             if let ChannelOperation::OpenDirectTCPIP { .. } = op {
-                let _ = self.tx.try_send(RCEvent::Close(id));
+                let _ = self.tx.send(RCEvent::Close(id)).await;
             }
         }
         let _ = self.set_state(RCState::Disconnected).await;
@@ -556,15 +657,14 @@ impl RemoteClient {
                 .await?;
             }
             op => {
-                let mut channel_pipes = self.channel_pipes.lock().await;
+                let mut channel_pipes = self.channel_pipes.lock();
                 if matches!(op, ChannelOperation::Abort) {
                     if let Some(pipe) = channel_pipes.remove(&channel_id) {
                         pipe.abort.cancel();
                     }
                 } else if let Some(pipe) = channel_pipes.get(&channel_id) {
-                    if pipe.ops.send(op).is_err() {
-                        channel_pipes.remove(&channel_id);
-                    }
+                    // Fails when the channel is just ending.
+                    let _ = pipe.ops.send(op);
                 } else {
                     debug!(channel=%channel_id, "operation for unknown channel");
                 }
@@ -640,38 +740,53 @@ impl RemoteClient {
                     }
                 }
             }
-            InnerEvent::ForwardFailed(error) => return Err(error),
+            // The end of the connection fails the requests still waiting. That
+            // end is handled by itself, once its output was sent on.
+            InnerEvent::ForwardFailed(error) => {
+                if !self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.is_closed())
+                {
+                    return Err(error);
+                }
+            }
+            InnerEvent::OutputSent => self.set_disconnected().await,
             InnerEvent::ClientHandlerEvent(client_event) => {
                 debug!("Client handler event: {:?}", client_event);
                 match client_event {
                     ClientHandlerEvent::Disconnect => {
-                        self._on_disconnect().await;
+                        self.on_target_gone()?;
                     }
-                    ClientHandlerEvent::ForwardedTcpIp(channel, params) => {
+                    ClientHandlerEvent::ForwardedTcpIp(channel, place, params, waiting) => {
                         info!("New forwarded connection: {params:?}");
-                        let id = self.setup_server_initiated_channel(channel).await?;
-                        let _ = self.tx.send(RCEvent::ForwardedTcpIp(id, params)).await;
+                        self.setup_server_initiated_channel(channel, place, |id| {
+                            RCEvent::ForwardedTcpIp(id, params, Some(waiting))
+                        })?;
                     }
-                    ClientHandlerEvent::ForwardedStreamlocal(channel, params) => {
+                    ClientHandlerEvent::ForwardedStreamlocal(channel, place, params, waiting) => {
                         info!("New forwarded socket connection: {params:?}");
-                        let id = self.setup_server_initiated_channel(channel).await?;
-                        let _ = self
-                            .tx
-                            .send(RCEvent::ForwardedStreamlocal(id, params))
-                            .await;
+                        self.setup_server_initiated_channel(channel, place, |id| {
+                            RCEvent::ForwardedStreamlocal(id, params, Some(waiting))
+                        })?;
                     }
-                    ClientHandlerEvent::ForwardedAgent(channel) => {
+                    ClientHandlerEvent::ForwardedAgent(channel, place, waiting) => {
                         info!("New forwarded agent connection");
-                        let id = self.setup_server_initiated_channel(channel).await?;
-                        let _ = self.tx.send(RCEvent::ForwardedAgent(id)).await;
+                        self.setup_server_initiated_channel(channel, place, |id| {
+                            RCEvent::ForwardedAgent(id, Some(waiting))
+                        })?;
                     }
-                    ClientHandlerEvent::X11(channel, originator_address, originator_port) => {
+                    ClientHandlerEvent::X11(
+                        channel,
+                        place,
+                        originator_address,
+                        originator_port,
+                        waiting,
+                    ) => {
                         info!("New X11 connection from {originator_address}:{originator_port:?}");
-                        let id = self.setup_server_initiated_channel(channel).await?;
-                        let _ = self
-                            .tx
-                            .send(RCEvent::X11(id, originator_address, originator_port))
-                            .await;
+                        self.setup_server_initiated_channel(channel, place, |id| {
+                            RCEvent::X11(id, originator_address, originator_port, Some(waiting))
+                        })?;
                     }
                     event => {
                         error!(?event, "Unhandled client handler event");
@@ -682,25 +797,51 @@ impl RemoteClient {
         Ok(false)
     }
 
-    async fn setup_server_initiated_channel(
+    /// Runs a channel the target opened. Its task reports the open, as `opened`
+    /// has it, before anything the target sends on it.
+    fn setup_server_initiated_channel(
         &mut self,
         channel: russh::Channel<russh::client::Msg>,
-    ) -> Result<Uuid, SshClientError> {
+        place: ChannelPlace,
+        opened: impl FnOnce(Uuid) -> RCEvent,
+    ) -> Result<(), SshClientError> {
         let id = Uuid::new_v4();
 
-        let (pipe, rx, abort) = ChannelPipe::new();
-        self.channel_pipes.lock().await.insert(id, pipe);
+        let pipe = self.channel_pipes.add(id);
+        let session = self.session.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        let window = output_window(place, session.clone(), channel.id());
+        let events_tx = self.tx.clone();
+        let session_channel = SessionChannel::new(
+            opened(id),
+            channel,
+            id,
+            pipe.ops_rx,
+            pipe.abort,
+            events_tx,
+            self.id,
+            window,
+            session,
+        );
+        self.spawn_channel(pipe.entry, session_channel.run())
+    }
 
-        let session_channel = SessionChannel::new(channel, id, rx, abort, self.tx.clone(), self.id);
-
+    /// Runs a channel's task, ended with this client.
+    fn spawn_channel(
+        &mut self,
+        entry: PipeEntry,
+        task: impl Future<Output = Result<(), SshClientError>> + Send + 'static,
+    ) -> Result<(), SshClientError> {
+        self.child_tasks.retain(|task| !task.is_finished());
         self.child_tasks.push(
             tokio::task::Builder::new()
-                .name(&format!("SSH {} {:?} ops", self.id, id))
-                .spawn(session_channel.run())
+                .name(&format!("SSH {} {:?} ops", self.id, entry.id))
+                .spawn(self.channel_tasks.track_future(async move {
+                    let _entry = entry;
+                    task.await
+                }))
                 .map_err(WarpgateError::from)?,
         );
-
-        Ok(id)
+        Ok(())
     }
 
     async fn handle_command(
@@ -753,6 +894,7 @@ impl RemoteClient {
             tx: self.tx.clone(),
             services: self.services.clone(),
             requested_by,
+            memory: self.memory.clone(),
         }
     }
 
@@ -806,13 +948,13 @@ impl RemoteClient {
         }
 
         let forwards = std::mem::take(&mut self.pending_forwards);
-        for (address, port) in forwards {
-            self.tcpip_forward(address, port, &mut None);
+        for (address, port, place) in forwards {
+            self.request_tcpip_forward(address, port, place, &mut None);
         }
 
         let forwards = std::mem::take(&mut self.pending_streamlocal_forwards);
-        for socket_path in forwards {
-            self.streamlocal_forward(socket_path, &mut None);
+        for (socket_path, place) in forwards {
+            self.request_streamlocal_forward(socket_path, place, &mut None);
         }
         Ok(())
     }
@@ -872,12 +1014,27 @@ fn preferred_algos(level: SshCryptoLevel) -> Preferred {
 }
 
 impl Connector {
-    async fn build_ssh_config(&self, ssh_options: &TargetSSHOptions) -> Arc<russh::client::Config> {
+    /// The config for one host of the chain; `last` for the target itself,
+    /// whose channels are the client's. The one channel of a jump host carries
+    /// the connection to the next.
+    async fn build_ssh_config(
+        &self,
+        ssh_options: &TargetSSHOptions,
+        last: bool,
+    ) -> Arc<russh::client::Config> {
         let ssh_config = { self.services.config.lock().await.store.ssh.clone() };
         // `Config` is `#[non_exhaustive]`, so fields are set on the default
         let mut config = russh::client::Config::default();
         config.preferred = preferred_algos(ssh_options.crypto_level);
         config.nodelay = true;
+        if last {
+            // Given back once the output has been sent to the client (see
+            // `output_window`).
+            config.window_size = INITIAL_WINDOW;
+            config.window_adjust_on_receipt = false;
+        } else {
+            config.window_size = JUMP_HOST_WINDOW;
+        }
         // Extra time for the "closing due to inactivity" message to be sent
         config.inactivity_timeout = Some(ssh_config.inactivity_timeout + Duration::from_secs(10));
         config.keepalive_interval = ssh_config.keepalive_interval;
@@ -901,6 +1058,9 @@ impl Connector {
         stop_at_last_host_key: bool,
     ) -> Result<Option<Connection>, ConnectionError> {
         let last = chain.len().saturating_sub(1);
+        if !self.memory.use_jump_hosts(last) {
+            return Err(ConnectionError::TooManyConnections);
+        }
         let mut hops = chain.into_iter().enumerate();
         let (_, first) = hops.next().ok_or(ConnectionError::Resolve)?;
         let handshake_timeout = self
@@ -912,7 +1072,7 @@ impl Connector {
             .ssh
             .target_handshake_timeout;
 
-        let config = self.build_ssh_config(&first).await;
+        let config = self.build_ssh_config(&first, last == 0).await;
         let address = (first.host.as_str(), first.port);
         info!(?address, username = %first.username, "Connecting");
         let (event_tx, event_rx) = unbounded_channel();
@@ -921,6 +1081,8 @@ impl Connector {
             event_tx,
             services: self.services.clone(),
             session_id: self.id,
+            last: last == 0,
+            memory: self.memory.clone(),
         };
         let fut = russh::client::connect(config, address, handler);
         let Some((mut session, mut active_rx)) = self
@@ -944,13 +1106,15 @@ impl Connector {
                 port = ssh_options.port,
                 "Opening direct-tcpip channel through jump host"
             );
-            let config = self.build_ssh_config(&ssh_options).await;
+            let config = self.build_ssh_config(&ssh_options, index == last).await;
             let (event_tx, event_rx) = unbounded_channel();
             let handler = ClientHandler {
                 ssh_options: ssh_options.clone(),
                 event_tx,
                 services: self.services.clone(),
                 session_id: self.id,
+                last: index == last,
+                memory: self.memory.clone(),
             };
             // The jump host confirms the channel only once its own TCP connect to the
             // next hop succeeds, so the open belongs under the same handshake deadline.
@@ -963,6 +1127,10 @@ impl Connector {
                         0,
                     )
                     .await?;
+                if channel.max_packet_size() < SMALLEST_PACKET {
+                    let refused = ChannelOpenFailure::ConnectFailed;
+                    return Err(russh::Error::ChannelOpenFailure(refused).into());
+                }
                 russh::client::connect_stream(config, channel.into_stream(), handler).await
             };
             let Some((new_session, new_rx)) = self
@@ -1380,13 +1548,23 @@ impl RemoteClient {
             }
             return Ok(());
         };
+        let Some(place) = self.memory.output_place() else {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(SshClientError::TooManyChannels));
+            } else {
+                let _ = self.tx.send(RCEvent::Close(channel_id)).await;
+            }
+            return Ok(());
+        };
 
-        let (pipe, ops_rx, abort) = ChannelPipe::new();
         // Registered before the open completes so that operations arriving for
         // this channel meanwhile are buffered instead of reported as unknown.
-        self.channel_pipes.lock().await.insert(channel_id, pipe);
+        let PipeEnd {
+            entry,
+            ops_rx,
+            abort,
+        } = self.channel_pipes.add(channel_id);
 
-        let channel_pipes = self.channel_pipes.clone();
         let events_tx = self.tx.clone();
         let session_id = self.id;
 
@@ -1409,10 +1587,19 @@ impl RemoteClient {
                 }
             };
 
+            let opened = match opened {
+                Ok(channel) if channel.max_packet_size() < SMALLEST_PACKET => {
+                    warn!(channel=%channel_id, "Refusing a channel: the target takes only tiny packets on it");
+                    let _ = channel.close().await;
+                    Err(russh::Error::ChannelOpenFailure(
+                        ChannelOpenFailure::ConnectFailed,
+                    ))
+                }
+                opened => opened,
+            };
             let channel = match opened {
                 Ok(channel) => channel,
                 Err(error) => {
-                    channel_pipes.lock().await.remove(&channel_id);
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(error.into()));
                     } else {
@@ -1426,27 +1613,49 @@ impl RemoteClient {
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(()));
             }
-            let _ = events_tx.send(RCEvent::Opened(channel_id)).await;
-
+            // Reported by the channel's task, which reads what the target sends
+            // meanwhile, however long the queue takes to have room for it.
+            let opened = RCEvent::Opened(channel_id);
+            let target = Arc::downgrade(&session);
+            let window = output_window(place, target.clone(), channel.id());
             if is_session {
-                SessionChannel::new(channel, channel_id, ops_rx, abort, events_tx, session_id)
-                    .run()
-                    .await
+                SessionChannel::new(
+                    opened, channel, channel_id, ops_rx, abort, events_tx, session_id, window,
+                    target,
+                )
+                .run()
+                .await
             } else {
-                DirectTCPIPChannel::new(channel, channel_id, ops_rx, abort, events_tx, session_id)
-                    .run()
-                    .await
+                DirectTCPIPChannel::new(
+                    opened, channel, channel_id, ops_rx, abort, events_tx, session_id, window,
+                )
+                .run()
+                .await
             }
         };
 
-        self.child_tasks.push(
-            tokio::task::Builder::new()
-                .name(&format!("SSH {} {:?} ops", self.id, channel_id))
-                .spawn(task)
-                .map_err(WarpgateError::from)?,
-        );
+        self.spawn_channel(entry, task)
+    }
 
-        Ok(())
+    /// A place for a forwarding request that names `name`; `None`, having
+    /// answered `reply`, when too many wait already or the name is too long.
+    fn forward_place(
+        &self,
+        name: &str,
+        reply: &mut Option<RCCommandReply>,
+    ) -> Option<OwnedSemaphorePermit> {
+        let place = if name.len() > MAX_FORWARD_NAME {
+            None
+        } else {
+            self.forward_places.clone().try_acquire_owned().ok()
+        };
+        if place.is_none() {
+            debug!("Refusing a forwarding request: too many are waiting, or its name is too long");
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(Err(SshClientError::TooManyForwards));
+            }
+        }
+        place
     }
 
     /// Queue `request` for [`run_forward_requests`]. `reply` is taken, and
@@ -1455,19 +1664,35 @@ impl RemoteClient {
     fn queue_forward_request(
         &self,
         request: impl Future<Output = Result<(), russh::Error>> + Send + 'static,
+        place: OwnedSemaphorePermit,
         reply: &mut Option<RCCommandReply>,
     ) {
-        let _ = self.forward_requests.send((request.boxed(), reply.take()));
+        let _ = self
+            .forward_requests
+            .send((request.boxed(), reply.take(), place));
     }
 
     fn tcpip_forward(&mut self, address: String, port: u32, reply: &mut Option<RCCommandReply>) {
+        if let Some(place) = self.forward_place(&address, reply) {
+            self.request_tcpip_forward(address, port, place, reply);
+        }
+    }
+
+    fn request_tcpip_forward(
+        &mut self,
+        address: String,
+        port: u32,
+        place: OwnedSemaphorePermit,
+        reply: &mut Option<RCCommandReply>,
+    ) {
         if let Some(session) = self.session.clone() {
             self.queue_forward_request(
                 async move { session.tcpip_forward(address, port).await.map(drop) },
+                place,
                 reply,
             );
         } else {
-            self.pending_forwards.push((address, port));
+            self.pending_forwards.push((address, port, place));
         }
     }
 
@@ -1478,10 +1703,13 @@ impl RemoteClient {
         reply: &mut Option<RCCommandReply>,
     ) {
         if let Some(session) = self.session.clone() {
-            self.queue_forward_request(
-                async move { session.cancel_tcpip_forward(address, port).await },
-                reply,
-            );
+            if let Some(place) = self.forward_place(&address, reply) {
+                self.queue_forward_request(
+                    async move { session.cancel_tcpip_forward(address, port).await },
+                    place,
+                    reply,
+                );
+            }
         } else {
             self.pending_forwards
                 .retain(|x| x.0 != address || x.1 != port);
@@ -1489,13 +1717,25 @@ impl RemoteClient {
     }
 
     fn streamlocal_forward(&mut self, socket_path: String, reply: &mut Option<RCCommandReply>) {
+        if let Some(place) = self.forward_place(&socket_path, reply) {
+            self.request_streamlocal_forward(socket_path, place, reply);
+        }
+    }
+
+    fn request_streamlocal_forward(
+        &mut self,
+        socket_path: String,
+        place: OwnedSemaphorePermit,
+        reply: &mut Option<RCCommandReply>,
+    ) {
         if let Some(session) = self.session.clone() {
             self.queue_forward_request(
                 async move { session.streamlocal_forward(socket_path).await },
+                place,
                 reply,
             );
         } else {
-            self.pending_streamlocal_forwards.push(socket_path);
+            self.pending_streamlocal_forwards.push((socket_path, place));
         }
     }
 
@@ -1505,13 +1745,16 @@ impl RemoteClient {
         reply: &mut Option<RCCommandReply>,
     ) {
         if let Some(session) = self.session.clone() {
-            self.queue_forward_request(
-                async move { session.cancel_streamlocal_forward(socket_path).await },
-                reply,
-            );
+            if let Some(place) = self.forward_place(&socket_path, reply) {
+                self.queue_forward_request(
+                    async move { session.cancel_streamlocal_forward(socket_path).await },
+                    place,
+                    reply,
+                );
+            }
         } else {
             self.pending_streamlocal_forwards
-                .retain(|x| x != &socket_path);
+                .retain(|x| x.0 != socket_path);
         }
     }
 
@@ -1532,9 +1775,52 @@ impl RemoteClient {
         }
     }
 
-    async fn _on_disconnect(&mut self) {
-        self.set_disconnected().await;
+    /// The connection to the target is over. What it sent before may still be on
+    /// its way to a client that reads slowly: only once that has arrived is the
+    /// end reported. This waits off the command loop, so that a disconnect ends
+    /// the wait at once, and without a limit of its own: the session gives up on
+    /// a client that has stopped reading ([`OutputProgress::stalled`]).
+    fn on_target_gone(&mut self) -> Result<(), SshClientError> {
+        // Closed already by our own disconnect.
+        if self.session.is_none() {
+            return Ok(());
+        }
+        self.memory.progress.target_gone();
+        self.channel_tasks.close();
+        let channels = self.channel_tasks.clone();
+        let memory = self.memory.clone();
+        let inner_event_tx = self.inner_event_tx.clone();
+        self.child_tasks.push(
+            tokio::task::Builder::new()
+                .name(&format!("SSH {} last output", self.id))
+                .spawn(async move {
+                    channels.wait().await;
+                    memory.progress.all_sent().await;
+                    let _ = inner_event_tx.send(InnerEvent::OutputSent);
+                    Ok(())
+                })
+                .map_err(WarpgateError::from)?,
+        );
+        Ok(())
     }
+}
+
+/// The output window of the channel `id` at the target, given back through
+/// `session`.
+fn output_window(
+    place: ChannelPlace,
+    session: Weak<Handle<ClientHandler>>,
+    id: russh::ChannelId,
+) -> OutputWindow {
+    OutputWindow::new(
+        place,
+        Box::new(move |amount| {
+            // Without a session there is no one to give it to.
+            if let Some(session) = session.upgrade() {
+                let _ = session.grant_window(id, amount);
+            }
+        }),
+    )
 }
 
 /// Send forwarding requests to the target one at a time, so a cancel cannot
@@ -1544,7 +1830,7 @@ async fn run_forward_requests(
     mut requests: UnboundedReceiver<ForwardRequest>,
     inner_event_tx: UnboundedSender<InnerEvent>,
 ) -> Result<(), SshClientError> {
-    while let Some((request, reply)) = requests.recv().await {
+    while let Some((request, reply, _place)) = requests.recv().await {
         let result = request.await.map_err(SshClientError::from);
         match reply {
             Some(reply) => {

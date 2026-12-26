@@ -238,6 +238,8 @@ pub enum Msg {
         language_tag: String,
     },
     Channel(ChannelId, ChannelMsg),
+    /// Warpgate: see [`Handle::grant_window`].
+    GrantWindow(ChannelId, u32),
     ServerChannelOpenReply {
         pending: crate::PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
@@ -328,6 +330,7 @@ pub enum DisconnectReason<E: From<crate::Error> + Send> {
 /// the request/response cycle.
 pub struct Handle<H: Handler> {
     sender: Sender<Msg>,
+    priority_sender: UnboundedSender<Msg>,
     receiver: UnboundedReceiver<Reply>,
     join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
     channel_buffer_size: usize,
@@ -344,6 +347,15 @@ impl<H: Handler> Drop for Handle<H> {
 impl<H: Handler> Handle<H> {
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
+    }
+
+    /// Warpgate: gives the server `amount` more bytes of window on channel
+    /// `id`, for a client whose `Config::window_adjust_on_receipt` is `false`.
+    /// Not async and never waits, as `server::Handle::grant_window`.
+    pub fn grant_window(&self, id: ChannelId, amount: u32) -> Result<(), ()> {
+        self.priority_sender
+            .send(Msg::GrantWindow(id, amount))
+            .map_err(|_| ())
     }
 
     /// Return the initial key-exchange context for OpenSSH agent session
@@ -1322,6 +1334,7 @@ where
     );
     session.begin_rekey()?;
     let reads = session.reads_sender.clone();
+    let priority_sender = session.priority_sender.clone();
     let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
     let join = russh_util::runtime::spawn(session.run(stream, handler, Some(kex_done_signal)));
 
@@ -1338,6 +1351,7 @@ where
 
     Ok(Handle {
         sender: handle_sender,
+        priority_sender,
         receiver: handle_receiver,
         join,
         channel_buffer_size,
@@ -1459,6 +1473,16 @@ impl Session {
         }
     }
 
+    /// Warpgate: drops what is kept here for channels that are over, also those
+    /// this side closed first, for which nothing else does.
+    fn forget_closed_channels(&mut self) {
+        if let Some(enc) = &self.common.encrypted
+            && self.channels.len() > enc.channels.len()
+        {
+            self.channels.retain(|id, _| enc.channels.contains_key(id));
+        }
+    }
+
     async fn run_inner<H: Handler + Send, R: AsyncRead + AsyncWrite + Unpin + Send>(
         &mut self,
         stream_read: SshRead<ReadHalf<R>>,
@@ -1492,6 +1516,7 @@ impl Session {
 
         #[allow(clippy::panic)] // false positive in select! macro
         while !self.common.disconnected {
+            self.forget_closed_channels();
             self.common.received_data = false;
             // Set whenever the keepalive timer elapses, even if no keepalive
             // could be sent yet, so that the timer is always re-armed below.
@@ -1568,7 +1593,11 @@ impl Session {
                 }
                 Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
                     let target = self.common.config.window_size;
-                    if let Some(ref mut enc) = self.common.encrypted
+                    // Warpgate: with `window_adjust_on_receipt` off only
+                    // `Handle::grant_window` gives the window of a channel
+                    // that is still being read back.
+                    if (self.common.config.window_adjust_on_receipt || bytes.is_none())
+                        && let Some(ref mut enc) = self.common.encrypted
                         && enc.data_read(channel, bytes, target)?
                     {
                         let window = handler.adjust_window(channel, self.target_window_size);
@@ -1588,7 +1617,10 @@ impl Session {
                     };
 
                     // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() && !self.common.has_any_pending_data() {
+                    while !self.kex.active()
+                        && !self.common.has_any_pending_data()
+                        && !self.common.write_batch_full()
+                    {
                         self.drain_priority_msgs()?;
                         match self.receiver.try_recv() {
                             Ok(next) => self.handle_msg(next)?,
@@ -1613,7 +1645,10 @@ impl Session {
                     }
 
                     // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() && !self.common.has_any_pending_data() {
+                    while !self.kex.active()
+                        && !self.common.has_any_pending_data()
+                        && !self.common.write_batch_full()
+                    {
                         self.drain_priority_msgs()?;
                         match self.inbound_channel_receiver.try_recv() {
                             Ok(next) => self.handle_msg(next)?,
@@ -1793,6 +1828,11 @@ impl Session {
                 description,
                 language_tag,
             } => self.disconnect(reason, &description, &language_tag)?,
+            Msg::GrantWindow(id, amount) => {
+                if let Some(enc) = self.common.encrypted.as_mut() {
+                    enc.grant_window(id, amount)?;
+                }
+            }
             Msg::Channel(id, ChannelMsg::Data { data }) => self.data(id, data)?,
             Msg::Channel(id, ChannelMsg::Eof) => {
                 self.eof(id)?;
@@ -2103,15 +2143,8 @@ async fn reply<H: Handler>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                // Only the payload of channel data counts against the receive
-                // windows that the peer was granted
-                let header = match msg_type {
-                    msg::CHANNEL_DATA => 9,
-                    msg::CHANNEL_EXTENDED_DATA => 13,
-                    _ => 0,
-                };
-                let len = pkt.buffer.len().saturating_sub(header);
-                session.pending_len = session.pending_len.saturating_add(len as u64);
+                let cost = msg::cost_in_rekey(msg_type, pkt.buffer.len(), session.pending_limit);
+                session.pending_len = session.pending_len.saturating_add(cost);
                 if session.pending_len > session.pending_limit {
                     return Err(crate::Error::Pending.into());
                 }
@@ -2584,6 +2617,7 @@ mod tests {
         drop(sender);
         let mut handle = Handle::<TestHandler> {
             sender: handle_sender,
+            priority_sender: unbounded_channel().0,
             receiver: replies,
             join: russh_util::runtime::spawn(async { Ok(()) }),
             channel_buffer_size: 8,
@@ -3498,6 +3532,12 @@ pub struct Config {
     pub gex: GexParams,
     /// If active, invoke `set_nodelay(true)` on the ssh socket; disabled by default (i.e. Nagle's algorithm is active).
     pub nodelay: bool,
+    /// Warpgate: as `server::Config::window_adjust_on_receipt`, for what the
+    /// server sends. When `false` a channel's window starts at `window_size`
+    /// and only [`Handle::grant_window`] gives any of it back; data beyond the
+    /// window is dropped, as it is when `true`. Once nobody reads the channel
+    /// any more its data is dropped, and given back on receipt as when `true`.
+    pub window_adjust_on_receipt: bool,
 }
 
 impl Default for Config {
@@ -3521,6 +3561,7 @@ impl Default for Config {
             anonymous: false,
             gex: Default::default(),
             nodelay: false,
+            window_adjust_on_receipt: true,
         }
     }
 }

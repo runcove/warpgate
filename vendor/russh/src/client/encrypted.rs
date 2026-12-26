@@ -638,7 +638,18 @@ impl Session {
                     .get(&channel_num)
                     .is_some_and(|chan| !chan.is_closed());
                 if let Some(ref mut enc) = self.common.encrypted {
-                    match enc.data_received(channel_num, &data, target, read)? {
+                    // Warpgate: data that nobody reads any more is dropped, so
+                    // it is always given back on receipt.
+                    let received = if self.common.config.window_adjust_on_receipt || !read {
+                        enc.data_received(channel_num, &data, target, read)?
+                    } else if enc.data_queued(channel_num, data.len()) {
+                        // Warpgate: only `Handle::grant_window` gives it back.
+                        DataReceived::Accepted
+                    } else {
+                        debug!("channel {channel_num:?}: dropping data beyond the receive window");
+                        DataReceived::Dropped
+                    };
+                    match received {
                         DataReceived::Dropped => return Ok(()),
                         DataReceived::Accepted => {}
                         DataReceived::WindowAdjusted => {
@@ -673,7 +684,18 @@ impl Session {
                     .get(&channel_num)
                     .is_some_and(|chan| !chan.is_closed());
                 if let Some(ref mut enc) = self.common.encrypted {
-                    match enc.data_received(channel_num, &data, target, read)? {
+                    // Warpgate: data that nobody reads any more is dropped, so
+                    // it is always given back on receipt.
+                    let received = if self.common.config.window_adjust_on_receipt || !read {
+                        enc.data_received(channel_num, &data, target, read)?
+                    } else if enc.data_queued(channel_num, data.len()) {
+                        // Warpgate: only `Handle::grant_window` gives it back.
+                        DataReceived::Accepted
+                    } else {
+                        debug!("channel {channel_num:?}: dropping data beyond the receive window");
+                        DataReceived::Dropped
+                    };
+                    match received {
                         DataReceived::Dropped => return Ok(()),
                         DataReceived::Accepted => {}
                         DataReceived::WindowAdjusted => {

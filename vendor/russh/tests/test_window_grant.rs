@@ -1,5 +1,6 @@
 //! Warpgate: with `server::Config::window_adjust_on_receipt` off, reading a
 //! channel gives the client no window back; only `Handle::grant_window` does.
+//! The same for `client::Config` and what the server sends.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,6 +125,66 @@ async fn reading_gives_no_window_back_without_window_adjust_on_receipt() -> anyh
             window - SENT + GRANT as usize,
             "dropping the channel gave the client window back"
         );
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_client_gives_the_server_window_back_only_when_granted() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let (opened_sender, mut opened) = mpsc::unbounded_channel();
+        let mut server_config = server::Config::default();
+        server_config.keys = vec![PrivateKey::random(
+            &mut rand::rng(),
+            ssh_key::Algorithm::Ed25519,
+        )?];
+        let mut config = client::Config::default();
+        config.window_size = WINDOW;
+        config.window_adjust_on_receipt = false;
+        let (server, client) = tokio::join!(
+            server::run_stream(
+                Arc::new(server_config),
+                server_io,
+                Server {
+                    opened: opened_sender
+                }
+            ),
+            client::connect_stream(Arc::new(config), client_io, Client),
+        );
+        tokio::spawn(server?);
+        let mut client = client?;
+        assert!(client.authenticate_none("user").await?.success());
+
+        let mut incoming = client.channel_open_session().await?;
+        let (outgoing, _handle) = opened.recv().await.expect("server is running");
+        let id = incoming.id();
+        let window = WINDOW as usize;
+
+        // The whole window, on both streams; the reads give nothing back.
+        outgoing.data_bytes(vec![0u8; window / 2]).await?;
+        outgoing.extended_data_bytes(1, vec![0u8; window / 2]).await?;
+        let mut left = window;
+        while left > 0 {
+            match incoming.wait().await.expect("channel is open") {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    left -= data.len()
+                }
+                _ => continue,
+            }
+        }
+        settle(&client).await?;
+        assert_eq!(outgoing.writable_packet_size().await, 0);
+
+        client.grant_window(id, GRANT).expect("session is running");
+        settle(&client).await?;
+        assert_eq!(outgoing.writable_packet_size().await, GRANT as usize);
+
+        // Nobody reads the channel any more: its data is dropped, and the
+        // server is not left waiting for window.
+        drop(incoming);
+        outgoing.data_bytes(vec![0u8; 4 * window]).await?;
         Ok(())
     })
     .await?

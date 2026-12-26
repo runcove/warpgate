@@ -20,8 +20,9 @@ use tokio_util::sync::CancellationToken;
 use warpgate_common::helpers::rng::get_crypto_rng;
 
 use super::russh_handler::{
-    CHANNEL_WINDOW, ChannelInputs, MAX_CHANNELS_PER_CONNECTION, MAX_QUEUED_MESSAGES,
-    QUEUED_MESSAGE_COST, REQUEST_QUEUE_LIMIT, ServerHandler, ServerHandlerEvent,
+    CHANNEL_WINDOW, CONNECTION_INPUT_LIMIT, CONNECTION_WINDOW_POOL, ChannelInputs, INITIAL_WINDOW,
+    MAX_CHANNELS_PER_CONNECTION, MAX_QUEUED_MESSAGES, QUEUED_MESSAGE_COST, REQUEST_QUEUE_LIMIT,
+    ServerHandler, ServerHandlerEvent,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -38,7 +39,7 @@ fn server_config() -> russh::server::Config {
     config.keys = vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()];
     config.auth_rejection_time = Duration::from_millis(1);
     config.auth_rejection_time_initial = Some(Duration::ZERO);
-    config.window_size = CHANNEL_WINDOW;
+    config.window_size = INITIAL_WINDOW;
     config.window_adjust_on_receipt = false;
     config
 }
@@ -78,6 +79,8 @@ struct Harness {
     disconnected: CancellationToken,
     /// While set, the stand-in session refuses channel opens.
     refuse_opens: Arc<AtomicBool>,
+    /// The connection's channel input state.
+    inputs: ChannelInputs,
 }
 
 struct Client;
@@ -94,9 +97,8 @@ impl russh::client::Handler for Client {
 }
 
 /// A connection through the real handler, authenticated. When `live`, a
-/// channel counts as opened at the target as soon as the client opens it;
-/// otherwise the target never opens it (still connecting, or waiting for
-/// approval).
+/// channel's requests reach the target at once; otherwise they keep waiting
+/// for it (still connecting, or waiting for approval).
 async fn connect(live: bool) -> Harness {
     connect_with(live, |handler| handler, russh::client::Config::default()).await
 }
@@ -131,6 +133,8 @@ where
         let disconnected = disconnected.clone();
         let refuse_opens = refuse_opens.clone();
         async move {
+            #[allow(clippy::collection_is_never_read)]
+            let mut waiting = Vec::new();
             while let Some(event) = events.recv().await {
                 match event {
                     ServerHandlerEvent::AuthPassword(_, _, reply) => {
@@ -139,7 +143,7 @@ where
                     ServerHandlerEvent::Authenticated(handle) => {
                         *server.lock().unwrap() = Some(handle.0);
                     }
-                    ServerHandlerEvent::ChannelOpenSession(channel, reply) => {
+                    ServerHandlerEvent::ChannelOpenSession(_, reply) => {
                         if refuse_opens.load(Ordering::SeqCst) {
                             reply
                                 .0
@@ -148,15 +152,18 @@ where
                             continue;
                         }
                         reply.0.accept().await;
-                        if live {
-                            inputs.live(u32::from(channel.0));
+                    }
+                    ServerHandlerEvent::RequestCharge(_, charge) => {
+                        if !live {
+                            waiting.push(charge);
                         }
                     }
                     ServerHandlerEvent::ExecRequest(_, _, reply) => {
                         seen.push("exec");
                         let _ = reply.send(true);
                     }
-                    ServerHandlerEvent::Data(channel, data, reply) => {
+                    ServerHandlerEvent::Data(channel, data, reply)
+                    | ServerHandlerEvent::MergedData(channel, data, reply) => {
                         if data.is_empty() {
                             seen.push("empty data");
                         }
@@ -208,6 +215,7 @@ where
         server,
         disconnected,
         refuse_opens,
+        inputs,
     }
 }
 
@@ -389,11 +397,11 @@ async fn a_healthy_channel_beside_aborted_uploads_completes() {
         let channel = open_exec(&h.client).await;
         let number = u32::from(channel.id());
         // Up to the window: the client sends it all, the target takes none.
-        let sender = send_all(channel, pattern(seed, CHANNEL_WINDOW as usize));
+        let sender = send_all(channel, pattern(seed, INITIAL_WINDOW as usize));
         let _ = take(
             &mut h.target,
             number,
-            CHANNEL_WINDOW as usize,
+            INITIAL_WINDOW as usize,
             true,
             &mut held,
         )
@@ -507,18 +515,24 @@ async fn a_flood_of_tiny_data_messages_is_merged() {
     );
 }
 
-/// 20,000 writes of 100 bytes, inside the window, sent while the target is
-/// still connecting: none is refused, and once the target reads, every byte
-/// arrives in order.
+/// 20,000 writes of 100 bytes, sent as far as the window lets them while the
+/// target is still connecting: none is refused, and once the target reads,
+/// every byte arrives in order.
 #[tokio::test]
 async fn many_small_writes_to_a_connecting_target_all_arrive() {
     let mut h = connect(false).await;
     let channel = open_exec(&h.client).await;
     let number = u32::from(channel.id());
     let data = pattern(7, 20_000 * 100);
-    for chunk in data.chunks(100) {
-        channel.data(chunk).await.unwrap();
-    }
+    let sender = tokio::spawn({
+        let data = data.clone();
+        async move {
+            for chunk in data.chunks(100) {
+                channel.data(chunk).await.unwrap();
+            }
+        }
+    });
+    wait_until("the window is used up", || h.inputs.window(number).1 < 100).await;
     settle(&h.client).await;
     assert!(
         !h.seen.any("ChannelInputRefused"),
@@ -526,6 +540,7 @@ async fn many_small_writes_to_a_connecting_target_all_arrive() {
     );
     let got = take(&mut h.target, number, data.len(), false, &mut Vec::new()).await;
     assert!(got == data, "the bytes that arrived differ from those sent");
+    sender.await.unwrap();
 }
 
 /// A connection holds at most [`MAX_CHANNELS_PER_CONNECTION`] channels; the
@@ -613,7 +628,7 @@ async fn empty_data_messages_are_not_queued() {
 }
 
 /// (e) The client disconnects while its session waits for approval (the
-/// target never opens the channels) with 4 MiB of input queued: the
+/// target never opens the channels) with two windows of input queued: the
 /// handler goes away at once, which is what cancels the approval wait, and an
 /// approval given afterwards starts nothing.
 #[tokio::test]
@@ -624,7 +639,7 @@ async fn a_disconnect_during_an_approval_wait_is_seen_and_cancels_it() {
         let channel = open_exec(&h.client).await;
         senders.push(send_all(channel, pattern(seed, 3 * MIB)));
     }
-    // Both channels' windows' worth (4 MiB) is queued, and the clients are
+    // Both channels' windows' worth is queued, and the clients are
     // held back for the rest. It stays queued (`_queued`): the approval has
     // not let anything through.
     let _queued = tokio::time::timeout(TIMEOUT, async {
@@ -632,7 +647,7 @@ async fn a_disconnect_during_an_approval_wait_is_seen_and_cancels_it() {
         loop {
             queued(&mut h.target, &mut held);
             let bytes: usize = held.iter().map(|(_, d)| d.len()).sum();
-            if bytes >= 2 * CHANNEL_WINDOW as usize {
+            if bytes >= 2 * INITIAL_WINDOW as usize {
                 break held;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -720,4 +735,161 @@ impl russh::server::Handler for EmptyWrapped {
         let data = if data == EMPTY_MARKER { &[][..] } else { data };
         self.0.data(channel, data, session).await
     }
+}
+
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(TIMEOUT, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never happened: {what}"));
+}
+
+/// An upload to a target that keeps up gets the largest window, and gives it
+/// back when the client closes the channel, or when it disconnects.
+#[tokio::test]
+async fn an_upload_gets_the_largest_window_and_gives_it_back() {
+    let mut h = connect(true).await;
+    let (pool, _) = h.inputs.budgets();
+    let share = CHANNEL_WINDOW as usize - INITIAL_WINDOW as usize;
+    for disconnect in [false, true] {
+        let channel = open_exec(&h.client).await;
+        let number = u32::from(channel.id());
+        let sender = send_all(channel, pattern(3, 16 * MIB));
+        take(&mut h.target, number, 16 * MIB, false, &mut Vec::new()).await;
+        assert_eq!(h.inputs.window(number).0, CHANNEL_WINDOW as usize);
+        assert_eq!(pool.used(), share);
+        let channel = sender.await.unwrap().unwrap();
+        if disconnect {
+            h.client_socket.shutdown(Shutdown::Both).unwrap();
+            h.inputs = ChannelInputs::default();
+        } else {
+            channel.close().await.unwrap();
+        }
+        wait_until("the share came back", || pool.used() == 0).await;
+    }
+}
+
+/// With the connection's window pool used up, an upload still goes through, at
+/// the window every channel starts with.
+#[tokio::test]
+async fn an_upload_completes_with_the_window_pool_used_up() {
+    let mut h = connect(true).await;
+    let (pool, _) = h.inputs.budgets();
+    let _all = pool.take(CONNECTION_WINDOW_POOL).unwrap();
+    let channel = open_exec(&h.client).await;
+    let number = u32::from(channel.id());
+    let data = pattern(4, 8 * MIB);
+    let sender = send_all(channel, data.clone());
+    let got = take(&mut h.target, number, data.len(), false, &mut Vec::new()).await;
+    assert!(got == data, "the bytes that arrived differ from those sent");
+    sender.await.unwrap().unwrap();
+    assert_eq!(h.inputs.window(number).0, INITIAL_WINDOW as usize);
+}
+
+/// As many channels as a connection may have, all with windows as large as
+/// they can get together, to targets that then read nothing: the client sends
+/// all it is allowed, in small and large messages, with requests in between
+/// until they are refused. What is held for it stays within
+/// [`CONNECTION_INPUT_LIMIT`], and every channel stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn everything_a_connection_may_send_stays_within_its_limit() {
+    const MESSAGE: usize = 32 * 1024;
+    let mut h = connect(false).await;
+    let (pool, requests) = h.inputs.budgets();
+    let mut channels = Vec::new();
+    for _ in 0..MAX_CHANNELS_PER_CONNECTION {
+        channels.push(h.client.channel_open_session().await.unwrap());
+    }
+
+    // The targets read for a while, and every window grows.
+    for _ in 0..24 {
+        for channel in &channels {
+            channel.data(&vec![0; MESSAGE][..]).await.unwrap();
+            let number = u32::from(channel.id());
+            take(&mut h.target, number, MESSAGE, false, &mut Vec::new()).await;
+        }
+    }
+    // Then just enough more that all of each window is the client's to use.
+    for channel in &channels {
+        let number = u32::from(channel.id());
+        loop {
+            let (window, _, collected) = h.inputs.window(number);
+            if collected == 0 {
+                break;
+            }
+            let more = (window / 2).saturating_sub(collected).clamp(1, MESSAGE);
+            channel.data(&vec![0; more][..]).await.unwrap();
+            take(&mut h.target, number, more, false, &mut Vec::new()).await;
+        }
+    }
+    let windows = |inputs: &ChannelInputs| -> (usize, usize) {
+        channels
+            .iter()
+            .map(|channel| inputs.window(u32::from(channel.id())))
+            .fold((0, 0), |sum, (window, remaining, _)| {
+                (sum.0 + window, sum.1 + remaining)
+            })
+    };
+    let (granted, usable) = windows(&h.inputs);
+    assert_eq!(granted, usable, "all of it may be sent now");
+    assert!(
+        pool.used() > CONNECTION_WINDOW_POOL * 9 / 10,
+        "only {} of the pool is used",
+        pool.used()
+    );
+
+    // From here nothing is read. Everything goes out, by turns.
+    let mut held = Vec::new();
+    let mut peak = 0;
+    for turn in 0.. {
+        let mut sent = false;
+        let asked = requests.used();
+        for (index, channel) in channels.iter().enumerate() {
+            let size = [400, 4_000, MESSAGE][index % 3];
+            let mut left = h.inputs.window(u32::from(channel.id())).1.min(MESSAGE);
+            while left > 0 {
+                sent = true;
+                let len = left.min(size);
+                channel.data(&vec![0; len][..]).await.unwrap();
+                left -= len;
+            }
+            channel
+                .set_env(false, format!("V{turn}"), "v".repeat(index * 10))
+                .await
+                .unwrap();
+        }
+        // Answered once the server has handled all of it: there is no place
+        // for another channel.
+        assert!(h.client.channel_open_session().await.is_err());
+        queued(&mut h.target, &mut held);
+        peak = peak.max(h.inputs.held());
+        if !sent && requests.used() == asked {
+            break;
+        }
+    }
+    let (_, usable) = windows(&h.inputs);
+    let bytes: usize = held.iter().map(|(_, data)| data.len()).sum();
+    println!(
+        "peak {peak} bytes of {CONNECTION_INPUT_LIMIT}: windows {granted}, \
+         {} messages of {bytes} bytes passed on, requests {}",
+        held.len(),
+        requests.used(),
+    );
+    assert_eq!(usable, 0, "the client sent all it may");
+    assert!(peak > granted, "all of it is counted");
+    assert!(peak <= CONNECTION_INPUT_LIMIT);
+    assert!(
+        requests.used() > 2 * MIB - 4096,
+        "requests went on until they were refused"
+    );
+    assert!(!h.seen.any("ChannelInputRefused"), "a channel was closed");
+
+    drop(held);
+    for channel in &channels {
+        channel.close().await.unwrap();
+    }
+    wait_until("the shares came back", || pool.used() == 0).await;
 }

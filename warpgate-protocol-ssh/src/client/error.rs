@@ -17,6 +17,12 @@ pub enum SshClientError {
     /// The target connection did not answer a command within the bound.
     #[error("no reply from the target within {0:?}")]
     NoReply(Duration),
+    /// There is no room left for another channel to the target.
+    #[error("too many channels are open")]
+    TooManyChannels,
+    /// Too many forwarding requests wait for the target, or one is too long.
+    #[error("too many forwarding requests are waiting for the target")]
+    TooManyForwards,
 }
 
 impl UserFacingReason for SshClientError {
@@ -27,6 +33,8 @@ impl UserFacingReason for SshClientError {
             Self::Connection(e) => e.user_facing_reason(),
             Self::Warpgate(e) => e.user_facing_reason(),
             Self::NoReply(_) => "The target did not respond".into(),
+            Self::TooManyChannels => "Too many channels are open".into(),
+            Self::TooManyForwards => "Too many forwarding requests are waiting".into(),
         }
     }
 }

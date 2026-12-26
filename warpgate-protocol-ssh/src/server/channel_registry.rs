@@ -98,6 +98,8 @@ pub struct Channel {
     /// A session channel that has had no shell, exec or subsystem request yet,
     /// so nothing it carries can be recorded.
     awaits_request: bool,
+    /// A session channel, not a forward.
+    session: bool,
 }
 
 impl Channel {
@@ -119,6 +121,7 @@ impl Channel {
             awaits_exit,
             held_eof: false,
             awaits_request: awaits_exit,
+            session: awaits_exit,
         }
     }
 
@@ -174,6 +177,13 @@ impl Channel {
         matches!(self.state, ChannelState::Open { pty: true })
     }
 
+    /// Whether the client reads this channel's stderr apart from its output: a
+    /// command or subsystem without a terminal. A forward has no stderr, and
+    /// text sent there would end up in its data.
+    pub const fn has_stderr(&self) -> bool {
+        self.session && matches!(self.state, ChannelState::Open { pty: false })
+    }
+
     pub const fn is_open(&self) -> bool {
         matches!(self.state, ChannelState::Open { .. })
     }
@@ -227,6 +237,10 @@ impl Channel {
     /// Whether the target's EOF has to wait for the exit status.
     pub const fn hold_eof(&mut self) -> bool {
         self.held_eof = self.awaits_exit;
+        self.held_eof
+    }
+
+    pub const fn holds_eof(&self) -> bool {
         self.held_eof
     }
 

@@ -1,11 +1,12 @@
 use bytes::Bytes;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 use warpgate_common::helpers::logging::{WITHHELD, command_program};
 use warpgate_core::recordings::{self, TerminalRecorder, TerminalRecordingStreamId};
 
 use crate::command_detector::CommandDetector;
 use crate::common::PtyRequest;
+use crate::input_budget::{Budget, Share};
 
 /// Encapsulates channel recording and command detection
 pub struct ChannelAudit {
@@ -128,8 +129,38 @@ impl ChannelAudit {
         }
     }
 
+    /// Detects the commands from now on, on a screen that counts for no user:
+    /// a session in the browser.
     pub fn start_command_detection(&mut self, cols: u16, rows: u16) {
-        self.detector = Some(CommandDetector::new(cols, rows));
+        self.start_counted_command_detection(cols, rows, Budget::new(usize::MAX).share());
+    }
+
+    /// Detects the commands from now on, on a screen counted in `share`.
+    /// Without room for that, the log says that they are not detected.
+    pub(crate) fn start_counted_command_detection(&mut self, cols: u16, rows: u16, share: Share) {
+        self.detector = CommandDetector::new(cols, rows, share);
+        if self.detector.is_none() {
+            self.warn_undetected();
+        }
+    }
+
+    /// Ends the detection if its screen had no room to grow, and says so.
+    fn check_detector(&mut self) {
+        if self
+            .detector
+            .as_ref()
+            .is_some_and(CommandDetector::is_out_of_room)
+        {
+            self.detector = None;
+            self.warn_undetected();
+        }
+    }
+
+    fn warn_undetected(&self) {
+        warn!(
+            channel_id=%self.channel_id,
+            "Commands are not detected in this terminal from now on: there is no room for its screen, as this user's connections hold as much memory as one user may on this node, or those with one ticket as much as it may"
+        );
     }
 
     pub async fn on_input(&mut self, data: &[u8]) -> recordings::Result<()> {
@@ -158,6 +189,7 @@ impl ChannelAudit {
                 "Shell command"
             );
         }
+        self.check_detector();
         Ok(())
     }
 
@@ -179,6 +211,7 @@ impl ChannelAudit {
             let (cols, rows) = pty.screen_size();
             detector.on_resize(cols, rows);
         }
+        self.check_detector();
         Ok(())
     }
 

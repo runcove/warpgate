@@ -1,43 +1,76 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::pin::pin;
+use std::time::Duration;
 
 use bytes::Bytes;
+use russh::client::Msg;
+use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
+use uuid::Uuid;
 
 use super::error::SshClientError;
+use super::output_window::{Backlog, OutputWindow};
 use crate::{ChannelOperation, RCEvent};
 
-/// The most target output one event toward the client carries. The event
-/// queue counts events, not bytes, and russh joins waiting channel data into
-/// messages of up to 2 MiB; in pieces this size a full queue holds at most
-/// its capacity times 32 KiB.
-pub(super) const TARGET_OUTPUT_PIECE: usize = 32 * 1024;
+/// How long the target may take nothing of the input that waits for it once the
+/// client has closed the channel. Then the input is given up.
+const CLOSED_INPUT_STALL_LIMIT: Duration = Duration::from_secs(60);
 
-/// Splits target output into pieces of at most [`TARGET_OUTPUT_PIECE`]
-/// bytes, in order, sharing `data`'s buffer rather than copying it.
-pub(super) fn output_pieces(mut data: Bytes) -> impl Iterator<Item = Bytes> {
-    std::iter::from_fn(move || {
-        if data.is_empty() {
-            return None;
-        }
-        let len = data.len().min(TARGET_OUTPUT_PIECE);
-        Some(data.split_to(len))
-    })
+/// What a message from the target is to a channel.
+pub(super) enum FromTarget {
+    /// Output: plain, or extended with its code.
+    Output(Option<u32>, Bytes),
+    /// Something else to pass on, behind the output before it.
+    Event(RCEvent),
+    /// Output that is not passed on, of this length.
+    Skipped(usize),
+    Nothing,
+    /// The target closed the channel.
+    End,
 }
 
-/// Queues target output toward the client as one event per piece, waiting
-/// for room in the queue before each piece.
-pub(super) async fn send_output(
+/// Passes on `opened`, then what the target sends, as `sort` has it, until the
+/// target closes the channel. It never stops reading: while the queue towards
+/// the client is full, what waits is held here, merged and counted, and not in
+/// russh, whose queue takes more room for the same output and, once full, stops
+/// the whole connection. The channel's window bounds the output, and
+/// [`Backlog::push_event`] the rest.
+pub(super) async fn forward_output(
+    mut read_half: ChannelReadHalf,
+    window: &OutputWindow,
     events_tx: &Sender<RCEvent>,
-    data: Bytes,
-    event: impl Fn(Bytes) -> RCEvent,
+    channel_id: Uuid,
+    opened: RCEvent,
+    sort: impl Fn(ChannelMsg) -> FromTarget,
 ) -> Result<(), SshClientError> {
-    for piece in output_pieces(data) {
-        events_tx
-            .send(event(piece))
-            .await
-            .map_err(|_| SshClientError::MpscError)?;
+    let mut backlog = Backlog::default();
+    backlog.push_event(opened);
+    let mut ended = false;
+    while !(ended && backlog.is_empty()) {
+        tokio::select! {
+            biased;
+            place = events_tx.reserve(), if !backlog.is_empty() => {
+                let place = place.map_err(|_| SshClientError::MpscError)?;
+                if let Some(event) = backlog.pop(window, channel_id) {
+                    place.send(event);
+                }
+            }
+            message = read_half.wait(), if !ended => {
+                match message.map_or(FromTarget::End, &sort) {
+                    FromTarget::Output(ext, data) => backlog.push_output(window, ext, &data),
+                    FromTarget::Event(event) => backlog.push_event(event),
+                    FromTarget::Skipped(len) => window.skip(len),
+                    FromTarget::Nothing => {}
+                    FromTarget::End => ended = true,
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -45,23 +78,97 @@ pub(super) async fn send_output(
 /// The target-bound half of a channel.
 pub(super) trait TargetWriter: Send + Sync {
     /// Applies one operation. A write waits for the target's window, so this
-    /// can take as long as the target takes to read. `Break` ends the channel.
+    /// can take as long as the target takes to read; `taken` is notified each
+    /// time the target takes a part of it. `Break` ends the channel.
     fn apply(
         &self,
         operation: ChannelOperation,
+        taken: &Notify,
     ) -> impl Future<Output = Result<ControlFlow<()>, SshClientError>> + Send;
 }
 
+/// Writes `data` to the target as its window allows, a part at a time, and
+/// notifies `taken` after each.
+pub(super) async fn write_data(
+    target: &ChannelWriteHalf<Msg>,
+    ext: Option<u32>,
+    mut data: Bytes,
+    taken: &Notify,
+) -> Result<(), russh::Error> {
+    while !data.is_empty() {
+        // Without a window this waits for one with a single byte, so that any
+        // the target opens is seen.
+        let writable = target.writable_packet_size().await.clamp(1, data.len());
+        let part = data.split_to(writable);
+        match ext {
+            None => target.data_bytes(part).await?,
+            Some(ext) => target.extended_data_bytes(ext, part).await?,
+        }
+        taken.notify_one();
+    }
+    Ok(())
+}
+
+/// Returns once nothing was `taken` for [`CLOSED_INPUT_STALL_LIMIT`].
+async fn stalled(taken: &Notify) {
+    while timeout(CLOSED_INPUT_STALL_LIMIT, taken.notified())
+        .await
+        .is_ok()
+    {}
+}
+
+const fn closes(operation: &ChannelOperation) -> bool {
+    matches!(operation, ChannelOperation::Close | ChannelOperation::Abort)
+}
+
 /// Applies the client's operations to the target in the order they arrived,
-/// until the channel is closed.
+/// until the channel is closed. The close waits for the input before it for as
+/// long as the target goes on taking that, and is applied without it once the
+/// target does not. Once the connection to the target is over the operations
+/// are dropped, and only the client closing the channel still counts: what the
+/// target sent before is still on its way to the client.
 async fn forward_operations<W: TargetWriter>(
     writer: &W,
     ops_rx: &mut UnboundedReceiver<ChannelOperation>,
 ) -> Result<(), SshClientError> {
-    while let Some(operation) = ops_rx.recv().await {
-        if writer.apply(operation).await?.is_break() {
-            break;
+    // What arrived during a write, looked through for a close.
+    let mut ahead = VecDeque::new();
+    // The client has closed the channel, or is gone: nothing more arrives.
+    let mut closing = false;
+    let taken = Notify::new();
+    loop {
+        let next = match ahead.pop_front() {
+            Some(operation) => Some(operation),
+            None => ops_rx.recv().await,
+        };
+        let Some(operation) = next else {
+            return Ok(());
+        };
+        let mut write = pin!(writer.apply(operation, &taken));
+        let applied = loop {
+            tokio::select! {
+                biased;
+                applied = &mut write => break applied,
+                next = ops_rx.recv(), if !closing => {
+                    closing = next.as_ref().is_none_or(closes);
+                    ahead.extend(next);
+                }
+                () = stalled(&taken), if closing => {
+                    warn!("The target takes no more input of a channel the client closed: the rest is dropped");
+                    return Ok(());
+                }
+            }
+        };
+        match applied {
+            Ok(ControlFlow::Continue(())) => {}
+            Ok(ControlFlow::Break(())) => return Ok(()),
+            Err(SshClientError::Russh(russh::Error::SendError)) => break,
+            Err(error) => return Err(error),
         }
+    }
+    drop(ahead);
+    while !closing {
+        closing = ops_rx.recv().await.as_ref().is_none_or(closes);
     }
     Ok(())
 }
@@ -97,10 +204,9 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
-    use bytes::Bytes;
-    use tokio::sync::{Notify, mpsc};
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
 
     use super::*;
 
@@ -118,6 +224,7 @@ mod tests {
         async fn apply(
             &self,
             operation: ChannelOperation,
+            _: &Notify,
         ) -> Result<ControlFlow<()>, SshClientError> {
             let entry = match operation {
                 ChannelOperation::Data(data) => {
@@ -267,107 +374,67 @@ mod tests {
         assert!(target.written.lock().unwrap().is_empty());
     }
 
-    /// Target output of `len` bytes, each a function of its offset.
-    fn target_output(len: usize, seed: u8) -> Bytes {
-        Bytes::from((0..len).map(|i| (i % 251) as u8 ^ seed).collect::<Vec<_>>())
+    /// A target that takes one byte of its input every so often, or none.
+    struct SlowTarget {
+        pause: Option<Duration>,
+        written: Mutex<usize>,
     }
 
-    /// A message as large as russh 0.67 joins (2 MiB) and a little more is
-    /// cut into pieces of at most 32 KiB, in order, that share its buffer.
-    #[test]
-    fn large_output_is_split_into_pieces_that_share_its_buffer() {
-        let len = 2 * 1024 * 1024 + 5;
-        let data = target_output(len, 0);
-        let pieces: Vec<Bytes> = output_pieces(data.clone()).collect();
-
-        assert_eq!(pieces.len(), len.div_ceil(TARGET_OUTPUT_PIECE));
-        assert!(pieces.iter().all(|p| p.len() <= TARGET_OUTPUT_PIECE));
-        assert_eq!(pieces.last().map(Bytes::len), Some(5));
-        assert_eq!(pieces.concat(), data.to_vec());
-        let mut offset = 0;
-        for piece in &pieces {
-            assert_eq!(piece.as_ptr(), data.as_ptr().wrapping_add(offset));
-            offset += piece.len();
-        }
-
-        let small = Bytes::from_static(b"prompt$ ");
-        assert_eq!(
-            output_pieces(small.clone()).collect::<Vec<_>>(),
-            vec![small]
-        );
-        assert_eq!(output_pieces(Bytes::new()).count(), 0);
-    }
-
-    fn event_data(event: &RCEvent) -> &Bytes {
-        match event {
-            RCEvent::Output(_, data) | RCEvent::ExtendedData { data, .. } => data,
-            other => panic!("unexpected event {other:?}"),
+    impl TargetWriter for SlowTarget {
+        async fn apply(
+            &self,
+            operation: ChannelOperation,
+            taken: &Notify,
+        ) -> Result<ControlFlow<()>, SshClientError> {
+            let ChannelOperation::Data(data) = operation else {
+                return Ok(ControlFlow::Break(()));
+            };
+            for _ in data {
+                match self.pause {
+                    Some(pause) => tokio::time::sleep(pause).await,
+                    None => std::future::pending().await,
+                }
+                *self.written.lock().unwrap() += 1;
+                taken.notify_one();
+            }
+            Ok(ControlFlow::Continue(()))
         }
     }
 
-    /// A fast target and a slow client: the target sends 96 MiB in 2 MiB
-    /// messages and the client reads only once the queue toward it is full.
-    /// The full queue holds at most its capacity times 32 KiB (32 MiB), not
-    /// its capacity times 2 MiB (2 GiB), and everything arrives in order.
-    #[tokio::test]
-    async fn fast_target_and_slow_client_hold_at_most_a_queue_of_pieces() {
-        const MESSAGES: usize = 48;
-        const MESSAGE: usize = 2 * 1024 * 1024;
-        let bound = super::super::EVENT_QUEUE_CAPACITY * TARGET_OUTPUT_PIECE;
-        assert_eq!(bound, 32 * 1024 * 1024);
-
-        let channel = uuid::Uuid::new_v4();
-        let (events_tx, mut events_rx) = mpsc::channel(super::super::EVENT_QUEUE_CAPACITY);
-        let probe = events_tx.clone();
-        let target = tokio::spawn(async move {
-            for index in 0..MESSAGES {
-                let data = target_output(MESSAGE, index as u8);
-                let result = if index % 2 == 0 {
-                    send_output(&events_tx, data, |piece| RCEvent::Output(channel, piece)).await
-                } else {
-                    send_output(&events_tx, data, |piece| RCEvent::ExtendedData {
-                        channel,
-                        data: piece,
-                        ext: 1,
-                    })
-                    .await
-                };
-                result.unwrap();
+    /// Once the client has closed the channel, input the target takes nothing
+    /// of is given up after the limit; until then, or while the target takes
+    /// any of it, it waits for as long as it needs.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_waits_only_for_input_that_moves() {
+        const ALMOST: Duration = Duration::from_secs(59);
+        for (pause, closed, written, took) in [
+            (None, true, 0, Some(CLOSED_INPUT_STALL_LIMIT)),
+            (Some(ALMOST), true, 6, Some(ALMOST * 6)),
+            (Some(CLOSED_INPUT_STALL_LIMIT * 10), false, 0, None),
+        ] {
+            let target = SlowTarget {
+                pause,
+                written: Mutex::new(0),
+            };
+            let (ops_tx, mut ops_rx) = mpsc::unbounded_channel();
+            ops_tx.send(data(b"abc")).unwrap();
+            ops_tx.send(data(b"def")).unwrap();
+            if closed {
+                ops_tx.send(ChannelOperation::Close).unwrap();
             }
-        });
-
-        let mut most_held = 0;
-        let mut received = Vec::with_capacity(MESSAGES * MESSAGE);
-        loop {
-            // The single-threaded runtime runs the target only while the
-            // client waits here, so the queue is read only when full.
-            while probe.capacity() > 0 && !target.is_finished() {
-                tokio::task::yield_now().await;
-            }
-            let mut held = 0;
-            let mut read = 0;
-            while let Ok(event) = events_rx.try_recv() {
-                let data = event_data(&event);
-                assert!(data.len() <= TARGET_OUTPUT_PIECE);
-                held += data.len();
-                read += 1;
-                received.extend_from_slice(data);
-            }
-            most_held = most_held.max(held);
-            if read == 0 && target.is_finished() {
-                break;
-            }
+            let start = Instant::now();
+            let abort = CancellationToken::new();
+            let events = std::future::pending::<Result<(), SshClientError>>();
+            let ended = tokio::time::timeout(
+                CLOSED_INPUT_STALL_LIMIT * 9,
+                pump(&target, &mut ops_rx, &abort, events),
+            )
+            .await;
+            assert_eq!(
+                ended.is_ok().then(|| start.elapsed().as_secs()),
+                took.map(|t| t.as_secs())
+            );
+            assert_eq!(*target.written.lock().unwrap(), written);
         }
-        target.await.unwrap();
-
-        assert!(most_held <= bound, "{most_held} bytes held, over {bound}");
-        assert_eq!(most_held, bound, "the queue never filled");
-        let expected: Vec<u8> = (0..MESSAGES)
-            .flat_map(|index| target_output(MESSAGE, index as u8).to_vec())
-            .collect();
-        assert!(
-            received == expected,
-            "the output arrived changed or out of order"
-        );
     }
 }

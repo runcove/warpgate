@@ -5,6 +5,8 @@ use russh::{ChannelId, Preferred, Pty, Sig, cipher};
 use serde::{Deserialize, Serialize};
 use warpgate_core::sane_terminal_size;
 
+use crate::input_budget::RequestCharge;
+
 #[derive(Clone, Debug)]
 pub struct PtyRequest {
     pub term: String,
@@ -16,6 +18,19 @@ pub struct PtyRequest {
 }
 
 impl PtyRequest {
+    /// The request without its strings and modes, to keep: only the size is
+    /// needed later.
+    pub const fn size_only(&self) -> Self {
+        Self {
+            term: String::new(),
+            col_width: self.col_width,
+            row_height: self.row_height,
+            pix_width: self.pix_width,
+            pix_height: self.pix_height,
+            modes: Vec::new(),
+        }
+    }
+
     /// Terminal dimensions as `(cols, rows)`, bounded by
     /// [`sane_terminal_size`] so a client cannot pick an allocation size.
     pub fn screen_size(&self) -> (u16, u16) {
@@ -89,6 +104,9 @@ pub enum ChannelOperation {
     Abort,
     Eof,
     Signal(Sig),
+    /// Not for the target: follows a client's request, and is dropped once
+    /// the request before it was passed on, or with it.
+    RequestCharge(RequestCharge),
 }
 
 #[derive(Serialize, Deserialize, Debug)]

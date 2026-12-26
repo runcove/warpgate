@@ -604,6 +604,12 @@ pub struct SshConfig {
     #[serde(default = "_default_web_auth_wait_timeout", with = "humantime_serde")]
     #[schemars(with = "String")]
     pub web_auth_wait_timeout: Duration,
+
+    /// The target a user reaches when their SSH username names none
+    /// (`ssh user@warpgate`). They need access to it like to any other. Unset
+    /// or empty, they get the target menu.
+    #[serde(default)]
+    pub default_target: Option<String>,
 }
 
 impl Default for SshConfig {
@@ -624,6 +630,7 @@ impl Default for SshConfig {
             target_handshake_timeout: _default_ssh_target_handshake_timeout(),
             web_auth_auto_continue: false,
             web_auth_wait_timeout: _default_web_auth_wait_timeout(),
+            default_target: None,
         }
     }
 }

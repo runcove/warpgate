@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use russh::keys::PublicKeyBase64;
 use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
@@ -156,6 +157,9 @@ async fn relay_events(
             }
             RCEvent::Output(channel_id, data) => {
                 if session.on_output(channel_id, &data).await {
+                    // Copied: the outbox keeps its last messages, and the
+                    // target waits until this output is dropped.
+                    let data = Bytes::copy_from_slice(&data);
                     session
                         .push(ServerMessage::Output { channel_id, data })
                         .await;

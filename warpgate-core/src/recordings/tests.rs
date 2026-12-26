@@ -1796,3 +1796,68 @@ async fn a_failed_s3_push_is_reported_and_follows_the_setting() {
         );
     }
 }
+
+/// Room for a screen of so many bytes.
+struct RoomFor(usize);
+
+impl crate::ScreenRoom for RoomFor {
+    fn resize(&mut self, bytes: usize) -> bool {
+        bytes <= self.0
+    }
+}
+
+/// A recording whose screen has no room, from its start or once the terminal
+/// grows, holds all the same what the terminal showed: only snapshots are
+/// missing from then on.
+#[tokio::test]
+async fn a_recording_without_room_for_its_screen_only_lacks_snapshots() {
+    for (room, snapshots) in [(usize::MAX, 2), (200_000, 1), (0, 0)] {
+        let h = Harness::new(None).await;
+        let recorder: TerminalRecorder = h
+            .recordings
+            .start_for(&test_owner(), &h.session_id, ())
+            .await
+            .unwrap()
+            .unwrap();
+        recorder
+            .count_screen(Some((80, 24)), Box::new(RoomFor(room)))
+            .await;
+        recorder.write_pty_resize(80, 24).await.unwrap();
+        for (output, rows) in [("one", 1000), ("two", 24)] {
+            recorder
+                .write(TerminalRecordingStreamId::Output, output.as_bytes())
+                .await
+                .unwrap();
+            if rows == 1000 {
+                recorder.write_pty_resize(1000, rows).await.unwrap();
+            }
+        }
+        drop(recorder);
+        h.wait_for_writers(0).await;
+
+        let recording = h.recording().await;
+        let dir = h
+            .root
+            .join("data/recordings")
+            .join(recording.session_id.to_string())
+            .join(recording.name);
+        let lines = |file: RecordingFile| {
+            std::fs::read_to_string(dir.join(file.filename()))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let data = lines(RecordingFile::NDJsonData);
+        let having = |field: &str| data.iter().filter(|item| item.get(field).is_some()).count();
+        assert_eq!(having("snapshot"), snapshots, "with room for {room}");
+        assert_eq!((having("data"), having("cols")), (2, 2));
+        let largest = data.iter().filter_map(|item| item.get("rows")?.as_u64());
+        assert_eq!(largest.max(), Some(256));
+        let index = lines(RecordingFile::Index);
+        let of = |kind: &str| index.iter().filter(|entry| entry["type"] == kind).count();
+        // One more: the start of the recording, where playback can always begin.
+        assert_eq!(of("keyframe"), snapshots + 1);
+        assert_eq!((of("resize"), of("end")), (2, 1));
+    }
+}

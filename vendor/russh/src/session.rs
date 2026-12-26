@@ -128,7 +128,18 @@ impl ChannelFlushResult {
     }
 }
 
+/// Warpgate: how many bytes of outgoing packets are collected before they are
+/// written to the socket. Without it a peer that stops reading leaves behind
+/// as much as was queued while one batch was collected.
+const WRITE_BATCH_BYTES: usize = 32 * 1024;
+
 impl<C> CommonSession<C> {
+    /// Warpgate: whether [`WRITE_BATCH_BYTES`] wait to be written.
+    pub(crate) fn write_batch_full(&self) -> bool {
+        let queued = self.encrypted.as_ref().map_or(0, |enc| enc.write.len());
+        queued + self.packet_writer.queued_len() >= WRITE_BATCH_BYTES
+    }
+
     pub(crate) fn has_any_pending_data(&self) -> bool {
         self.encrypted
             .as_ref()
@@ -412,7 +423,7 @@ impl Encrypted {
     /// dropped. Only the window bounds how much data gets queued.
     /// https://tools.ietf.org/html/rfc4254#section-5.2
     #[must_use]
-    fn data_queued(&mut self, channel: ChannelId, len: usize) -> bool {
+    pub(crate) fn data_queued(&mut self, channel: ChannelId, len: usize) -> bool {
         let Some(channel) = self.channels.get_mut(&channel) else {
             return false;
         };

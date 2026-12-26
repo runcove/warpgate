@@ -4,6 +4,8 @@ mod channel_audit;
 mod client;
 mod command_detector;
 mod common;
+mod connection_memory;
+mod input_budget;
 mod keys;
 pub mod known_hosts;
 mod server;

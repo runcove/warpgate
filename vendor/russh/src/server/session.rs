@@ -658,6 +658,16 @@ impl Session {
         Ok(())
     }
 
+    /// Warpgate: drops what is kept here for channels that are over, also those
+    /// this side closed first, for which nothing else does.
+    fn forget_closed_channels(&mut self) {
+        if let Some(enc) = &self.common.encrypted
+            && self.channels.len() > enc.channels.len()
+        {
+            self.channels.retain(|id, _| enc.channels.contains_key(id));
+        }
+    }
+
     pub(crate) async fn run<H, R>(
         mut self,
         mut stream: SshRead<R>,
@@ -692,6 +702,7 @@ impl Session {
 
         #[allow(clippy::panic)] // false positive in macro
         while !self.common.disconnected {
+            self.forget_closed_channels();
             self.common.received_data = false;
             let mut sent_keepalive = false;
 
@@ -721,7 +732,7 @@ impl Session {
                     };
                     self.dispatch_msg(msg)?;
                     drained += 1;
-                    if self.common.has_any_pending_data() {
+                    if self.common.has_any_pending_data() || self.common.write_batch_full() {
                         break;
                     }
                 }
@@ -1924,6 +1935,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(handler.0, MAX_CHANNELS);
+    }
+
+    /// Warpgate: the answers to a client that leaves our re-key unanswered wait
+    /// here for its end, so it can't go on sending what we answer.
+    #[tokio::test]
+    async fn requests_are_limited_while_the_client_owes_its_kexinit() {
+        let mut session = authenticated_session();
+        allow_rekey(&mut session, crate::Limits::new(0, 0, Duration::from_secs(3600)));
+        session.flush().unwrap();
+        assert!(session.kex.active(), "the peer never answers this rekey");
+
+        // Of no type, which is refused at once
+        let mut open = vec![crate::msg::CHANNEL_OPEN];
+        "".encode(&mut open).unwrap();
+        for field in [0u32, 1024 * 1024, 32 * 1024] {
+            field.encode(&mut open).unwrap();
+        }
+        let mut sent = 0;
+        while sent < 10_000 {
+            let mut pkt = session
+                .maybe_decompress(&incoming_packet(open.clone()))
+                .unwrap();
+            if let Err(error) =
+                super::super::reply(&mut session, &mut AcceptSessions(0), &mut pkt).await
+            {
+                assert!(matches!(error, crate::Error::Pending), "{error}");
+                break;
+            }
+            sent += 1;
+        }
+        assert_eq!(sent, 4096);
+        let waiting = session.common.encrypted.as_ref().unwrap().write.len();
+        assert!(waiting < 512 * 1024, "{waiting}");
     }
 
     #[test]

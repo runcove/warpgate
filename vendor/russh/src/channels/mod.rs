@@ -236,6 +236,11 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
             .min(*self.window_size.value.lock().await) as usize
     }
 
+    /// Warpgate: the maximum packet size the peer set for the channel.
+    pub fn max_packet_size(&self) -> u32 {
+        self.max_packet_size
+    }
+
     pub fn id(&self) -> ChannelId {
         self.id
     }
@@ -538,6 +543,11 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
     /// remaining window size in the channel.
     pub async fn writable_packet_size(&self) -> usize {
         self.write_half.writable_packet_size().await
+    }
+
+    /// Warpgate: the maximum packet size the peer set for the channel.
+    pub fn max_packet_size(&self) -> u32 {
+        self.write_half.max_packet_size()
     }
 
     pub fn id(&self) -> ChannelId {

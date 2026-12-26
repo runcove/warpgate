@@ -14,7 +14,7 @@ use russh::keys::{PublicKey, PublicKeyBase64};
 use russh::{ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Sig};
 use time::OffsetDateTime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::{Mutex, broadcast, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::*;
@@ -44,8 +44,8 @@ use warpgate_core::recordings::{
 };
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services, TIMEOUT,
-    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_and_spend_ticket,
-    authorize_for_target, authorize_for_target_by_name,
+    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_for_target,
+    authorize_for_target_by_name, validate_ticket,
 };
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
@@ -61,9 +61,12 @@ use super::russh_handler::{
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
 use crate::channel_audit::HeldInput;
+use crate::connection_memory::{MemoryHolder, NODE_MEMORY, SMALLEST_PACKET};
 use crate::server::get_allowed_auth_methods;
 use crate::server::service_output::VisualConnectionChainItem;
-use crate::server::target_menu::{MenuEvent, spawn_target_menu_loop};
+use crate::server::target_menu::{
+    MAX_MENU_INPUT, MenuEvent, ShownMenu, places_for_frames, spawn_target_menu_loop,
+};
 use crate::{
     ChannelOperation, ConnectionError, DirectTCPIPParams, PtyRequest, RCCommand, RCCommandReply,
     RCEvent, RCState, RemoteClient, ResolvedSshChainHost, ServerChannelId, SshClientError,
@@ -72,13 +75,15 @@ use crate::{
 
 mod step_up;
 
-const EVENT_QUEUE_CAPACITY: usize = 128;
+pub const EVENT_QUEUE_CAPACITY: usize = 128;
 
 /// What the session loop woke for.
 #[allow(clippy::large_enum_variant)]
 enum Woke {
     Event(Option<Event>),
     Idle,
+    /// The target is gone, and the client does not take its last output.
+    OutputStalled,
     StepUp,
 }
 
@@ -86,10 +91,17 @@ enum Woke {
 /// i.e. for `Handle::close` to have been *sent* — before giving up on it, and
 /// how long a reading client then gets to receive what was sent.
 const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a client may take nothing of what its target sent before the
+/// connection to it ended. The wait starts anew with everything the client
+/// takes, so one that reads slowly gets all of it.
+const OUTPUT_STALL_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 /// How long the session's last message gets ahead of the connection-level
 /// disconnect. A client that reads both in one batch acts on the disconnect
 /// and exits without printing the message.
 const DISCONNECT_NOTICE_GAP: Duration = Duration::from_secs(1);
+
+/// The extended data type that carries stderr (RFC 4254, 5.2).
+const SSH_EXTENDED_DATA_STDERR: u32 = 1;
 /// How long the client has to answer a channel open requested by the target.
 /// Output deferred on an unanswered open keeps outbound slots from the other
 /// channels
@@ -317,6 +329,10 @@ pub struct ServerSession {
     services: Services,
     server_handle: Arc<Mutex<WarpgateServerHandle>>,
     target: TargetSelection,
+    /// The menu to choose a target from. It lasts as long as a terminal shows
+    /// it, and no longer than the session.
+    menu: Option<ShownMenu>,
+    menu_frames: Arc<Semaphore>,
     target_session: TargetSessionState,
     hub: EventHub<Event>,
     event_sender: EventSender<Event>,
@@ -337,6 +353,9 @@ pub struct ServerSession {
     cached_successful_ticket_auth: Option<CachedSuccessfulTicketAuth>,
     allowed_auth_methods: MethodSet,
     host_key_trust_prompt_active: Arc<AtomicBool>,
+    /// The user signed in had no room for the connection: it is closed as soon
+    /// as the client can be told why.
+    no_room: bool,
     /// Set once the session is closed for its recording (it failed, or could not
     /// start, and unrecorded sessions are refused). From then on no client data
     /// reaches the target and no target output reaches the client, whatever is
@@ -679,7 +698,8 @@ impl ServerSession {
         protocol_task: AbortOnDropHandle<Result<()>>,
         pre_auth: PreAuth,
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
-        let mut rc_handles = RemoteClient::create(id, services.clone())?;
+        let mut rc_handles =
+            RemoteClient::create_with(id, services.clone(), channel_inputs.memory())?;
 
         let (hub, event_sender) = EventHub::setup(EVENT_QUEUE_CAPACITY);
         let control_events = hub
@@ -706,6 +726,8 @@ impl ServerSession {
             services: services.clone(),
             server_handle,
             target: TargetSelection::None,
+            menu: None,
+            menu_frames: places_for_frames(),
             target_session: TargetSessionState::Awaiting {
                 recordings: vec![],
                 direct_opens: vec![],
@@ -723,6 +745,7 @@ impl ServerSession {
             cached_successful_ticket_auth: None,
             allowed_auth_methods: get_allowed_auth_methods(services).await?,
             host_key_trust_prompt_active: Arc::new(AtomicBool::new(false)),
+            no_room: false,
             recording_refused: false,
             probe: ProbeState::NoAttempt,
             probe_before_attempt: ProbeState::NoAttempt,
@@ -799,7 +822,11 @@ impl ServerSession {
 
         let inactivity_timeout = services.config.lock().await.store.ssh.inactivity_timeout;
 
+        let memory = this.channel_inputs.memory();
         Ok(async move {
+            // One wait for the whole session: events must not start it anew.
+            let output_stalled = memory.progress.stalled(OUTPUT_STALL_LIMIT);
+            tokio::pin!(output_stalled);
             let mut idle_since = Instant::now();
             let result = loop {
                 // Looked at before waiting: a client or target that always has
@@ -826,6 +853,9 @@ impl ServerSession {
                 let next_event_fut = this.intake.next();
                 let woke = tokio::select! {
                     biased;
+                    // First, so that a client that always has an event ready does
+                    // not put it off.
+                    () = &mut output_stalled => Woke::OutputStalled,
                     event = next_event_fut => Woke::Event(event),
                     () = sleep_or_never(step_up_wait) => Woke::StepUp,
                     () = sleep_or_never(idle_wait) => Woke::Idle,
@@ -841,6 +871,14 @@ impl ServerSession {
                     Woke::Event(None) => break Ok(()),
                     // The top of the loop looks at it.
                     Woke::StepUp => {}
+                    Woke::OutputStalled => {
+                        info!(
+                            "Closing the session: the target is gone and the client does not take its last output"
+                        );
+                        this.request_disconnect();
+                        this.disconnect_server().await;
+                        break Ok(());
+                    }
                     Woke::Idle => {
                         info!("Closing the session due to inactivity");
                         let _ = this.emit_service_message("Closing the session due to inactivity");
@@ -1007,15 +1045,30 @@ impl ServerSession {
         channel: &Uuid,
         handle: &russh::server::Handle,
         id: ChannelId,
+        slot: Option<OwnedSemaphorePermit>,
     ) -> Result<()> {
         if self
             .channels
             .get_mut(channel)
             .is_some_and(Channel::release_eof)
         {
-            self.channel_writer.eof(handle.clone(), id)?;
+            self.channel_writer.eof(handle.clone(), id, slot)?;
         }
         Ok(())
+    }
+
+    /// The slot of an exit status or signal, for itself or, if the channel's end
+    /// of output is held back until then, for that one, written after it.
+    fn split_slot(
+        &self,
+        channel: &Uuid,
+        slot: Option<OwnedSemaphorePermit>,
+    ) -> (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>) {
+        if self.channels.get(channel).is_some_and(Channel::holds_eof) {
+            (None, slot)
+        } else {
+            (slot, None)
+        }
     }
 
     /// Opens a server->client channel in the background and delivers the
@@ -1038,21 +1091,32 @@ impl ServerSession {
         }
         // The channel counts from now, not from its first input.
         let Some(place) = self.channel_inputs.reserve() else {
-            warn!(channel=%id, "The connection has too many channels, refusing the target's open");
+            debug!(channel=%id, "Refusing the target's open: no place left for the channel");
             let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
             return;
         };
         self.channels.begin_server_open(id);
         let sender = self.event_sender.clone();
+        let inputs = self.channel_inputs.clone();
         tokio::spawn(async move {
-            let result = server_open_answer(
+            let opened = server_open_answer(
                 place,
                 open,
                 russh::Channel::<russh::server::Msg>::id,
                 SERVER_CHANNEL_OPEN_TIMEOUT,
             )
-            .await
-            .map(|channel| ServerChannelId(channel.id()));
+            .await;
+            let result = match opened {
+                Ok(channel) if channel.max_packet_size() < SMALLEST_PACKET => {
+                    debug!(channel=%id, "Refusing the target's open: the client takes only tiny packets on it");
+                    inputs.target_closed(u32::from(channel.id()));
+                    let _ = channel.close().await;
+                    Err(russh::Error::ChannelOpenFailure(
+                        ChannelOpenFailure::ConnectFailed,
+                    ))
+                }
+                opened => opened.map(|channel| ServerChannelId(channel.id())),
+            };
             let _ = sender
                 .send_once(Event::ServerChannelOpenResult(id, result))
                 .await;
@@ -1117,15 +1181,21 @@ impl ServerSession {
     }
 
     pub fn emit_pty_output(&self, data: &[u8]) -> Result<()> {
+        self.emit_pty_bytes(&Bytes::copy_from_slice(data))
+    }
+
+    /// Every terminal is sent the same `data`, not a copy: what it holds is held
+    /// until the last was sent it.
+    fn emit_pty_bytes(&self, data: &Bytes) -> Result<()> {
         let channels = self
             .channels
             .values()
             .filter(|c| c.has_pty())
-            .filter_map(Channel::server_id)
-            .collect::<Vec<_>>();
+            .filter_map(Channel::server_id);
         for channel in channels {
             if let Some(session) = self.session_handle.clone() {
-                self.channel_writer.write(session, channel.0, data, None)?;
+                self.channel_writer
+                    .write(session, channel.0, data.clone(), None)?;
             }
         }
         Ok(())
@@ -1139,6 +1209,35 @@ impl ServerSession {
 
     pub fn emit_pty_error(&self, msg: &str) -> Result<()> {
         self.emit_pty_output(self.service_output.render_error(msg).as_bytes())
+    }
+
+    /// Tell every client session why its target cannot be used: a terminal in
+    /// its output, a command or program on its stderr.
+    fn emit_target_error(&self, msg: &str) -> Result<()> {
+        self.emit_pty_error(msg)?;
+        self.emit_stderr_error(msg)
+    }
+
+    fn emit_stderr_error(&self, msg: &str) -> Result<()> {
+        let Some(session) = self.session_handle.as_ref() else {
+            return Ok(());
+        };
+        let line = Bytes::from(format!("Warpgate: {msg}\n"));
+        for channel in self
+            .channels
+            .values()
+            .filter(|c| c.has_stderr())
+            .filter_map(Channel::server_id)
+        {
+            self.channel_writer.write_extended(
+                session.clone(),
+                channel.0,
+                SSH_EXTENDED_DATA_STDERR,
+                line.clone(),
+                None,
+            )?;
+        }
+        Ok(())
     }
 
     async fn fail_on_channel_writer_error(&mut self, error: anyhow::Error) -> Result<()> {
@@ -1335,15 +1434,16 @@ impl ServerSession {
             return Ok(());
         }
         match action {
-            MenuEvent::Render(data) => {
-                self.emit_pty_output(&data)?;
-            }
+            MenuEvent::Render(frame) => self.emit_pty_bytes(&frame)?,
             MenuEvent::Abort => {
+                self.end_target_selection_menu();
                 self.emit_service_message("Session closed")?;
                 self.request_disconnect();
                 self.disconnect_server().await;
             }
             MenuEvent::Selected(target_id) => {
+                // Also one that a newer terminal has just been given
+                self.end_target_selection_menu();
                 // The proof stored when the login's auth state was accepted;
                 // absent for ticket sessions, which never reach the menu.
                 let identity =
@@ -1458,6 +1558,9 @@ impl ServerSession {
                         let _ = self.emit_pty_output(&frame);
                     }
                 }
+                // Not from a menu that is over: its last terminal has closed, or
+                // a target was selected in another one's.
+                Event::Menu(_) if self.menu.is_none() => (),
                 Event::Menu(action) => {
                     if let Err(err) = self.handle_menu_event(action).await {
                         error!(?err, "Menu loop action handler error");
@@ -1586,7 +1689,18 @@ impl ServerSession {
         Ok(())
     }
 
-    async fn start_target_selection_menu(&self, channel_id: Uuid) -> Result<()> {
+    async fn start_target_selection_menu(&mut self, channel_id: Uuid) -> Result<()> {
+        // Given back if the menu does not start.
+        let place = match &self.menu {
+            Some(menu) => Some(menu.place()),
+            None => self.channel_inputs.memory().menu_place().map(Arc::new),
+        };
+        let Some(place) = place else {
+            self.emit_service_message("Too many connections")?;
+            self.request_disconnect();
+            self.disconnect_server().await;
+            return Ok(());
+        };
         let menu_event_subscription = self
             .hub
             .subscribe(|e| matches!(e, Event::MenuRedraw(_, _) | Event::ConsoleInput(_)))
@@ -1624,25 +1738,32 @@ impl ServerSession {
 
         authorized_targets.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
 
-        let (terminal_width, terminal_height) = self
+        let screen = self
             .channels
             .get(&channel_id)
             .and_then(|c| c.pty_size.as_ref())
             .map_or((220, 24), PtyRequest::screen_size);
 
-        spawn_target_menu_loop(
+        // Takes the place of the menu another terminal started: there is one,
+        // shown in all of them.
+        self.menu = Some(spawn_target_menu_loop(
             self.id,
             username.to_string(),
             authorized_targets,
             menu_event_subscription,
             self.event_sender.clone(),
-            terminal_width,
-            terminal_height,
-        )?;
+            screen,
+            self.menu_frames.clone(),
+            place,
+        )?);
         Ok(())
     }
 
-    async fn maybe_start_target_selection_menu(&self, channel_id: Uuid) -> Result<()> {
+    fn end_target_selection_menu(&mut self) {
+        self.menu = None;
+    }
+
+    async fn maybe_start_target_selection_menu(&mut self, channel_id: Uuid) -> Result<()> {
         if matches!(self.target, TargetSelection::Menu)
             && self.channels.get(&channel_id).is_some_and(Channel::has_pty)
         {
@@ -1655,7 +1776,11 @@ impl ServerSession {
     async fn handle_server_handler_event(&mut self, event: ServerHandlerEvent) -> Result<()> {
         match event {
             ServerHandlerEvent::Authenticated(handle) => {
-                self.session_handle = Some(handle.0);
+                if self.no_room {
+                    self.close_for_no_room(handle.0);
+                } else {
+                    self.session_handle = Some(handle.0);
+                }
             }
 
             ServerHandlerEvent::ChannelOpenSession(server_channel_id, reply) => {
@@ -1687,7 +1812,7 @@ impl ServerSession {
                     )
                     .into());
                 };
-                channel_state.pty_size = Some(request.clone());
+                channel_state.pty_size = Some(request.size_only());
                 if let Err(error) = channel_state.audit.on_resize(&request).await {
                     return self.fail_on_recording_error(error.into()).await;
                 }
@@ -1744,6 +1869,20 @@ impl ServerSession {
 
             ServerHandlerEvent::Data(channel, data, reply) => {
                 self._data(channel, data).await?;
+                let _ = reply.send(());
+            }
+
+            ServerHandlerEvent::TerminalInput(channel, data, reply) => {
+                let channel_id = self.map_channel(channel)?;
+                let taken = self.recording_refused
+                    || self.takes_terminal_input(channel_id, &data).await?
+                    || matches!(self.target, TargetSelection::Menu);
+                let _ = reply.send(taken);
+            }
+
+            ServerHandlerEvent::MergedData(channel, data, reply) => {
+                let channel_id = self.map_channel(channel)?;
+                self.data_for_target(channel_id, data).await?;
                 let _ = reply.send(());
             }
 
@@ -1831,6 +1970,17 @@ impl ServerSession {
                 }
             }
 
+            ServerHandlerEvent::RequestCharge(channel, charge) => {
+                // Dropped here when the channel or the target is gone, as the
+                // request before it was.
+                if let Ok(channel_id) = self.map_channel(channel) {
+                    let _ = self.send_command(RCCommand::Channel(
+                        channel_id,
+                        ChannelOperation::RequestCharge(charge),
+                    ));
+                }
+            }
+
             ServerHandlerEvent::Disconnect => (),
         }
 
@@ -1858,6 +2008,7 @@ impl ServerSession {
                 self.rc_state = state;
                 match &self.rc_state {
                     RCState::Connected => {
+                        self.channel_inputs.target_connected();
                         let msg = self
                             .service_output
                             .render_final_success_static_frame()
@@ -1886,14 +2037,17 @@ impl ServerSession {
                             (&received_key_type.to_string(), &received_key_base64),
                         );
                         self.emit_pty_output(output.as_bytes())?;
+                        let _ = self.emit_stderr_error(
+                            "The target's host key does not match the known one",
+                        );
                     }
                     ConnectionError::Authentication => {
-                        let _ = self.emit_pty_error(
+                        let _ = self.emit_target_error(
                             "SSH target rejected Warpgate's authentication request",
                         );
                     }
                     error => {
-                        let _ = self.emit_pty_error(&format!(
+                        let _ = self.emit_target_error(&format!(
                             "Target connection failed: {}",
                             error.user_facing_reason()
                         ));
@@ -1902,7 +2056,7 @@ impl ServerSession {
             }
             RCEvent::Error(e) => {
                 self.service_output.stop_progress();
-                let _ = self.emit_pty_error(&format!("Error: {}", e.user_facing_reason()));
+                let _ = self.emit_target_error(&format!("Error: {}", e.user_facing_reason()));
                 self.disconnect_server().await;
             }
             RCEvent::Output(channel, data) => {
@@ -1924,18 +2078,12 @@ impl ServerSession {
                     return self.fail_on_channel_writer_error(error).await;
                 }
             }
-            RCEvent::Opened(channel) => {
-                // From here the target takes the channel's input, and its
-                // requests are passed straight on.
-                if let Some(server_id) = self.channels.get(&channel).and_then(Channel::server_id) {
-                    self.channel_inputs.live(u32::from(server_id.0));
-                }
-            }
             RCEvent::Close(channel) => {
+                let slot = self.intake.take_slot();
                 match self.client_channel(&channel) {
                     Ok(Some((handle, id))) => {
-                        self.release_held_eof(&channel, &handle, id)?;
-                        self.channel_writer.close(handle, id)?;
+                        self.release_held_eof(&channel, &handle, id, None)?;
+                        self.channel_writer.close(handle, id, slot)?;
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -1960,13 +2108,18 @@ impl ServerSession {
                     .get_mut(&channel)
                     .is_some_and(Channel::hold_eof);
                 if !held && let Some((handle, id)) = self.client_channel(&channel)? {
-                    self.channel_writer.eof(handle, id)?;
+                    let slot = self.intake.take_slot();
+                    self.channel_writer.eof(handle, id, slot)?;
                 }
             }
             RCEvent::ExitStatus(channel, code) => {
                 if let Some((handle, id)) = self.client_channel(&channel)? {
-                    self.channel_writer.exit_status(handle.clone(), id, code)?;
-                    self.release_held_eof(&channel, &handle, id)?;
+                    // Whichever of the two is the last to be written has the slot.
+                    let slot = self.intake.take_slot();
+                    let (slot, eof_slot) = self.split_slot(&channel, slot);
+                    self.channel_writer
+                        .exit_status(handle.clone(), id, code, slot)?;
+                    self.release_held_eof(&channel, &handle, id, eof_slot)?;
                 }
             }
             RCEvent::ExitSignal {
@@ -1977,6 +2130,8 @@ impl ServerSession {
                 lang_tag,
             } => {
                 if let Some((handle, id)) = self.client_channel(&channel)? {
+                    let slot = self.intake.take_slot();
+                    let (slot, eof_slot) = self.split_slot(&channel, slot);
                     self.channel_writer.exit_signal(
                         handle.clone(),
                         id,
@@ -1984,8 +2139,9 @@ impl ServerSession {
                         core_dumped,
                         error_message,
                         lang_tag,
+                        slot,
                     )?;
-                    self.release_held_eof(&channel, &handle, id)?;
+                    self.release_held_eof(&channel, &handle, id, eof_slot)?;
                 }
             }
             RCEvent::ExtendedData { channel, data, ext } => {
@@ -2008,11 +2164,11 @@ impl ServerSession {
                     return self.fail_on_channel_writer_error(error).await;
                 }
             }
-            RCEvent::Done | RCEvent::HostKeyReceived(..) => {}
+            RCEvent::Opened(_) | RCEvent::Done | RCEvent::HostKeyReceived(..) => {}
             RCEvent::HostKeyUnknown(key, _, _, reply) => {
                 self.handle_unknown_host_key(key, reply).await?;
             }
-            RCEvent::ForwardedTcpIp(id, params) => {
+            RCEvent::ForwardedTcpIp(id, params, waiting) => {
                 // Once closed for its recording, no forward queued ahead of the
                 // disconnect is opened to the client.
                 if self.recording_refused {
@@ -2037,6 +2193,7 @@ impl ServerSession {
                         },
                     );
                     self.open_forwarded_channel(id, recording, async move {
+                        let _waiting = waiting;
                         session
                             .channel_open_forwarded_tcpip(
                                 params.connected_address,
@@ -2049,7 +2206,7 @@ impl ServerSession {
                     .await;
                 }
             }
-            RCEvent::ForwardedStreamlocal(id, params) => {
+            RCEvent::ForwardedStreamlocal(id, params, waiting) => {
                 if self.recording_refused {
                     return Ok(());
                 }
@@ -2064,6 +2221,7 @@ impl ServerSession {
                         },
                     );
                     self.open_forwarded_channel(id, recording, async move {
+                        let _waiting = waiting;
                         session
                             .channel_open_forwarded_streamlocal(params.socket_path)
                             .await
@@ -2071,20 +2229,22 @@ impl ServerSession {
                     .await;
                 }
             }
-            RCEvent::ForwardedAgent(id) => {
+            RCEvent::ForwardedAgent(id, waiting) => {
                 if self.refuses_unrecordable_forwarding("agent").await {
                     let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
                 } else if let Some(session) = self.session_handle.clone() {
                     self.open_server_channel_in_background(id, async move {
+                        let _waiting = waiting;
                         session.channel_open_agent().await
                     });
                 }
             }
-            RCEvent::X11(id, originator_address, originator_port) => {
+            RCEvent::X11(id, originator_address, originator_port, waiting) => {
                 if self.refuses_unrecordable_forwarding("X11").await {
                     let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
                 } else if let Some(session) = self.session_handle.clone() {
                     self.open_server_channel_in_background(id, async move {
+                        let _waiting = waiting;
                         session
                             .channel_open_x11(originator_address, originator_port)
                             .await
@@ -2342,6 +2502,12 @@ impl ServerSession {
                     .reject_client_open(id, ChannelOpenFailure::ConnectFailed)
                     .await;
             }
+            // Logged where the room is counted.
+            Err(SshClientError::TooManyChannels) => {
+                self.channels
+                    .reject_client_open(id, ChannelOpenFailure::ResourceShortage)
+                    .await;
+            }
             Err(error) => {
                 error!(channel=%id, ?error, "Failed to open a channel to the target");
                 self.channels.close(id);
@@ -2362,7 +2528,7 @@ impl ServerSession {
             )
             .into());
         };
-        channel_state.pty_size = Some(request.clone());
+        channel_state.pty_size = Some(request.size_only());
         if let Err(error) = channel_state.audit.on_resize(&request).await {
             return self.fail_on_recording_error(error.into()).await;
         }
@@ -2498,6 +2664,8 @@ impl ServerSession {
                 Err(_) => return Err(WarpgateError::SessionNotRecorded.into()),
             };
             if let Some(recorder) = &recorder {
+                let share = self.channel_inputs.memory().screen_share();
+                recorder.count_screen(pty, Box::new(share)).await;
                 // When required, the recording's first write is flushed before
                 // anything of the channel reaches the target.
                 let first = async {
@@ -2568,7 +2736,10 @@ impl ServerSession {
             .pty_size
             .as_ref()
             .map_or((80, 24), PtyRequest::screen_size);
-        channel_state.audit.start_command_detection(cols, rows);
+        let share = self.channel_inputs.memory().screen_share();
+        channel_state
+            .audit
+            .start_counted_command_detection(cols, rows, share);
     }
 
     async fn _channel_x11_request(
@@ -2709,9 +2880,16 @@ impl ServerSession {
         // Once closed for its recording, nothing more reaches the target, whatever
         // is still queued ahead of the disconnect: the failed recorder is gone, so
         // this data would otherwise pass unrecorded.
-        if self.recording_refused {
+        if self.recording_refused || self.takes_terminal_input(channel_id, &data).await? {
             return Ok(());
         }
+        self.data_for_target(channel_id, data).await
+    }
+
+    /// Looks at the client's input for what is meant for Warpgate itself:
+    /// Ctrl-C while there is no target yet, keys for the target menu, and the
+    /// answer to a question. Returns whether that was all it was for.
+    async fn takes_terminal_input(&mut self, channel_id: Uuid, data: &Bytes) -> Result<bool> {
         let has_pty = self.channels.get(&channel_id).is_some_and(Channel::has_pty);
         // Only a terminal turns Ctrl-C into a 0x03 byte. On a forwarded
         // connection it's payload — RDP's first packet starts with 0x03, and
@@ -2736,7 +2914,7 @@ impl ServerSession {
                 self.emit_service_message("Session closed")?;
                 self.disconnect_server().await;
             }
-            return Ok(());
+            return Ok(true);
         }
 
         // Decided before the event below is published; see
@@ -2745,13 +2923,19 @@ impl ServerSession {
             host_key_prompt_consumes_input(has_pty, &self.host_key_trust_prompt_active);
 
         if has_pty {
-            let _ = self
-                .event_sender
-                // A copy, not a clone: `data` holds its share of the
-                // channel's input budget until dropped, and an idle event
-                // subscriber must not keep that share.
-                .try_send_once(Event::ConsoleInput(Bytes::copy_from_slice(&data)))
-                .await;
+            // A copy, not a clone: `data` holds its share of the channel's input
+            // budget until dropped, and an idle event subscriber must not keep
+            // that share.
+            let keys = match &mut self.menu {
+                Some(menu) => menu.keys(data),
+                None => Bytes::copy_from_slice(data.get(..MAX_MENU_INPUT).unwrap_or(data)),
+            };
+            if !keys.is_empty() {
+                let _ = self
+                    .event_sender
+                    .try_send_once(Event::ConsoleInput(keys))
+                    .await;
+            }
 
             // While a host-key trust prompt is waiting for 'y'/'n', do not forward
             // PTY input to the target channel. Otherwise the prompt-reply byte is
@@ -2760,12 +2944,20 @@ impl ServerSession {
             // early-stdin forward below (#2065) — that path exists for exec/scp
             // payloads, which never carry a PTY.
             if consumed_by_host_key_prompt {
-                return Ok(());
+                return Ok(true);
             }
         }
+        Ok(false)
+    }
 
+    /// Passes the client's input on to the target, or holds it for its
+    /// recording.
+    async fn data_for_target(&mut self, channel_id: Uuid, data: Bytes) -> Result<()> {
+        if self.recording_refused {
+            return Ok(());
+        }
         // While the target selection menu is open, keystrokes drive the menu
-        // (handled above) and there's no target to forward them to.
+        // (`takes_terminal_input`) and there's no target to forward them to.
         // Otherwise forward the data even before the target connection is
         // established: the remote client buffers channel operations and
         // replays them in order once connected, so early stdin (e.g. rsync,
@@ -3526,6 +3718,21 @@ impl ServerSession {
         self.try_auth_eager(selector, credential).await
     }
 
+    /// The target a sign-in is for: the one it names, else
+    /// `ssh.default_target`. Empty when there is neither, which leads to the
+    /// target menu.
+    async fn target_or_default(&self, named: &str) -> String {
+        if !named.is_empty() {
+            return named.to_owned();
+        }
+        let config = self.services.config.lock().await;
+        let default = config.store.ssh.default_target.clone().unwrap_or_default();
+        if !default.is_empty() {
+            info!(target = %default, "No target named, using the default SSH target");
+        }
+        default
+    }
+
     async fn try_auth_eager(
         &mut self,
         selector: &AuthSelector,
@@ -3538,6 +3745,7 @@ impl ServerSession {
                 username,
                 target_name,
             } => {
+                let resolved_target_name = self.target_or_default(target_name).await;
                 let credential_type = credential.as_ref().and_then(rate_limited_credential_type);
                 let state_arc = self
                     .get_auth_state(username, target_name, credential_type)
@@ -3687,7 +3895,7 @@ impl ServerSession {
                                         &user_info.username,
                                         &matched_pubkey_ids,
                                         &self.step_up.authenticated_pubkeys,
-                                        target_name,
+                                        &resolved_target_name,
                                     )
                                     .await?
                                 {
@@ -3732,19 +3940,19 @@ impl ServerSession {
                         let Some(identity) = AuthorizedIdentity::from_auth_state(&state) else {
                             return Ok(AuthResult::Rejected);
                         };
-                        let authorization = if target_name.is_empty() {
+                        let authorization = if resolved_target_name.is_empty() {
                             None
                         } else {
                             let Some(authorization) = authorize_for_target_by_name(
                                 self.services.config_provider.as_ref(),
                                 &identity,
-                                target_name,
+                                &resolved_target_name,
                             )
                             .await?
                             else {
                                 warn!(
                                     "Target {} not authorized for user {}",
-                                    target_name, username
+                                    resolved_target_name, username
                                 );
                                 return Ok(AuthResult::Rejected);
                             };
@@ -3773,10 +3981,10 @@ impl ServerSession {
                                 remote_ip = %self.remote_address.ip(),
                                 username = %user_info.username,
                                 key_fingerprint = %fingerprints.join(","),
-                                target = %if target_name.is_empty() {
+                                target = %if resolved_target_name.is_empty() {
                                     "unknown"
                                 } else {
-                                    target_name.as_str()
+                                    resolved_target_name.as_str()
                                 },
                                 "SSH sign-in allowed by step-up exemption"
                             );
@@ -3785,7 +3993,7 @@ impl ServerSession {
                                 user_id: user_info.id,
                                 pubkey_ids: matched_pubkey_ids.clone(),
                                 fingerprints,
-                                target: target_name.clone(),
+                                target: resolved_target_name.clone(),
                                 granted_at: Instant::now(),
                             });
                         } else if valid_kinds.contains(&CredentialKind::PublicKey) {
@@ -3823,7 +4031,7 @@ impl ServerSession {
                 }
             }
             AuthSelector::Ticket { secret } => {
-                match authorize_and_spend_ticket(
+                let Some(ticket) = validate_ticket(
                     &self.services.db,
                     &self.services.login_protection,
                     secret,
@@ -3832,33 +4040,57 @@ impl ServerSession {
                     &self.services.post_quantum_policy().await?,
                 )
                 .await?
-                {
-                    Some(authorization) => {
-                        info!(
-                            "Authorized for {} with a ticket",
-                            authorization.target().name
-                        );
-                        let user_info = authorization.user_info().clone();
-                        // The ticket's use is already spent, so a sign-in
-                        // refused here has used one up. That is accepted: it
-                        // only happens while the user is being changed.
-                        match self
-                            ._auth_accept(user_info.clone(), Some(authorization))
-                            .await
-                        {
-                            Err(WarpgateError::UserNoLongerAdmitted) => {
-                                return Ok(AuthResult::Rejected);
-                            }
-                            accepted => accepted?,
-                        }
-                        self.authentication_type = Some("ticket");
-
-                        Ok(AuthResult::Accepted { user_info })
+                else {
+                    return Ok(AuthResult::Rejected);
+                };
+                let user_info = ticket.user_info().clone();
+                let holder = MemoryHolder::Ticket(ticket.id(), user_info.id);
+                // Asked before the ticket's use is spent: a connection that is
+                // closed for want of room must not use it up.
+                let accepted = if NODE_MEMORY.of(holder, &user_info.username).has_room() {
+                    let Some(authorization) = ticket.spend(&self.services.db).await? else {
+                        return Ok(AuthResult::Rejected);
+                    };
+                    info!(
+                        "Authorized for {} with a ticket",
+                        authorization.target().name
+                    );
+                    // The use is spent now, so a sign-in refused here has used
+                    // one up. That is accepted: it only happens while the user
+                    // is being changed, or another connection took the room in
+                    // this moment.
+                    self._auth_accept(user_info.clone(), Some(authorization))
+                        .await
+                } else {
+                    self.accept_without_room(user_info.clone()).await
+                };
+                match accepted {
+                    Err(WarpgateError::UserNoLongerAdmitted) => {
+                        return Ok(AuthResult::Rejected);
                     }
-                    None => Ok(AuthResult::Rejected),
+                    accepted => accepted?,
                 }
+                self.authentication_type = Some("ticket");
+
+                Ok(AuthResult::Accepted { user_info })
             }
         }
+    }
+
+    /// Signs in a connection there is no room for: nothing is started for it,
+    /// and it is told why when it is closed.
+    async fn accept_without_room(
+        &mut self,
+        user_info: AuthStateUserInfo,
+    ) -> Result<(), WarpgateError> {
+        self.server_handle
+            .lock()
+            .await
+            .set_user_info(user_info.clone())
+            .await?;
+        self.user_info = Some(user_info);
+        self.no_room = true;
+        Ok(())
     }
 
     /// Completes a user's sign-in at the connection's handle, then records the
@@ -3887,7 +4119,24 @@ impl ServerSession {
             .await
             .set_user_info(user_info.clone())
             .await?;
+        // Before the client is told, and so before it can open a channel. A
+        // ticket counts for the user it stands for, who may have made it.
+        let holder = authorization
+            .as_ref()
+            .and_then(TargetAuthorization::ticket_id)
+            .map_or(MemoryHolder::User(user_info.id), |ticket| {
+                MemoryHolder::Ticket(ticket, user_info.id)
+            });
+        let counted = self
+            .channel_inputs
+            .memory()
+            .count_for(NODE_MEMORY.of(holder, &user_info.username));
         self.user_info = Some(user_info);
+        if !counted {
+            // Nothing is started for it.
+            self.no_room = true;
+            return Ok(());
+        }
 
         let Some(authorization) = authorization else {
             self.target = TargetSelection::Menu;
@@ -3931,6 +4180,10 @@ impl ServerSession {
             return Ok(());
         };
         debug!(channel=%channel_id, "Closing channel");
+        let shows_menu = |c: &Channel| c.has_pty() && c.server_id() != Some(server_channel_id);
+        if !self.channels.values().any(shows_menu) {
+            self.end_target_selection_menu();
+        }
         // A channel closed before its parked recording started leaves nothing
         // behind: no recording is started for it when the gate opens, and the
         // input held for it goes with the channel.
@@ -4064,6 +4317,26 @@ impl ServerSession {
         }
     }
 
+    /// Tells the client that its connection is one too many, and closes it. It
+    /// has no channel yet, so there is nothing to wait for first, and a client
+    /// that does not read is cut off soon.
+    fn close_for_no_room(&mut self, handle: russh::server::Handle) {
+        let Some(protocol_task) = self.protocol_task.take() else {
+            return;
+        };
+        tokio::spawn(tokio::time::timeout(DISCONNECT_NOTICE_GAP, async move {
+            let _ = handle
+                .disconnect(
+                    russh::Disconnect::TooManyConnections,
+                    "too many connections".into(),
+                    String::new(),
+                )
+                .await;
+            // Dropped, and so ended, if it takes longer.
+            let _ = protocol_task.await;
+        }));
+    }
+
     async fn disconnect_server(&mut self) {
         // Entries stay in place: several callers return into the running event
         // loop, which still needs the channels to record trailing output and to
@@ -4078,7 +4351,7 @@ impl ServerSession {
 
         if let Some(handle) = self.session_handle.clone() {
             for ch in channels {
-                let _ = self.channel_writer.close(handle.clone(), ch.0);
+                let _ = self.channel_writer.close(handle.clone(), ch.0, None);
             }
         }
 
@@ -4088,17 +4361,21 @@ impl ServerSession {
             .await
             .is_ok();
 
-        if let Some(protocol_task) = self.protocol_task.take() {
+        if let Some(mut protocol_task) = self.protocol_task.take() {
             // A flush only proves the messages reached russh's queue, so a
             // client that is reading gets a moment to receive them; one that
             // is not gets nothing more and is cut immediately. Spawned rather
             // than awaited: this can run inside a russh callback, and russh
             // cannot write anything until that callback returns.
-            let delay = if flushed {
-                DISCONNECT_FLUSH_TIMEOUT
-            } else {
+            let delay = if !flushed {
                 warn!("Client is not reading; closing its connection");
                 Duration::ZERO
+            } else if self.rc_state == RCState::Disconnected {
+                // The target ended the session. Its last output may still be on
+                // a slow network: the client closes once it has all of it.
+                OUTPUT_STALL_LIMIT
+            } else {
+                DISCONNECT_FLUSH_TIMEOUT
             };
             // A channel close says nothing about the connection, so a dead
             // target never gives the client a reason to let go of the socket
@@ -4119,7 +4396,11 @@ impl ServerSession {
                     )
                     .await;
                 }
-                tokio::time::sleep(delay.saturating_sub(DISCONNECT_NOTICE_GAP)).await;
+                let _ = tokio::time::timeout(
+                    delay.saturating_sub(DISCONNECT_NOTICE_GAP),
+                    &mut protocol_task,
+                )
+                .await;
                 drop(protocol_task);
             });
         }
@@ -4207,6 +4488,7 @@ const fn command_kind(command: &RCCommand) -> &'static str {
             ChannelOperation::Abort => "abort",
             ChannelOperation::Eof => "eof",
             ChannelOperation::Signal(_) => "signal",
+            ChannelOperation::RequestCharge(_) => "request charge",
         },
         RCCommand::ForwardTCPIP(..) => "tcpip-forward",
         RCCommand::CancelTCPIPForward(..) => "cancel-tcpip-forward",
@@ -4230,6 +4512,9 @@ async fn wait_for_reply(
 
 #[cfg(test)]
 mod recording_tests;
+
+#[cfg(test)]
+mod user_limit_tests;
 
 #[cfg(test)]
 mod tests {

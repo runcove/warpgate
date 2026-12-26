@@ -1435,11 +1435,15 @@ class Test:
         output = ssh_client.communicate(script.encode(), timeout=timeout)[0]
         assert ssh_client.returncode == 0, output
 
+    @pytest.mark.parametrize(
+        "command", [["-tt"], ["-T"], ["-T", "echo", "hi"], ["-s", "sftp"]]
+    )
     def test_connection_error(
         self,
         processes: ProcessManager,
         wg_c_ed25519_pubkey,
         shared_wg: WarpgateProcess,
+        command,
     ):
         user, ssh_target = setup_user_and_target(
             processes, shared_wg, wg_c_ed25519_pubkey
@@ -1463,16 +1467,24 @@ class Test:
             f"{user.username}:{ssh_target.name}@localhost",
             "-p",
             str(shared_wg.ssh_port),
-            # Service messages only go to channels with a PTY.
-            "-tt",
             "-i",
             "/dev/null",
             "-o",
             "PreferredAuthentications=password",
+            *command,
             password="123",
+            stderr=subprocess.PIPE,
         )
 
-        shown = ssh_client.communicate(timeout=60)[0].decode(errors="replace")
+        out, err = (
+            s.decode(errors="replace") for s in ssh_client.communicate(timeout=60)
+        )
+        if command == ["-tt"]:
+            shown = out
+        else:
+            # A program reads the command's output, so the reason is not in it.
+            shown = err
+            assert out == "", repr(out[-400:])
         assert ssh_client.returncode != 0
         # The user is told what happened, not what the OS said.
         assert "Target connection failed: Target refused the connection" in shown, repr(
@@ -1792,11 +1804,17 @@ class Test:
         # default target config (conftest.py start_ssh_server, and CI's
         # pre-started target) sets MaxSessions 64.
         #
-        #   CHANNEL_WINDOW          = 2 MiB   (russh_handler.rs)
+        # Warpgate's own share (russh_handler.rs) is a window per channel that
+        # starts at INITIAL_WINDOW and grows, to at most CHANNEL_WINDOW, out of
+        # a pool all of the connection's channels share.
+        #
+        #   INITIAL_WINDOW          = 64 KiB
+        #   CHANNEL_WINDOW          = 2 MiB
+        #   CONNECTION_WINDOW_POOL  = 16 MiB
         #   downstream per channel  = 2 MiB + 64 KiB
         #
-        #   held per channel:          32 x (2 + 2.0625)       = 130 MiB
-        #   bound = 130 MiB + 12 MiB slack                     = 142 MiB
+        #   held: 32 x (0.0625 + 2.0625) + 16                  = 84 MiB
+        #   bound = 84 MiB + 12 MiB slack                      = 96 MiB
         #
         # The slack is for the TCP buffers in the path. The client's send
         # buffer is pinned (CLIENT_SNDBUF 64 KiB, doubled by Linux to 128 KiB),
@@ -1804,23 +1822,27 @@ class Test:
         # 6 MiB, plus a packet or two in flight: about 6.5 MiB of the 12 MiB.
         #   per channel offered: 6 MiB (> 2 + 2.0625 + 1 margin), 192 MiB in all.
         #
-        # So 142 MiB is above the correct case by 12 MiB and below what was
-        # offered by 50 MiB: no channel takes more than its window.
+        # So 96 MiB is above the correct case by 12 MiB, below what was offered
+        # by 96 MiB, and below what a full window for every channel would hold
+        # (130 MiB).
         mib = 1024 * 1024
         channels = 32
+        initial_window = 64 * 1024
         channel_window = 2 * mib
+        window_pool = 16 * mib
         downstream = 2 * mib + 64 * 1024
         slack = 12 * mib
         per_channel = 6 * mib
-        bound = channels * (channel_window + downstream) + slack
+        bound = channels * (initial_window + downstream) + window_pool + slack
         assert per_channel >= channel_window + downstream + mib
         assert channels * per_channel - bound >= 16 * mib, (
-            "the bound no longer separates a per-channel window from no limit"
+            "the bound no longer separates the connection's limit from no limit"
         )
-        # Every channel can send its whole window before it waits (the
-        # counters count whole 64 KiB chunks, so less one chunk): a total
-        # below that is a pause before the input started, not the hold.
-        held_at_least = channels * (channel_window - 65536)
+        # The target takes its own window of every channel's input before any
+        # of it waits (the counters count whole 64 KiB chunks, so less one
+        # chunk): a total below that is a pause before the input started, not
+        # the hold.
+        held_at_least = channels * (2 * mib - 65536)
         held, offered, digests, expected = self._send_to_late_readers(
             processes,
             wg_c_ed25519_pubkey,
@@ -1969,19 +1991,21 @@ class Test:
         timeout,
     ):
         # Many channels whose targets read nothing hold input in Warpgate
-        # between them, about 24 MiB, while none of them fills its own window
-        # (2 MiB). A healthy channel opened afterwards gets every byte through,
+        # between them, about 3 MiB, while none of them fills its own window
+        # (it grows as the target takes input). A healthy channel opened afterwards gets every byte through,
         # and nothing is closed: each channel is held back by its own window
         # only, never by the others'.
         #
         # Each stuck channel sends a fixed amount and then stops. The target
         # takes 2 MiB + about 64 KiB per channel (its session window and pipe
         # buffer, see test_input_over_many_channels_is_held_per_channel), so
-        # 3.5625 MiB sent leaves about 1.5 MiB of each channel in Warpgate.
+        # 2.25 MiB sent leaves about 0.19 MiB of each channel in Warpgate. By
+        # then the target has taken 2 MiB, which has grown the window to at
+        # least 512 KiB, and at least half of that can be used.
         user, ssh_target = setup_user_and_target(processes, stall_wg, wg_c_ed25519_pubkey)
         mib = 1024 * 1024
         stuck_channels = 16
-        stuck_total = 57 * 65536  # 3.5625 MiB
+        stuck_total = 36 * 65536  # 2.25 MiB
         other_total = 8 * mib
         deadline_s = max(timeout, 10) * 6
         # The stuck targets read nothing and must outlive the test: one that
@@ -2058,7 +2082,7 @@ class Test:
         timeout,
     ):
         # `tar c . | ssh host 'tar x'`: the client sends more than a channel's
-        # window (2 MiB) while Warpgate is still connecting to the target,
+        # window (64 KiB) while Warpgate is still connecting to the target,
         # which here takes 6 s, three times the deprecated stall setting of
         # `stall_wg` (2 s). Nothing may be closed: the command must get the
         # whole stream.

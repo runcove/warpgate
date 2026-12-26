@@ -349,6 +349,32 @@ mod tests {
         assert_eq!(body(response).await, "mine-ok");
     }
 
+    /// The target closes each connection when a second request comes on it, as
+    /// one that was paused does: the browser still gets the page.
+    #[tokio::test]
+    async fn a_connection_the_target_closed_does_not_reach_the_browser() {
+        const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\nmine-ok";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let _ = stream.write_all(ANSWER).await;
+                    let _ = stream.read(&mut [0; 4096]).await;
+                });
+            }
+        });
+        let cli = gateway(&url).await;
+        for _ in 0..2 {
+            let response = open(&cli, Method::GET, BROWSER_ACCEPT).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body(response).await, "mine-ok");
+            // The connection goes back to the pool in the background.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     /// Something took the connection, so "is not answering" would send the
     /// reader the wrong way: a broken answer, and an app without TLS behind a
     /// target that wants it.

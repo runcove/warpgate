@@ -38,7 +38,7 @@ use warpgate_core::statement_keys::{ActiveStatementKey, active_statement_key};
 use warpgate_tls::{TlsMode, configure_tls_connector};
 use warpgate_web::lookup_built_file;
 
-use crate::client_cache::{HttpClientCache, build_client};
+use crate::client_cache::{HttpClientCache, build_client, execute};
 use crate::common::{SessionExt, is_warpgate_cookie_name, session_cookie_base_host};
 use crate::public_target::is_public_session_authorization;
 use crate::step_up::StepUpSessionExt;
@@ -900,7 +900,7 @@ pub async fn proxy_normal_request(
 
     let client_request = client_request.build().context("Could not build request")?;
     let client_response = tokio::select! {
-        result = client.execute(client_request) => {
+        result = execute(&client, &options, client_request) => {
             result.map_err(upstream_request_failed)?
         }
         _ = close_rx.recv() => {

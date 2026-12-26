@@ -278,6 +278,10 @@ name = "test_window_adjust"
 path = "tests/test_window_adjust.rs"
 
 [[test]]
+name = "test_closed_channels"
+path = "tests/test_closed_channels.rs"
+
+[[test]]
 name = "test_window_grant"
 path = "tests/test_window_grant.rs"
 

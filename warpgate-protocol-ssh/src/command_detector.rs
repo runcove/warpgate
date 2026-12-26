@@ -22,7 +22,9 @@
 //!   command is marked as `searched`.
 //! - Text right of the cursor containing a wide run of spaces is cut there.
 
-use warpgate_core::sane_terminal_size as sane_size;
+use warpgate_core::TerminalScreen;
+
+use crate::input_budget::Share;
 
 const CR: u8 = 0x0d;
 const LF: u8 = 0x0a;
@@ -77,22 +79,34 @@ pub struct DetectedCommand {
 }
 
 pub struct CommandDetector {
-    parser: vt100::Parser,
+    screen: TerminalScreen,
     state: State,
+    out_of_room: bool,
 }
 
 impl CommandDetector {
-    pub fn new(cols: u16, rows: u16) -> Self {
-        let (cols, rows) = sane_size(cols, rows);
-        Self {
-            parser: vt100::Parser::new(rows, cols, 0),
+    /// A detector whose screen is counted in `share`; `None` when there is no
+    /// room for it.
+    pub fn new(cols: u16, rows: u16, share: Share) -> Option<Self> {
+        Some(Self {
+            screen: TerminalScreen::counted(cols, rows, Box::new(share))?,
             state: State::Idle,
-        }
+            out_of_room: false,
+        })
+    }
+
+    /// There was no room for what the screen became: it is no longer what the
+    /// client sees, and no more commands can be read from it.
+    pub const fn is_out_of_room(&self) -> bool {
+        self.out_of_room
+    }
+
+    fn show(&mut self, data: &[u8]) {
+        self.out_of_room |= !self.screen.feed(data);
     }
 
     pub fn on_resize(&mut self, cols: u16, rows: u16) {
-        let (cols, rows) = sane_size(cols, rows);
-        self.parser.screen_mut().set_size(rows, cols);
+        self.out_of_room |= !self.screen.resize(cols, rows);
         self.state = match self.state {
             State::Editing { .. } => State::Discarding,
             State::Submitted { scanned, .. } => State::Discarded { scanned },
@@ -107,8 +121,8 @@ impl CommandDetector {
             match self.state {
                 State::Idle | State::Submitted { .. } | State::Discarded { .. } => {}
                 State::Output => {
-                    if !self.parser.screen().alternate_screen() {
-                        let (row, col) = self.parser.screen().cursor_position();
+                    if !self.screen.screen().alternate_screen() {
+                        let (row, col) = self.screen.screen().cursor_position();
                         self.state = State::Editing {
                             row,
                             col,
@@ -131,10 +145,10 @@ impl CommandDetector {
         }
 
         if let State::Discarded { scanned } = self.state {
-            self.parser.process(data);
+            self.show(data);
             let scanned = scanned.saturating_add(data.len());
             if data.iter().any(|&b| b == LF || b == CR)
-                || self.parser.screen().alternate_screen()
+                || self.screen.screen().alternate_screen()
                 || scanned >= MAX_PENDING_OUTPUT
             {
                 self.state = State::Output;
@@ -151,7 +165,7 @@ impl CommandDetector {
             scanned,
         } = self.state
         else {
-            self.parser.process(data);
+            self.show(data);
             return None;
         };
 
@@ -162,26 +176,36 @@ impl CommandDetector {
         // is guaranteed rendered.
         if let Some(p) = data.iter().position(|&b| b == LF || b == CR) {
             let (before, after) = data.split_at(p);
-            self.parser.process(before);
-            let command = self.extract(row, col, searched);
-            self.parser.process(after);
+            self.show(before);
+            // Without room for its output the screen shows only part of it.
+            let command = if self.out_of_room {
+                None
+            } else {
+                self.extract(row, col, searched)
+            };
+            self.show(after);
             self.state = State::Output;
             return command;
         }
 
-        self.parser.process(data);
+        self.show(data);
         let scanned = scanned.saturating_add(data.len());
 
         // A full-screen app (vim/less/…) launched by the command switches to
         // the alternate screen before any newline; give up rather than read the
         // alternate buffer.
-        if self.parser.screen().alternate_screen() {
+        if self.screen.screen().alternate_screen() {
             self.state = State::Output;
             return None;
         }
 
         if scanned >= MAX_PENDING_OUTPUT {
-            let command = self.extract(row, col, searched);
+            // Without room for its output the screen shows only part of it.
+            let command = if self.out_of_room {
+                None
+            } else {
+                self.extract(row, col, searched)
+            };
             self.state = State::Output;
             return command;
         }
@@ -232,7 +256,7 @@ impl CommandDetector {
     /// the end (zsh) is read exactly. A password prompt echoes nothing, so the
     /// range is empty.
     fn extract(&self, row: u16, col: u16, searched: bool) -> Option<DetectedCommand> {
-        let screen = self.parser.screen();
+        let screen = self.screen.screen();
         let (rows, cols) = screen.size();
         let mut last_row = row;
         while last_row.saturating_add(1) < rows && screen.row_wrapped(last_row) {
@@ -276,6 +300,11 @@ impl CommandDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_budget::Budget;
+
+    fn detector(cols: u16, rows: u16) -> CommandDetector {
+        CommandDetector::new(cols, rows, Budget::new(usize::MAX).share()).unwrap()
+    }
 
     /// Drive a prompt appearing on screen (positions the cursor).
     fn prompt(d: &mut CommandDetector, s: &str) {
@@ -300,7 +329,7 @@ mod tests {
 
     #[test]
     fn plain_command() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "user@host:~$ ");
         typed(&mut d, "ls -la");
         assert_eq!(enter(&mut d).as_deref(), Some("ls -la"));
@@ -308,7 +337,7 @@ mod tests {
 
     #[test]
     fn empty_enter_emits_nothing() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         assert_eq!(enter(&mut d), None);
     }
@@ -319,7 +348,7 @@ mod tests {
         // not build an emulator small enough to underflow vt100 on wrapping
         // output — under release `panic = "abort"` that aborts the whole
         // process. The detector falls back to 80x24 and still works.
-        let mut d = CommandDetector::new(0, 0);
+        let mut d = detector(0, 0);
         prompt(&mut d, "user@host:~$ ");
         typed(&mut d, "echo hello world");
         assert_eq!(enter(&mut d).as_deref(), Some("echo hello world"));
@@ -331,7 +360,7 @@ mod tests {
 
     #[test]
     fn input_before_output_is_ignored() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         // Typeahead before the first prompt must not seed a boundary.
         d.on_input(b"whoami\r");
         prompt(&mut d, "$ ");
@@ -341,7 +370,7 @@ mod tests {
 
     #[test]
     fn history_recall_reads_the_final_line() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         // Up-arrow: input carries only an escape sequence; the recalled command
         // appears purely as echoed output.
@@ -352,7 +381,7 @@ mod tests {
 
     #[test]
     fn only_a_line_edited_with_a_history_search_is_marked() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         d.on_input(b"\x12");
         assert!(d.on_output(b"\r(reverse-i-search)`': ").is_none());
@@ -375,7 +404,7 @@ mod tests {
 
     #[test]
     fn tab_completion_reads_the_expanded_line() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         // User types "gi\t"; the shell echoes the expansion.
         d.on_input(b"gi\t");
@@ -386,7 +415,7 @@ mod tests {
 
     #[test]
     fn backspace_editing_reads_corrected_line() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "sl");
         // Two backspaces: shell moves left and clears to end of line.
@@ -398,7 +427,7 @@ mod tests {
 
     #[test]
     fn rprompt_is_excluded() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "date");
         // zsh RPROMPT is painted to the right of the cursor before Enter.
@@ -408,7 +437,7 @@ mod tests {
 
     #[test]
     fn cursor_moved_left_reads_whole_line() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "ls /tmp");
         // Four ← presses: readline echoes a cursor move, nothing else.
@@ -419,7 +448,7 @@ mod tests {
 
     #[test]
     fn cursor_at_line_start_reads_whole_line() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "ls /tmp");
         d.on_input(b"\x01");
@@ -429,7 +458,7 @@ mod tests {
 
     #[test]
     fn rprompt_is_excluded_with_cursor_mid_line() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "date");
         assert!(d.on_output(b"\x1b7\x1b[75G12:00\x1b8").is_none());
@@ -440,7 +469,7 @@ mod tests {
 
     #[test]
     fn wrapped_command_with_cursor_on_first_row() {
-        let mut d = CommandDetector::new(10, 24);
+        let mut d = detector(10, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "echo abc");
         typed(&mut d, "defghij");
@@ -457,7 +486,7 @@ mod tests {
 
     #[test]
     fn enter_before_echo_and_split_newline() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         // Whole burst (command + Enter) arrives on input before any echo.
         d.on_input(b"ls\r");
@@ -469,7 +498,7 @@ mod tests {
 
     #[test]
     fn wrapped_long_command_is_joined() {
-        let mut d = CommandDetector::new(10, 24);
+        let mut d = detector(10, 24);
         prompt(&mut d, "$ ");
         // 8 + 8 chars wrap across the 10-column screen with no hard newline.
         typed(&mut d, "echo abc");
@@ -479,7 +508,7 @@ mod tests {
 
     #[test]
     fn password_prompt_emits_nothing() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "sudo id");
         assert_eq!(enter(&mut d).as_deref(), Some("sudo id"));
@@ -491,7 +520,7 @@ mod tests {
 
     #[test]
     fn ctrl_c_discards() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "rm -rf /");
         d.on_input(b"\x03");
@@ -503,7 +532,7 @@ mod tests {
 
     #[test]
     fn alternate_screen_suppresses_detection() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "vim");
         assert_eq!(enter(&mut d).as_deref(), Some("vim"));
@@ -521,7 +550,7 @@ mod tests {
 
     #[test]
     fn runaway_output_without_newline_recovers() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "yes");
         d.on_input(b"\r");
@@ -543,7 +572,7 @@ mod tests {
 
     #[test]
     fn resize_between_commands_preserves_detection() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         d.on_resize(120, 40);
         typed(&mut d, "top");
@@ -552,7 +581,7 @@ mod tests {
 
     #[test]
     fn restore_cursor_after_shrink_does_not_panic() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         // Prompt saves the cursor (DECSC) on row 20; the terminal then shrinks
         // below that row and the shell redraws with DECRC + text.
         prompt(&mut d, "\x1b[21;1H$ \x1b7");
@@ -564,7 +593,7 @@ mod tests {
 
     #[test]
     fn resize_while_editing_discards_stale_boundary_and_recovers() {
-        let mut d = CommandDetector::new(80, 24);
+        let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "echo this command");
         d.on_resize(10, 24);

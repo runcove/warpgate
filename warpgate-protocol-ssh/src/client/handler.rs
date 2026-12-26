@@ -1,6 +1,8 @@
-use russh::Channel;
+use std::sync::Arc;
+
 use russh::client::{ChannelOpenHandle, Msg, Session};
 use russh::keys::{PublicKey, PublicKeyBase64, PublicKeyOrCertificate};
+use russh::{Channel, ChannelOpenFailure};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::*;
@@ -9,17 +11,51 @@ use warpgate_core::Services;
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
 
+use crate::connection_memory::{ChannelPlace, ConnectionMemory, SMALLEST_PACKET};
+use crate::input_budget::Share;
 use crate::known_hosts::{KnownHostValidationResult, KnownHosts};
+use crate::server::QUEUED_MESSAGE_COST;
 use crate::{ConnectionError, ForwardedStreamlocalParams, ForwardedTcpIpParams};
+
+/// The longest address and socket path a channel the target opens may name.
+const MAX_ADDRESS: usize = 255;
+pub const MAX_SOCKET_PATH: usize = 4096;
+
+/// What the names of the opens still waiting for the client may take on one
+/// connection, each at least [`QUEUED_MESSAGE_COST`]: 128 opens with names of a
+/// usual length. Opens past it are refused.
+pub const OPENS_WAITING: usize = 64 * 1024;
+
+/// Room for the names of one channel the target opened. Held until the client
+/// has answered the open.
+pub struct WaitingOpen {
+    _names: Share,
+}
+
+impl std::fmt::Debug for WaitingOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WaitingOpen")
+    }
+}
 
 #[derive(Debug)]
 pub enum ClientHandlerEvent {
     HostKeyReceived(PublicKey),
     HostKeyUnknown(PublicKey, oneshot::Sender<bool>),
-    ForwardedTcpIp(Channel<Msg>, ForwardedTcpIpParams),
-    ForwardedStreamlocal(Channel<Msg>, ForwardedStreamlocalParams),
-    ForwardedAgent(Channel<Msg>),
-    X11(Channel<Msg>, String, u32),
+    ForwardedTcpIp(
+        Channel<Msg>,
+        ChannelPlace,
+        ForwardedTcpIpParams,
+        WaitingOpen,
+    ),
+    ForwardedStreamlocal(
+        Channel<Msg>,
+        ChannelPlace,
+        ForwardedStreamlocalParams,
+        WaitingOpen,
+    ),
+    ForwardedAgent(Channel<Msg>, ChannelPlace, WaitingOpen),
+    X11(Channel<Msg>, ChannelPlace, String, u32, WaitingOpen),
     Disconnect,
 }
 
@@ -28,6 +64,46 @@ pub struct ClientHandler {
     pub event_tx: UnboundedSender<ClientHandlerEvent>,
     pub services: Services,
     pub session_id: UserSessionId,
+    /// The host is the target itself, whose channels are the client's. Nobody
+    /// takes the channels a jump host opens: they are refused.
+    pub last: bool,
+    /// Has the room for the channels the target opens.
+    pub memory: Arc<ConnectionMemory>,
+}
+
+impl ClientHandler {
+    /// Accepts a channel the target opens, which names `names`, each at most
+    /// `longest` bytes. Refuses it, returning `None`, when a name is longer,
+    /// when the target takes only packets below [`SMALLEST_PACKET`] on it, when
+    /// too many opens wait for the client, or when there is no room for the
+    /// channel's output.
+    async fn accept(
+        &self,
+        channel: &Channel<Msg>,
+        reply: ChannelOpenHandle,
+        names: &[&str],
+        longest: usize,
+    ) -> Option<(ChannelPlace, WaitingOpen)> {
+        if !self.last
+            || names.iter().any(|name| name.len() > longest)
+            || channel.max_packet_size() < SMALLEST_PACKET
+        {
+            debug!(session=%self.session_id, "Refusing a channel: from a jump host, or its address is too long, or its packets too small");
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return None;
+        }
+        let cost = names.iter().map(|name| name.len()).sum::<usize>();
+        let waiting = self.memory.opens.take(cost.max(QUEUED_MESSAGE_COST));
+        let Some((names, place)) = waiting.zip(self.memory.output_place()) else {
+            debug!(session=%self.session_id, "Refusing a channel: no room for it");
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return None;
+        };
+        reply.accept().await;
+        Some((place, WaitingOpen { _names: names }))
+    }
 }
 
 impl russh::client::Handler for ClientHandler {
@@ -123,17 +199,20 @@ impl russh::client::Handler for ClientHandler {
         reply: ChannelOpenHandle,
         __session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let connected_address = connected_address.to_string();
-        let originator_address = originator_address.to_string();
-        reply.accept().await;
+        let names = [connected_address, originator_address];
+        let Some((place, waiting)) = self.accept(&channel, reply, &names, MAX_ADDRESS).await else {
+            return Ok(());
+        };
         let _ = self.event_tx.send(ClientHandlerEvent::ForwardedTcpIp(
             channel,
+            place,
             ForwardedTcpIpParams {
-                connected_address,
+                connected_address: connected_address.to_owned(),
                 connected_port,
-                originator_address,
+                originator_address: originator_address.to_owned(),
                 originator_port,
             },
+            waiting,
         ));
         Ok(())
     }
@@ -146,12 +225,16 @@ impl russh::client::Handler for ClientHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let originator_address = originator_address.to_string();
-        reply.accept().await;
+        let names = [originator_address];
+        let Some((place, waiting)) = self.accept(&channel, reply, &names, MAX_ADDRESS).await else {
+            return Ok(());
+        };
         let _ = self.event_tx.send(ClientHandlerEvent::X11(
             channel,
-            originator_address,
+            place,
+            originator_address.to_owned(),
             originator_port,
+            waiting,
         ));
         Ok(())
     }
@@ -163,11 +246,18 @@ impl russh::client::Handler for ClientHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let socket_path = socket_path.to_string();
-        reply.accept().await;
+        let names = [socket_path];
+        let Some((place, waiting)) = self.accept(&channel, reply, &names, MAX_SOCKET_PATH).await
+        else {
+            return Ok(());
+        };
         let _ = self.event_tx.send(ClientHandlerEvent::ForwardedStreamlocal(
             channel,
-            ForwardedStreamlocalParams { socket_path },
+            place,
+            ForwardedStreamlocalParams {
+                socket_path: socket_path.to_owned(),
+            },
+            waiting,
         ));
         Ok(())
     }
@@ -178,10 +268,12 @@ impl russh::client::Handler for ClientHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        reply.accept().await;
+        let Some((place, waiting)) = self.accept(&channel, reply, &[], 0).await else {
+            return Ok(());
+        };
         let _ = self
             .event_tx
-            .send(ClientHandlerEvent::ForwardedAgent(channel));
+            .send(ClientHandlerEvent::ForwardedAgent(channel, place, waiting));
         Ok(())
     }
 }

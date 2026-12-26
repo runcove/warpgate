@@ -16,6 +16,7 @@ governor.workspace = true
 hmac = { version = "0.13", default-features = false }
 html-escape.workspace = true
 http.workspace = true
+hyper = { version = "1", default-features = false }
 percent-encoding = { version = "2.1", default-features = false }
 poem.workspace = true
 poem-openapi.workspace = true
@@ -31,6 +32,8 @@ thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 tokio-tungstenite.workspace = true
+tower-layer = "0.3"
+tower-service = "0.3"
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true

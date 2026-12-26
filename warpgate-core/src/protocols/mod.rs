@@ -12,6 +12,7 @@ pub const DATABASE_TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 mod desktop;
 pub mod framebuffer;
 mod handle;
+mod screen_room;
 mod terminal_screen;
 
 pub use desktop::{
@@ -22,6 +23,7 @@ pub use desktop::{
 };
 pub use framebuffer::{Framebuffer, PngEncodeError, Rect, decode_png_rgba};
 pub use handle::{AdmittedTarget, SessionHandle, TargetSessionStart, WarpgateServerHandle};
+pub use screen_room::ScreenRoom;
 pub use terminal_screen::{
     MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, TerminalScreen, sane_terminal_size,
 };

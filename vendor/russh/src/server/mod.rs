@@ -1366,15 +1366,8 @@ async fn reply<H: Handler + Send>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                // Only the payload of channel data counts against the receive
-                // windows that the peer was granted
-                let header = match msg_type {
-                    msg::CHANNEL_DATA => 9,
-                    msg::CHANNEL_EXTENDED_DATA => 13,
-                    _ => 0,
-                };
-                let len = pkt.buffer.len().saturating_sub(header);
-                session.pending_len = session.pending_len.saturating_add(len as u64);
+                let cost = msg::cost_in_rekey(msg_type, pkt.buffer.len(), session.pending_limit);
+                session.pending_len = session.pending_len.saturating_add(cost);
                 if session.pending_len > session.pending_limit {
                     return Err(crate::Error::Pending.into());
                 }

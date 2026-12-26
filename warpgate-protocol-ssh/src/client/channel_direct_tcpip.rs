@@ -2,7 +2,8 @@ use std::ops::ControlFlow;
 
 use anyhow::Result;
 use russh::client::Msg;
-use russh::{Channel, ChannelReadHalf, ChannelWriteHalf};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
 use tracing::*;
@@ -10,19 +11,23 @@ use uuid::Uuid;
 use warpgate_common::UserSessionId;
 use warpgate_common::helpers::logging::variant_name;
 
-use super::channel_pump::{TargetWriter, pump, send_output};
+use super::channel_pump::{FromTarget, TargetWriter, forward_output, pump, write_data};
 use super::channel_session::close_target_side;
 use super::error::SshClientError;
+use super::output_window::OutputWindow;
 use crate::{ChannelOperation, RCEvent};
 
 pub struct DirectTCPIPChannel {
-    read_half: ChannelReadHalf,
+    /// The open to report first, and what the target sends. Taken by the pump,
+    /// which drops it as it ends: nobody reads the channel after it.
+    incoming: Option<(RCEvent, ChannelReadHalf)>,
     writer: DirectTCPIPWriter,
     channel_id: Uuid,
     ops_rx: UnboundedReceiver<ChannelOperation>,
     abort: CancellationToken,
     events_tx: Sender<RCEvent>,
     session_id: UserSessionId,
+    window: OutputWindow,
 }
 
 struct DirectTCPIPWriter {
@@ -32,10 +37,14 @@ struct DirectTCPIPWriter {
 }
 
 impl TargetWriter for DirectTCPIPWriter {
-    async fn apply(&self, operation: ChannelOperation) -> Result<ControlFlow<()>, SshClientError> {
+    async fn apply(
+        &self,
+        operation: ChannelOperation,
+        taken: &Notify,
+    ) -> Result<ControlFlow<()>, SshClientError> {
         match operation {
             ChannelOperation::Data(data) => {
-                self.write_half.data(&*data).await?;
+                write_data(&self.write_half, None, data, taken).await?;
             }
             ChannelOperation::Eof => {
                 self.write_half.eof().await?;
@@ -43,6 +52,7 @@ impl TargetWriter for DirectTCPIPWriter {
             ChannelOperation::Close | ChannelOperation::Abort => {
                 return Ok(ControlFlow::Break(()));
             }
+            ChannelOperation::RequestCharge(charge) => drop(charge),
             operation => {
                 warn!(client_channel=%self.channel_id, operation=%variant_name(&operation), session=%self.session_id, "unexpected client_channel operation");
             }
@@ -53,16 +63,18 @@ impl TargetWriter for DirectTCPIPWriter {
 
 impl DirectTCPIPChannel {
     pub fn new(
+        opened: RCEvent,
         client_channel: Channel<Msg>,
         channel_id: Uuid,
         ops_rx: UnboundedReceiver<ChannelOperation>,
         abort: CancellationToken,
         events_tx: Sender<RCEvent>,
         session_id: UserSessionId,
+        window: OutputWindow,
     ) -> Self {
         let (read_half, write_half) = client_channel.split();
         Self {
-            read_half,
+            incoming: Some((opened, read_half)),
             writer: DirectTCPIPWriter {
                 write_half,
                 channel_id,
@@ -73,6 +85,7 @@ impl DirectTCPIPChannel {
             abort,
             events_tx,
             session_id,
+            window,
         }
     }
 
@@ -81,54 +94,48 @@ impl DirectTCPIPChannel {
     /// forwarded connection is never left open.
     pub async fn run(mut self) -> Result<(), SshClientError> {
         let result = self.pump().await;
-        let _ = self.events_tx.send(RCEvent::Close(self.channel_id)).await;
+        // Queued input will never be written: drop it now so it gives its
+        // share of the budget back before the target-side close.
+        while self.ops_rx.try_recv().is_ok() {}
+        let _ = tokio::join!(
+            self.events_tx.send(RCEvent::Close(self.channel_id)),
+            close_target_side(&self.writer.write_half, self.channel_id),
+        );
         result
     }
 
     async fn pump(&mut self) -> Result<(), SshClientError> {
-        let result = pump(
+        let Some((opened, read_half)) = self.incoming.take() else {
+            return Ok(());
+        };
+        pump(
             &self.writer,
             &mut self.ops_rx,
             &self.abort,
-            forward_target_events(
-                &mut self.read_half,
+            forward_output(
+                read_half,
+                &self.window,
                 &self.events_tx,
                 self.channel_id,
-                self.session_id,
+                opened,
+                |message| from_target(message, self.channel_id, self.session_id),
             ),
         )
-        .await;
-        if self.abort.is_cancelled() {
-            // Queued input will never be written: drop it now so it gives its
-            // share of the budget back before the target-side close.
-            while self.ops_rx.try_recv().is_ok() {}
-            close_target_side(&self.writer.write_half, self.channel_id).await;
-        }
-        result
+        .await
     }
 }
 
-/// Passes on what the target sends until it closes the channel.
-async fn forward_target_events(
-    read_half: &mut ChannelReadHalf,
-    events_tx: &Sender<RCEvent>,
-    channel_id: Uuid,
-    session_id: UserSessionId,
-) -> Result<(), SshClientError> {
-    loop {
-        match read_half.wait().await {
-            Some(russh::ChannelMsg::Data { data }) => {
-                send_output(events_tx, data, |piece| RCEvent::Output(channel_id, piece)).await?;
-            }
-            Some(russh::ChannelMsg::Close) | None => return Ok(()),
-            Some(russh::ChannelMsg::Eof) => {
-                events_tx
-                    .send(RCEvent::Eof(channel_id))
-                    .await
-                    .map_err(|_| SshClientError::MpscError)?;
-            }
-            Some(operation) => {
-                warn!(client_channel=%channel_id, operation=%variant_name(&operation), session=%session_id, "unexpected client_channel operation");
+/// What a message from the target is to a forwarded connection.
+fn from_target(message: ChannelMsg, channel_id: Uuid, session_id: UserSessionId) -> FromTarget {
+    match message {
+        ChannelMsg::Data { data } => FromTarget::Output(None, data),
+        ChannelMsg::Close => FromTarget::End,
+        ChannelMsg::Eof => FromTarget::Event(RCEvent::Eof(channel_id)),
+        message => {
+            warn!(client_channel=%channel_id, operation=%variant_name(&message), session=%session_id, "unexpected client_channel operation");
+            match message {
+                ChannelMsg::ExtendedData { data, .. } => FromTarget::Skipped(data.len()),
+                _ => FromTarget::Nothing,
             }
         }
     }

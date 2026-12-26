@@ -586,6 +586,11 @@ impl PacketWriter {
         &mut self.write_buffer
     }
 
+    /// Warpgate: the bytes waiting to be written to the socket.
+    pub(crate) fn queued_len(&self) -> usize {
+        self.write_buffer.buffer.len()
+    }
+
     /// Payload bytes written since the current cipher was installed.
     pub fn bytes_written(&self) -> usize {
         self.write_buffer.bytes

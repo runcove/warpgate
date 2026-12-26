@@ -27,6 +27,7 @@ use warpgate_db_entities::Parameters::{
 use warpgate_db_migrations::migrate_database;
 
 use super::*;
+use crate::connection_memory::{CONNECTION_COST, MENU_COST, NodeMemory};
 
 struct NoopHandle;
 
@@ -52,7 +53,7 @@ enum Root {
     Broken,
 }
 
-async fn services(db: &DatabaseConnection, params: GlobalParams) -> Services {
+pub(super) async fn services(db: &DatabaseConnection, params: GlobalParams) -> Services {
     let rate_limiter_registry = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
     let cluster = Arc::new(Cluster::new(db.clone(), 0).await.unwrap());
     let post_quantum_policy = Arc::new(CachedParameter::new(db.clone(), |_| {
@@ -91,7 +92,7 @@ async fn services(db: &DatabaseConnection, params: GlobalParams) -> Services {
     }
 }
 
-async fn set_recordings_enabled(db: &DatabaseConnection, enable: bool) {
+pub(super) async fn set_recordings_enabled(db: &DatabaseConnection, enable: bool) {
     let mut parameters = Parameters::Entity::get(db)
         .await
         .unwrap()
@@ -185,6 +186,8 @@ async fn harness(refuse: bool, enable: bool, root: Root) -> Harness {
         services: services.clone(),
         server_handle,
         target: TargetSelection::None,
+        menu: None,
+        menu_frames: places_for_frames(),
         target_session: TargetSessionState::Awaiting {
             recordings: vec![],
             direct_opens: vec![],
@@ -202,6 +205,7 @@ async fn harness(refuse: bool, enable: bool, root: Root) -> Harness {
         cached_successful_ticket_auth: None,
         allowed_auth_methods: get_allowed_auth_methods(&services).await.unwrap(),
         host_key_trust_prompt_active: Arc::new(AtomicBool::new(false)),
+        no_room: false,
         recording_refused: false,
         probe: ProbeState::NoAttempt,
         probe_before_attempt: ProbeState::NoAttempt,
@@ -403,6 +407,125 @@ fn data_sent(sent: &[RCCommand]) -> usize {
 /// Session channels are confirmed to the client before the target is
 /// connected, so those count against the cap too. Once the target is
 /// connected only unanswered opens do.
+/// The menu lasts as long as a terminal shows it: not past the last one's end,
+/// nor past the session's. There is only ever one, and its memory counts.
+#[tokio::test]
+async fn the_target_menu_ends_with_its_terminals_and_with_the_session() {
+    let ended = async |menu: &tokio::task::AbortHandle| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !menu.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the menu goes on")
+    };
+    let running = |h: &Harness| {
+        let menu = h.session.menu.as_ref().expect("a menu").task();
+        assert!(!menu.is_finished());
+        menu
+    };
+
+    let mut h = harness(false, false, Root::Usable).await;
+    h.session.target = TargetSelection::Menu;
+    // A close is only taken from an attached client.
+    let _client = attach_client(&mut h.session).await;
+    let (first, first_id) = h.open_session_channel(1);
+    let (second, second_id) = h.open_session_channel(2);
+    for id in [first_id, second_id] {
+        h.session.channels.get_mut(&id).unwrap().mark_pty();
+    }
+    h.session
+        .start_target_selection_menu(first_id)
+        .await
+        .unwrap();
+    let replaced = running(&h);
+    h.session
+        .start_target_selection_menu(second_id)
+        .await
+        .unwrap();
+    ended(&replaced).await;
+
+    // A selection ends the menu that is there by then, and what a menu still
+    // sent counts for nothing once it is over.
+    let menu = running(&h);
+    let selected = Event::Menu(MenuEvent::Selected(TargetId(Uuid::new_v4())));
+    h.session.handle_event(selected).await.unwrap();
+    ended(&menu).await;
+    let before = h.session.channel_writer.data_queued();
+    let abort = Event::Menu(MenuEvent::Abort);
+    h.session.handle_event(abort).await.unwrap();
+    assert_eq!(h.session.channel_writer.data_queued(), before);
+
+    h.session
+        .start_target_selection_menu(second_id)
+        .await
+        .unwrap();
+    let menu = running(&h);
+    h.session._channel_close(first).unwrap();
+    running(&h);
+    h.session._channel_close(second).unwrap();
+    ended(&menu).await;
+
+    let (_, id) = h.open_session_channel(3);
+    h.session.start_target_selection_menu(id).await.unwrap();
+    let menu = running(&h);
+    drop(h);
+    ended(&menu).await;
+}
+
+/// A menu that does not start leaves nothing counted, and one that is shown
+/// already goes on, and counts until it ends.
+#[tokio::test]
+async fn a_menu_that_does_not_start_gives_its_room_back() {
+    for shown in [false, true] {
+        let mut h = harness(false, false, Root::Usable).await;
+        let user = NodeMemory::default().of(MemoryHolder::User(UserId(Uuid::new_v4())), "a");
+        assert!(h.session.channel_inputs.memory().count_for(user.clone()));
+        let (_, id) = h.open_session_channel(1);
+        let mut expected = CONNECTION_COST;
+        if shown {
+            h.session.start_target_selection_menu(id).await.unwrap();
+            expected += MENU_COST;
+        }
+        assert_eq!(user.used().0, expected);
+        // Now the targets cannot be read.
+        h.session.services.db.clone().close().await.unwrap();
+        assert!(h.session.start_target_selection_menu(id).await.is_err());
+        assert_eq!(h.session.menu.is_some(), shown);
+        assert_eq!(user.used().0, expected);
+        h.session.end_target_selection_menu();
+        assert_eq!(user.used().0, CONNECTION_COST);
+    }
+}
+
+/// While russh sends a client nothing, no more frames of the menu are drawn than
+/// may wait: those in russh's queue count.
+#[tokio::test]
+async fn frames_of_the_menu_count_until_they_are_sent() {
+    let mut h = harness(false, false, Root::Usable).await;
+    h.session.target = TargetSelection::Menu;
+    let _client = attach_client(&mut h.session).await;
+    for n in 1..=2 {
+        let (_, id) = h.open_session_channel(n);
+        h.session.channels.get_mut(&id).unwrap().mark_pty();
+        h.session.start_target_selection_menu(id).await.unwrap();
+    }
+    for width in 100..120 {
+        let redraw = Event::MenuRedraw(width, 24);
+        let sent = h.session.event_sender.try_send_once(redraw).await;
+        assert!(sent.is_ok());
+    }
+    while let Ok(event) =
+        tokio::time::timeout(Duration::from_millis(500), h.session.intake.next()).await
+    {
+        h.session.handle_event(event.unwrap()).await.unwrap();
+    }
+    assert_eq!(h.session.menu_frames.available_permits(), 0);
+    // Two frames, on two terminals.
+    assert_eq!(h.session.channel_writer.data_queued(), 4);
+}
+
 #[tokio::test]
 async fn session_channels_opened_before_the_target_is_connected_are_capped() {
     let mut h = harness(false, false, Root::Usable).await;
@@ -572,11 +695,11 @@ async fn x11_and_agent_forwarding_are_refused_when_required() {
         let x11_channel = Uuid::new_v4();
         let agent_channel = Uuid::new_v4();
         h.session
-            .handle_remote_event(RCEvent::X11(x11_channel, "127.0.0.1".into(), 6010))
+            .handle_remote_event(RCEvent::X11(x11_channel, "127.0.0.1".into(), 6010, None))
             .await
             .unwrap();
         h.session
-            .handle_remote_event(RCEvent::ForwardedAgent(agent_channel))
+            .handle_remote_event(RCEvent::ForwardedAgent(agent_channel, None))
             .await
             .unwrap();
 
@@ -1096,7 +1219,7 @@ async fn a_reverse_forward_whose_recording_cannot_start_follows_the_setting() {
         let _client = attach_client(&mut h.session).await;
         let id = Uuid::new_v4();
         h.session
-            .handle_remote_event(RCEvent::ForwardedTcpIp(id, forwarded_tcpip()))
+            .handle_remote_event(RCEvent::ForwardedTcpIp(id, forwarded_tcpip(), None))
             .await
             .unwrap();
 
@@ -1128,6 +1251,48 @@ async fn attach_client(session: &mut ServerSession) -> tokio::io::DuplexStream {
         .unwrap();
     session.session_handle = Some(running.handle());
     client
+}
+
+/// While the client takes nothing, exit statuses, ends of output and closes of
+/// the target are taken in only as far as there are slots, like its output, and
+/// everything is once the client takes it.
+#[tokio::test]
+async fn every_event_of_the_target_waits_for_a_slot() {
+    const CHANNELS: u32 = 200;
+    let mut h = harness(false, false, Root::Usable).await;
+    h.connect().await;
+    let _client = attach_client(&mut h.session).await;
+    let slots = h.session.channel_writer.data_slots();
+    let sender = h.session.event_sender.clone();
+    let channels: Vec<_> = (1..=CHANNELS)
+        .map(|n| h.open_session_channel(n).1)
+        .collect();
+    tokio::spawn(async move {
+        for channel in channels {
+            for event in [
+                RCEvent::Eof(channel),
+                RCEvent::ExitStatus(channel, 0),
+                RCEvent::Close(channel),
+            ] {
+                let _ = sender.send_once(Event::Client(event)).await;
+            }
+        }
+    });
+
+    let mut taken = 0;
+    while let Ok(event) =
+        tokio::time::timeout(Duration::from_millis(500), h.session.intake.next()).await
+    {
+        h.session.handle_event(event.unwrap()).await.unwrap();
+        taken += 1;
+    }
+    assert_eq!(slots.available_permits(), 0);
+    // A held-back end of output takes no slot of its own, and russh's queue
+    // takes a few.
+    assert!(
+        taken < 3 * crate::server::OUTBOUND_DATA_SLOTS,
+        "{taken} events were taken in"
+    );
 }
 
 /// The recording files under `root`.
@@ -1666,6 +1831,48 @@ async fn what_a_client_sends_a_channel_is_not_logged() {
     assert!(!log.contains("marker-sent"), "{log}");
 }
 
+/// What a request takes of the connection's limit follows the request to the
+/// target, and is given back when the channel is closed before that; for a
+/// channel that is gone it is given back at once.
+#[tokio::test]
+async fn a_requests_charge_follows_it_to_the_target() {
+    let limit = crate::input_budget::Budget::new(100);
+    let budgets = crate::input_budget::RequestBudgets::new(100, limit.clone(), None, 0);
+    let mut h = harness(false, true, Root::Usable).await;
+    h.connect().await;
+    let (ch, channel) = h.open_session_channel(1);
+    h.drain();
+    for event in [
+        ServerHandlerEvent::EnvRequest(ch, "LANG".into(), "C".into(), oneshot::channel().0),
+        ServerHandlerEvent::RequestCharge(ch, budgets.charge(60).unwrap()),
+        ServerHandlerEvent::RequestCharge(server_channel(2), budgets.charge(40).unwrap()),
+    ] {
+        h.session.handle_server_handler_event(event).await.unwrap();
+    }
+    assert_eq!(limit.used(), 60, "held for the open channel only");
+
+    let mut waiting = Vec::new();
+    for command in h.drain() {
+        let RCCommand::Channel(id, operation) = command else {
+            panic!("not for a channel: {command:?}");
+        };
+        crate::client::queue_channel_op(&mut waiting, id, operation);
+    }
+    assert!(
+        matches!(
+            waiting.as_slice(),
+            [
+                (env, ChannelOperation::RequestEnv(..)),
+                (charge, ChannelOperation::RequestCharge(_)),
+            ] if *env == channel && *charge == channel
+        ),
+        "{waiting:?}"
+    );
+    assert_eq!(limit.used(), 60, "still waiting for the target");
+    crate::client::queue_channel_op(&mut waiting, channel, ChannelOperation::Close);
+    assert_eq!(limit.used(), 0);
+}
+
 /// Stdin sent to an exec while an approval gate holds the session is not
 /// dropped (#2065), and none of it reaches the target until the exec's recording
 /// has started: it is then recorded and forwarded, once, whether or not
@@ -1879,7 +2086,7 @@ async fn a_reverse_forward_whose_setup_record_cannot_be_written_follows_the_sett
         let _client = attach_client(&mut h.session).await;
         let first = Uuid::new_v4();
         h.session
-            .handle_remote_event(RCEvent::ForwardedTcpIp(first, forwarded_tcpip()))
+            .handle_remote_event(RCEvent::ForwardedTcpIp(first, forwarded_tcpip(), None))
             .await
             .unwrap();
         // Its channel holds the traffic recorder the next one shares.
@@ -1888,7 +2095,7 @@ async fn a_reverse_forward_whose_setup_record_cannot_be_written_follows_the_sett
 
         let id = Uuid::new_v4();
         h.session
-            .handle_remote_event(RCEvent::ForwardedTcpIp(id, forwarded_tcpip()))
+            .handle_remote_event(RCEvent::ForwardedTcpIp(id, forwarded_tcpip(), None))
             .await
             .unwrap();
 
@@ -1938,12 +2145,13 @@ async fn nothing_passes_once_closed_for_a_failed_recording() {
                 data: Bytes::from_static(b"after"),
                 ext: 1,
             },
-            RCEvent::ForwardedTcpIp(tcp, forwarded_tcpip()),
+            RCEvent::ForwardedTcpIp(tcp, forwarded_tcpip(), None),
             RCEvent::ForwardedStreamlocal(
                 socket,
                 crate::ForwardedStreamlocalParams {
                     socket_path: "/run/app.sock".into(),
                 },
+                None,
             ),
         ] {
             h.session.handle_remote_event(event).await.unwrap();

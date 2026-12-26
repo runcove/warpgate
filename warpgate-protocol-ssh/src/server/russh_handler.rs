@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -13,6 +13,10 @@ use tracing::*;
 use warpgate_common::Secret;
 
 use crate::common::{PtyRequest, ServerChannelId};
+use crate::connection_memory::{
+    ChannelPlace, ConnectionMemory, REQUESTS_PAID_BY_OPEN, SMALLEST_PACKET,
+};
+use crate::input_budget::{RequestBudgets, RequestCharge, Share};
 use crate::{DirectTCPIPParams, X11Request};
 
 pub struct HandleWrapper(pub Handle);
@@ -46,6 +50,14 @@ pub enum ServerHandlerEvent {
     AuthPassword(Secret<String>, Secret<String>, oneshot::Sender<Auth>),
     AuthKeyboardInteractive(Secret<String>, Vec<Secret<String>>, oneshot::Sender<Auth>),
     Data(ServerChannelId, Bytes, oneshot::Sender<()>),
+    /// A copy of terminal input that is about to be merged while the target is
+    /// not connected yet: the session may be waiting for it (Ctrl-C, the
+    /// answer to a question). The reply says whether the session took it, and
+    /// it is not for the target.
+    TerminalInput(ServerChannelId, Bytes, oneshot::Sender<bool>),
+    /// Data that was merged. Unlike [`Self::Data`] it is only for the target:
+    /// what the session may wait for came as [`Self::TerminalInput`].
+    MergedData(ServerChannelId, Bytes, oneshot::Sender<()>),
     ExtendedData(ServerChannelId, Bytes, u32, oneshot::Sender<()>),
     ChannelClose(ServerChannelId, oneshot::Sender<()>),
     /// The channel's input was refused (past its window or its queue): end
@@ -64,6 +76,10 @@ pub enum ServerHandlerEvent {
     StreamlocalForward(String, oneshot::Sender<bool>),
     CancelStreamlocalForward(String, oneshot::Sender<bool>),
     AgentForward(ServerChannelId, oneshot::Sender<bool>),
+    /// Follows every request on a channel, with what the request takes of the
+    /// channel's and the connection's limits: passed on behind the request,
+    /// and dropped once the request has reached the target (or is dropped).
+    RequestCharge(ServerChannelId, RequestCharge),
     Disconnect,
 }
 
@@ -80,6 +96,8 @@ impl ServerHandlerEvent {
             | Self::PtyRequest(channel, ..)
             | Self::ShellRequest(channel, ..)
             | Self::Data(channel, ..)
+            | Self::TerminalInput(channel, ..)
+            | Self::MergedData(channel, ..)
             | Self::ExtendedData(channel, ..)
             | Self::ChannelClose(channel, ..)
             | Self::ChannelInputRefused(channel, ..)
@@ -89,7 +107,8 @@ impl ServerHandlerEvent {
             | Self::ExecRequest(channel, ..)
             | Self::EnvRequest(channel, ..)
             | Self::X11Request(channel, ..)
-            | Self::AgentForward(channel, ..) => Some(*channel),
+            | Self::AgentForward(channel, ..)
+            | Self::RequestCharge(channel, ..) => Some(*channel),
             Self::Authenticated(_)
             | Self::ChannelOpenSession(..)
             | Self::AuthPublicKey(..)
@@ -107,40 +126,59 @@ impl ServerHandlerEvent {
     }
 }
 
-/// Each channel's input window: how much input the client may send on a
-/// channel before Warpgate gives any of it back (OpenSSH's default channel
-/// window). Warpgate gives window back only once the target side has taken the
+/// The input window every channel starts with, and never has less than: how
+/// much input the client may send on a channel before Warpgate gives any of
+/// it back. Warpgate gives window back only once the target side has taken the
 /// input (written it to the target, or dropped it), so a channel whose target
-/// is slow or not reading holds at most this much, and its client waits on the
-/// window, as SSH intends. The connection's reader never stops for it, so the
+/// is slow or not reading holds at most its window, and its client waits on
+/// it, as SSH intends. The connection's reader never stops for it, so the
 /// connection's other channels, and a disconnect, are always seen.
+pub const INITIAL_WINDOW: u32 = 64 * 1024;
+
+/// The most a channel's window grows to (OpenSSH's default channel window).
+/// It grows, at most doubling at a time, as the target takes input, and only
+/// by what the channel gets of [`CONNECTION_WINDOW_POOL`].
 pub const CHANNEL_WINDOW: u32 = 2 * 1024 * 1024;
 
-/// Window taken back by the target is given back to the client once this much
-/// has collected, rather than for every packet. Never more than the window,
-/// so a client that has used its whole window always gets some back once
-/// the target has taken what it sent.
-const WINDOW_RETURN_BATCH: u32 = CHANNEL_WINDOW / 2;
+/// What the windows of one connection's channels may add up to beyond their
+/// [`INITIAL_WINDOW`]s. What counts is the window granted, not the input
+/// held: SSH has no way to take a granted window back, so the client may send
+/// all of it at any time. A channel whose target takes its input gives part of
+/// its share up when little is left for others ([`Share::yield_back`]); all
+/// of it goes back once the channel is closed and its queued input is gone.
+pub const CONNECTION_WINDOW_POOL: usize = 16 * 1024 * 1024;
 
 /// What every queued input message or request costs on top of its bytes, for
 /// the memory that queueing it takes.
 pub const QUEUED_MESSAGE_COST: usize = 512;
 
-/// Once this many input messages wait on one channel, the input that follows
-/// is merged into one message, which is passed on as soon as one of those
-/// waiting is taken. So many small writes cost about what their bytes do, and
-/// a client that keeps within its window is not refused for sending them.
-pub const MAX_QUEUED_MESSAGES: usize = 1024;
+/// Once this many input messages wait on one channel (a full window of
+/// full-sized ones), the input that follows is merged into pieces of
+/// [`MERGED_PIECE`], each passed on as one message when one of those waiting
+/// is taken. So many small writes cost about what their bytes do, and a client
+/// that keeps within its window is not refused for sending them.
+pub const MAX_QUEUED_MESSAGES: usize = 64;
 
-/// The most one channel's queued input may cost ([`QUEUED_MESSAGE_COST`]
-/// included). Merging keeps a client that stays within its window well under
-/// it; a channel that goes past it is closed.
-pub const CHANNEL_QUEUE_LIMIT: usize = 2 * CHANNEL_WINDOW as usize;
+/// The size merged input is collected to.
+const MERGED_PIECE: usize = 32 * 1024;
+
+/// The room a merged piece grows by: the most it holds unused.
+const MERGED_PIECE_STEP: usize = 4 * 1024;
+
+/// What a request costs on top of its size: a message for itself, and one for
+/// the merged input it may send on ahead of it before the piece is full.
+const REQUEST_COST: usize = 2 * QUEUED_MESSAGE_COST;
 
 /// The most the requests waiting on one channel for its target (one that is
 /// still connecting, waiting for approval, or not taking input) may cost, each
-/// its size plus [`QUEUED_MESSAGE_COST`]. Requests past it are refused.
+/// its size plus [`REQUEST_COST`]. Requests past it are refused. Merged input
+/// that switches between plain and extended data is counted here too, a
+/// message for each switch; past the limit, or the connection's or the user's,
+/// the channel is closed.
 pub const REQUEST_QUEUE_LIMIT: usize = 512 * 1024;
+
+/// The same, for all of the connection's channels together.
+pub const CONNECTION_REQUEST_LIMIT: usize = 2 * 1024 * 1024;
 
 /// The most channels one connection may hold. A channel counts from its open
 /// (for one Warpgate opens towards the client, from when it asks the client to
@@ -148,12 +186,80 @@ pub const REQUEST_QUEUE_LIMIT: usize = 512 * 1024;
 /// closing a channel whose input the target has not taken yet frees nothing.
 pub const MAX_CHANNELS_PER_CONNECTION: usize = 128;
 
+/// The longest host name a client may name, for either end of a forwarded
+/// connection: the longest DNS name.
+const MAX_HOST_NAME: usize = 255;
+
+/// The longest socket path a client may ask to be connected to.
+const MAX_SOCKET_PATH: usize = 4096;
+
+/// The longest terminal type a client may name.
+const MAX_TERM: usize = 256;
+
+/// The longest login name, which holds a user's and a target's. Every attempt
+/// logs it, and the log waits for the database without a limit of its own.
+const MAX_LOGIN_NAME: usize = 1024;
+
+fn login_name(name: &str) -> Option<Secret<String>> {
+    if name.len() > MAX_LOGIN_NAME {
+        debug!(bytes = name.len(), "Refusing a login name that is too long");
+        return None;
+    }
+    Some(Secret::new(name.to_owned()))
+}
+
+/// What a channel to a host or a socket keeps of its names: the request to the
+/// target, and three times what its recording needs.
+const CHANNEL_NAMES_COST: usize = 4 * MAX_SOCKET_PATH;
+
+const _: () = assert!(4 * MAX_HOST_NAME <= CHANNEL_NAMES_COST);
+
+/// The most the input and requests waiting for one connection's targets can
+/// take, whatever the client sends: 33 MiB, as the sum below.
+/// russh's own buffers are not in it: a packet at a time, or what arrives
+/// during a key exchange, which russh bounds by the windows open then.
+pub const CONNECTION_INPUT_LIMIT: usize = 34 * 1024 * 1024;
+
+/// All the window the connection's channels can have at once: 8 + 16 MiB.
+const ALL_WINDOWS: usize =
+    MAX_CHANNELS_PER_CONNECTION * INITIAL_WINDOW as usize + CONNECTION_WINDOW_POOL;
+
+/// The worst case, each part at its own limit:
+///
+/// - the bytes: every window sent in full (24 MiB);
+/// - a message for each full merged piece (0.375 MiB);
+/// - on every channel, [`MAX_QUEUED_MESSAGES`] messages, one piece still being
+///   merged, and one sent on by the client's EOF before it was full
+///   (4.125 MiB);
+/// - the unused room of the piece each channel is merging (0.5 MiB);
+/// - the names every channel was opened with (2 MiB);
+/// - the requests (2 MiB), which pay for whatever else they send on.
+const WORST_CASE: usize = ALL_WINDOWS
+    + ALL_WINDOWS / MERGED_PIECE * QUEUED_MESSAGE_COST
+    + MAX_CHANNELS_PER_CONNECTION * (MAX_QUEUED_MESSAGES + 2) * QUEUED_MESSAGE_COST
+    + MAX_CHANNELS_PER_CONNECTION * MERGED_PIECE_STEP
+    + MAX_CHANNELS_PER_CONNECTION * CHANNEL_NAMES_COST
+    + CONNECTION_REQUEST_LIMIT;
+
+const _: () = assert!(WORST_CASE <= CONNECTION_INPUT_LIMIT);
+
+/// What a channel's input can take whatever is free of the user's budget, and
+/// so what its open pays for: its first window, the messages it comes in, the
+/// unused room of the piece being merged, the names it was opened with, and its
+/// first requests.
+pub const CHANNEL_INPUT_COST: usize = INITIAL_WINDOW as usize
+    + (INITIAL_WINDOW as usize / MERGED_PIECE + MAX_QUEUED_MESSAGES + 2) * QUEUED_MESSAGE_COST
+    + MERGED_PIECE_STEP
+    + CHANNEL_NAMES_COST
+    + REQUESTS_PAID_BY_OPEN;
+
 /// Why a channel's input was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refused {
     /// The client sent more than the window it was granted.
     OverWindow,
-    /// The channel's queued input would cost more than [`CHANNEL_QUEUE_LIMIT`].
+    /// The client switched between plain and extended data more often than
+    /// [`REQUEST_QUEUE_LIMIT`] allows while its input waited.
     QueueFull,
 }
 
@@ -188,7 +294,7 @@ fn sink_through(
             let (reply, _) = oneshot::channel();
             let channel = ServerChannelId(channel);
             let event = match ext {
-                None => ServerHandlerEvent::Data(channel, data, reply),
+                None => ServerHandlerEvent::MergedData(channel, data, reply),
                 Some(code) => ServerHandlerEvent::ExtendedData(channel, data, code, reply),
             };
             events.send(event).err().map(|error| error.0)
@@ -197,54 +303,88 @@ fn sink_through(
 }
 
 /// One of the connection's places for a channel, given back when dropped.
-struct ChannelSlot(Arc<AtomicUsize>);
+struct ChannelSlot {
+    count: Arc<AtomicUsize>,
+    /// What the channel takes of the user's budget.
+    _place: ChannelPlace,
+}
 
 impl ChannelSlot {
-    fn take(count: &Arc<AtomicUsize>) -> Self {
+    fn new(count: &Arc<AtomicUsize>, place: ChannelPlace) -> Self {
         count.fetch_add(1, Ordering::SeqCst);
-        Self(count.clone())
+        Self {
+            count: count.clone(),
+            _place: place,
+        }
     }
 }
 
 impl Drop for ChannelSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Input merged while a channel had [`MAX_QUEUED_MESSAGES`] waiting.
+/// Input to pass on to the session as one message: plain data, or extended
+/// data with its code.
+type Message = (Option<u32>, Bytes);
+
+/// A piece of the input merged while a channel had [`MAX_QUEUED_MESSAGES`]
+/// waiting.
 struct Staged {
     /// Extended data's code; `None` for plain data.
     ext: Option<u32>,
+    /// At most [`MERGED_PIECE`].
     data: Vec<u8>,
+    /// Pays for the message, if it was started by a switch between plain and
+    /// extended data rather than because the piece before it was full.
+    charge: Option<RequestCharge>,
 }
 
-/// Input to pass on to the session, in order: plain data, or extended data
-/// with its code.
-type Outgoing = Vec<(Option<u32>, Bytes)>;
+impl Staged {
+    /// Adds the start of `data`, as far as it fits, and returns the rest.
+    fn fill<'a>(&mut self, data: &'a [u8]) -> &'a [u8] {
+        let room = MERGED_PIECE.saturating_sub(self.data.len());
+        let (now, rest) = data.split_at(room.min(data.len()));
+        if self.data.capacity() - self.data.len() < now.len() {
+            self.data
+                .reserve_exact(now.len().max(MERGED_PIECE_STEP).min(room));
+        }
+        self.data.extend_from_slice(now);
+        rest
+    }
+}
 
-/// One channel's window and queue accounting.
+/// One channel's window and queue accounting. The channel's window is
+/// [`INITIAL_WINDOW`] and its share of the connection's pool; until the
+/// channel closes, that is always `remaining`, `to_return` and `queued_bytes`
+/// together.
 struct WindowState {
     /// Bytes the client may still send: the window granted at open, less what
     /// it has sent, plus what has been given back since.
     remaining: u64,
     /// Bytes the target has taken that are not yet given back.
     to_return: u32,
-    /// The cost of the input queued for the target and not yet taken, merged
-    /// input included.
-    queued_cost: usize,
+    /// The input queued for the target and not yet taken, merged input
+    /// included.
+    queued_bytes: usize,
     /// Input messages queued for the target and not yet taken.
     queued_messages: usize,
-    /// Input that arrived while [`MAX_QUEUED_MESSAGES`] were waiting.
-    staged: Option<Staged>,
-    /// The cost of the requests counted towards [`REQUEST_QUEUE_LIMIT`].
-    request_cost: usize,
+    /// Input that arrived while [`MAX_QUEUED_MESSAGES`] were waiting. Never
+    /// any unless that many still are: each one taken sends a piece on.
+    staged: VecDeque<Staged>,
+    /// The channel's part of [`CONNECTION_WINDOW_POOL`].
+    share: Share,
+    /// What the channel's waiting requests are counted against.
+    requests: RequestBudgets,
+    /// The channel has a terminal.
+    terminal: bool,
     /// An exec, shell or subsystem request was taken: one per channel.
     started: bool,
+    /// The client sent its EOF: one per channel.
+    eof: bool,
     /// A refused request has been logged: one line per channel is enough.
     refusal_logged: bool,
-    /// The target has opened the channel.
-    live: bool,
     /// The target has closed the channel: input is dropped, not passed on.
     closed: bool,
     /// The channel is gone (closed by either side, or its number reused):
@@ -260,17 +400,24 @@ struct WindowState {
 }
 
 impl WindowState {
-    fn new(live: bool, slot: Option<ChannelSlot>) -> Self {
+    fn new(memory: &ConnectionMemory, slot: Option<ChannelSlot>) -> Self {
         Self {
-            remaining: u64::from(CHANNEL_WINDOW),
+            remaining: u64::from(INITIAL_WINDOW),
             to_return: 0,
-            queued_cost: 0,
+            queued_bytes: 0,
             queued_messages: 0,
-            staged: None,
-            request_cost: 0,
+            staged: VecDeque::new(),
+            share: memory.windows.share(),
+            requests: RequestBudgets::new(
+                REQUEST_QUEUE_LIMIT,
+                memory.requests.clone(),
+                memory.user_windows(),
+                REQUESTS_PAID_BY_OPEN,
+            ),
+            terminal: false,
             started: false,
+            eof: false,
             refusal_logged: false,
-            live,
             closed: false,
             retired: false,
             sink: None,
@@ -280,130 +427,164 @@ impl WindowState {
 
     /// Counts `data` arriving (extended data when `ext` is set). Returns what
     /// to pass on now, which is nothing when it was merged; refused when the
-    /// client sent more than it was granted, or the channel's queue is full.
+    /// client sent more than it was granted, or switched streams too often.
     fn receive(
         &mut self,
         data: &[u8],
         ext: Option<u32>,
         window: &SharedWindow,
-    ) -> Result<Outgoing, Refused> {
+    ) -> Result<Option<Message>, Refused> {
         let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
         if bytes > self.remaining {
             return Err(Refused::OverWindow);
         }
-        let mut outgoing = Vec::new();
-        if self.staged.is_some() || self.queued_messages >= MAX_QUEUED_MESSAGES {
-            if let Some(staged) = self.staged.as_mut().filter(|staged| staged.ext == ext) {
-                Self::charge(&mut self.queued_cost, data.len())?;
-                staged.data.extend_from_slice(data);
-            } else {
-                // A message of its own: the other stream's merged input goes
-                // on first.
-                Self::charge(
-                    &mut self.queued_cost,
-                    data.len().saturating_add(QUEUED_MESSAGE_COST),
-                )?;
-                outgoing.extend(self.unstage(window));
-                self.staged = Some(Staged {
-                    ext,
-                    data: data.to_vec(),
-                });
-            }
-            self.remaining -= bytes;
-            return Ok(outgoing);
+        let merge = self.merges();
+        if merge {
+            self.stage(data, ext)?;
         }
-        Self::charge(
-            &mut self.queued_cost,
-            data.len().saturating_add(QUEUED_MESSAGE_COST),
-        )?;
         self.remaining -= bytes;
-        outgoing.push(self.message(ext, data.to_vec(), window));
-        Ok(outgoing)
+        self.queued_bytes += data.len();
+        Ok((!merge).then(|| self.message(ext, data.to_vec(), None, window)))
     }
 
-    /// Adds `cost` to the channel's queued cost: refused, adding nothing,
-    /// when that would go past [`CHANNEL_QUEUE_LIMIT`]. Every byte and every
-    /// message (merged input included, from when it starts) is charged here,
-    /// before it is queued.
-    const fn charge(queued_cost: &mut usize, cost: usize) -> Result<(), Refused> {
-        let total = queued_cost.saturating_add(cost);
-        if total > CHANNEL_QUEUE_LIMIT {
-            return Err(Refused::QueueFull);
+    /// Whether input that arrives now is merged.
+    fn merges(&self) -> bool {
+        !self.staged.is_empty() || self.queued_messages >= MAX_QUEUED_MESSAGES
+    }
+
+    /// Merges `data` behind the input already waiting. Changes nothing when it
+    /// is refused.
+    fn stage(&mut self, data: &[u8], ext: Option<u32>) -> Result<(), Refused> {
+        let mut charge = None;
+        let mut rest = data;
+        if let Some(last) = self.staged.back_mut() {
+            if last.ext == ext {
+                rest = last.fill(data);
+            } else {
+                charge = Some(
+                    self.requests
+                        .charge(QUEUED_MESSAGE_COST)
+                        .ok_or(Refused::QueueFull)?,
+                );
+                last.data.shrink_to_fit();
+            }
         }
-        *queued_cost = total;
+        for piece in rest.chunks(MERGED_PIECE) {
+            self.staged.push_back(Staged {
+                ext,
+                data: piece.to_vec(),
+                charge: charge.take(),
+            });
+        }
         Ok(())
     }
 
-    /// A queued message of `data`, whose cost is already charged.
+    /// A queued message of `data`, whose bytes are already counted.
     fn message(
         &mut self,
         ext: Option<u32>,
         data: Vec<u8>,
+        charge: Option<RequestCharge>,
         window: &SharedWindow,
-    ) -> (Option<u32>, Bytes) {
+    ) -> Message {
         self.queued_messages += 1;
         let input = QueuedInput {
             data,
             window: window.clone(),
+            _charge: charge,
         };
         (ext, Bytes::from_owner(input))
     }
 
-    /// The merged input, as one message, if there is any. It was charged as
-    /// a message when it started.
-    fn unstage(&mut self, window: &SharedWindow) -> Option<(Option<u32>, Bytes)> {
-        let staged = self.staged.take()?;
-        Some(self.message(staged.ext, staged.data, window))
+    /// The first piece of the merged input, as one message, if there is any.
+    fn unstage(&mut self, window: &SharedWindow) -> Option<Message> {
+        let mut staged = self.staged.pop_front()?;
+        if self.staged.is_empty() {
+            self.staged = VecDeque::new();
+        }
+        staged.data.shrink_to_fit();
+        Some(self.message(staged.ext, staged.data, staged.charge, window))
+    }
+
+    /// The channel's window: what its client may send, has sent and is still
+    /// queued, or is about to get back.
+    const fn window(&self) -> usize {
+        INITIAL_WINDOW as usize + self.share.amount()
     }
 
     /// `len` bytes of queued input were taken by the target (or dropped).
     /// Returns how much window to give back now, if any.
+    ///
+    /// Window is given back once half of the channel's has collected, rather
+    /// than for every packet. A client that has used up its window always gets
+    /// some back: once the target has taken all it sent, the whole window has
+    /// collected, and less than half of it is ever held back.
     fn taken(&mut self, len: usize) -> Option<u32> {
-        self.queued_cost = self
-            .queued_cost
-            .saturating_sub(len.saturating_add(QUEUED_MESSAGE_COST));
+        self.queued_bytes = self.queued_bytes.saturating_sub(len);
         self.queued_messages = self.queued_messages.saturating_sub(1);
-        if self.queued_cost == 0 && self.live {
-            // Nothing is queued ahead of the requests any more.
-            self.request_cost = 0;
-        }
+        self.trim_share();
         self.to_return = self
             .to_return
             .saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
-        if self.retired || self.to_return < WINDOW_RETURN_BATCH {
+        if self.retired || (self.to_return as usize) < self.window() / 2 {
             return None;
         }
-        let amount = std::mem::take(&mut self.to_return);
+        let mut amount = std::mem::take(&mut self.to_return);
+        if !self.closed {
+            amount = self.resize(amount);
+        }
         self.remaining = self.remaining.saturating_add(u64::from(amount));
         Some(amount)
     }
 
-    /// Passes the merged input on, once fewer than [`MAX_QUEUED_MESSAGES`]
-    /// wait. Done under the channel's lock, so nothing the handler passes on
-    /// can overtake it. Returns the event if the session is gone, to be
-    /// dropped once the lock is released.
+    /// Grows or shrinks the channel's window by adding to, or holding back
+    /// from, the `amount` about to be given back. At most half of the
+    /// channel's share is held back, so never all of `amount`.
+    fn resize(&mut self, amount: u32) -> u32 {
+        let window = self.window();
+        let more = self
+            .share
+            .grow(window.min((CHANNEL_WINDOW as usize).saturating_sub(window)));
+        let less = self.share.yield_back(amount as usize);
+        // Both are at most `CHANNEL_WINDOW`.
+        amount
+            .saturating_add(u32::try_from(more).unwrap_or(0))
+            .saturating_sub(u32::try_from(less).unwrap_or(0))
+    }
+
+    /// Once closed, no more input is taken in, so only what is still queued
+    /// needs a share.
+    fn trim_share(&mut self) {
+        if self.closed {
+            self.share
+                .shrink_to(self.queued_bytes.saturating_sub(INITIAL_WINDOW as usize));
+        }
+    }
+
+    /// Passes a piece of the merged input on, once fewer than
+    /// [`MAX_QUEUED_MESSAGES`] wait. Done under the channel's lock, so nothing
+    /// the handler passes on can overtake it. Returns the event if the session
+    /// is gone, to be dropped once the lock is released. The input merged
+    /// behind it is dropped here: each piece passed on from the drop of the
+    /// one before would go one call deeper.
     fn flush(&mut self, window: &SharedWindow) -> Option<ServerHandlerEvent> {
         if self.closed || self.queued_messages >= MAX_QUEUED_MESSAGES {
             return None;
         }
         let forward = self.sink.as_ref()?.forward.clone();
         let (ext, data) = self.unstage(window)?;
-        forward(ext, data)
+        let undelivered = forward(ext, data);
+        if undelivered.is_some() {
+            self.close();
+        }
+        undelivered
     }
 
-    /// A request costing `size` bytes arrives: `false` when it is refused
-    /// because those already waiting cost too much. A request on a live
-    /// channel with no input queued is passed on at once and is not counted.
-    const fn request(&mut self, size: usize) -> bool {
-        if self.live && self.queued_cost == 0 {
-            return true;
-        }
-        let cost = size.saturating_add(QUEUED_MESSAGE_COST);
-        if self.request_cost.saturating_add(cost) > REQUEST_QUEUE_LIMIT {
-            return false;
-        }
-        self.request_cost += cost;
-        true
+    /// A request costing `size` bytes arrives: what it takes until it has
+    /// reached the target, or `None` when it is refused because those already
+    /// waiting, on the channel or on the connection, cost too much.
+    fn request(&self, size: usize) -> Option<RequestCharge> {
+        self.requests.charge(size.saturating_add(REQUEST_COST))
     }
 
     /// The target closed the channel: merged input is dropped, and input is
@@ -411,17 +592,29 @@ impl WindowState {
     /// client in the middle of a write is not left waiting on it.
     fn close(&mut self) {
         self.closed = true;
-        if let Some(staged) = self.staged.take() {
-            self.queued_cost = self
-                .queued_cost
-                .saturating_sub(staged.data.len().saturating_add(QUEUED_MESSAGE_COST));
+        for staged in std::mem::take(&mut self.staged) {
+            self.queued_bytes = self.queued_bytes.saturating_sub(staged.data.len());
         }
+        self.trim_share();
     }
 
     /// The channel is gone: as [`Self::close`], and nothing more is given back.
     fn retire(&mut self) {
         self.retired = true;
         self.close();
+    }
+
+    /// What the channel's queued input takes, with the unused room of its
+    /// merged pieces. Messages paid for by a request are counted again here.
+    #[cfg(test)]
+    fn queued_cost(&self) -> usize {
+        let unused: usize = self
+            .staged
+            .iter()
+            .map(|staged| staged.data.capacity() - staged.data.len())
+            .sum();
+        let messages = self.queued_messages + self.staged.len();
+        self.queued_bytes + unused + messages * QUEUED_MESSAGE_COST
     }
 }
 
@@ -439,6 +632,8 @@ fn lock(window: &SharedWindow) -> std::sync::MutexGuard<'_, WindowState> {
 struct QueuedInput {
     data: Vec<u8>,
     window: SharedWindow,
+    /// See [`Staged::charge`].
+    _charge: Option<RequestCharge>,
 }
 
 impl AsRef<[u8]> for QueuedInput {
@@ -482,15 +677,30 @@ struct Channels {
     closed_before_open: HashMap<u32, Weak<Mutex<WindowState>>>,
     /// Channels counted against [`MAX_CHANNELS_PER_CONNECTION`].
     count: Arc<AtomicUsize>,
+    /// What the connection's channels share, and take of the user's budget.
+    memory: Arc<ConnectionMemory>,
+    /// Channels with a lower number have no entry in `gone` any more, if they
+    /// had one; none is made for them.
+    forgotten: u32,
+    /// The target is connected: the session waits for no terminal input.
+    target_connected: bool,
 }
 
 impl Channels {
-    fn new_window(&self, live: bool) -> SharedWindow {
-        Self::window_in(live, Some(ChannelSlot::take(&self.count)))
+    /// A place for another channel: `None`, saying so in the log, when the
+    /// connection or the user has none left.
+    fn slot(&self) -> Option<ChannelSlot> {
+        if self.is_full() {
+            warn!("Refusing a channel open: the connection has too many channels");
+            return None;
+        }
+        // Logs a refusal itself, once for all of the user's channels.
+        let place = self.memory.input_place()?;
+        Some(ChannelSlot::new(&self.count, place))
     }
 
-    fn window_in(live: bool, slot: Option<ChannelSlot>) -> SharedWindow {
-        Arc::new(Mutex::new(WindowState::new(live, slot)))
+    fn window_in(&self, slot: Option<ChannelSlot>) -> SharedWindow {
+        Arc::new(Mutex::new(WindowState::new(&self.memory, slot)))
     }
 
     fn is_full(&self) -> bool {
@@ -511,9 +721,9 @@ impl Channels {
 
 /// Every channel's input state on one connection, keyed by channel number.
 /// The handler counts input against it, and the session, which learns of a
-/// channel's target opening and closing, updates it through [`Self::live`]
-/// and [`Self::target_closed`]. The map lives as long as the connection's
-/// handler and session, so whatever entries remain are freed with them.
+/// channel's target closing, updates it through [`Self::target_closed`]. The
+/// map lives as long as the connection's handler and session, so whatever
+/// entries remain are freed with them.
 #[derive(Clone, Default)]
 pub struct ChannelInputs(Arc<Mutex<Channels>>);
 
@@ -522,12 +732,17 @@ impl ChannelInputs {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What the connection's channels share, for the target side too.
+    pub fn memory(&self) -> Arc<ConnectionMemory> {
+        self.channels().memory.clone()
+    }
+
     /// The channel's input state; `None` once the target has closed it. A
     /// channel with no entry yet is one Warpgate opened towards the client
     /// (remote forwarding, X11, agent forwarding) whose first input came in
-    /// before [`ServerOpenPlace::opened`]: it starts with the whole window,
-    /// as russh granted it, and nothing to wait for, and its open's place,
-    /// still held, counts for it until the open hands it over. With no open
+    /// before [`ServerOpenPlace::opened`]: it starts with the window any
+    /// channel does, as russh granted it, and its open's place, still held,
+    /// counts for it until the open hands it over. With no open
     /// waiting, it is `None`.
     fn get(&self, channel: u32) -> Option<SharedWindow> {
         let mut channels = self.channels();
@@ -537,12 +752,47 @@ impl ChannelInputs {
         if channels.gone.contains_key(&channel) {
             return None;
         }
-        if channels.waiting == 0 {
+        if channels.waiting == 0 || channel < channels.forgotten {
             return None;
         }
-        let window = Channels::window_in(true, None);
+        let window = channels.window_in(None);
         channels.open.insert(channel, window.clone());
         Some(window)
+    }
+
+    /// What the connection's queued input and waiting requests take now.
+    /// Counts the entries of open channels only, and messages that a request
+    /// pays for twice.
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        let channels = self.channels();
+        let input: usize = channels.open.values().map(|w| lock(w).queued_cost()).sum();
+        input + channels.memory.requests.used()
+    }
+
+    /// The connection's window pool and request limit.
+    #[cfg(test)]
+    pub fn budgets(
+        &self,
+    ) -> (
+        Arc<crate::input_budget::Budget>,
+        Arc<crate::input_budget::Budget>,
+    ) {
+        let channels = self.channels();
+        (
+            channels.memory.windows.clone(),
+            channels.memory.requests.clone(),
+        )
+    }
+
+    /// An open channel's window, what its client may still send of it, and
+    /// what is waiting to be given back.
+    #[cfg(test)]
+    pub fn window(&self, channel: u32) -> (usize, usize, usize) {
+        let channels = self.channels();
+        let state = lock(&channels.open[&channel]);
+        let remaining = usize::try_from(state.remaining).unwrap();
+        (state.window(), remaining, state.to_return as usize)
     }
 
     /// Whether the connection has no place left for another channel.
@@ -552,31 +802,16 @@ impl ChannelInputs {
     }
 
     /// Holds a place for a channel Warpgate is about to ask the client to
-    /// open: `None` when the connection has none left. The place counts from
+    /// open: `None` when the connection or its user has none left. The place counts from
     /// now, so channels whose opens are still on their way count too.
     pub fn reserve(&self) -> Option<ServerOpenPlace> {
         let mut channels = self.channels();
-        if channels.is_full() {
-            return None;
-        }
-        let slot = ChannelSlot::take(&channels.count);
+        let slot = channels.slot()?;
         channels.waiting += 1;
         Some(ServerOpenPlace {
             inputs: self.clone(),
             slot: Some(slot),
         })
-    }
-
-    /// The target opened the channel: requests are passed on from now on.
-    /// Does nothing for a channel that is gone.
-    pub fn live(&self, channel: u32) {
-        let channels = self.channels();
-        if let Some(window) = channels.open.get(&channel) {
-            let mut window = lock(window);
-            window.live = true;
-            // What was queued for the target has been replayed to it.
-            window.request_cost = 0;
-        }
     }
 
     /// The target closed the channel (or its input was refused): the input
@@ -587,9 +822,34 @@ impl ChannelInputs {
     pub fn target_closed(&self, channel: u32) {
         let mut channels = self.channels();
         if let Some(window) = channels.open.remove(&channel) {
+            // russh reports no close from the client after Warpgate's own, so
+            // an entry goes once its input is gone and so many channels came
+            // after it that russh holds it no longer.
+            let recent = channel.saturating_sub(2 * super::MAX_CHANNELS);
+            channels.forgotten = channels.forgotten.max(recent);
+            channels
+                .gone
+                .retain(|number, window| *number >= recent || window.strong_count() > 0);
             lock(&window).close();
             channels.gone.insert(channel, Arc::downgrade(&window));
         }
+    }
+
+    /// The target is connected: what is typed is for it alone from now on.
+    pub fn target_connected(&self) {
+        self.channels().target_connected = true;
+    }
+
+    /// Whether the session must see `data` now, though it would be merged.
+    fn is_for_session(&self, window: &SharedWindow, data: &[u8], ext: Option<u32>) -> bool {
+        if ext.is_some() || data.is_empty() || self.channels().target_connected {
+            return false;
+        }
+        let state = lock(window);
+        state.terminal
+            && !state.closed
+            && state.merges()
+            && u64::try_from(data.len()).is_ok_and(|len| len <= state.remaining)
     }
 
     /// As [`Self::opened_channel`], for a test that has no russh channel id.
@@ -599,7 +859,7 @@ impl ChannelInputs {
     }
 
     /// A channel with this number was just opened by the client: `false`
-    /// when the connection has no place left for it. Otherwise replaces any
+    /// when the connection or its user has no place left for it. Otherwise replaces any
     /// state left by an earlier channel of the same number, so the new one
     /// starts with a fresh window, and input still queued for the old one
     /// gives nothing back to the new one.
@@ -609,11 +869,11 @@ impl ChannelInputs {
 
     fn open(&self, channel: u32) -> bool {
         let mut channels = self.channels();
-        if channels.is_full() {
+        let Some(slot) = channels.slot() else {
             return false;
-        }
+        };
         channels.remove(channel);
-        let window = channels.new_window(false);
+        let window = channels.window_in(Some(slot));
         channels.open.insert(channel, window);
         true
     }
@@ -627,9 +887,10 @@ impl ChannelInputs {
         let window = match (channels.open.get(&channel), channels.gone.get(&channel)) {
             (Some(window), _) => Some(Some(window.clone())),
             (None, Some(gone)) => gone.upgrade().map(Some),
+            (None, None) if channel < channels.forgotten => None,
             (None, None) => Some(None),
         };
-        // `None`: a dead gone entry, which had a place of its own.
+        // `None`: a dead or forgotten gone entry, which had a place of its own.
         if let Some(window) = window {
             let holds_place = window.as_ref().is_some_and(|w| lock(w).slot.is_some());
             if !holds_place && channels.closed_before_open.len() < channels.waiting {
@@ -694,7 +955,7 @@ impl ServerOpenPlace {
             }
         }
         channels.remove(channel);
-        let window = Channels::window_in(true, Some(slot));
+        let window = channels.window_in(Some(slot));
         channels.open.insert(channel, window);
     }
 }
@@ -787,9 +1048,9 @@ impl Drop for ClientOpenReply {
 
 /// What came of input arriving on a channel.
 enum Received {
-    /// Pass these on, in order (none when the input was merged): the bytes
-    /// give their window back once dropped.
-    Input(Outgoing),
+    /// Pass this on (`None` when the input was merged): the bytes give their
+    /// window back once dropped.
+    Input(Option<Message>),
     /// Drop it: empty, or the channel is closed.
     Dropped,
     /// Drop it and close the channel.
@@ -816,27 +1077,46 @@ fn receive_input(
         state.sink = Some(sink());
     }
     match state.receive(data, ext, window) {
-        Ok(outgoing) => Received::Input(outgoing),
+        Ok(message) => Received::Input(message),
         Err(refused) => Received::Refused(refused),
     }
 }
 
-/// The input merged on a channel, as one message to pass on before anything
-/// else of the channel's.
-fn unstage(window: Option<&SharedWindow>) -> Option<(Option<u32>, Bytes)> {
-    let window = window?;
+/// Counts input the session took for itself, `len` bytes of it within the
+/// window, as arrived and taken.
+fn input_was_taken(window: &SharedWindow, len: usize, sink: impl FnOnce() -> Sink) {
+    let mut state = lock(window);
+    state.remaining = state
+        .remaining
+        .saturating_sub(u64::try_from(len).unwrap_or(u64::MAX));
+    state.queued_bytes += len;
+    state.queued_messages += 1;
+    let amount = state.taken(len);
+    let grant = state.sink.get_or_insert_with(sink).grant.clone();
+    drop(state);
+    if let Some(amount) = amount {
+        grant(amount);
+    }
+}
+
+/// The input merged on a channel, to pass on, in order, before anything else
+/// of the channel's.
+fn unstage(window: Option<&SharedWindow>) -> Vec<Message> {
+    let Some(window) = window else {
+        return Vec::new();
+    };
     let mut state = lock(window);
     if state.closed {
-        return None;
+        return Vec::new();
     }
-    state.unstage(window)
+    std::iter::from_fn(|| state.unstage(window)).collect()
 }
 
 pub struct ServerHandler {
     pub event_tx: UnboundedSender<ServerHandlerEvent>,
     /// Optional custom banner shown to the client during authentication.
     pub banner: Option<String>,
-    /// Per channel, the input window and queue (see [`CHANNEL_WINDOW`]).
+    /// Per channel, the input window and queue (see [`INITIAL_WINDOW`]).
     pub channel_inputs: ChannelInputs,
     /// Gives window back to the client; set from the first channel input.
     window_handle: Option<Handle>,
@@ -875,13 +1155,28 @@ impl ServerHandler {
     ) -> Result<(), ServerHandlerError> {
         let window = self.channel_inputs.get(u32::from(channel));
         let events = self.event_tx.clone();
-        let received = receive_input(window.as_ref(), data, ext, || {
-            sink_through(handle, events, channel)
-        });
-        match received {
-            Received::Input(outgoing) => {
-                for (ext, data) in outgoing {
-                    self.pass_on(channel, ext, data).await?;
+        let sink = || sink_through(handle, events, channel);
+        let mut seen = false;
+        if let Some(window) = &window
+            && self.channel_inputs.is_for_session(window, data, ext)
+        {
+            let (tx, rx) = oneshot::channel();
+            // A copy: the input itself stays where its bytes are counted.
+            self.send_event(ServerHandlerEvent::TerminalInput(
+                ServerChannelId(channel),
+                Bytes::copy_from_slice(data),
+                tx,
+            ))?;
+            if rx.await.unwrap_or(false) {
+                input_was_taken(window, data.len(), sink);
+                return Ok(());
+            }
+            seen = true;
+        }
+        match receive_input(window.as_ref(), data, ext, sink) {
+            Received::Input(message) => {
+                if let Some((ext, data)) = message {
+                    self.pass_on(channel, ext, data, seen).await?;
                 }
                 Ok(())
             }
@@ -898,15 +1193,18 @@ impl ServerHandler {
     }
 
     /// Passes input on to the session, and waits until it has taken it.
+    /// `for_target`: it was merged, or the session has seen it.
     async fn pass_on(
         &self,
         channel: ChannelId,
         ext: Option<u32>,
         data: Bytes,
+        for_target: bool,
     ) -> Result<(), ServerHandlerError> {
         let channel = ServerChannelId(channel);
         let (tx, rx) = oneshot::channel();
         self.send_event(match ext {
+            None if for_target => ServerHandlerEvent::MergedData(channel, data, tx),
             None => ServerHandlerEvent::Data(channel, data, tx),
             Some(code) => ServerHandlerEvent::ExtendedData(channel, data, code, tx),
         })?;
@@ -918,8 +1216,8 @@ impl ServerHandler {
     /// client sends next on it (EOF, close, a request) stays behind it.
     async fn flush_input(&self, channel: ChannelId) -> Result<(), ServerHandlerError> {
         let window = self.channel_inputs.get(u32::from(channel));
-        if let Some((ext, data)) = unstage(window.as_ref()) {
-            self.pass_on(channel, ext, data).await?;
+        for (ext, data) in unstage(window.as_ref()) {
+            self.pass_on(channel, ext, data, true).await?;
         }
         Ok(())
     }
@@ -933,24 +1231,25 @@ impl ServerHandler {
             .clone()
     }
 
-    /// Before a request on `channel` goes to the session: `false` when the
+    /// Before a request on `channel` goes to the session: `None` when the
     /// request is refused, because the requests already waiting for the
     /// target cost too much with it (`size` bytes), or because it would start
     /// a second exec, shell or subsystem (`starts`) on the channel. Only once
     /// it is admitted is the input merged before it passed on: a refused
-    /// request passes nothing on.
+    /// request passes nothing on. The charge goes with the request
+    /// ([`Self::send_request`]).
     async fn admit_request(
         &self,
         channel: ChannelId,
         kind: &'static str,
         size: usize,
         starts: bool,
-    ) -> Result<bool, ServerHandlerError> {
-        if !self.decide_request(channel, kind, size, starts) {
-            return Ok(false);
-        }
+    ) -> Result<Option<RequestCharge>, ServerHandlerError> {
+        let Some(charge) = self.decide_request(channel, kind, size, starts) else {
+            return Ok(None);
+        };
         self.flush_input(channel).await?;
-        Ok(true)
+        Ok(Some(charge))
     }
 
     /// Whether a request on `channel` is admitted: see [`Self::admit_request`].
@@ -960,10 +1259,10 @@ impl ServerHandler {
         kind: &'static str,
         size: usize,
         starts: bool,
-    ) -> bool {
-        let Some(window) = self.channel_inputs.get(u32::from(channel)) else {
-            return false;
-        };
+    ) -> Option<RequestCharge> {
+        let window = self.channel_inputs.get(u32::from(channel))?;
+        // Before the window is locked: this takes the lock of all channels.
+        let memory = self.channel_inputs.memory();
         let mut window = lock(&window);
         if starts && window.started {
             debug!(
@@ -971,9 +1270,14 @@ impl ServerHandler {
                 request = kind,
                 "Refusing a second exec, shell or subsystem on one channel"
             );
-            return false;
+            return None;
         }
-        if !window.request(size) {
+        // An exec's command is kept twice: its recording begins with it.
+        let copies = if kind == "exec" { 2 } else { 1 };
+        let charge = window
+            .request(size.saturating_mul(copies))
+            .filter(|_| memory.room_for_request(size));
+        let Some(charge) = charge else {
             if !std::mem::replace(&mut window.refusal_logged, true) {
                 warn!(
                     channel = u32::from(channel),
@@ -981,26 +1285,45 @@ impl ServerHandler {
                     "Refusing requests: those waiting for the target take too much memory"
                 );
             }
-            return false;
-        }
+            return None;
+        };
         if starts {
             window.started = true;
         }
-        true
+        Some(charge)
     }
 
-    /// A channel the client opens takes one of the connection's places:
-    /// `None` (the open refused) when none is left.
-    async fn open_reply(
+    /// Passes an admitted request on, with its charge behind it.
+    fn send_request(
         &self,
         channel: ChannelId,
+        request: ServerHandlerEvent,
+        charge: RequestCharge,
+    ) -> Result<(), ServerHandlerError> {
+        self.send_event(request)?;
+        self.send_event(ServerHandlerEvent::RequestCharge(
+            ServerChannelId(channel),
+            charge,
+        ))
+    }
+
+    /// A channel the client opens takes one of the connection's places, and
+    /// room in the user's budget: `None` (the open refused) when none is left,
+    /// or when it takes only packets below [`SMALLEST_PACKET`].
+    async fn open_reply(
+        &self,
+        channel: &Channel<Msg>,
         reply: ChannelOpenHandle,
     ) -> Option<ChannelOpenHandleWrapper> {
+        if channel.max_packet_size() < SMALLEST_PACKET {
+            debug!("Refusing a channel: the client takes only tiny packets on it");
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return None;
+        }
+        let channel = channel.id();
         if !self.channel_inputs.opened_channel(channel) {
-            warn!(
-                channel = u32::from(channel),
-                "Refusing a channel open: the connection has too many channels"
-            );
             reply
                 .reject(russh::ChannelOpenFailure::ResourceShortage)
                 .await;
@@ -1053,7 +1376,7 @@ impl russh::server::Handler for ServerHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(reply) = self.open_reply(channel.id(), reply).await else {
+        let Some(reply) = self.open_reply(&channel, reply).await else {
             return Ok(());
         };
         self.send_event(ServerHandlerEvent::ChannelOpenSession(
@@ -1069,21 +1392,21 @@ impl russh::server::Handler for ServerHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self
+        let Some(charge) = self
             .admit_request(channel, "subsystem", name.len(), true)
             .await?
-        {
+        else {
             session.channel_failure(channel)?;
             return Ok(());
-        }
+        };
         let name = name.to_string();
         let (tx, rx) = oneshot::channel();
 
-        self.send_event(ServerHandlerEvent::SubsystemRequest(
-            ServerChannelId(channel),
-            name,
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::SubsystemRequest(ServerChannelId(channel), name, tx),
+            charge,
+        )?;
 
         if rx.await.unwrap_or(false) {
             session.channel_success(channel)?;
@@ -1105,11 +1428,18 @@ impl russh::server::Handler for ServerHandler {
         modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // Each mode is a byte and a u32 on the wire.
-        let size = term.len().saturating_add(modes.len().saturating_mul(5));
-        if !self.admit_request(channel, "pty", size, false).await? {
+        if term.len() > MAX_TERM {
+            debug!("Refusing a terminal: its type is too long");
             session.channel_failure(channel)?;
             return Ok(());
+        }
+        let size = term.len().saturating_add(size_of_val(modes));
+        let Some(charge) = self.admit_request(channel, "pty", size, false).await? else {
+            session.channel_failure(channel)?;
+            return Ok(());
+        };
+        if let Some(window) = self.channel_inputs.get(u32::from(channel)) {
+            lock(&window).terminal = true;
         }
         let term = term.to_string();
         let modes = modes
@@ -1120,18 +1450,22 @@ impl russh::server::Handler for ServerHandler {
 
         let (tx, rx) = oneshot::channel();
 
-        self.send_event(ServerHandlerEvent::PtyRequest(
-            ServerChannelId(channel),
-            PtyRequest {
-                term,
-                col_width,
-                row_height,
-                pix_width,
-                pix_height,
-                modes,
-            },
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::PtyRequest(
+                ServerChannelId(channel),
+                PtyRequest {
+                    term,
+                    col_width,
+                    row_height,
+                    pix_width,
+                    pix_height,
+                    modes,
+                },
+                tx,
+            ),
+            charge,
+        )?;
 
         let _ = rx.await;
         session.channel_success(channel)?;
@@ -1143,16 +1477,17 @@ impl russh::server::Handler for ServerHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.admit_request(channel, "shell", 0, true).await? {
+        let Some(charge) = self.admit_request(channel, "shell", 0, true).await? else {
             session.channel_failure(channel)?;
             return Ok(());
-        }
+        };
         let (tx, rx) = oneshot::channel();
 
-        self.send_event(ServerHandlerEvent::ShellRequest(
-            ServerChannelId(channel),
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::ShellRequest(ServerChannelId(channel), tx),
+            charge,
+        )?;
 
         if rx.await.unwrap_or(false) {
             session.channel_success(channel)?;
@@ -1168,7 +1503,9 @@ impl russh::server::Handler for ServerHandler {
         user: &str,
         offer: russh::server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        let user = Secret::new(user.to_string());
+        let Some(user) = login_name(user) else {
+            return Ok(Auth::reject());
+        };
         let (tx, rx) = oneshot::channel();
 
         self.send_event(ServerHandlerEvent::AuthPublicKeyOffer(
@@ -1185,7 +1522,9 @@ impl russh::server::Handler for ServerHandler {
         user: &str,
         key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        let user = Secret::new(user.to_string());
+        let Some(user) = login_name(user) else {
+            return Ok(Auth::reject());
+        };
         let (tx, rx) = oneshot::channel();
 
         self.send_event(ServerHandlerEvent::AuthPublicKey(
@@ -1199,7 +1538,9 @@ impl russh::server::Handler for ServerHandler {
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        let user = Secret::new(user.to_string());
+        let Some(user) = login_name(user) else {
+            return Ok(Auth::reject());
+        };
         let password = Secret::new(password.to_string());
 
         let (tx, rx) = oneshot::channel();
@@ -1216,7 +1557,9 @@ impl russh::server::Handler for ServerHandler {
         _submethods: &str,
         response: Option<russh::server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
-        let user = Secret::new(user.to_string());
+        let Some(user) = login_name(user) else {
+            return Ok(Auth::reject());
+        };
         let response = response.map_or_default(|response| {
             response
                 .filter_map(|b| String::from_utf8(b.to_vec()).ok())
@@ -1279,25 +1622,29 @@ impl russh::server::Handler for ServerHandler {
         pix_height: u32,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self
+        let Some(charge) = self
             .admit_request(channel, "window change", 16, false)
             .await?
-        {
+        else {
             return Ok(());
-        }
+        };
         let (tx, rx) = oneshot::channel();
-        self.send_event(ServerHandlerEvent::WindowChangeRequest(
-            ServerChannelId(channel),
-            PtyRequest {
-                term: "".into(),
-                col_width,
-                row_height,
-                pix_width,
-                pix_height,
-                modes: vec![],
-            },
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::WindowChangeRequest(
+                ServerChannelId(channel),
+                PtyRequest {
+                    term: "".into(),
+                    col_width,
+                    row_height,
+                    pix_width,
+                    pix_height,
+                    modes: vec![],
+                },
+                tx,
+            ),
+            charge,
+        )?;
         let _ = rx.await;
         Ok(())
     }
@@ -1307,6 +1654,12 @@ impl russh::server::Handler for ServerHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // A channel ends its input once; an EOF after that adds nothing.
+        if let Some(window) = self.channel_inputs.get(u32::from(channel))
+            && std::mem::replace(&mut lock(&window).eof, true)
+        {
+            return Ok(());
+        }
         self.flush_input(channel).await?;
         let channel = ServerChannelId(channel);
         let (tx, rx) = oneshot::channel();
@@ -1326,15 +1679,15 @@ impl russh::server::Handler for ServerHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let size = format!("{signal_name:?}").len();
-        if !self.admit_request(channel, "signal", size, false).await? {
+        let Some(charge) = self.admit_request(channel, "signal", size, false).await? else {
             return Ok(());
-        }
+        };
         let (tx, rx) = oneshot::channel();
-        self.send_event(ServerHandlerEvent::Signal(
-            ServerChannelId(channel),
-            signal_name,
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::Signal(ServerChannelId(channel), signal_name, tx),
+            charge,
+        )?;
         let _ = rx.await;
         Ok(())
     }
@@ -1345,20 +1698,20 @@ impl russh::server::Handler for ServerHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self
+        let Some(charge) = self
             .admit_request(channel, "exec", data.len(), true)
             .await?
-        {
+        else {
             session.channel_failure(channel)?;
             return Ok(());
-        }
+        };
         let data = Bytes::from(data.to_vec());
         let (tx, rx) = oneshot::channel();
-        self.send_event(ServerHandlerEvent::ExecRequest(
-            ServerChannelId(channel),
-            data,
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::ExecRequest(ServerChannelId(channel), data, tx),
+            charge,
+        )?;
 
         if rx.await.unwrap_or(false) {
             session.channel_success(channel)?;
@@ -1377,18 +1730,22 @@ impl russh::server::Handler for ServerHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let size = variable_name.len().saturating_add(variable_value.len());
-        if !self.admit_request(channel, "env", size, false).await? {
+        let Some(charge) = self.admit_request(channel, "env", size, false).await? else {
             return Ok(());
-        }
+        };
         let variable_name = variable_name.to_string();
         let variable_value = variable_value.to_string();
         let (tx, rx) = oneshot::channel();
-        self.send_event(ServerHandlerEvent::EnvRequest(
-            ServerChannelId(channel),
-            variable_name,
-            variable_value,
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::EnvRequest(
+                ServerChannelId(channel),
+                variable_name,
+                variable_value,
+                tx,
+            ),
+            charge,
+        )?;
         let _ = rx.await;
         session.channel_success(channel)?;
         Ok(())
@@ -1404,9 +1761,14 @@ impl russh::server::Handler for ServerHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if host_to_connect.len() > MAX_HOST_NAME || originator_address.len() > MAX_HOST_NAME {
+            debug!("Refusing a forwarded connection: a host name is too long");
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        }
         let host_to_connect = host_to_connect.to_string();
         let originator_address = originator_address.to_string();
-        let Some(reply) = self.open_reply(channel.id(), reply).await else {
+        let Some(reply) = self.open_reply(&channel, reply).await else {
             return Ok(());
         };
         self.send_event(ServerHandlerEvent::ChannelOpenDirectTcpIp(
@@ -1429,8 +1791,13 @@ impl russh::server::Handler for ServerHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if socket_path.len() > MAX_SOCKET_PATH {
+            debug!("Refusing a forwarded connection: the socket path is too long");
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        }
         let socket_path = socket_path.to_string();
-        let Some(reply) = self.open_reply(channel.id(), reply).await else {
+        let Some(reply) = self.open_reply(&channel, reply).await else {
             return Ok(());
         };
         self.send_event(ServerHandlerEvent::ChannelOpenDirectStreamlocal(
@@ -1453,22 +1820,26 @@ impl russh::server::Handler for ServerHandler {
         let size = x11_auth_protocol
             .len()
             .saturating_add(x11_auth_cookie.len());
-        if !self.admit_request(channel, "x11", size, false).await? {
+        let Some(charge) = self.admit_request(channel, "x11", size, false).await? else {
             return Ok(());
-        }
+        };
         let x11_auth_protocol = x11_auth_protocol.to_string();
         let x11_auth_cookie = x11_auth_cookie.to_string();
         let (tx, rx) = oneshot::channel();
-        self.send_event(ServerHandlerEvent::X11Request(
-            ServerChannelId(channel),
-            X11Request {
-                single_conection,
-                x11_auth_protocol,
-                x11_auth_cookie,
-                x11_screen_number,
-            },
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::X11Request(
+                ServerChannelId(channel),
+                X11Request {
+                    single_conection,
+                    x11_auth_protocol,
+                    x11_auth_cookie,
+                    x11_screen_number,
+                },
+                tx,
+            ),
+            charge,
+        )?;
         if rx.await.unwrap_or(false) {
             session.channel_success(channel)?;
         } else {
@@ -1556,17 +1927,18 @@ impl russh::server::Handler for ServerHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        if !self
+        let Some(charge) = self
             .admit_request(channel, "agent forwarding", 0, false)
             .await?
-        {
+        else {
             return Ok(false);
-        }
+        };
         let (tx, rx) = oneshot::channel();
-        self.send_event(ServerHandlerEvent::AgentForward(
-            ServerChannelId(channel),
-            tx,
-        ))?;
+        self.send_request(
+            channel,
+            ServerHandlerEvent::AgentForward(ServerChannelId(channel), tx),
+            charge,
+        )?;
         Ok(rx.await.unwrap_or(false))
     }
 }
@@ -1588,6 +1960,16 @@ impl Debug for ServerHandler {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_login_name_is_only_so_long() {
+        assert!(login_name(&"n".repeat(MAX_LOGIN_NAME)).is_some());
+        assert!(login_name(&"n".repeat(MAX_LOGIN_NAME + 1)).is_none());
+    }
+
+    /// What one channel's queue stays within in these tests.
+    const CHANNEL_QUEUE_LIMIT: usize = 2 * CHANNEL_WINDOW as usize;
+    const INITIAL: usize = INITIAL_WINDOW as usize;
+
     /// Window grants recorded instead of sent.
     type Grants = Arc<Mutex<Vec<u32>>>;
     /// Merged input passed on from a drop, recorded (and held) instead of sent.
@@ -1601,8 +1983,10 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(live: bool) -> Self {
-            Self::of(Channels::default().new_window(live))
+        fn new() -> Self {
+            let channels = Channels::default();
+            let slot = channels.slot();
+            Self::of(channels.window_in(slot))
         }
 
         fn of(window: SharedWindow) -> Self {
@@ -1632,7 +2016,7 @@ mod tests {
         /// What `data` passes on now; panics when it is dropped or refused.
         fn pass(&self, data: &[u8]) -> Vec<Bytes> {
             match self.receive(data) {
-                Received::Input(outgoing) => outgoing.into_iter().map(|(_, d)| d).collect(),
+                Received::Input(message) => message.into_iter().map(|(_, d)| d).collect(),
                 Received::Dropped => panic!("dropped"),
                 Received::Refused(refused) => panic!("refused: {refused:?}"),
             }
@@ -1645,17 +2029,46 @@ mod tests {
             passed.remove(0)
         }
 
+        /// The channel's window is `window`, all of it accounted for.
+        fn check_window(&self, window: usize) {
+            let state = self.state();
+            let parts = usize::try_from(state.remaining).unwrap()
+                + state.to_return as usize
+                + state.queued_bytes;
+            assert_eq!((state.window(), parts), (window, window));
+        }
+
+        /// Sends what the client may, up to `most` bytes, in full-sized
+        /// messages.
+        fn send(&self, most: usize) -> Vec<Bytes> {
+            let len = most.min(usize::try_from(self.state().remaining).unwrap());
+            vec![0; len]
+                .chunks(32 * 1024)
+                .flat_map(|piece| self.pass(piece))
+                .collect()
+        }
+
+        /// A target that takes all it is sent, for `rounds` windows' worth.
+        fn stream(&self, rounds: usize) {
+            for _ in 0..rounds {
+                let sent = self.send(usize::MAX);
+                assert!(!sent.is_empty(), "the client is stuck with no window");
+                drop(sent);
+            }
+        }
+
         fn state(&self) -> std::sync::MutexGuard<'_, WindowState> {
             lock(&self.window)
         }
     }
 
     /// Window comes back only once the input is dropped (taken by the
-    /// target), and in batches of half the window.
+    /// target), and in batches of half the window; the window doubles when
+    /// there is room.
     #[test]
     fn window_is_given_back_once_the_input_is_taken() {
-        let f = Fixture::new(true);
-        let half = vec![0; WINDOW_RETURN_BATCH as usize];
+        let f = Fixture::new();
+        let half = vec![0; INITIAL / 2];
         let first = f.one(&half);
         let second = f.one(&half);
         assert!(f.grants.lock().unwrap().is_empty(), "nothing taken yet");
@@ -1671,22 +2084,29 @@ mod tests {
             "a copy is still queued"
         );
         drop(copy);
-        assert_eq!(*f.grants.lock().unwrap(), [WINDOW_RETURN_BATCH]);
+        assert_eq!(
+            *f.grants.lock().unwrap(),
+            [INITIAL_WINDOW / 2 + INITIAL_WINDOW]
+        );
         drop(second);
-        assert_eq!(f.grants.lock().unwrap().len(), 2);
-        assert_eq!(f.state().remaining, u64::from(CHANNEL_WINDOW));
+        assert_eq!(
+            f.grants.lock().unwrap().len(),
+            1,
+            "half of the doubled window has not collected yet"
+        );
+        f.check_window(2 * INITIAL);
     }
 
     /// Empty data, data for a channel that is gone, and data for a channel
     /// the target closed are dropped without using any window or queue.
     #[test]
     fn empty_input_and_input_for_a_closed_channel_are_dropped() {
-        let f = Fixture::new(true);
+        let f = Fixture::new();
         assert!(matches!(f.receive(b""), Received::Dropped));
-        assert_eq!(f.state().queued_cost, 0);
+        assert_eq!(f.state().queued_cost(), 0);
         f.state().retire();
         assert!(matches!(f.receive(b"data"), Received::Dropped));
-        assert_eq!(f.state().remaining, u64::from(CHANNEL_WINDOW));
+        assert_eq!(f.state().remaining, u64::from(INITIAL_WINDOW));
         assert!(matches!(
             receive_input(None, b"data", None, || f.sink()),
             Received::Dropped
@@ -1698,7 +2118,7 @@ mod tests {
     /// goes on in order, and the client, within its window, is never refused.
     #[test]
     fn small_messages_past_the_limit_are_merged_and_passed_on_in_order() {
-        let f = Fixture::new(true);
+        let f = Fixture::new();
         let sent: Vec<u8> = (0..MAX_QUEUED_MESSAGES + 5_000)
             .map(|i| i.to_le_bytes()[0])
             .collect();
@@ -1709,7 +2129,8 @@ mod tests {
         assert_eq!(queued.len(), MAX_QUEUED_MESSAGES);
         assert!(f.forwarded.lock().unwrap().is_empty(), "nothing taken yet");
         assert!(
-            f.state().queued_cost <= sent.len() + (MAX_QUEUED_MESSAGES + 1) * QUEUED_MESSAGE_COST
+            f.state().queued_cost()
+                <= sent.len() + (MAX_QUEUED_MESSAGES + 1) * QUEUED_MESSAGE_COST + MERGED_PIECE_STEP
         );
 
         let mut arrived: Vec<u8> = queued.iter().flat_map(|d| d.to_vec()).collect();
@@ -1728,36 +2149,151 @@ mod tests {
         assert_eq!(rest.len(), 1);
         assert_eq!(&rest[0].1[..], b"later");
         drop(rest);
-        assert_eq!(f.state().queued_cost, 0);
+        assert_eq!(f.state().queued_cost(), 0);
         assert_eq!(f.state().queued_messages, 0);
     }
 
-    /// Requests are charged by their size while they wait for the target (not
-    /// yet opened, or input queued ahead of them); on a live channel with
-    /// nothing queued they pass and are not counted.
+    /// Requests are charged by their size until they reach the target (or are
+    /// dropped), against their channel's limit and the connection's.
     #[test]
     fn requests_are_charged_by_size_while_they_wait() {
         let inputs = ChannelInputs::default();
+        let half = REQUEST_QUEUE_LIMIT / 2 - REQUEST_COST;
+        let mut waiting = Vec::new();
+        let full = u32::try_from(CONNECTION_REQUEST_LIMIT / REQUEST_QUEUE_LIMIT).unwrap();
+        for channel in 0..full {
+            assert!(inputs.opened(channel));
+            let f = Fixture::of(inputs.get(channel).unwrap());
+            waiting.push(f.state().request(half).unwrap());
+            waiting.push(f.state().request(half).unwrap());
+            assert!(f.state().request(0).is_none(), "past the channel's limit");
+        }
+        assert!(inputs.opened(full));
+        let last = Fixture::of(inputs.get(full).unwrap());
+        assert!(
+            last.state().request(0).is_none(),
+            "past the connection's limit"
+        );
+        // Closing a channel frees nothing while its requests still wait.
+        inputs.close(0);
+        assert!(last.state().request(0).is_none());
+        waiting.truncate(waiting.len() - 1);
+        assert!(last.state().request(0).is_some(), "one reached the target");
+        drop(waiting);
+        assert_eq!(inputs.budgets().1.used(), 0);
+    }
+
+    /// A channel whose target keeps up gets the whole of [`CHANNEL_WINDOW`],
+    /// and no more; every byte of window is accounted for on the way.
+    #[test]
+    fn a_window_grows_to_its_limit() {
+        let f = Fixture::new();
+        f.stream(20);
+        f.check_window(CHANNEL_WINDOW as usize);
+        let queued = f.send(usize::MAX);
+        assert!(queued.len() <= MAX_QUEUED_MESSAGES + 1);
+        f.check_window(CHANNEL_WINDOW as usize);
+    }
+
+    /// Channels that all send as much as they can never get more than the pool
+    /// between them, end up with equal windows, and a channel that comes when
+    /// they hold all they can still gets its part, at the others' expense.
+    #[test]
+    fn busy_channels_share_the_pool() {
+        let inputs = ChannelInputs::default();
+        let pool = inputs.budgets().0;
+        let max = u32::try_from(MAX_CHANNELS_PER_CONNECTION).unwrap();
+        let mut busy = Vec::new();
+        for channel in 0..max {
+            assert!(inputs.opened(channel));
+            busy.push(Fixture::of(inputs.get(channel).unwrap()));
+            for f in &busy {
+                f.stream(1);
+                assert!(pool.used() <= CONNECTION_WINDOW_POOL);
+            }
+        }
+        // They send in a different order each time, as real ones would.
+        for round in 0..50 {
+            for turn in 0..busy.len() {
+                busy[turn * (2 * round + 1) % busy.len()].stream(1);
+            }
+        }
+        let part = CONNECTION_WINDOW_POOL / (MAX_CHANNELS_PER_CONNECTION + 1);
+        for f in &busy {
+            let window = f.state().window();
+            f.check_window(window);
+            let share = window - INITIAL;
+            assert!(
+                share > part * 9 / 10 && share < part * 11 / 10,
+                "a share of {share}, not about {part}"
+            );
+        }
+    }
+
+    /// With nothing left in the pool a channel works on at its first window,
+    /// whatever the size of what it sends, and grows once there is room.
+    #[test]
+    fn a_channel_never_stalls_without_the_pool() {
+        let inputs = ChannelInputs::default();
+        let pool = inputs.budgets().0;
+        let all = pool.take(CONNECTION_WINDOW_POOL).unwrap();
         assert!(inputs.opened(1));
         let f = Fixture::of(inputs.get(1).unwrap());
-        let half = REQUEST_QUEUE_LIMIT / 2 - QUEUED_MESSAGE_COST;
-        assert!(f.state().request(half));
-        assert!(f.state().request(half));
-        assert!(!f.state().request(1), "past the limit");
+        for size in [1, 100, 5_000, 32 * 1024] {
+            for _ in 0..3 * INITIAL / size {
+                assert!(!f.send(size).is_empty(), "stuck sending {size} bytes");
+            }
+            f.check_window(INITIAL);
+        }
+        drop(all);
+        f.stream(20);
+        f.check_window(CHANNEL_WINDOW as usize);
+    }
 
-        inputs.live(1);
-        assert!(
-            f.state().request(REQUEST_QUEUE_LIMIT),
-            "replayed: passed on"
-        );
-        assert_eq!(f.state().request_cost, 0);
-
-        let queued = f.one(b"data");
-        assert!(f.state().request(half));
-        assert!(f.state().request(half));
-        assert!(!f.state().request(1), "behind queued input");
-        drop(queued);
-        assert!(f.state().request(half), "the queue drained");
+    /// A channel's share of the pool goes back, once, however the channel
+    /// ends: at once for what it has not sent, and as it is taken for what is
+    /// queued.
+    #[test]
+    fn a_share_comes_back_however_the_channel_ends() {
+        type End = fn(&ChannelInputs);
+        let ends: [(&str, End); 5] = [
+            ("the client closes", |i| i.close(1)),
+            ("the target closes", |i| i.target_closed(1)),
+            ("the target, then the client", |i| {
+                i.target_closed(1);
+                i.close(1);
+            }),
+            ("the number is reused", |i| assert!(i.opened(1))),
+            ("the client disconnects", |i| {
+                *i.channels() = Channels::default();
+            }),
+        ];
+        for by_warpgate in [false, true] {
+            for (end, finish) in ends {
+                let inputs = ChannelInputs::default();
+                let pool = inputs.budgets().0;
+                if by_warpgate {
+                    assert!(target_open(&inputs, 1));
+                } else {
+                    assert!(inputs.opened(1));
+                }
+                let f = Fixture::of(inputs.get(1).unwrap());
+                f.stream(20);
+                let share = CHANNEL_WINDOW as usize - INITIAL;
+                assert_eq!(pool.used(), share);
+                let mut queued = f.send(CHANNEL_WINDOW as usize / 2);
+                drop(f);
+                finish(&inputs);
+                if end != "the client disconnects" {
+                    let left = CHANNEL_WINDOW as usize / 2 - INITIAL;
+                    assert_eq!(pool.used(), left, "{end}: only what is queued");
+                    queued.truncate(queued.len() / 2);
+                    assert!(pool.used() < left, "{end}: half of it was taken");
+                }
+                drop(queued);
+                assert_eq!(pool.used(), 0, "{end}");
+            }
+        }
     }
 
     /// Input still queued for a closed channel gives nothing back, not even to
@@ -1767,15 +2303,19 @@ mod tests {
         let inputs = ChannelInputs::default();
         assert!(inputs.opened(1));
         let old_channel = Fixture::of(inputs.get(1).unwrap());
-        let old = old_channel.one(&vec![0; CHANNEL_WINDOW as usize]);
+        let old = old_channel.one(&vec![0; INITIAL]);
         inputs.close(1);
         assert!(inputs.opened(1));
         let reused_channel = Fixture::of(inputs.get(1).unwrap());
-        let reused = reused_channel.one(&vec![0; CHANNEL_WINDOW as usize]);
+        let reused = reused_channel.one(&vec![0; INITIAL]);
         drop(old);
         assert!(old_channel.grants.lock().unwrap().is_empty());
         drop(reused);
-        assert_eq!(*reused_channel.grants.lock().unwrap(), [CHANNEL_WINDOW]);
+        assert_eq!(
+            *reused_channel.grants.lock().unwrap(),
+            [2 * INITIAL_WINDOW],
+            "its own window, doubled"
+        );
 
         // A reused number without a close in between (the client's close
         // raced the open) retires the old state as well.
@@ -1784,7 +2324,7 @@ mod tests {
         drop(first);
         assert_eq!(
             lock(&inputs.get(1).unwrap()).remaining,
-            u64::from(CHANNEL_WINDOW)
+            u64::from(INITIAL_WINDOW)
         );
     }
 
@@ -1798,7 +2338,6 @@ mod tests {
         assert!(inputs.get(1).is_none(), "input after the target's close");
         inputs.close(1);
         inputs.target_closed(1);
-        inputs.live(1);
         let channels = inputs.channels();
         assert!(channels.open.is_empty() && channels.gone.is_empty());
     }
@@ -1835,14 +2374,14 @@ mod tests {
         let inputs = ChannelInputs::default();
         assert!(inputs.opened(1));
         let f = Fixture::of(inputs.get(1).unwrap());
-        let queued = f.one(&vec![0; CHANNEL_WINDOW as usize]);
+        let queued = f.one(&vec![0; INITIAL]);
         inputs.target_closed(1);
         drop(queued);
-        assert_eq!(*f.grants.lock().unwrap(), [CHANNEL_WINDOW]);
+        assert_eq!(*f.grants.lock().unwrap(), [INITIAL_WINDOW]);
 
         assert!(inputs.opened(2));
         let g = Fixture::of(inputs.get(2).unwrap());
-        let queued = g.one(&vec![0; CHANNEL_WINDOW as usize]);
+        let queued = g.one(&vec![0; INITIAL]);
         inputs.target_closed(2);
         inputs.close(2);
         drop(queued);
@@ -1855,7 +2394,7 @@ mod tests {
     /// [`CHANNEL_QUEUE_LIMIT`]: the channel is refused first.
     #[test]
     fn switching_streams_while_merging_stays_within_the_limit() {
-        let f = Fixture::new(true);
+        let f = Fixture::new();
         let mut queued: Vec<Bytes> = (0..MAX_QUEUED_MESSAGES)
             .flat_map(|_| f.pass(b"q"))
             .collect();
@@ -1863,7 +2402,7 @@ mod tests {
         for i in 0..20_000_u32 {
             let ext = (i % 2 == 1).then_some(1);
             match receive_input(Some(&f.window), b"x", ext, || f.sink()) {
-                Received::Input(outgoing) => queued.extend(outgoing.into_iter().map(|(_, d)| d)),
+                Received::Input(message) => queued.extend(message.map(|(_, d)| d)),
                 Received::Refused(Refused::QueueFull) => {
                     refused = true;
                     break;
@@ -1871,7 +2410,7 @@ mod tests {
                 Received::Refused(other) => unreachable!("refused: {other:?}"),
                 Received::Dropped => unreachable!("dropped"),
             }
-            let cost = f.state().queued_cost;
+            let cost = f.state().queued_cost();
             assert!(
                 cost <= CHANNEL_QUEUE_LIMIT,
                 "queued cost {cost} past the limit after {i} switches"
@@ -1879,6 +2418,78 @@ mod tests {
         }
         assert!(refused, "the channel is refused once it reaches the limit");
         drop(queued);
+    }
+
+    /// Input merged in many pieces for a session that is gone is dropped
+    /// without going one call deeper for each piece.
+    #[test]
+    fn merged_input_for_a_session_that_is_gone_is_dropped_flat() {
+        fn gone() -> Sink {
+            Sink {
+                grant: Arc::new(|_| ()),
+                forward: Arc::new(|ext, data| {
+                    let (reply, _) = oneshot::channel();
+                    let channel = ServerChannelId(channel_id(1));
+                    Some(ServerHandlerEvent::ExtendedData(
+                        channel,
+                        data,
+                        ext.unwrap_or_default(),
+                        reply,
+                    ))
+                }),
+            }
+        }
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let inputs = ChannelInputs::default();
+                assert!(inputs.opened(1));
+                let window = inputs.get(1).unwrap();
+                let mut queued = Vec::new();
+                for i in 0..MAX_QUEUED_MESSAGES + 1_000 {
+                    let ext = (i % 2 == 1).then_some(1);
+                    match receive_input(Some(&window), b"x", ext, gone) {
+                        Received::Input(message) => queued.extend(message),
+                        _ => panic!("refused"),
+                    }
+                }
+                assert_eq!(lock(&window).staged.len(), 1_000);
+                drop(queued);
+                assert_eq!(lock(&window).queued_cost(), 0);
+                assert_eq!(inputs.budgets().1.used(), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// What was needed for merged input goes once there is none, and what is
+    /// known of channels the target closed does not add up.
+    #[test]
+    fn nothing_is_kept_of_what_is_over() {
+        let f = Fixture::new();
+        let mut queued = Vec::new();
+        for i in 0..MAX_QUEUED_MESSAGES + 400 {
+            let ext = (i % 2 == 1).then_some(1);
+            match receive_input(Some(&f.window), b"x", ext, || f.sink()) {
+                Received::Input(message) => queued.extend(message),
+                _ => panic!("refused"),
+            }
+        }
+        while let Some((_, data)) = queued.pop() {
+            drop(data);
+            queued.append(&mut f.forwarded.lock().unwrap());
+        }
+        assert_eq!(f.state().staged.capacity(), 0);
+
+        let inputs = ChannelInputs::default();
+        for channel in 0..5_000 {
+            assert!(inputs.opened(channel));
+            inputs.target_closed(channel);
+            assert!(inputs.get(channel).is_none());
+        }
+        let known = inputs.channels().gone.len();
+        assert!(known <= 1_000, "{known} closed channels are still known");
     }
 
     /// The session's side of [`ServerHandler::pass_on`]: takes every event at
@@ -1891,6 +2502,7 @@ mod tests {
             while let Some(event) = events.recv().await {
                 match event {
                     ServerHandlerEvent::Data(_, data, reply)
+                    | ServerHandlerEvent::MergedData(_, data, reply)
                     | ServerHandlerEvent::ExtendedData(_, data, _, reply) => {
                         keep.lock().unwrap().push(data);
                         let _ = reply.send(());
@@ -1923,26 +2535,31 @@ mod tests {
             .flat_map(|_| f.pass(b"q"))
             .collect();
         let channel = channel_id(1);
-        while handler
+        let mut waiting = Vec::new();
+        while let Some(charge) = handler
             .admit_request(channel, "env", 1024, false)
             .await
             .unwrap()
-        {}
+        {
+            waiting.push(charge);
+        }
         for i in 0..20_000 {
             assert!(f.pass(b"x").is_empty(), "merged behind the queue");
             assert!(
-                !handler
+                handler
                     .admit_request(channel, "env", 1024, false)
                     .await
                     .unwrap()
+                    .is_none()
             );
-            let cost = f.state().queued_cost;
+            let cost = f.state().queued_cost();
             assert!(
                 cost <= CHANNEL_QUEUE_LIMIT,
                 "queued cost {cost} past the limit after {i} refused requests"
             );
         }
         assert!(held.lock().unwrap().is_empty(), "nothing passed on");
+        drop(waiting);
         drop(queued);
         let merged = std::mem::take(&mut *f.forwarded.lock().unwrap());
         assert_eq!(merged.len(), 1, "the merged bytes go on as one message");

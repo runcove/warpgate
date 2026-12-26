@@ -8,9 +8,9 @@ from (see `.cargo_vcs_info.json`): the published package ships none.
 
 `Cargo.toml` additionally sets `[lints.rust] warnings = { level = "allow", priority = 1 }`
 so this vendored path dependency's warnings don't surface in Warpgate's builds. Re-apply it by
-hand on re-vendor. It also declares the `test_window_grant` test target (the package sets
-`autotests = false`); re-add that by hand too. `warpgate.patch` covers `src/` and `tests/` only: the three tests below, one upstream test
-taken out, and the flow-control edit.
+hand on re-vendor. It also declares the `test_window_grant` and `test_closed_channels` test targets
+(the package sets `autotests = false`); re-add those by hand too. `warpgate.patch` covers `src/` and `tests/` only: the three tests below, one upstream test
+taken out, and the edits described further down.
 
 The dependency requirements are upstream's: 0.66.2 and later need the released `ssh-key` 0.7 and
 `ssh-encoding` 0.4, and the root lock resolves them next to the released `rsa` 0.10 and `pkcs1` 0.8.
@@ -19,8 +19,7 @@ The dependency requirements are upstream's: 0.66.2 and later need the released `
 
 russh fixes the stall in [russh#789][1] itself: `Encrypted::close_from_peer` sends
 `CHANNEL_CLOSE` and removes the channel with its pending data, and both `CHANNEL_CLOSE` handlers
-(`server/encrypted.rs`, `client/encrypted.rs`) call it. Outside test modules and the flow-control edit below,
-`src/` is upstream's.
+(`server/encrypted.rs`, `client/encrypted.rs`) call it. Outside test modules and the edits below, `src/` is upstream's.
 
 `warpgate.patch` carries three regression tests, so a re-vendor that loses the fix shows up red:
 
@@ -66,7 +65,53 @@ window back only once the target has taken the input. The edit:
   over a real connection and checks the client's window grows only by what
   `grant_window` gives (the `reads_receiver` guard).
 
+The client has the same, for what the server sends, so that Warpgate holds a
+target back until its output has gone to the user:
+
+- `client::Config::window_adjust_on_receipt` (default `true`, upstream's
+  behaviour), checked at `CHANNEL_DATA` / `CHANNEL_EXTENDED_DATA` in
+  `client/encrypted.rs` and in the `reads_receiver` arm in `client/mod.rs`. When
+  `false`, data still only passes within the window (`Encrypted::data_queued`).
+  Once nobody reads the `Channel` any more, its data is dropped and the window
+  given back as upstream does, so that the server is not left waiting.
+- `client::Handle::grant_window(channel, amount)`, through the client session's
+  priority queue, as the server's.
+- Test: `a_client_gives_the_server_window_back_only_when_granted` in
+  `tests/test_window_grant.rs`.
+
 Keep this edit until upstream offers a way to defer window adjustment.
+
+## Source: smaller write batches
+
+Upstream collects the packets of every message that is ready (up to 64 in the
+server, without a limit in the client) before it writes them to the socket, so
+a peer that stops reading leaves up to 2 MiB or more behind per connection.
+`CommonSession::write_batch_full` (`src/session.rs`, with
+`PacketWriter::queued_len` in `src/sshbuffer.rs`) ends a batch once 32 KiB are
+collected; the loops in `client/mod.rs` and `server/session.rs` check it.
+
+## Source: a channel's maximum packet size
+
+`Channel::max_packet_size` and `ChannelWriteHalf::max_packet_size`
+(`src/channels/mod.rs`) tell what the peer set. Upstream only gives
+`writable_packet_size`, which is smaller while the window is. Warpgate refuses
+channels with a very small one.
+
+## Source: closed channels are forgotten
+
+Upstream keeps the `ChannelRef` of every channel that this side closed first, in both roles, until
+the connection ends: the peer's own `CHANNEL_CLOSE` then finds no such channel and is ignored
+before it is taken out. `Session::forget_closed_channels` (`client/mod.rs`, `server/session.rs`)
+drops them at the top of the session loop, whether the peer answers or not.
+Test: `tests/test_closed_channels.rs`, one per role.
+
+## Source: what waits for a re-key
+
+In a re-key this side began, upstream handles the peer's messages until its `KEXINIT` arrives, up
+to twice the receive windows in bytes. The answers wait for the re-key's end, and an answer may be
+much longer than its request. `msg::cost_in_rekey`, used by `client/mod.rs` and `server/mod.rs`,
+counts each message that may be answered as at least a 4,096th of that limit.
+Test: `requests_are_limited_while_the_client_owes_its_kexinit` in `src/server/session.rs`.
 
 [1]: https://github.com/Eugeny/russh/issues/789
 [2]: https://github.com/Eugeny/russh/issues/806

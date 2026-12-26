@@ -175,6 +175,24 @@ const ALL_KEX_MESSAGES: &[u8] = &[
     NEWKEYS,
 ];
 
+/// Messages a peer may still send in a re-key we began, before it answers.
+/// Far more than are in flight on a slow line.
+const MAX_MESSAGES_IN_REKEY: u64 = 4096;
+
+/// Warpgate: what a message that arrives in a re-key counts, of `limit`. Only
+/// the payload of channel data counts against the receive windows that the
+/// peer was granted. Other messages may be answered, and the answers wait for
+/// the re-key's end, so each counts as a part of the limit however short it is.
+pub(crate) fn cost_in_rekey(msg: u8, len: usize, limit: u64) -> u64 {
+    let header = match msg {
+        CHANNEL_DATA => 9,
+        CHANNEL_EXTENDED_DATA => 13,
+        CHANNEL_WINDOW_ADJUST => 0,
+        _ => return (len as u64).max(limit.div_ceil(MAX_MESSAGES_IN_REKEY)),
+    };
+    len.saturating_sub(header) as u64
+}
+
 pub(crate) fn is_kex_msg(msg: u8) -> bool {
     ALL_KEX_MESSAGES.contains(&msg)
 }
