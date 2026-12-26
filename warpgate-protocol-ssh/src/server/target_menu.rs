@@ -1,5 +1,6 @@
 use std::io::{self, Cursor};
 use std::ops::Deref;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
@@ -12,6 +13,8 @@ use ratatui::widgets::{
 };
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use termwiz::input::{InputEvent, InputParser, KeyCode, Modifiers};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::task::AbortOnDropHandle;
 use tui_input::{Input, InputRequest};
 use uuid::Uuid;
 use warpgate_common::eventhub::{EventSender, EventSubscription};
@@ -127,7 +130,9 @@ struct DrawState {
 
 #[derive(Debug)]
 pub enum MenuEvent {
-    Render(Bytes),
+    /// With its place among the [`FRAMES_UNREAD`], which it holds until the
+    /// client was sent it
+    Render(Bytes, OwnedSemaphorePermit),
     Selected(Uuid),
     Abort,
 }
@@ -137,9 +142,12 @@ pub struct TargetMenu<T: Clone> {
     filter_input: Input,
     list_state: ListState,
     input_parser: InputParser,
+    /// Bytes given to the parser since it last made out a key
+    unfinished_input: usize,
     username: String,
     terminal: MenuTerminal,
-    last_area: Rect,
+    /// The terminal's, for which the last frame was drawn
+    last_size: Size,
     terminal_width: u16,
     terminal_height: u16,
 }
@@ -154,6 +162,100 @@ pub enum MenuInputResult<T: Clone> {
     Redraw,
     Selected(T),
     Abort,
+}
+
+/// The menu keeps two copies of the screen it draws, so it draws no more than
+/// this of a larger one.
+const MAX_MENU_COLS: u16 = 240;
+const MAX_MENU_ROWS: u16 = 80;
+
+/// Longer than any target's name.
+const MAX_FILTER_LENGTH: usize = 256;
+
+/// The most input that is kept of one message for the menu, or for another
+/// question on the screen: a person's keys come one or a few at a time.
+pub const MAX_MENU_INPUT: usize = 256;
+
+/// The most the input parser may hold for a key it has not made out yet.
+const MAX_UNFINISHED_INPUT: usize = 4 * MAX_MENU_INPUT;
+
+/// Frames that wait for a client to read them, whichever of the session's menus
+/// drew them.
+const FRAMES_UNREAD: usize = 2;
+
+pub fn places_for_frames() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(FRAMES_UNREAD))
+}
+
+const CTRL_C: &[u8] = b"\x03";
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// The menu on the client's terminals. It ends when this is dropped, not by
+/// itself: it can send events, so the ones it waits for never run out.
+pub struct ShownMenu {
+    _task: AbortOnDropHandle<()>,
+    keys: Keys,
+}
+
+impl ShownMenu {
+    /// The keys for the menu in one message of the client's input.
+    pub fn keys(&mut self, input: &[u8]) -> Bytes {
+        self.keys.of(input)
+    }
+
+    #[cfg(test)]
+    pub fn task(&self) -> tokio::task::AbortHandle {
+        self._task.abort_handle()
+    }
+}
+
+/// Takes out of the input what is no key of the menu: other than ASCII, and
+/// pastes, which the input parser would collect without a limit and which must
+/// not choose a target with the line ends in them.
+#[derive(Default)]
+struct Keys {
+    in_paste: bool,
+    /// Bytes of the paste's start, or of its end, that have come so far
+    matched: usize,
+}
+
+impl Keys {
+    fn of(&mut self, input: &[u8]) -> Bytes {
+        if input == CTRL_C {
+            *self = Self::default();
+            return Bytes::from_static(CTRL_C);
+        }
+        let mut keys = vec![];
+        for &byte in input {
+            let mark = if self.in_paste {
+                PASTE_END
+            } else {
+                PASTE_START
+            };
+            if mark.get(self.matched) == Some(&byte) {
+                self.matched += 1;
+                if self.matched == mark.len() {
+                    *self = Self {
+                        in_paste: !self.in_paste,
+                        matched: 0,
+                    };
+                }
+                continue;
+            }
+            // It was another key. Only the first byte of a mark is an ESC, so
+            // that is the only place where one can begin anew.
+            if !self.in_paste {
+                keys.extend(mark.iter().take(self.matched));
+            }
+            self.matched = usize::from(mark.first() == Some(&byte));
+            if self.matched == 0 && !self.in_paste && byte.is_ascii() {
+                keys.push(byte);
+            }
+        }
+        keys.truncate(MAX_MENU_INPUT);
+        Bytes::from(keys)
+    }
 }
 
 impl<T: Clone> TargetMenu<T> {
@@ -177,9 +279,10 @@ impl<T: Clone> TargetMenu<T> {
             filter_input: Input::default(),
             list_state,
             input_parser: InputParser::new(),
+            unfinished_input: 0,
             username,
             terminal,
-            last_area: Rect::default(),
+            last_size: Size::default(),
             terminal_width,
             terminal_height,
         })
@@ -195,6 +298,15 @@ impl<T: Clone> TargetMenu<T> {
         let mut events = vec![];
         self.input_parser
             .parse(data, |event| events.push(event), true);
+        self.unfinished_input = if events.is_empty() {
+            self.unfinished_input.saturating_add(data.len())
+        } else {
+            0
+        };
+        if self.unfinished_input > MAX_UNFINISHED_INPUT {
+            self.input_parser = InputParser::new();
+            self.unfinished_input = 0;
+        }
         for event in events {
             let InputEvent::Key(key_event) = event else {
                 continue;
@@ -243,7 +355,10 @@ impl<T: Clone> TargetMenu<T> {
                 (KeyCode::Char('c'), modifiers) if modifiers.contains(Modifiers::CTRL) => {
                     return Some(MenuInputResult::Abort);
                 }
-                (KeyCode::Char(ch), Modifiers::NONE) if ch.is_ascii_graphic() || ch == ' ' => {
+                (KeyCode::Char(ch), Modifiers::NONE)
+                    if (ch.is_ascii_graphic() || ch == ' ')
+                        && self.filter_input.value().len() < MAX_FILTER_LENGTH =>
+                {
                     self.filter_input.handle(InputRequest::InsertChar(ch));
                     self.list_state.select(Some(0));
                     redraw = true;
@@ -293,12 +408,15 @@ impl<T: Clone> TargetMenu<T> {
     fn render_frame(&mut self, visible_indices: &[usize]) -> Result<String, WarpgateError> {
         let mut draw_state = self.build_draw_state(visible_indices);
 
-        let area = Rect::new(0, 0, self.terminal_width, self.terminal_height);
+        let area = Rect::new(0, 0, self.terminal_width.min(MAX_MENU_COLS), self.rows());
+        let terminal_size = Size::new(self.terminal_width, self.terminal_height);
 
-        if area != self.last_area {
+        if terminal_size != self.last_size {
             self.terminal.backend_mut().set_size(area.as_size());
+            // All of it, also where a larger terminal has no menu
+            self.terminal.backend_mut().clear()?;
             self.terminal.resize(area)?;
-            self.last_area = area;
+            self.last_size = terminal_size;
         }
 
         self.terminal.draw(|frame| {
@@ -396,7 +514,11 @@ impl<T: Clone> TargetMenu<T> {
     }
 
     fn page_size(&self) -> usize {
-        self.terminal_height.saturating_sub(HEADER_HEIGHT).max(1) as usize
+        self.rows().saturating_sub(HEADER_HEIGHT).max(1) as usize
+    }
+
+    fn rows(&self) -> u16 {
+        self.terminal_height.min(MAX_MENU_ROWS)
     }
 
     fn move_up(&mut self) {
@@ -470,18 +592,18 @@ pub fn spawn_target_menu_loop(
     entries: Vec<(Target, TargetSSHOptions)>,
     mut subscription: EventSubscription<Event>,
     sender: EventSender<Event>,
-    terminal_width: u16,
-    terminal_height: u16,
-) -> anyhow::Result<()> {
+    screen: (u16, u16),
+    unread: Arc<Semaphore>,
+) -> anyhow::Result<ShownMenu> {
     let name = format!("SSH {id} target menu loop");
-    tokio::task::Builder::new().name(&name).spawn(async move {
+    let task = tokio::task::Builder::new().name(&name).spawn(async move {
         if let Err(error) = run_target_menu_loop(
             entries,
             username,
             &mut subscription,
             &sender,
-            terminal_width,
-            terminal_height,
+            screen,
+            &unread,
         )
         .await
         {
@@ -490,7 +612,20 @@ pub fn spawn_target_menu_loop(
         }
     })?;
 
-    Ok(())
+    Ok(ShownMenu {
+        _task: AbortOnDropHandle::new(task),
+        keys: Keys::default(),
+    })
+}
+
+/// A frame to send, once the client has taken the ones before.
+async fn frame(output: String, unread: &Arc<Semaphore>) -> Result<MenuEvent, WarpgateError> {
+    let place = unread
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| WarpgateError::InconsistentState("The menu has ended".into()))?;
+    Ok(MenuEvent::Render(Bytes::from(output), place))
 }
 
 async fn run_target_menu_loop(
@@ -498,8 +633,8 @@ async fn run_target_menu_loop(
     username: String,
     subscription: &mut EventSubscription<Event>,
     sender: &EventSender<Event>,
-    terminal_width: u16,
-    terminal_height: u16,
+    (terminal_width, terminal_height): (u16, u16),
+    unread: &Arc<Semaphore>,
 ) -> Result<(), WarpgateError> {
     let mut menu = TargetMenu::new(
         entries
@@ -516,7 +651,7 @@ async fn run_target_menu_loop(
     )?;
 
     if sender
-        .send_once(Event::Menu(MenuEvent::Render(Bytes::from(menu.render()?))))
+        .send_once(Event::Menu(frame(menu.render()?, unread).await?))
         .await
         .is_err()
     {
@@ -529,7 +664,7 @@ async fn run_target_menu_loop(
                 menu.terminal_width = new_width;
                 menu.terminal_height = new_height;
                 if sender
-                    .send_once(Event::Menu(MenuEvent::Render(Bytes::from(menu.render()?))))
+                    .send_once(Event::Menu(frame(menu.render()?, unread).await?))
                     .await
                     .is_err()
                 {
@@ -539,9 +674,7 @@ async fn run_target_menu_loop(
             Event::ConsoleInput(data) => {
                 let action = match menu.handle_input(&data) {
                     None => None,
-                    Some(MenuInputResult::Redraw) => {
-                        Some(MenuEvent::Render(Bytes::from(menu.render()?)))
-                    }
+                    Some(MenuInputResult::Redraw) => Some(frame(menu.render()?, unread).await?),
                     Some(MenuInputResult::Abort) => Some(MenuEvent::Abort),
                     Some(MenuInputResult::Selected((target, _options))) => {
                         Some(MenuEvent::Selected(target.id))
@@ -553,7 +686,7 @@ async fn run_target_menu_loop(
                 if terminal {
                     // restore terminal state
                     if sender
-                        .send_once(Event::Menu(MenuEvent::Render(Bytes::from(menu.cleanup()?))))
+                        .send_once(Event::Menu(frame(menu.cleanup()?, unread).await?))
                         .await
                         .is_err()
                     {
@@ -587,6 +720,11 @@ async fn run_target_menu_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+    use warpgate_common::eventhub::EventHub;
+
     use super::*;
 
     fn make_menu() -> TargetMenu<u32> {
@@ -636,6 +774,82 @@ mod tests {
         // Enter selects the second entry
         let result = menu.handle_input(b"\r");
         assert!(matches!(result, Some(MenuInputResult::Selected(2))));
+    }
+
+    /// The screen's size and the filter's length are the client's to choose, and
+    /// neither grows the menu.
+    #[test]
+    fn the_client_does_not_choose_what_the_menu_holds() {
+        let mut menu = make_menu();
+        menu.terminal_width = 1024;
+        menu.terminal_height = 512;
+        let out = menu.render().unwrap();
+        assert!(out.contains("alpha"), "a large screen still has the menu");
+        let drawn = menu.terminal.get_frame().area().area();
+        assert!(drawn <= u32::from(MAX_MENU_COLS) * u32::from(MAX_MENU_ROWS));
+        menu.terminal_height = 500;
+        let out = menu.render().unwrap();
+        assert!(
+            out.contains("alpha"),
+            "a terminal of a new size gets it all"
+        );
+
+        for _ in 0..100 {
+            menu.handle_input(&[b'a'; MAX_MENU_INPUT]);
+        }
+        assert_eq!(menu.filter_input.value().len(), MAX_FILTER_LENGTH);
+        menu.render().unwrap();
+        menu.handle_input(&[0x7f; MAX_FILTER_LENGTH]);
+        assert_eq!(menu.filter_input.value(), "", "it can be taken back");
+    }
+
+    /// A paste is no key, however it is cut into messages, and one that never
+    /// ends leaves Ctrl-C.
+    #[test]
+    fn pastes_are_not_keys() {
+        let input = b"a\x1b[200~x\r\xff\x1b[Ay\x1b\x1b[201~b\x1b[B\xc3\xa9c";
+        for size in 1..=input.len() {
+            let mut keys = Keys::default();
+            let got: Vec<u8> = input.chunks(size).flat_map(|part| keys.of(part)).collect();
+            assert_eq!(got, b"ab\x1b[Bc", "in parts of {size}");
+        }
+        let mut keys = Keys::default();
+        assert_eq!(keys.of(&[b'a'; 10_000]).len(), MAX_MENU_INPUT);
+        assert!(keys.of(b"\x1b[200~\r\r").is_empty());
+        assert_eq!(keys.of(CTRL_C), CTRL_C);
+        assert_eq!(keys.of(b"a"), &b"a"[..]);
+    }
+
+    /// A client that reads nothing does not make frames pile up for it.
+    #[tokio::test]
+    async fn frames_wait_for_the_client() {
+        let (hub, sender) = EventHub::setup(64);
+        let mut frames = hub.subscribe(|e| matches!(e, Event::Menu(_))).await;
+        let input = hub.subscribe(|e| matches!(e, Event::MenuRedraw(..))).await;
+        let id = UserSessionId(uuid::Uuid::new_v4());
+        let places = places_for_frames();
+        let _menu = spawn_target_menu_loop(
+            id,
+            "user".into(),
+            vec![],
+            input,
+            sender.clone(),
+            (80, 24),
+            places,
+        )
+        .unwrap();
+        for width in 100..110 {
+            let redraw = Event::MenuRedraw(width, 24);
+            assert!(sender.try_send_once(redraw).await.is_ok());
+        }
+        let mut unread = vec![];
+        while let Ok(frame) = timeout(Duration::from_millis(300), frames.recv()).await {
+            unread.push(frame);
+        }
+        assert_eq!(unread.len(), FRAMES_UNREAD);
+        unread.clear();
+        let next = timeout(Duration::from_secs(10), frames.recv()).await;
+        assert!(next.is_ok(), "it goes on once they are read");
     }
 
     #[test]

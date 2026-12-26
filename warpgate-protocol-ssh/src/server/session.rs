@@ -18,7 +18,7 @@ use russh::{ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Sig};
 use termcolor::Color;
 use time::OffsetDateTime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::{Mutex, broadcast, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::*;
 use url::Url;
@@ -64,7 +64,9 @@ use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
 use crate::server::get_allowed_auth_methods;
 use crate::server::service_output::{VisualConnectionChainItem, paint_fg};
-use crate::server::target_menu::{MenuEvent, spawn_target_menu_loop};
+use crate::server::target_menu::{
+    MAX_MENU_INPUT, MenuEvent, ShownMenu, places_for_frames, spawn_target_menu_loop,
+};
 use crate::{
     ChannelOperation, ConnectionError, DirectTCPIPParams, PtyRequest, RCCommand, RCCommandReply,
     RCEvent, RCState, RemoteClient, ResolvedSshChainHost, ServerChannelId, SshClientError,
@@ -354,6 +356,10 @@ pub struct ServerSession {
     services: Services,
     server_handle: Arc<Mutex<WarpgateServerHandle>>,
     target: TargetSelection,
+    /// The menu to choose a target from. It lasts as long as a terminal shows
+    /// it, and no longer than the session.
+    menu: Option<ShownMenu>,
+    menu_frames: Arc<Semaphore>,
     /// The child session minted by `start_target_session`. Recordings key on
     /// it; recordings requested before it exists (the target-selection menu,
     /// or an exec/subsystem dispatched through an approval gate) are held in
@@ -2142,6 +2148,8 @@ mod tests {
                 services: services.clone(),
                 server_handle,
                 target: TargetSelection::None,
+                menu: None,
+                menu_frames: places_for_frames(),
                 target_session_id: None,
                 pending_recordings: vec![],
                 held_input: vec![],
@@ -3819,6 +3827,92 @@ mod tests {
                 .await;
             }
 
+            /// The menu lasts as long as a terminal shows it: not past the last
+            /// one's end, nor past the session's. There is only ever one.
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn the_target_menu_ends_with_its_terminals_and_with_the_session() {
+                let ended = async |menu: &tokio::task::AbortHandle| {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while !menu.is_finished() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("the menu goes on")
+                };
+                let running = |r: &Recorded| {
+                    let menu = r.s.session.menu.as_ref().expect("a menu").task();
+                    assert!(!menu.is_finished());
+                    menu
+                };
+
+                let mut r = gated_shell(false).await;
+                r.s.session.target = TargetSelection::Menu;
+                r.s.session.user_info = Some(r.s.user.clone());
+                // A close is only taken from an attached client, and waits for the
+                // target connection.
+                let _client = attach_client(&mut r.s.session).await;
+                let mut sent =
+                    std::mem::replace(&mut r.sent, tokio::sync::mpsc::unbounded_channel().1);
+                tokio::spawn(async move {
+                    while let Some((_, reply)) = sent.recv().await {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                });
+                let first = r.channel;
+                let other = open_session_channel(&mut r.s.session, 2);
+                let second = r.s.session.map_channel(other).unwrap();
+                for id in [first, second] {
+                    r.s.session.channels.get_mut(&id).unwrap().mark_pty();
+                }
+
+                r.s.session
+                    .start_target_selection_menu(first)
+                    .await
+                    .unwrap();
+                let replaced = running(&r);
+                r.s.session
+                    .start_target_selection_menu(second)
+                    .await
+                    .unwrap();
+                ended(&replaced).await;
+
+                // A selection ends the menu that is there by then, and what a
+                // menu still sent counts for nothing once it is over.
+                let menu = running(&r);
+                let selected = Event::Menu(MenuEvent::Selected(Uuid::new_v4()));
+                r.s.session.handle_event(selected).await.unwrap();
+                ended(&menu).await;
+                let before = r.s.session.channel_writer.written().len();
+                let abort = Event::Menu(MenuEvent::Abort);
+                r.s.session.handle_event(abort).await.unwrap();
+                assert_eq!(r.s.session.channel_writer.written().len(), before);
+
+                r.s.session
+                    .start_target_selection_menu(second)
+                    .await
+                    .unwrap();
+                let menu = running(&r);
+                r.s.session._channel_close(r.ch).await.unwrap();
+                running(&r);
+                r.s.session._channel_close(other).await.unwrap();
+                ended(&menu).await;
+
+                let mut r = gated_shell(false).await;
+                r.s.session.target = TargetSelection::Menu;
+                r.s.session.user_info = Some(r.s.user.clone());
+                r.s.session
+                    .start_target_selection_menu(r.channel)
+                    .await
+                    .unwrap();
+                let menu = running(&r);
+                drop(r);
+                ended(&menu).await;
+            }
+
             /// A recording that waits for the target selection menu starts with the
             /// whole command, and the menu's keystrokes are not in it.
             #[cfg(target_os = "linux")]
@@ -5308,6 +5402,8 @@ impl ServerSession {
             services: services.clone(),
             server_handle,
             target: TargetSelection::None,
+            menu: None,
+            menu_frames: places_for_frames(),
             target_session_id: None,
             pending_recordings: vec![],
             held_input: vec![],
@@ -5850,15 +5946,27 @@ impl ServerSession {
     }
 
     pub fn emit_pty_output(&self, data: &[u8]) -> Result<()> {
+        self.emit_pty_output_from(data, None)
+    }
+
+    /// `place` is held until every terminal was sent `data`.
+    fn emit_pty_output_from(
+        &self,
+        data: &[u8],
+        mut place: Option<OwnedSemaphorePermit>,
+    ) -> Result<()> {
         let channels = self
             .channels
             .values()
             .filter(|c| c.has_pty())
             .filter_map(Channel::server_id)
             .collect::<Vec<_>>();
-        for channel in channels {
+        let last = channels.len().saturating_sub(1);
+        for (n, channel) in channels.into_iter().enumerate() {
+            // One queue, in order: the last one to be sent is enough.
+            let place = if n == last { place.take() } else { None };
             if let Some(session) = self.session_handle.clone() {
-                self.channel_writer.write(session, channel.0, data, None)?;
+                self.channel_writer.write(session, channel.0, data, place)?;
             }
         }
         Ok(())
@@ -6034,15 +6142,18 @@ impl ServerSession {
 
     async fn handle_menu_event(&mut self, action: MenuEvent) -> Result<()> {
         match action {
-            MenuEvent::Render(data) => {
-                self.emit_pty_output(&data)?;
+            MenuEvent::Render(data, place) => {
+                self.emit_pty_output_from(&data, Some(place))?;
             }
             MenuEvent::Abort => {
+                self.menu = None;
                 self.emit_service_message("Session closed")?;
                 self.request_disconnect();
                 self.disconnect_server().await;
             }
             MenuEvent::Selected(target_id) => {
+                // Also one that a newer terminal has just been given
+                self.menu = None;
                 // The proof stored when the login's auth state was accepted;
                 // absent for ticket sessions, which never reach the menu.
                 let identity =
@@ -6157,6 +6268,9 @@ impl ServerSession {
                         let _ = self.emit_pty_output(&frame);
                     }
                 }
+                // Not from a menu that is over: its last terminal has closed, or
+                // a target was selected in another one's.
+                Event::Menu(_) if self.menu.is_none() => (),
                 Event::Menu(action) => {
                     if let Err(err) = self.handle_menu_event(action).await {
                         error!(?err, "Menu loop action handler error");
@@ -6280,7 +6394,7 @@ impl ServerSession {
         Ok(())
     }
 
-    async fn start_target_selection_menu(&self, channel_id: Uuid) -> Result<()> {
+    async fn start_target_selection_menu(&mut self, channel_id: Uuid) -> Result<()> {
         let menu_event_subscription = self
             .hub
             .subscribe(|e| matches!(e, Event::MenuRedraw(_, _) | Event::ConsoleInput(_)))
@@ -6324,25 +6438,27 @@ impl ServerSession {
 
         authorized_targets.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
 
-        let (terminal_width, terminal_height) = self
+        let screen = self
             .channels
             .get(&channel_id)
             .and_then(|c| c.pty_size.as_ref())
             .map_or((220, 24), PtyRequest::screen_size);
 
-        spawn_target_menu_loop(
+        // Takes the place of the menu another terminal started: there is one,
+        // shown in all of them.
+        self.menu = Some(spawn_target_menu_loop(
             self.id,
             username.to_string(),
             authorized_targets,
             menu_event_subscription,
             self.event_sender.clone(),
-            terminal_width,
-            terminal_height,
-        )?;
+            screen,
+            self.menu_frames.clone(),
+        )?);
         Ok(())
     }
 
-    async fn maybe_start_target_selection_menu(&self, channel_id: Uuid) -> Result<()> {
+    async fn maybe_start_target_selection_menu(&mut self, channel_id: Uuid) -> Result<()> {
         if matches!(self.target, TargetSelection::Menu)
             && self.channels.get(&channel_id).is_some_and(Channel::has_pty)
         {
@@ -7770,13 +7886,19 @@ impl ServerSession {
         }
 
         if has_pty {
-            let _ = self
-                .event_sender
-                // A copy, not a clone: `data` holds its share of the
-                // channel's input budget until dropped, and an idle event
-                // subscriber must not keep that share.
-                .try_send_once(Event::ConsoleInput(Bytes::copy_from_slice(&data)))
-                .await;
+            // A copy, not a clone: `data` holds its share of the channel's input
+            // budget until dropped, and an idle event subscriber must not keep
+            // that share.
+            let keys = match &mut self.menu {
+                Some(menu) => menu.keys(&data),
+                None => Bytes::copy_from_slice(data.get(..MAX_MENU_INPUT).unwrap_or(&data)),
+            };
+            if !keys.is_empty() {
+                let _ = self
+                    .event_sender
+                    .try_send_once(Event::ConsoleInput(keys))
+                    .await;
+            }
 
             // While a host-key trust prompt is waiting for 'y'/'n', do not forward
             // PTY input to the target channel. Otherwise the prompt-reply byte is
@@ -9038,6 +9160,10 @@ impl ServerSession {
             return Ok(());
         };
         debug!(channel=%channel_id, "Closing channel");
+        let shows_menu = |c: &Channel| c.has_pty() && c.server_id() != Some(server_channel_id);
+        if !self.channels.values().any(shows_menu) {
+            self.menu = None;
+        }
         // A channel closed before its parked recording started has nothing to
         // record its held input: none of it goes to the target, and the parked
         // recording is dropped so none is started for it when the gate opens.
