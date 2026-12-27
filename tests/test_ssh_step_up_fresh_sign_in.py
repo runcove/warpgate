@@ -5,7 +5,12 @@ with a recent single sign-on. One that doesn't count must never leave the SSH
 client waiting for nothing.
 """
 
+import fcntl
+import os
+import pty
+import select
 import subprocess
+import termios
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -55,6 +60,7 @@ class Gateway:
         self.api = f"{self.url}/@warpgate/api"
         self.browser = requests.Session()
         self.browser.verify = False
+        self.keyboard, self.tty = pty.openpty()
         with admin_client(self.url) as api:
             self.user, self.target = _setup_pubkey_user(
                 api, ssh_port, open("ssh-keys/id_ed25519.pub").read().strip(), False
@@ -93,10 +99,21 @@ class Gateway:
             "echo",
             "in",
             stderr=subprocess.PIPE,
-            # Without a terminal of its own the client reads a prompt's answer
-            # from its stdin.
+            # A terminal of its own, where the client asks for "Enter": without
+            # one it answers every prompt at once with nothing.
             start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(self.tty, termios.TIOCSCTTY, 0),
+            pass_fds=(self.tty,),
         )
+
+    def press_enter_when_asked(self):
+        """Waits for the prompt on the client's terminal, then answers it."""
+        shown = b""
+        while b"Press Enter when done" not in shown:
+            ready, _, _ = select.select([self.keyboard], [], [], 30)
+            assert ready, shown
+            shown += os.read(self.keyboard, 4096)
+        os.write(self.keyboard, b"\n")
 
     def wait_for_request(self) -> str:
         """The pending SSH request's id, once the client waits on it."""
@@ -180,8 +197,7 @@ class TestStepUpFreshSignIn:
         assert gw.request(request_id).get("fresh_sign_in") is None
         assert gw.approve(request_id).status_code == 200
         if not auto_continue:
-            client.stdin.write(b"\r\n")  # "Press Enter when done"
-            client.stdin.flush()
+            gw.press_enter_when_asked()
 
         out, err = client.communicate(timeout=WAIT + 30)
         assert client.returncode != 0
