@@ -349,6 +349,22 @@ mod logout_tests {
         Ok("past the gate".into())
     }
 
+    /// The same gate as an API route has it (`endpoint_auth`): a session it
+    /// logs out is answered with an error, on which the session middleware
+    /// writes nothing back.
+    async fn step_up_gate_api<E: Endpoint + 'static>(
+        ep: Arc<E>,
+        req: Request,
+    ) -> poem::Result<String> {
+        let answer = step_up_gate(ep, req).await?;
+        if answer == "stepped up" {
+            return Err(poem::Error::from_status(
+                poem::http::StatusCode::UNAUTHORIZED,
+            ));
+        }
+        Ok(answer)
+    }
+
     /// The real logout endpoints behind the session middleware production
     /// uses.
     async fn app(db: DatabaseConnection, storage: SharedSessionStorage) -> impl Endpoint {
@@ -363,6 +379,7 @@ mod logout_tests {
             .at("/whoami", get(whoami))
             .at("/seed/sso-login", get(seed_sso_login))
             .at("/gated", get(gated).around(step_up_gate))
+            .at("/gated-api", get(gated).around(step_up_gate_api))
             .nest(
                 "/api",
                 OpenApiService::new(
@@ -634,5 +651,49 @@ mod logout_tests {
             stored.is_some_and(|entries| entries.contains_key(AFTER_GATE)),
             "the write after the gate was lost"
         );
+    }
+
+    /// The forced logout holds when the request it happens on is answered
+    /// with an error, as an API request is: the same cookie is signed in as
+    /// nobody afterwards, and the browser can sign in again with it.
+    #[tokio::test]
+    async fn step_up_on_an_api_request_signs_the_browser_out() {
+        let db = memory_db().await;
+        let storage = SharedSessionStorage::new(db.clone());
+        let services = services(db.clone()).await;
+        services.config.lock().await.store.step_up_interval = Some(StepUpIntervalConfig {
+            http: Some(Duration::from_secs(3600)),
+            ..Default::default()
+        });
+        let cli = TestClient::new(app_with(services, storage.clone()).await);
+        let login = log_in_as_alice(&cli).await;
+
+        let resp = cli
+            .get("/gated-api")
+            .header("cookie", &login.cookie)
+            .send()
+            .await;
+        resp.assert_status(poem::http::StatusCode::UNAUTHORIZED);
+
+        assert!(is_ended(&db, login.id).await, "the login was not ended");
+        let resp = cli
+            .get("/whoami")
+            .header("cookie", &login.cookie)
+            .send()
+            .await;
+        resp.assert_text("nobody").await;
+
+        let resp = cli
+            .get("/login")
+            .header("cookie", &login.cookie)
+            .send()
+            .await;
+        resp.assert_status_is_ok();
+        let resp = cli
+            .get("/whoami")
+            .header("cookie", &login.cookie)
+            .send()
+            .await;
+        resp.assert_text("alice").await;
     }
 }
