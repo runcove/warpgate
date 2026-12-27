@@ -573,6 +573,7 @@ mod tests {
     /// the viewer.
     #[cfg(target_os = "linux")]
     mod failing_mid_session {
+        use std::cell::RefCell;
         use std::sync::atomic::{AtomicU16, Ordering};
         use std::time::Duration;
 
@@ -589,7 +590,9 @@ mod tests {
             }
         }
 
-        /// The widths of the resizes the viewer was sent, in order.
+        /// The widths of the resizes the viewer was sent since the last call, in order.
+        /// A resize replaces an earlier one that is still waiting for the viewer, so a
+        /// test that wants every one asks after each event.
         async fn sent(session: &WebDesktopSession) -> Vec<u16> {
             session
                 .drain_buffer()
@@ -610,8 +613,10 @@ mod tests {
             for required in [true, false] {
                 let h = desktop_failing_mid_session(required).await;
                 let mut emitted = 0;
+                let mut received = Vec::new();
                 for n in 1..=1000 {
                     let result = emit(&h.session, Some(&h.recorder), resize(n), None).await;
+                    received.extend(sent(&h.session).await);
                     match result {
                         Ok(()) => emitted = n,
                         Err(error) if is_recording_failure(&error) => {
@@ -627,7 +632,7 @@ mod tests {
                 }
                 assert!(h.failures() > 0, "the recording never failed");
                 assert_eq!(
-                    sent(&h.session).await,
+                    received,
                     (1..=emitted).collect::<Vec<_>>(),
                     "only the events before the failed write were sent"
                 );
@@ -636,8 +641,8 @@ mod tests {
                         emit(&h.session, Some(&h.recorder), resize(n), None)
                             .await
                             .unwrap();
+                        assert_eq!(sent(&h.session).await, vec![n]);
                     }
-                    assert_eq!(sent(&h.session).await, vec![2000, 2001, 2002]);
                 }
                 h.assert_one_failure_line(required);
             }
@@ -659,13 +664,20 @@ mod tests {
                 logon_state: LogonState::logged_on(),
             };
             let fed = AtomicU16::new(0);
+            let received = RefCell::new(Vec::new());
             let feed = async {
                 for n in 1..=1000 {
                     if event_tx.send(resize(n)).await.is_err() {
                         return;
                     }
                     fed.store(n, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    // The next one only once the viewer has this one: the event whose
+                    // write failed never arrives, and the relay's end stops the wait.
+                    while received.borrow().last() != Some(&n) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let new = sent(&h.session).await;
+                        received.borrow_mut().extend(new);
+                    }
                 }
                 std::future::pending::<()>().await;
             };
@@ -678,13 +690,13 @@ mod tests {
                 matches!(&result, Err(error) if is_recording_failure(error)),
                 "{result:?}"
             );
-            let sent = sent(&h.session).await;
-            let fed = fed.load(Ordering::SeqCst);
-            assert!(
-                sent.len() < usize::from(fed),
-                "every event fed was sent: {sent:?}"
+            let mut received = received.into_inner();
+            received.extend(sent(&h.session).await);
+            assert_eq!(
+                received,
+                (1..fed.load(Ordering::SeqCst)).collect::<Vec<_>>(),
+                "every event but the last one fed was sent"
             );
-            assert_eq!(sent, (1..=sent.len() as u16).collect::<Vec<_>>());
             h.assert_one_failure_line(true);
         }
     }

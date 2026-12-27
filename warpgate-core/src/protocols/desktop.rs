@@ -13,6 +13,8 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender};
 use warpgate_common::{UserFacingReason, WarpgateError, io_connect_reason};
 
+use super::DesktopText;
+
 pub const DESKTOP_INPUT_CHANNEL_CAPACITY: usize = 256;
 
 pub const MAX_CLIPBOARD_BYTES: usize = 10 * 1024 * 1024;
@@ -125,7 +127,7 @@ pub enum DesktopEvent {
     /// The mouse cursor was hidden.
     CursorHidden,
     /// The remote clipboard contents changed.
-    Clipboard(String),
+    Clipboard(DesktopText),
     /// The remote rang the bell.
     Bell,
     /// The backend failed. Its `Display` may name server-side details, so a viewer is only
@@ -234,7 +236,7 @@ pub enum DesktopInput {
         delta: i16,
     },
     /// Set the remote clipboard contents.
-    Clipboard(String),
+    Clipboard(DesktopText),
     /// Request a full framebuffer refresh.
     Refresh,
     /// The viewer's available display area changed; request the target resize its

@@ -4,9 +4,10 @@ use bytes::Bytes;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
 use warpgate_core::recordings::DesktopRecorder;
-use warpgate_core::{DesktopEvent, DesktopInput, DesktopRect, Framebuffer, Rect};
+use warpgate_core::{ClipboardRoom, DesktopEvent, DesktopInput, DesktopRect, Framebuffer, Rect};
 use warpgate_web_clients_common::{
     CloseReason, ManagedSession, SessionPhase, Sheddable, WebSession,
 };
@@ -27,6 +28,21 @@ impl Sheddable for ServerMessage {
     fn is_droppable(&self) -> bool {
         self.is_incremental()
     }
+
+    fn droppable_bytes(&self) -> usize {
+        self.image_bytes()
+    }
+
+    /// Those a target can send without end, and of which only the latest matters.
+    fn supersedes(&self, earlier: &Self) -> bool {
+        matches!(
+            (self, earlier),
+            (Self::Resize { .. }, Self::Resize { .. })
+                | (Self::Keyframe { .. }, Self::Keyframe { .. })
+                | (Self::Clipboard { .. }, Self::Clipboard { .. })
+                | (Self::Bell, Self::Bell)
+        )
+    }
 }
 
 pub struct DesktopBackend {
@@ -37,6 +53,7 @@ pub struct DesktopBackend {
 pub struct WebDesktopSession {
     core: WebSession<ServerMessage>,
     backend: OnceLock<DesktopBackend>,
+    clipboard_room: ClipboardRoom,
     /// Composited surface, kept so a viewer attaching mid-session gets a base image.
     /// Separate from the recorder's: that one must only see events it actually wrote.
     /// Holds the refinement scratch too, so encoding one region needs a single lock.
@@ -73,6 +90,7 @@ impl WebDesktopSession {
                 MAX_BUFFERED_INCREMENTAL,
             ),
             backend: OnceLock::new(),
+            clipboard_room: ClipboardRoom::default(),
             framebuffer: Mutex::new((Framebuffer::default(), RefineScratch::default())),
         }
     }
@@ -133,7 +151,7 @@ impl WebDesktopSession {
         })
     }
 
-    pub async fn send_input(&self, input: DesktopInput) {
+    pub async fn send_input(&self, mut input: DesktopInput) {
         let Some(backend) = self.backend.get() else {
             return;
         };
@@ -141,6 +159,12 @@ impl WebDesktopSession {
         // forwarded, though the backend may not have stopped yet: input the recording
         // never writes (a refresh, say) would otherwise still pass.
         if self.cancellation().is_cancelled() {
+            return;
+        }
+        if let DesktopInput::Clipboard(text) = &mut input
+            && !self.clipboard_room.hold(text)
+        {
+            warn!("Dropping a clipboard text: the target has not taken the earlier ones");
             return;
         }
         // Record the viewer's input for audit before forwarding (like native RDP/VNC).
@@ -426,12 +450,46 @@ pub(crate) mod tests {
                 y: 3,
                 buttons: 1,
             },
-            DesktopInput::Clipboard("text".into()),
+            DesktopInput::Clipboard("text".to_owned().into()),
             DesktopInput::Refresh,
         ] {
             h.session.send_input(input).await;
         }
         assert_eq!(h.forwarded(), 0, "forwarded after the end");
+    }
+
+    /// With no browser attached, what a target can send without end is not kept
+    /// without end, and the newest of each is.
+    #[tokio::test]
+    async fn a_flood_without_a_browser_leaves_the_newest_of_each() {
+        let h = desktop_failing_mid_session(false).await;
+        h.session.drain_buffer().await;
+        for n in 0..200 {
+            for event in [
+                DesktopEvent::Clipboard(n.to_string().into()),
+                DesktopEvent::Bell,
+                DesktopEvent::Resize {
+                    width: 800 + n,
+                    height: 600,
+                },
+            ] {
+                if let Some(message) = ServerMessage::from_event(event) {
+                    h.session.push(message).await;
+                }
+            }
+        }
+        let kept = h.session.drain_buffer().await;
+        assert!(
+            matches!(
+                kept.as_slice(),
+                [
+                    ServerMessage::Clipboard { text },
+                    ServerMessage::Bell,
+                    ServerMessage::Resize { width: 999, .. },
+                ] if text == "199"
+            ),
+            "{kept:?}"
+        );
     }
 
     /// Not required (the default): the session goes on unrecorded and every input is

@@ -7,7 +7,7 @@ use std::time::Duration;
 use sea_orm::{ActiveModelTrait, DatabaseConnection};
 use serde::Serialize;
 use time::OffsetDateTime;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
@@ -31,8 +31,8 @@ pub use storage::FileAccess;
 use storage::Storage;
 pub use terminal::*;
 pub use traffic::*;
-pub use writer::{LiveChunk, NDJsonRecordingWriter, RawRecordingWriter};
-use writer::{RecordingCompletion, WriterShutdown};
+pub use writer::{LiveChunk, LiveReceiver, NDJsonRecordingWriter, RawRecordingWriter};
+use writer::{LiveSender, RecordingCompletion, WriterShutdown};
 
 /// How long `SessionRecordings::shutdown` waits
 /// (just under kubernetes default)
@@ -182,7 +182,7 @@ impl FailureReporter {
 /// The live-broadcast channel for a recording's primary data stream, keyed by
 /// recording id. Each item carries its end byte offset so a viewer can splice
 /// the live tail onto a history snapshot without gaps (see [`LiveChunk`]).
-type LiveMap = Arc<Mutex<HashMap<Uuid, broadcast::Sender<LiveChunk>>>>;
+type LiveMap = Arc<Mutex<HashMap<Uuid, LiveSender>>>;
 
 // The possible files that a recording can open
 #[derive(Debug, Clone, Copy)]
@@ -566,9 +566,9 @@ impl SessionRecordings {
         Ok(Some(recorder))
     }
 
-    pub async fn subscribe_live(&self, id: &Uuid) -> Option<broadcast::Receiver<LiveChunk>> {
+    pub async fn subscribe_live(&self, id: &Uuid) -> Option<LiveReceiver> {
         let live = self.live.lock().await;
-        live.get(id).map(broadcast::Sender::subscribe)
+        live.get(id).map(LiveSender::subscribe)
     }
 
     pub async fn remove(&self, session_id: &TargetSessionId, name: &str) -> Result<()> {

@@ -41,6 +41,11 @@ fn announce(sink: &impl ClipboardSink, acks: &OfferAcks, formats: Vec<ClipboardF
     sink.request(ClipboardMessage::SendInitiateCopy(formats));
 }
 
+/// How many offers may be unanswered before a new text is only stored. The remote asks for
+/// the text when it pastes, so an offer it already has gets it the newest one, and a
+/// flood of texts does not queue an announcement each.
+const MAX_UNANSWERED_OFFERS: usize = 64;
+
 /// Format lists announced to the remote that it has not answered yet. The remote answers each
 /// one in turn once it has applied it, and until then its clipboard still holds the previous
 /// contents.
@@ -60,6 +65,10 @@ impl OfferAcks {
 
     pub(crate) fn pending(&self) -> bool {
         self.0.load(Ordering::SeqCst) > 0
+    }
+
+    fn full(&self) -> bool {
+        self.0.load(Ordering::SeqCst) >= MAX_UNANSWERED_OFFERS
     }
 
     /// Stop waiting for a remote that is not answering.
@@ -152,7 +161,7 @@ impl<S: ClipboardSink + Clone> Clipboard<S> {
     pub(crate) fn offer(&self, mut text: String) {
         truncate_for_wire(&mut text, MAX_CLIPBOARD_BYTES);
         self.store.set(text);
-        if self.ready.load(Ordering::SeqCst) {
+        if self.ready.load(Ordering::SeqCst) && !self.acks.full() {
             advertise_text(&self.sink, &self.acks);
         }
     }
@@ -395,6 +404,28 @@ mod tests {
         };
         assert!(response.is_error());
         assert!(response.data().is_empty());
+    }
+
+    #[test]
+    fn a_flood_of_offers_is_announced_a_few_times_and_the_newest_text_is_pasted() {
+        let (clipboard, mut backend, requests, texts) = fixture();
+        for n in 0..1000 {
+            clipboard.offer(n.to_string());
+        }
+        assert_eq!(requests.try_iter().count(), MAX_UNANSWERED_OFFERS);
+
+        backend.on_format_data_request(FormatDataRequest {
+            format: ClipboardFormatId::CF_UNICODETEXT,
+        });
+        let Ok(ClipboardMessage::SendFormatData(response)) = requests.try_recv() else {
+            panic!("expected format data");
+        };
+        backend.on_format_data_response(response);
+        assert_eq!(texts.try_recv().ok().as_deref(), Some("999"));
+
+        backend.on_format_list_response(true);
+        clipboard.offer("next".to_owned());
+        assert_eq!(requests.try_iter().count(), 1);
     }
 
     /// The cap applies to the UTF-16 wire encoding, cutting on a char boundary — a

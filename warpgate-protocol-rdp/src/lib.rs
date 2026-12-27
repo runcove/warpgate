@@ -22,8 +22,9 @@ use tokio::sync::mpsc::{channel, unbounded_channel};
 use tracing::{Instrument, error, info_span};
 use warpgate_common::{ListenEndpoint, Protocol, SecretResolver, TargetRdpOptions};
 use warpgate_core::{
-    AdmittedTarget, DESKTOP_INPUT_CHANNEL_CAPACITY, DesktopClientHandles, DesktopEvent,
-    DesktopInput, DesktopState, LogonState, ProtocolServer, Services,
+    AdmittedTarget, DESKTOP_EVENT_CAPACITY, DESKTOP_INPUT_CHANNEL_CAPACITY, DesktopClientHandles,
+    DesktopEvent, DesktopEventSender, DesktopInput, DesktopState, LogonState, ProtocolServer,
+    Services,
 };
 use warpgate_tls::TlsCertificateAndPrivateKey;
 
@@ -82,7 +83,7 @@ pub fn connect(
     let target_session_id = admitted.id();
     let (user_info, target) = admitted.into_approved().into_parts();
     let (target, options) = target.into_parts();
-    let (event_tx, event_rx) = channel::<DesktopEvent>(1024);
+    let (event_tx, event_rx) = DesktopEventSender::channel(DESKTOP_EVENT_CAPACITY);
     let (input_tx, input_rx) = channel::<DesktopInput>(DESKTOP_INPUT_CHANNEL_CAPACITY);
     let (abort_tx, abort_rx) = unbounded_channel::<()>();
 

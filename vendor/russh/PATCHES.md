@@ -79,6 +79,11 @@ target back until its output has gone to the user:
 - Test: `a_client_gives_the_server_window_back_only_when_granted` in
   `tests/test_window_grant.rs`.
 
+With it off, both roles also take the reports of what was read (`reads_receiver`) during a re-key;
+they are dropped, and a peer that never answers the re-key would otherwise make them pile up.
+Test: `reads_are_taken_during_an_unanswered_rekey_without_window_adjust_on_receipt` in
+`src/client/mod.rs`.
+
 Keep this edit until upstream offers a way to defer window adjustment.
 
 ## Source: smaller write batches

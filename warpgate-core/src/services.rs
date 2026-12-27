@@ -80,14 +80,36 @@ const SESSION_CHANGE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 
 pub const TICKET_EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long one step of the expiry sweep may take. A step past it is dropped
+/// where it is, and starts again on the next sweep.
+const SWEEP_STEP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Runs `step` of the expiry sweep for at most `limit`: `None`, with a
+/// warning, if it was not done by then.
+async fn sweep_step<T>(name: &str, limit: Duration, step: impl Future<Output = T>) -> Option<T> {
+    let done = tokio::time::timeout(limit, step).await.ok();
+    if done.is_none() {
+        warn!(
+            step = name,
+            ?limit,
+            "A step of the expiry sweep took too long; trying again on the next sweep"
+        );
+    }
+    done
+}
+
 impl Services {
+    /// Ends the sessions in the database and closes their live handles on
+    /// every node. The handles are closed even if the database could not be
+    /// written, so that nobody goes on using a session that was to end; the
+    /// error is returned all the same, for the caller to retry.
     pub async fn close_sessions(&self, scope: SessionsFilter) -> Result<(), WarpgateError> {
-        scope.revoke(&self.db).await?;
+        let revoked = scope.revoke(&self.db).await;
         self.close_everywhere(&scope).await;
-        Ok(())
+        revoked
     }
 
-    /// Closes the live handles of already-ended sessions on every node.
+    /// Closes the live handles of the sessions in `scope` on every node.
     async fn close_everywhere(&self, scope: &SessionsFilter) {
         State::close_local_sessions(&self.state, scope).await;
         self.cluster.close_sessions_on_peers(scope).await;
@@ -183,6 +205,54 @@ impl Services {
         )
         .await?;
         self.close_admitted_sessions(AdmittedSessions(ids)).await
+    }
+
+    /// One expiry sweep. Each step has at most `step_limit`, so that one that
+    /// hangs does not hold up the others.
+    ///
+    /// `role_expiry_swept_until` is when the last sweep that checked the role
+    /// assignments ran: those that expired after it are new to this one, and
+    /// all of them are if it is `None`.
+    async fn sweep_expired(
+        &self,
+        step_limit: Duration,
+        role_expiry_swept_until: &mut Option<OffsetDateTime>,
+    ) {
+        if let Some(Err(error)) = sweep_step(
+            "expired tickets",
+            step_limit,
+            self.close_sessions_of_expired_tickets(),
+        )
+        .await
+        {
+            warn!("Failed to close sessions of expired tickets: {error}");
+        }
+        let now = OffsetDateTime::now_utc();
+        match sweep_step(
+            "role access",
+            step_limit,
+            self.close_sessions_without_role_access(*role_expiry_swept_until, now),
+        )
+        .await
+        {
+            Some(Ok(())) => *role_expiry_swept_until = Some(now),
+            Some(Err(error)) => {
+                warn!("Failed to close sessions without role access: {error}");
+            }
+            None => {}
+        }
+        sweep_step(
+            "pending closes",
+            step_limit,
+            self.retry_pending_session_closes(),
+        )
+        .await;
+        sweep_step(
+            "pending user closes",
+            step_limit,
+            self.retry_pending_user_closes(),
+        )
+        .await;
     }
 
     pub async fn new(
@@ -298,25 +368,12 @@ impl Services {
             let services = services.clone();
             tokio::spawn(async move {
                 let mut interval = db_task_interval(TICKET_EXPIRY_SWEEP_INTERVAL);
-                // Role assignments that expired after this point are new to
-                // the next sweep; to the first one, every expired one is.
                 let mut role_expiry_swept_until = None;
                 loop {
                     interval.tick().await;
-                    if let Err(error) = services.close_sessions_of_expired_tickets().await {
-                        warn!("Failed to close sessions of expired tickets: {error}");
-                    }
-                    let now = OffsetDateTime::now_utc();
-                    match services
-                        .close_sessions_without_role_access(role_expiry_swept_until, now)
-                        .await
-                    {
-                        Ok(()) => role_expiry_swept_until = Some(now),
-                        Err(error) => {
-                            warn!("Failed to close sessions without role access: {error}");
-                        }
-                    }
-                    services.retry_pending_closes().await;
+                    services
+                        .sweep_expired(SWEEP_STEP_LIMIT, &mut role_expiry_swept_until)
+                        .await;
                 }
             });
         }
@@ -592,5 +649,150 @@ impl Services {
         state_arc: &Arc<Mutex<AuthState>>,
     ) -> Result<bool, WarpgateError> {
         crate::approvals::try_web_approval_bypass(&self.db, &self.cluster, state_arc).await
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait};
+    use warpgate_common::TargetSessionId;
+
+    use super::*;
+    use crate::approvals::tests::delivery::test_services;
+    use crate::approvals::tests::seed_ticket;
+    use crate::{SessionHandle, UserSessionStateInit, WarpgateServerHandle};
+
+    async fn migrated_db() -> DatabaseConnection {
+        Parameters::set_config_migration_values(Parameters::ConfigMigrationValues::default());
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        warpgate_db_migrations::migrate_database(&db).await.unwrap();
+        db
+    }
+
+    struct CountingHandle(Arc<AtomicUsize>);
+
+    impl SessionHandle for CountingHandle {
+        fn close(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A session live on this node, and how often it was closed.
+    async fn live_session(
+        services: &Services,
+    ) -> (
+        Arc<Mutex<WarpgateServerHandle>>,
+        UserSessionId,
+        Arc<AtomicUsize>,
+    ) {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let handle = State::register_node_local_user_session(
+            &services.state,
+            Protocol::Ssh,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(CountingHandle(closed.clone())),
+            },
+        )
+        .await
+        .unwrap();
+        let id = handle.lock().await.user_session_id();
+        (handle, id, closed)
+    }
+
+    async fn ended(db: &DatabaseConnection, id: UserSessionId) -> bool {
+        UserSession::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .ended
+            .is_some()
+    }
+
+    /// A session that cannot be ended in the database is closed on this node
+    /// all the same, and the caller is told of the failure.
+    #[tokio::test]
+    async fn a_failed_revoke_still_closes_the_live_sessions() {
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        let (_handle, id, closed) = live_session(&services).await;
+        let (_other_handle, _, other_closed) = live_session(&services).await;
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_close BEFORE UPDATE ON user_sessions \
+             BEGIN SELECT RAISE(ABORT, 'close failed'); END",
+        )
+        .await
+        .unwrap();
+
+        let result = services
+            .close_sessions(SessionsFilter::Sessions { ids: vec![id] })
+            .await;
+
+        assert!(result.is_err(), "the failure was not reported");
+        assert!(!ended(&db, id).await);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(other_closed.load(Ordering::SeqCst), 0);
+    }
+
+    /// With the first step hanging, here on the lock of this node's live
+    /// sessions, the later ones still run. A close cut off by the limit stays
+    /// queued.
+    #[tokio::test]
+    async fn a_hanging_sweep_step_does_not_stop_the_others() {
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        let (_ticket_handle, by_ticket, _) = live_session(&services).await;
+        let (_queued_handle, queued, closed) = live_session(&services).await;
+        let ticket_id = seed_ticket(
+            &db,
+            None,
+            Some(OffsetDateTime::now_utc() - Duration::from_secs(60)),
+        )
+        .await;
+        let ticket = Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        TargetSession::ActiveModel {
+            id: Set(TargetSessionId(Uuid::new_v4())),
+            user_session_id: Set(by_ticket),
+            target_snapshot: Set(r#"{"name":"t"}"#.into()),
+            target_id: Set(ticket.target_id),
+            started: Set(OffsetDateTime::now_utc()),
+            ended: Set(None),
+            ticket_id: Set(Some(ticket_id)),
+            node_id: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        services.pending_closes.push([queued]);
+
+        let limit = Duration::from_secs(2);
+        let mut swept_until = None;
+        let hold = services.state.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            services.sweep_expired(limit, &mut swept_until),
+        )
+        .await
+        .expect("a hanging step held up the sweep");
+        assert!(ended(&db, by_ticket).await, "the first step did not run");
+        assert!(swept_until.is_some(), "the role step did not run");
+        assert!(ended(&db, queued).await, "the retry step did not run");
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        assert_eq!(services.pending_closes.len(), 1, "a close was forgotten");
+
+        drop(hold);
+        services
+            .sweep_expired(SWEEP_STEP_LIMIT, &mut swept_until)
+            .await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert!(services.pending_closes.is_empty());
     }
 }

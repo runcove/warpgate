@@ -44,6 +44,9 @@ version = "0.8"
 [dependencies.async_io_stream]
 version = "0.3"
 
+[dependencies.bytes]
+version = "1.9"
+
 [dependencies.flate2]
 version = "^1"
 

@@ -1,13 +1,15 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, DbErr, EntityTrait};
 use serde::Serialize;
 use time::OffsetDateTime;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::error;
@@ -23,8 +25,15 @@ use super::{Error, FailureReporter, LiveMap, Result};
 /// broadcast ring already having left the disk queue (so it is on disk, or at
 /// most one item is mid-write). That holds only because a producer blocks on the
 /// full disk queue before it can broadcast, so the ring cannot outrun the queue
-/// by more than its own capacity. Raising the ring above the queue breaks it.
+/// by more than its own capacity. Raising the ring above the queue breaks it. The
+/// same goes for [`RECORDING_QUEUE_BYTES`], which limits both by bytes.
 const RECORDING_QUEUE_CAPACITY: usize = 1024;
+
+/// How many bytes may wait for the disk in one file's queue, and how many are kept
+/// for its live viewers. The snapshot of a
+/// largest screen has just room in it, or some 380 pieces of output of the
+/// largest size.
+const RECORDING_QUEUE_BYTES: u32 = 16 * 1024 * 1024;
 
 /// One item of a recording's primary data stream, broadcast to live viewers.
 /// `offset` is the total bytes written through this item (its end position in
@@ -38,18 +47,141 @@ pub struct LiveChunk {
     pub data: Bytes,
 }
 
+/// What an item takes of [`RECORDING_QUEUE_BYTES`]: one larger than all of it takes
+/// all.
+fn queue_room(data: &Bytes) -> u32 {
+    u32::try_from(data.len())
+        .unwrap_or(u32::MAX)
+        .min(RECORDING_QUEUE_BYTES)
+}
+
+/// The latest items of a recording, for its live viewers.
+#[derive(Default)]
+struct LiveTail {
+    chunks: VecDeque<LiveChunk>,
+    /// What `chunks` take, by [`queue_room`].
+    bytes: u32,
+}
+
+impl LiveTail {
+    fn push(&mut self, chunk: LiveChunk) {
+        self.bytes += queue_room(&chunk.data);
+        self.chunks.push_back(chunk);
+        while self.bytes > RECORDING_QUEUE_BYTES || self.chunks.len() > RECORDING_QUEUE_CAPACITY {
+            let Some(oldest) = self.chunks.pop_front() else {
+                break;
+            };
+            self.bytes -= queue_room(&oldest.data);
+        }
+    }
+
+    fn get(&self, offset: u64) -> Option<LiveChunk> {
+        let index = self
+            .chunks
+            .binary_search_by_key(&offset, |chunk| chunk.offset);
+        self.chunks.get(index.ok()?).cloned()
+    }
+}
+
+/// Broadcasts a recording to its live viewers. The ring carries only the offsets of
+/// the items: it would keep an item until every viewer has read it, whatever its size.
+#[derive(Clone)]
+pub(super) struct LiveSender {
+    ring: broadcast::Sender<u64>,
+    tail: Arc<std::sync::Mutex<LiveTail>>,
+}
+
+impl LiveSender {
+    fn new() -> Self {
+        Self {
+            ring: broadcast::channel(RECORDING_QUEUE_CAPACITY).0,
+            tail: Arc::default(),
+        }
+    }
+
+    fn send(&self, chunk: LiveChunk) {
+        let mut tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.ring.receiver_count() == 0 {
+            *tail = LiveTail::default();
+            return;
+        }
+        let offset = chunk.offset;
+        tail.push(chunk);
+        let _ = self.ring.send(offset);
+    }
+
+    pub(super) fn subscribe(&self) -> LiveReceiver {
+        // Not while an item is sent, which would then be missing from the tail.
+        let _tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        LiveReceiver {
+            ring: self.ring.subscribe(),
+            tail: self.tail.clone(),
+        }
+    }
+}
+
+/// A live viewer's end of a recording. It keeps the tail, so what was sent before the
+/// recording ended can still be read.
+pub struct LiveReceiver {
+    ring: broadcast::Receiver<u64>,
+    tail: Arc<std::sync::Mutex<LiveTail>>,
+}
+
+impl LiveReceiver {
+    /// The next item, or `Lagged` when it is no longer kept, by number or by bytes.
+    pub async fn recv(&mut self) -> std::result::Result<LiveChunk, RecvError> {
+        let offset = self.ring.recv().await?;
+        let tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        tail.get(offset).ok_or(RecvError::Lagged(1))
+    }
+}
+
 /// What a writer's queue carries to its task.
 enum Queued {
-    Data(Bytes),
+    /// With its part of the queue's bytes, given back once it is written or
+    /// dropped.
+    Data(Bytes, OwnedSemaphorePermit),
     /// Answered once everything queued before it is written and flushed; dropped
     /// unanswered when the recording has failed.
     Flush(oneshot::Sender<()>),
 }
 
+/// The sending end of a writer's queue, which is full by items or by bytes.
+#[derive(Clone)]
+struct Queue {
+    sender: mpsc::Sender<Queued>,
+    /// What is left of [`RECORDING_QUEUE_BYTES`].
+    room: Arc<Semaphore>,
+}
+
+impl Queue {
+    fn new() -> (Self, mpsc::Receiver<Queued>) {
+        let (sender, receiver) = mpsc::channel(RECORDING_QUEUE_CAPACITY);
+        let room = Arc::new(Semaphore::new(RECORDING_QUEUE_BYTES as usize));
+        (Self { sender, room }, receiver)
+    }
+
+    /// Waits while the queue is full. An item larger than all of it waits until it
+    /// is the only one.
+    async fn push(&self, data: Bytes) -> Result<()> {
+        let room = self
+            .room
+            .clone()
+            .acquire_many_owned(queue_room(&data))
+            .await;
+        let room = room.map_err(|_| Error::Closed)?;
+        self.send(Queued::Data(data, room)).await
+    }
+
+    async fn send(&self, item: Queued) -> Result<()> {
+        self.sender.send(item).await.map_err(|_| Error::Closed)
+    }
+}
+
 #[derive(Clone)]
 pub struct RawRecordingWriter {
-    sender: mpsc::Sender<Queued>,
-    live_sender: broadcast::Sender<LiveChunk>,
+    queue: Queue,
+    live_sender: LiveSender,
     /// Running byte offset to hand out. Live viewers rely on this matching the
     /// on-disk byte order, which holds because every write to a recording is
     /// serialized by `NDJsonRecordingWriter`'s `write_order` lock: that writer is not
@@ -62,7 +194,7 @@ pub struct RawRecordingWriter {
 }
 
 impl RawRecordingWriter {
-    pub(crate) async fn new(
+    pub(super) async fn new(
         mut sink: RecordingSink,
         live: Option<LiveMap>,
         shutdown: WriterShutdown,
@@ -70,14 +202,14 @@ impl RawRecordingWriter {
         reporter: Arc<FailureReporter>,
     ) -> Result<Self> {
         let recording_id = ticket.recording_id();
-        let (sender, mut receiver) = mpsc::channel::<Queued>(RECORDING_QUEUE_CAPACITY);
+        let (queue, mut receiver) = Queue::new();
         let (drop_signal, mut drop_receiver) = mpsc::channel(1);
         let WriterShutdown { token, tracker } = shutdown;
 
         // Register in the live-subscription map only when this file is the live stream
         // (see `RecordingWriterOpener::open`). Sidecars pass `None` so they don't clobber
         // the data writer's entry, which shares the same recording id.
-        let live_sender = broadcast::channel(RECORDING_QUEUE_CAPACITY).0;
+        let live_sender = LiveSender::new();
         if let Some(live) = live {
             {
                 let mut live = live.lock().await;
@@ -149,7 +281,7 @@ impl RawRecordingWriter {
         });
 
         Ok(Self {
-            sender,
+            queue,
             live_sender,
             offset: Arc::new(AtomicU64::new(0)),
             drop_signal,
@@ -166,14 +298,11 @@ impl RawRecordingWriter {
 
     pub async fn write(&self, data: &[u8]) -> Result<()> {
         let data = Bytes::from(data.to_vec());
-        self.sender
-            .send(Queued::Data(data.clone()))
-            .await
-            .map_err(|_| Error::Closed)?;
+        self.queue.push(data.clone()).await?;
         // Tag with the end byte offset (bytes written through this item) after it
         // is durably queued, so a live viewer's offset matches the on-disk order.
         let offset = self.offset.fetch_add(data.len() as u64, Ordering::SeqCst) + data.len() as u64;
-        let _ = self.live_sender.send(LiveChunk { offset, data });
+        self.live_sender.send(LiveChunk { offset, data });
         Ok(())
     }
 }
@@ -184,10 +313,7 @@ impl RawRecordingWriter {
     /// already reported) or is closing.
     pub async fn flush(&self) -> Result<()> {
         let (ack, acked) = oneshot::channel();
-        self.sender
-            .send(Queued::Flush(ack))
-            .await
-            .map_err(|_| Error::Closed)?;
+        self.queue.send(Queued::Flush(ack)).await?;
         acked.await.map_err(|_| Error::Closed)
     }
 }
@@ -204,7 +330,7 @@ async fn write_queued(
     reporter: &FailureReporter,
 ) -> Result<bool> {
     match item {
-        Queued::Data(bytes) => {
+        Queued::Data(bytes, _room) => {
             match sink.write_all(&bytes).await {
                 Err(error @ Error::RemotePush(_)) if !reporter.required() => {
                     reporter.sink_failed(&error);
@@ -363,3 +489,114 @@ mod completion {
 }
 
 pub use completion::{RecordingCompletion, WriterShutdown, WriterTicket};
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+
+    use super::*;
+
+    const LIMIT: usize = RECORDING_QUEUE_BYTES as usize;
+
+    fn item(len: usize) -> Bytes {
+        Bytes::from(vec![0; len])
+    }
+
+    /// The queue takes no more than its bytes until an item is written: one that
+    /// was only taken out of it still counts.
+    #[tokio::test]
+    async fn the_queue_is_limited_by_bytes() {
+        let (queue, mut receiver) = Queue::new();
+        for _ in 0..2 {
+            queue.push(item(LIMIT / 2)).await.unwrap();
+        }
+        let mut next = Box::pin(queue.push(item(1)));
+        assert!(next.as_mut().now_or_never().is_none());
+        let written = receiver.recv().await;
+        assert!(next.as_mut().now_or_never().is_none());
+        drop(written);
+        next.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_item_larger_than_the_queue_gets_through_alone() {
+        let (queue, mut receiver) = Queue::new();
+        queue.push(item(1)).await.unwrap();
+        let mut large = Box::pin(queue.push(item(2 * LIMIT)));
+        assert!(large.as_mut().now_or_never().is_none());
+        drop(receiver.recv().await);
+        large.await.unwrap();
+        let mut next = Box::pin(queue.push(item(1)));
+        assert!(next.as_mut().now_or_never().is_none());
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Queued::Data(data, _)) if data.len() == 2 * LIMIT
+        ));
+        next.await.unwrap();
+    }
+
+    /// Who waits for room learns that the writer has failed.
+    #[tokio::test]
+    async fn a_closed_queue_keeps_no_one_waiting() {
+        let (queue, receiver) = Queue::new();
+        queue.push(item(LIMIT)).await.unwrap();
+        let mut next = Box::pin(queue.push(item(1)));
+        assert!(next.as_mut().now_or_never().is_none());
+        drop(receiver);
+        assert!(matches!(next.await, Err(Error::Closed)));
+    }
+
+    fn send_live(live: &LiveSender, lengths: &[usize]) {
+        let mut offset = 0;
+        for len in lengths {
+            offset += *len as u64;
+            live.send(LiveChunk {
+                offset,
+                data: item(*len),
+            });
+        }
+    }
+
+    /// A viewer that falls behind by bytes is told so, as one that does by number,
+    /// and goes on with what is kept.
+    #[tokio::test]
+    async fn a_lagging_viewer_holds_no_more_than_the_limit() {
+        let live = LiveSender::new();
+        let mut viewer = live.subscribe();
+        send_live(&live, &[LIMIT / 2, LIMIT / 2, LIMIT / 2]);
+        assert_eq!(live.tail.lock().unwrap().bytes, RECORDING_QUEUE_BYTES);
+
+        assert!(matches!(viewer.recv().await, Err(RecvError::Lagged(_))));
+        for end in [LIMIT, LIMIT / 2 * 3] {
+            let chunk = viewer.recv().await.unwrap();
+            assert_eq!(chunk.offset, end as u64);
+            assert_eq!(chunk.data.len(), LIMIT / 2);
+        }
+    }
+
+    /// An item larger than the limit is kept alone, and can be read after the
+    /// recording has ended.
+    #[tokio::test]
+    async fn a_live_viewer_gets_an_item_larger_than_the_limit() {
+        let live = LiveSender::new();
+        let mut viewer = live.subscribe();
+        send_live(&live, &[1, 2 * LIMIT]);
+        drop(live);
+        assert!(matches!(viewer.recv().await, Err(RecvError::Lagged(_))));
+        assert_eq!(viewer.recv().await.unwrap().data.len(), 2 * LIMIT);
+        assert!(matches!(viewer.recv().await, Err(RecvError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_kept_without_a_live_viewer() {
+        let live = LiveSender::new();
+        send_live(&live, &[1]);
+        assert!(live.tail.lock().unwrap().chunks.is_empty());
+        let viewer = live.subscribe();
+        send_live(&live, &[1]);
+        assert_eq!(live.tail.lock().unwrap().chunks.len(), 1);
+        drop(viewer);
+        send_live(&live, &[1]);
+        assert!(live.tail.lock().unwrap().chunks.is_empty());
+    }
+}

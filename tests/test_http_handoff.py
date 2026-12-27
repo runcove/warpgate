@@ -6,8 +6,13 @@ Each browser here keeps host-only cookies to the host that set them, as a
 browser does; Python's cookie jar would otherwise send them to subdomains.
 """
 
+import http.client
+import http.server
+import ssl
+import threading
 from contextlib import contextmanager
-from urllib.parse import urlsplit, urlunsplit
+from hashlib import sha256
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pytest
@@ -23,8 +28,12 @@ from .util import wait_port
 
 MAIN_HOST = "warpgate.handoff.test"
 SESSION_COOKIE = "__Host-warpgate-http-session"
+APP_DOMAIN = f"apps.{MAIN_HOST}"
 LEGACY_SESSION_COOKIE = "warpgate-http-session"
 HANDOFF_COOKIE = "__Host-warpgate-handoff"
+# The cookie with the half of a token that is not in its address; the hash of
+# the half that is ends the name.
+KEY_COOKIE_PREFIX = "__Secure-warpgate-handoff-key-"
 # What a refused redeem adds to the page it sends the browser back to.
 RETRY_MARKER = "warpgate-handoff-retry=1"
 # A top-level navigation, as a browser sends it.
@@ -78,6 +87,16 @@ def _cookie(browser, name, url):
     return values[0]
 
 
+def _key(browser, redeem):
+    """The `name=value` pair of the cookie that goes with a redeem address."""
+    token = parse_qs(urlsplit(redeem).query)["warpgate-handoff"][0]
+    name = KEY_COOKIE_PREFIX + sha256(token.encode()).hexdigest()
+    values = [c.value for c in browser.cookies if c.name == name]
+    assert len(values) == 1, (name, values)
+    assert values[0] not in redeem
+    return f"{name}={values[0]}"
+
+
 def _bare(url, cookie=None, headers=FETCH):
     """One request with exactly the `Cookie` header given, from no browser."""
     headers = dict(headers)
@@ -99,6 +118,90 @@ def _username(browser_or_cookie, main_url):
         response = _bare(f"{main_url}/@warpgate/api/info", browser_or_cookie)
     assert response.status_code == 200, response.text
     return response.json()["username"]
+
+
+# What a browser's cookie for `/@warpgate/handoff` is sent to: that path and
+# all below it, here as it can stand in a request, normalised or not.
+KEY_COOKIE_PATHS = [
+    f"/@warpgate/handoff{rest}"
+    for rest in (
+        "",
+        "?q=1",
+        "/",
+        "/x/y",
+        "//x",
+        "/%2F",
+        "/;x",
+        "/x%3Fy",
+        "/../../x",
+        "/%2e%2e/%2e%2e/x",
+        "/..%2f..%2fx",
+        "/%ff",
+        "/%00",
+    )
+]
+
+
+@contextmanager
+def recording_app():
+    """An app that keeps every request it gets: its port and the list of them,
+    each the method, the path and the headers."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _record(self):
+            seen.append((self.command, self.path, self.headers.items()))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_HEAD = do_POST = do_PUT = do_OPTIONS = do_PROPFIND = _record
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_port, seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def raw_request(url, method, path, headers):
+    """The status of one request whose path is sent exactly as given; the
+    usual clients normalise it first."""
+    parts = urlsplit(url)
+    if parts.scheme == "https":
+        connection = http.client.HTTPSConnection(
+            parts.netloc, timeout=30, context=ssl._create_unverified_context()
+        )
+    else:
+        connection = http.client.HTTPConnection(parts.netloc, timeout=30)
+    try:
+        connection.request(method, path, headers=headers)
+        return connection.getresponse().status
+    finally:
+        connection.close()
+
+
+def requests_with_the_key(cookie):
+    """The method and headers of each kind of request tried on a path the key
+    cookie is sent to, `cookie` being what else the browser sends."""
+    cookie = f"{KEY_COOKIE_PREFIX}0a1b=key-sentinel" + (f"; {cookie}" if cookie else "")
+    for method in ("GET", "HEAD", "POST", "PUT", "OPTIONS", "PROPFIND"):
+        yield method, {**NAVIGATE, "Cookie": cookie}
+    yield (
+        "GET",
+        {
+            "Cookie": cookie,
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        },
+    )
 
 
 def hand_off(browser, main_url, bound_url, path="/"):
@@ -124,6 +227,17 @@ def handoff_wg(processes: ProcessManager):
     # Its own gateway with a dotted external host, so target hosts can sit
     # under it as a deployment binds them.
     wg = processes.start_wg(config_patch={"external_host": MAIN_HOST})
+    wait_port(wg.http_port, for_process=wg.process, recv=False)
+    yield wg
+
+
+@pytest.fixture(scope="module")
+def limited_wg(processes: ProcessManager):
+    # For the tests that use up this address's redeems. Names under
+    # `APP_DOMAIN` are app names.
+    wg = processes.start_wg(
+        config_patch={"external_host": MAIN_HOST, "http": {"app_domain": APP_DOMAIN}}
+    )
     wait_port(wg.http_port, for_process=wg.process, recv=False)
     yield wg
 
@@ -277,11 +391,12 @@ class Test:
         browser, _ = setup.signed_in()
         redeem = setup.start(browser, setup.open(browser, setup.a_url), setup.a_url)
         nonce = _cookie(browser, HANDOFF_COOKIE, setup.a_url)
+        key = _key(browser, redeem)
         response = browser.get(redeem, headers=NAVIGATE, allow_redirects=False)
         assert response.status_code == 303, response.text
 
         # The same token again, even with the right nonce, gets nothing.
-        response = _bare(redeem, f"{HANDOFF_COOKIE}={nonce}", NAVIGATE)
+        response = _bare(redeem, f"{HANDOFF_COOKIE}={nonce}; {key}", NAVIGATE)
         _redeem_refused(response, setup.a_url, spent=False)
         assert SESSION_COOKIE not in response.cookies
 
@@ -315,7 +430,9 @@ class Test:
         browser, _ = setup.signed_in()
         redeem = setup.start(browser, setup.open(browser, setup.a_url), setup.a_url)
 
-        _redeem_refused(_bare(redeem, None, NAVIGATE), setup.a_url, "/page")
+        _redeem_refused(
+            _bare(redeem, _key(browser, redeem), NAVIGATE), setup.a_url, "/page"
+        )
 
         # Refused once, refused for good.
         _redeem_refused(
@@ -346,9 +463,153 @@ class Test:
 
         # Nor does the token minted for the victim work in the browser that
         # started the handoff.
-        response = _bare(redeem, f"{HANDOFF_COOKIE}={other_nonce}", NAVIGATE)
+        key = _key(victim, redeem)
+        response = _bare(redeem, f"{HANDOFF_COOKIE}={other_nonce}; {key}", NAVIGATE)
         _redeem_refused(response, setup.a_url, spent=False)
         assert SESSION_COOKIE not in response.cookies
+
+    def test_the_address_of_a_redeem_gives_no_session(self, setup):
+        # Someone opens a handoff, keeps its nonce, sends a signed-in visitor
+        # through the start and reads the address the visitor is sent to, as
+        # a page or a service worker of the app can.
+        reader = _browser()
+        start = setup.open(reader, setup.a_url)
+        visitor, _ = setup.signed_in()
+        redeem = setup.start(visitor, start, setup.a_url)
+
+        response = reader.get(redeem, headers=NAVIGATE, allow_redirects=False)
+        assert response.status_code == 303, response.text
+        assert SESSION_COOKIE not in response.cookies
+        # The browser goes to an address without the token, which says why.
+        missing = response.headers["location"]
+        assert missing == f"{setup.a_url}/@warpgate/handoff?{RETRY_MARKER}"
+        response = reader.get(missing, headers=NAVIGATE, allow_redirects=False)
+        assert response.status_code == 403, response.text
+        assert "cookies" in response.text
+        response = reader.get(f"{setup.a_url}/page", headers=FETCH, allow_redirects=False)
+        assert response.status_code == 401, response.text
+
+    def test_the_key_goes_to_the_redeem_route_only(self, setup):
+        browser, _ = setup.signed_in()
+        start = setup.open(browser, setup.a_url)
+        response = browser.get(start, headers=NAVIGATE, allow_redirects=False)
+        cookies = [
+            c
+            for c in response.raw.headers.getlist("Set-Cookie")
+            if c.startswith(KEY_COOKIE_PREFIX)
+        ]
+        assert len(cookies) == 1, cookies
+        attributes = cookies[0].split("; ")[1:]
+        assert sorted(attributes) == sorted(
+            [
+                f"Domain={MAIN_HOST}",
+                "Path=/@warpgate/handoff",
+                "Secure",
+                "HttpOnly",
+                "SameSite=Lax",
+                "Max-Age=60",
+            ]
+        )
+
+    def test_a_framed_start_is_refused(self, setup):
+        browser, _ = setup.signed_in()
+        start = setup.open(browser, setup.a_url)
+        response = browser.get(
+            start, headers={**NAVIGATE, "Sec-Fetch-Dest": "iframe"}, allow_redirects=False
+        )
+        assert response.status_code == 403, response.text
+        assert "location" not in response.headers
+        # As a page of its own the same start goes on, cut off from any page
+        # that opened it.
+        response = browser.get(
+            start,
+            headers={**NAVIGATE, "Sec-Fetch-Dest": "document"},
+            allow_redirects=False,
+        )
+        assert response.status_code == 303, response.text
+        assert response.headers["cross-origin-opener-policy"] == "same-origin"
+
+    def test_a_browser_that_sends_no_fetch_metadata_is_handed_off(self, setup):
+        browser, _ = setup.signed_in()
+        url = f"{setup.a_url}/page"
+        for expected in (
+            f"{setup.main_url}/@warpgate/handoff/start?",
+            f"{setup.a_url}/@warpgate/handoff?",
+            f"{setup.a_url}/page",
+        ):
+            response = browser.get(
+                url, headers={"Accept": "text/html"}, allow_redirects=False
+            )
+            assert response.status_code == 303, response.text
+            url = response.headers["location"]
+            assert url.startswith(expected), url
+        assert _served_by(browser.get(url, headers=FETCH)) == ["a"]
+
+    def test_a_target_may_still_serve_a_service_worker(self, setup):
+        browser, _ = setup.signed_in()
+        setup.hand_off(browser, setup.a_url, "a")
+        response = browser.get(
+            f"{setup.a_url}/sw.js", headers={**FETCH, "Service-Worker": "script"}
+        )
+        assert _served_by(response) == ["a"]
+
+    def test_a_hand_off_completes_past_the_redeem_limit(
+        self, echo_server_port, limited_wg: WarpgateProcess
+    ):
+        with Setup(echo_server_port, limited_wg).hosts() as setup:
+            browser, _ = setup.signed_in()
+            junk = f"{setup.a_url}/@warpgate/handoff?warpgate-handoff=junk"
+            for _ in range(400):
+                if _bare(junk, headers=NAVIGATE).status_code == 429:
+                    break
+            else:
+                pytest.fail("the redeem limit was never reached")
+            setup.hand_off(browser, setup.a_url, "a")
+
+    def test_the_path_of_the_key_never_reaches_the_app(self, limited_wg: WarpgateProcess):
+        unknown = f"nothing-here.{APP_DOMAIN}"
+        with (
+            recording_app() as (port, seen),
+            Setup(port, limited_wg).hosts() as setup,
+            _resolve_hosts_to_localhost(unknown),
+        ):
+            browser, _ = setup.signed_in()
+            hand_off(browser, setup.main_url, setup.a_url)
+            session = f"{SESSION_COOKIE}={_cookie(browser, SESSION_COOKIE, setup.a_url)}"
+            # The app is there, and is sent this browser's requests.
+            assert raw_request(setup.a_url, "GET", "/page", {**FETCH, "Cookie": session}) == 200
+            assert [path for _, path, _ in seen] == ["/page"]
+            seen.clear()
+
+            unknown_url = f"https://{unknown}:{limited_wg.http_port}"
+            for url, cookie in (
+                (setup.a_url, None),
+                (setup.a_url, session),
+                (unknown_url, None),
+            ):
+                for path in KEY_COOKIE_PATHS:
+                    for prefixed in (path, path.replace("/@", "/_", 1)):
+                        for method, headers in requests_with_the_key(cookie):
+                            status = raw_request(url, method, prefixed, headers)
+                            case = (url, method, prefixed, bool(cookie), status)
+                            assert status != 101, case
+                            assert not seen, (case, seen)
+
+            # Paths that only look like it are the app's. No browser sends the
+            # cookie there; if one did, the app would still not get it.
+            for path in (
+                "/%40warpgate/handoff",
+                "/@warpgate%2Fhandoff",
+                "/@Warpgate/handoff",
+                "//@warpgate/handoff",
+                "/x/../@warpgate/handoff",
+            ):
+                for method, headers in requests_with_the_key(session):
+                    raw_request(setup.a_url, method, path, headers)
+            assert seen, "none of the look-alikes reached the app"
+            for request in seen:
+                assert "key-sentinel" not in str(request), request
+                assert "handoff-key" not in str(request).lower(), request
 
     def test_logout_on_a_host_ends_that_host_only(self, setup):
         browser, user = setup.signed_in()

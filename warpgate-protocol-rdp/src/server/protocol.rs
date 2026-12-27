@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
-use warpgate_core::DesktopInput;
+use warpgate_core::{DesktopInput, DesktopText};
 
 /// Warpgate's verdict on a viewer's credentials, returned through the
 /// [`Event::AuthRequest`] reply channel.
@@ -39,9 +39,13 @@ pub enum Input {
     },
     CursorDefault,
     CursorHidden,
-    Clipboard(String),
+    Clipboard(DesktopText),
     Shutdown,
 }
+
+/// How many [`Event`]s may wait for Warpgate. What the viewer sends beyond that is
+/// dropped, as the web client's input is while its target does not take it.
+pub const EVENT_CAPACITY: usize = 4096;
 
 /// RDP server → Warpgate: viewer credentials and input. The viewer's domain is discarded —
 /// Warpgate resolves the target's domain from the auth selector.

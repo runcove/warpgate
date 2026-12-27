@@ -273,7 +273,7 @@ async fn full_input_queue_does_not_hold_the_client_lock_during_close() {
     let (input_ch, mut input) = channel(INPUT_CHANNEL_SIZE);
     for _ in 0..INPUT_CHANNEL_SIZE {
         input_ch
-            .try_send(ClientMsg::ClientCutText(String::new()))
+            .try_send(ClientMsg::ClientCutText(bytes::Bytes::new()))
             .unwrap();
     }
     let (_events, output_ch) = channel(OUTPUT_CHANNEL_SIZE);

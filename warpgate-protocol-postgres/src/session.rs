@@ -27,7 +27,7 @@ use warpgate_core::{
 use warpgate_tls::{PostQuantumPreferringServerConfig, ServerTlsStream};
 
 use crate::client::{ConnectionOptions, PostgresClient};
-use crate::error::PostgresError;
+use crate::error::{PostgresError, error_field};
 use crate::stream::{
     PgWireGenericBackendMessage, PgWireGenericFrontendMessage, PgWireStartupOrSslRequest,
     PostgresStream,
@@ -540,14 +540,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
     fn maybe_log_server_msg(msg: &PgWireBackendMessage) {
         debug!(msg=%variant_name(msg), "S->C message");
         if let PgWireBackendMessage::ErrorResponse(error) = msg {
-            // The message and the other fields can quote the statement.
-            let field = |wanted: u8| {
-                let (_, value) = error.fields.iter().find(|(code, _)| *code == wanted)?;
-                Some(value.as_str())
-            };
             info!(
-                severity = field(b'S'),
-                code = field(b'C'),
+                severity = error_field(error, b'S'),
+                code = error_field(error, b'C'),
                 "PostgreSQL error"
             );
         }

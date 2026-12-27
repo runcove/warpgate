@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use futures::{StreamExt, TryStreamExt};
 use poem::web::Data;
 use poem::web::websocket::{WebSocket, WebSocketStream};
@@ -764,6 +766,26 @@ async fn record_then_send<T>(
     Ok(send.await)
 }
 
+/// The program's input, from the client. Channels 1 to 3 (output, error output,
+/// how the command ended) are from the cluster.
+const STDIN_CHANNEL: u8 = 0;
+
+/// The last channel of an exec / attach stream: terminal sizes, from the client.
+const RESIZE_CHANNEL: u8 = 4;
+
+/// On `v5.channel.k8s.io` not a channel: it is followed by the one channel
+/// whose input the client has finished.
+const CLOSE_SIGNAL: u8 = 255;
+
+/// What is sent on [`RESIZE_CHANNEL`]. The cluster ignores the case of the names.
+#[derive(Deserialize)]
+struct TerminalSize {
+    #[serde(rename = "Width", alias = "width")]
+    width: u32,
+    #[serde(rename = "Height", alias = "height")]
+    height: u32,
+}
+
 /// Records an exec / attach stream. On a failed write the recording is reported
 /// once and stops; when unrecorded sessions are refused, `recording_failed` is
 /// cancelled, which ends the stream.
@@ -782,28 +804,20 @@ async fn run_websocket_recording(
         let data = data[1..].to_vec();
 
         let result = match msg_type {
-            // stdin, stdout, stderr
-            0..=2 => {
+            // stdin, stdout, stderr, and the cluster's own channel for how the
+            // command ended, which is kept with stderr
+            0..=3 => {
                 recorder
                     .write(
                         TerminalRecordingStreamId::from_usual_fd_number(msg_type)
-                            .unwrap_or_default(),
+                            .unwrap_or(TerminalRecordingStreamId::Error),
                         &data,
                     )
                     .await
             }
-            4 => {
-                #[derive(Deserialize)]
-                struct ResizeData {
-                    #[serde(rename = "Width")]
-                    width: u32,
-                    #[serde(rename = "Height")]
-                    height: u32,
-                }
-                if let Ok(resize_data) = serde_json::from_slice::<ResizeData>(&data) {
-                    recorder
-                        .write_pty_resize(resize_data.width, resize_data.height)
-                        .await
+            RESIZE_CHANNEL => {
+                if let Ok(size) = serde_json::from_slice::<TerminalSize>(&data) {
+                    recorder.write_pty_resize(size.width, size.height).await
                 } else {
                     continue;
                 }
@@ -861,9 +875,9 @@ async fn checked_stream_recording<E>(
     }
 }
 
-/// The subprotocols whose frames [`channel_frame`] can read for the recording: a
-/// channel byte then that channel's data, in a binary frame, or in the base64
-/// ones a digit then the encoded data, in a text or a binary frame.
+/// The subprotocols whose frames [`stream_frame`] can read for the recording: a
+/// channel byte then that channel's data, or in the base64 ones a digit then the
+/// encoded data, in a text or a binary frame.
 const RECORDABLE_SUBPROTOCOLS: [&str; 7] = [
     "channel.k8s.io",
     "v2.channel.k8s.io",
@@ -962,40 +976,117 @@ async fn prepare_stream_recording(
     })
 }
 
-/// Hands a frame of an exec / attach stream to its recorder, before the frame is
-/// passed on; both directions of the stream go through here. A data frame
-/// [`channel_frame`] cannot read (a text frame on a binary subprotocol, or one
-/// that is not base64 on a base64 one) cannot be recorded faithfully: with
-/// `recording_required` it is an error, which ends the stream before the frame is
-/// passed on; otherwise it passes unrecorded. A frame whose recorder has stopped is
-/// treated the same way. Ping, pong and close frames carry no stream data and pass.
-async fn record_stream_frame(
-    recorder_tx: &mpsc::Sender<Vec<u8>>,
-    recording_failed: &CancellationToken,
-    recording_required: bool,
-    base64_framing: bool,
-    msg: &tungstenite::Message,
-) -> anyhow::Result<()> {
-    if recording_failed.is_cancelled() {
-        return Err(WarpgateError::SessionRecordingFailed.into());
+/// Who sends a frame of an exec / attach stream.
+#[derive(Clone, Copy)]
+enum FrameSender {
+    Client,
+    Cluster,
+}
+
+impl FrameSender {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Cluster => "cluster",
+        }
     }
-    match channel_frame(msg, base64_framing) {
-        Some(frame) => {
-            if recorder_tx.send(frame).await.is_err() && recording_required {
-                return Err(WarpgateError::SessionRecordingFailed.into());
+}
+
+/// Counts one more frame. Returns the count for the 1st, 2nd, 4th, 8th and so on
+/// only, so that a flood of frames does not become one of log lines.
+fn count_to_log(counter: &AtomicU64) -> Option<u64> {
+    let count = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    count.is_power_of_two().then_some(count)
+}
+
+/// The final count, unless [`count_to_log`] returned it last.
+fn total_to_log(counter: &mut AtomicU64) -> Option<u64> {
+    let count = *counter.get_mut();
+    (count > 0 && !count.is_power_of_two()).then_some(count)
+}
+
+/// Hands the frames one side of an exec / attach stream sends to its recorder,
+/// each before it is passed on.
+struct FrameRecorder {
+    sender: FrameSender,
+    /// `None` for a stream that is not recorded.
+    recorder_tx: Option<mpsc::Sender<Vec<u8>>>,
+    recording_failed: CancellationToken,
+    /// The stream may not go on without its recording.
+    required: bool,
+    framing: ChannelFraming,
+    /// Frames passed on that the recording does not hold.
+    unrecorded: AtomicU64,
+    /// The client's frames on output channels, recorded as its input.
+    client_output: AtomicU64,
+}
+
+impl FrameRecorder {
+    /// A frame that cannot be recorded faithfully ([`StreamFrame::Unrecordable`],
+    /// [`StreamFrame::ClientOutput`]) is an error when the recording is required,
+    /// which ends the stream before the frame is passed on. Otherwise it is logged
+    /// and passes, the first kind unrecorded. So does, without a line of its own, a
+    /// frame whose recorder has stopped.
+    async fn record(&self, msg: &tungstenite::Message) -> anyhow::Result<()> {
+        if self.recording_failed.is_cancelled() {
+            return Err(WarpgateError::SessionRecordingFailed.into());
+        }
+        // Port-forward ends here: its channels mean something else.
+        let Some(recorder_tx) = &self.recorder_tx else {
+            return Ok(());
+        };
+        let frame = match stream_frame(msg, self.framing).sent_by(self.sender) {
+            StreamFrame::Data(frame) => frame,
+            StreamFrame::NoData => return Ok(()),
+            StreamFrame::ClientOutput(_) if self.required => {
+                bail!(
+                    "Closing the Kubernetes stream: a frame cannot be recorded (the client sent it on an output channel)"
+                );
             }
+            StreamFrame::ClientOutput(frame) => {
+                if let Some(count) = count_to_log(&self.client_output) {
+                    warn!(
+                        count,
+                        "A frame the client sent on an output channel of a Kubernetes stream is recorded as its input"
+                    );
+                }
+                frame
+            }
+            StreamFrame::Unrecordable(reason) if self.required => {
+                bail!("Closing the Kubernetes stream: a frame cannot be recorded ({reason})");
+            }
+            StreamFrame::Unrecordable(reason) => {
+                if let Some(count) = count_to_log(&self.unrecorded) {
+                    warn!(
+                        sender = self.sender.name(),
+                        reason, count, "A frame of a Kubernetes stream is not in its recording"
+                    );
+                }
+                return Ok(());
+            }
+        };
+        if recorder_tx.send(frame).await.is_err() && self.required {
+            return Err(WarpgateError::SessionRecordingFailed.into());
         }
-        None if recording_required
-            && matches!(
-                msg,
-                tungstenite::Message::Text(_) | tungstenite::Message::Binary(_)
-            ) =>
-        {
-            bail!("Closing the Kubernetes stream: a frame cannot be recorded");
-        }
-        None => {}
+        Ok(())
     }
-    Ok(())
+}
+
+impl Drop for FrameRecorder {
+    fn drop(&mut self) {
+        if let Some(count) = total_to_log(&mut self.unrecorded) {
+            warn!(
+                sender = self.sender.name(),
+                count, "Frames of a Kubernetes stream that ended are not in its recording"
+            );
+        }
+        if let Some(count) = total_to_log(&mut self.client_output) {
+            warn!(
+                count,
+                "Frames the client sent on output channels of a Kubernetes stream that ended are recorded as its input"
+            );
+        }
+    }
 }
 
 async fn _handle_websocket_request_inner(
@@ -1037,17 +1128,18 @@ async fn _handle_websocket_request_inner(
     )
     .await?;
 
-    let (recorder_tx, recorder_rx) = mpsc::channel::<Vec<u8>>(1000);
     // Cancelled when the recording fails and unrecorded sessions are refused: the
     // stream then ends like a session close.
     let recording_failed = closed.child_token();
-    if let Some(recorder) = recorder {
+    let recorder_tx = recorder.map(|recorder| {
+        let (recorder_tx, recorder_rx) = mpsc::channel::<Vec<u8>>(1000);
         tokio::spawn(run_websocket_recording(
             recorder,
             recorder_rx,
             recording_failed.clone(),
         ));
-    }
+        recorder_tx
+    });
 
     let upstream_request = client.get(full_url).headers(impersonation);
 
@@ -1096,9 +1188,7 @@ async fn _handle_websocket_request_inner(
         return Err(WarpgateError::SessionNotRecorded.into());
     }
 
-    let base64_framing = selected_protocol
-        .as_deref()
-        .is_some_and(is_base64_subprotocol);
+    let framing = ChannelFraming::of_subprotocol(selected_protocol.as_deref());
 
     // Poem requires a Sync callback; the socket is Send and consumed once.
     let client_socket = std::sync::Mutex::new(client_socket);
@@ -1111,42 +1201,39 @@ async fn _handle_websocket_request_inner(
         let (client_sink, client_source) = client_socket.split();
         let (server_sink, server_source) = socket.split();
 
+        let frame_recorder = |sender| {
+            Arc::new(FrameRecorder {
+                sender,
+                recorder_tx: recorder_tx.clone(),
+                recording_failed: recording_failed.clone(),
+                required: recording_required,
+                framing,
+                unrecorded: AtomicU64::new(0),
+                client_output: AtomicU64::new(0),
+            })
+        };
+
         let server_to_client = {
-            let recorder_tx = recorder_tx.clone();
-            let recording_failed = recording_failed.clone();
+            // From the user (`socket`) to the cluster (`client_socket`).
+            let frames = frame_recorder(FrameSender::Client);
             pump_websocket(server_source, client_sink, move |msg| {
-                let recorder_tx = recorder_tx.clone();
-                let recording_failed = recording_failed.clone();
+                let frames = frames.clone();
                 async move {
                     tracing::debug!("Server: {}, {} bytes", variant_name(&msg), msg.len());
-                    record_stream_frame(
-                        &recorder_tx,
-                        &recording_failed,
-                        recording_required,
-                        base64_framing,
-                        &msg,
-                    )
-                    .await?;
+                    frames.record(&msg).await?;
                     anyhow::Ok(msg)
                 }
             })
         };
 
         let client_to_server = {
-            let recording_failed = recording_failed.clone();
+            // From the cluster to the user.
+            let frames = frame_recorder(FrameSender::Cluster);
             pump_websocket(client_source, server_sink, move |msg| {
-                let recorder_tx = recorder_tx.clone();
-                let recording_failed = recording_failed.clone();
+                let frames = frames.clone();
                 async move {
                     tracing::debug!("Client: {}, {} bytes", variant_name(&msg), msg.len());
-                    record_stream_frame(
-                        &recorder_tx,
-                        &recording_failed,
-                        recording_required,
-                        base64_framing,
-                        &msg,
-                    )
-                    .await?;
+                    frames.record(&msg).await?;
                     anyhow::Ok(msg)
                 }
             })
@@ -1315,31 +1402,131 @@ fn websocket_error_without_url(error: reqwest_websocket::Error) -> reqwest_webso
     }
 }
 
-fn is_base64_subprotocol(protocol: &str) -> bool {
-    protocol.ends_with("base64.channel.k8s.io")
+/// How the frames of a stream name their channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelFraming {
+    /// A channel byte, then the data.
+    Binary,
+    /// The same, with [`CLOSE_SIGNAL`].
+    BinaryV5,
+    /// A digit, then the data in base64.
+    Base64,
 }
 
-/// A data frame as a channel byte and that channel's data. On a base64
-/// subprotocol the cluster decodes a frame whether it came as text or as binary,
-/// so both are decoded here: a binary one kept as it came would reach the
-/// cluster as input and be skipped by the recorder.
-fn channel_frame(msg: &tungstenite::Message, base64_framing: bool) -> Option<Vec<u8>> {
+impl ChannelFraming {
+    fn of_subprotocol(negotiated: Option<&str>) -> Self {
+        match negotiated {
+            Some("v5.channel.k8s.io") => Self::BinaryV5,
+            Some(protocol) if protocol.ends_with("base64.channel.k8s.io") => Self::Base64,
+            _ => Self::Binary,
+        }
+    }
+}
+
+/// What a frame is to the recording.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamFrame {
+    /// A channel byte, then that channel's data, decoded.
+    Data(Vec<u8>),
+    /// Nothing to record: a ping, pong, close or empty frame, or the end of a
+    /// channel's input.
+    NoData,
+    /// What the client sent on one of the cluster's channels, as a frame on
+    /// [`STDIN_CHANNEL`]: the recording has no stream of its own for it, and it is
+    /// not output of the target.
+    ClientOutput(Vec<u8>),
+    /// Why the recording cannot hold it. Never anything the frame holds.
+    Unrecordable(&'static str),
+}
+
+impl StreamFrame {
+    /// Tells apart data on a channel that belongs to the other side, which must
+    /// not be recorded as that side's. An empty frame there holds nothing.
+    fn sent_by(self, sender: FrameSender) -> Self {
+        let mut frame = match self {
+            Self::Data(frame) => frame,
+            other => return other,
+        };
+        let Some((channel, data)) = frame.split_first_mut() else {
+            return Self::NoData;
+        };
+        let clients_channel = matches!(*channel, STDIN_CHANNEL | RESIZE_CHANNEL);
+        if clients_channel == matches!(sender, FrameSender::Client) {
+            return Self::Data(frame);
+        }
+        if data.is_empty() {
+            return Self::NoData;
+        }
+        match sender {
+            FrameSender::Client => {
+                *channel = STDIN_CHANNEL;
+                Self::ClientOutput(frame)
+            }
+            FrameSender::Cluster => {
+                Self::Unrecordable("the cluster sent it on a channel of the client")
+            }
+        }
+    }
+}
+
+/// Decodes what the cluster decodes: its decoder (Go's `base64.StdEncoding`)
+/// also skips line breaks, wherever they are, which [`stream_frame`] removes,
+/// and ignores the bits left over at the end.
+static CLUSTER_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+
+/// Reads a frame the way the cluster does, so that whatever reaches a program as
+/// input is known here. The cluster does not look at whether a frame is a text or
+/// a binary one, on any subprotocol, and skips an empty one.
+fn stream_frame(msg: &tungstenite::Message, framing: ChannelFraming) -> StreamFrame {
     let data: &[u8] = match msg {
         tungstenite::Message::Binary(data) => data,
-        tungstenite::Message::Text(text) if base64_framing => text.as_bytes(),
-        _ => return None,
+        tungstenite::Message::Text(text) => text.as_bytes(),
+        _ => return StreamFrame::NoData,
     };
-    if !base64_framing {
-        return Some(data.to_vec());
+    let Some((&channel, payload)) = data.split_first() else {
+        return StreamFrame::NoData;
+    };
+    if framing == ChannelFraming::BinaryV5 && channel == CLOSE_SIGNAL {
+        return match payload {
+            [0..=RESIZE_CHANNEL] => StreamFrame::NoData,
+            _ => StreamFrame::Unrecordable("a close signal that names no single channel"),
+        };
     }
-    let (channel, payload) = data.split_first()?;
-    let mut frame = vec![channel.checked_sub(b'0')?];
-    frame.extend(
-        base64::engine::general_purpose::STANDARD
-            .decode(payload)
-            .ok()?,
-    );
-    Some(frame)
+    let base64_framing = framing == ChannelFraming::Base64;
+    let channel = if base64_framing {
+        channel.wrapping_sub(b'0')
+    } else {
+        channel
+    };
+    if channel > RESIZE_CHANNEL {
+        return StreamFrame::Unrecordable("unknown channel");
+    }
+
+    let mut frame = vec![channel];
+    if base64_framing {
+        let encoded: Vec<u8> = payload
+            .iter()
+            .copied()
+            .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+            .collect();
+        let Ok(decoded) = CLUSTER_BASE64.decode(encoded) else {
+            return StreamFrame::Unrecordable("not base64");
+        };
+        frame.extend(decoded);
+    } else {
+        frame.extend_from_slice(payload);
+    }
+
+    if let [RESIZE_CHANNEL, size @ ..] = frame.as_slice()
+        && !size.is_empty()
+        && serde_json::from_slice::<TerminalSize>(size).is_err()
+    {
+        return StreamFrame::Unrecordable("unreadable terminal size");
+    }
+    StreamFrame::Data(frame)
 }
 
 /// Match Poem's downstream parsing: only the first header, split on commas.
@@ -1585,41 +1772,129 @@ mod tests {
     }
 
     #[test]
-    fn base64_frames_are_recorded_as_channel_frames() {
+    fn frames_are_read_as_the_cluster_reads_them() {
         use tokio_tungstenite::tungstenite::Message;
 
-        use super::channel_frame;
+        use super::StreamFrame::{Data, NoData, Unrecordable};
+        use super::{ChannelFraming, stream_frame};
 
-        // "foo\n\n" on stdin and "\n" on stdout, as the Kubernetes docs spell them.
-        assert_eq!(
-            channel_frame(&Message::text("0Zm9vCgo="), true).as_deref(),
-            Some(&b"\x00foo\n\n"[..])
-        );
-        assert_eq!(
-            channel_frame(&Message::text("1Cg=="), true).as_deref(),
-            Some(&b"\x01\n"[..])
-        );
-        // The cluster decodes a binary frame on a base64 subprotocol too.
-        assert_eq!(
-            channel_frame(&Message::binary(b"0Zm9vCgo=".to_vec()), true).as_deref(),
-            Some(&b"\x00foo\n\n"[..])
-        );
-        assert_eq!(
-            channel_frame(&Message::binary(b"\x00ls\n".to_vec()), true),
-            None
-        );
-        // On the others a binary frame is the channel frame itself.
-        assert_eq!(
-            channel_frame(&Message::binary(vec![1, b'x']), false).as_deref(),
-            Some(&[1, b'x'][..])
-        );
-        // Text is only decoded when a base64 subprotocol was negotiated.
-        assert_eq!(channel_frame(&Message::text("1Cg=="), false), None);
-        // Malformed base64 frames are forwarded but not recorded.
-        assert_eq!(channel_frame(&Message::text(""), true), None);
-        assert_eq!(channel_frame(&Message::text("x!!"), true), None);
-        assert_eq!(channel_frame(&Message::text("1%%%"), true), None);
-        assert_eq!(channel_frame(&Message::Ping(vec![].into()), true), None);
+        let binary = ChannelFraming::of_subprotocol(Some("v4.channel.k8s.io"));
+        let v5 = ChannelFraming::of_subprotocol(Some("v5.channel.k8s.io"));
+        let none = ChannelFraming::of_subprotocol(None);
+        for base64 in ["base64.channel.k8s.io", "v4.base64.channel.k8s.io"] {
+            let base64 = ChannelFraming::of_subprotocol(Some(base64));
+            for (encoded, frame) in [
+                // "foo\n\n" on stdin and "\n" on stdout, as the Kubernetes docs
+                // spell them.
+                ("0Zm9vCgo=", &b"\x00foo\n\n"[..]),
+                ("1Cg==", b"\x01\n"),
+                ("0", b"\x00"),
+                // Line breaks, wherever they are
+                ("0Zm9v\nCgo=", b"\x00foo\n\n"),
+                ("0\r\nZm9vCgo=\r\n", b"\x00foo\n\n"),
+                ("1Cg=\n=", b"\x01\n"),
+                // Bits left over at the end, after one and after two bytes
+                ("1Ch==", b"\x01\n"),
+                ("0bHN=", b"\x00ls"),
+                ("3e30=", b"\x03{}"),
+            ] {
+                for msg in [
+                    Message::text(encoded),
+                    Message::binary(encoded.as_bytes().to_vec()),
+                ] {
+                    assert_eq!(
+                        stream_frame(&msg, base64),
+                        Data(frame.to_vec()),
+                        "{encoded:?}"
+                    );
+                }
+            }
+            // Go's decoder refuses these too: no padding, too much of it, data
+            // after it, another alphabet, a space.
+            for encoded in [
+                "1%%%",
+                "1Cg",
+                "1Cg=",
+                "1Cg===",
+                "1Cg==Cg==",
+                "1_-8=",
+                "1C g=",
+            ] {
+                assert_eq!(
+                    stream_frame(&Message::text(encoded), base64),
+                    Unrecordable("not base64"),
+                    "{encoded:?}"
+                );
+            }
+            // "/" is one below "0": 255, which signals nothing here.
+            for encoded in ["5Cg==", "xCg==", "/0", "\x00ls\n"] {
+                assert_eq!(
+                    stream_frame(&Message::text(encoded), base64),
+                    Unrecordable("unknown channel"),
+                    "{encoded:?}"
+                );
+            }
+            assert_eq!(stream_frame(&Message::text(""), base64), NoData);
+        }
+
+        for framing in [binary, v5, none] {
+            for channel in 0..=3 {
+                assert_eq!(
+                    stream_frame(&Message::binary(vec![channel, b'x']), framing),
+                    Data(vec![channel, b'x'])
+                );
+            }
+            // The cluster takes a text frame for a binary one.
+            assert_eq!(
+                stream_frame(&Message::text("\x00ls\n"), framing),
+                Data(b"\x00ls\n".to_vec())
+            );
+            for channel in [5, b'0', 254] {
+                assert_eq!(
+                    stream_frame(&Message::binary(vec![channel, b'x']), framing),
+                    Unrecordable("unknown channel")
+                );
+            }
+            for size in [
+                &b"\x04{\"Width\":80,\"Height\":24}\n"[..],
+                b"\x04{\"width\":80,\"height\":24}",
+                b"\x04",
+            ] {
+                assert_eq!(
+                    stream_frame(&Message::binary(size.to_vec()), framing),
+                    Data(size.to_vec())
+                );
+            }
+            assert_eq!(
+                stream_frame(&Message::binary(b"\x04secret".to_vec()), framing),
+                Unrecordable("unreadable terminal size")
+            );
+            for msg in [
+                Message::binary(Vec::<u8>::new()),
+                Message::text(""),
+                Message::Ping(vec![].into()),
+                Message::Pong(vec![].into()),
+                Message::Close(None),
+            ] {
+                assert_eq!(stream_frame(&msg, framing), NoData, "{msg:?}");
+            }
+        }
+
+        // v5 only: the end of a channel's input.
+        let close = |rest: &[u8]| Message::binary([&[255][..], rest].concat());
+        assert_eq!(stream_frame(&close(&[0]), v5), NoData);
+        for rest in [&b""[..], &[5], b"\x00id\n"] {
+            assert_eq!(
+                stream_frame(&close(rest), v5),
+                Unrecordable("a close signal that names no single channel")
+            );
+        }
+        for framing in [binary, none] {
+            assert_eq!(
+                stream_frame(&close(&[0]), framing),
+                Unrecordable("unknown channel")
+            );
+        }
     }
 
     #[tokio::test]
@@ -2163,6 +2438,7 @@ mod tests {
                 recording_failed.clone(),
             ));
             tx.send(b"\x01hello".to_vec()).await.unwrap();
+            tx.send(b"\x03status".to_vec()).await.unwrap();
             drop(tx);
             tokio::time::timeout(Duration::from_secs(10), task)
                 .await
@@ -2170,6 +2446,11 @@ mod tests {
                 .unwrap();
             // "hello", base64 in the recording
             assert!(r.recorded("aGVsbG8=").await, "the frame was recorded");
+            // "status", from channel 3
+            assert!(
+                r.recorded(r#""stream":"Error","data":"c3RhdHVz""#).await,
+                "how the command ended was recorded"
+            );
             assert!(!recording_failed.is_cancelled());
             assert_eq!(r.recordings.failed_recordings(), 0);
         }
@@ -2271,6 +2552,9 @@ mod tests {
     /// may be: which streams are refused, which subprotocols the cluster is
     /// offered, and which frames end the stream.
     mod recorded_streams {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
         use futures::StreamExt;
         use tokio::sync::mpsc;
         use tokio_tungstenite::tungstenite;
@@ -2279,8 +2563,8 @@ mod tests {
         use warpgate_common::helpers::websocket::pump_websocket;
 
         use super::super::{
-            StreamRecording, checked_stream_recording, cluster_subprotocols,
-            is_recordable_subprotocol, prepare_stream_recording, record_stream_frame,
+            ChannelFraming, FrameRecorder, FrameSender, StreamRecording, checked_stream_recording,
+            cluster_subprotocols, is_recordable_subprotocol, prepare_stream_recording,
         };
         use crate::audit::classify_stream;
         use crate::recording::SessionRecordingMetadata;
@@ -2507,32 +2791,42 @@ mod tests {
             }
         }
 
+        fn frame_recorder(
+            sender: FrameSender,
+            recorder_tx: Option<mpsc::Sender<Vec<u8>>>,
+            required: bool,
+            framing: ChannelFraming,
+        ) -> FrameRecorder {
+            FrameRecorder {
+                sender,
+                recorder_tx,
+                recording_failed: CancellationToken::new(),
+                required,
+                framing,
+                unrecorded: AtomicU64::new(0),
+                client_output: AtomicU64::new(0),
+            }
+        }
+
         /// One direction of a stream, as the handler pumps it: `frames` go through
-        /// [`record_stream_frame`] and on. Returns the pump's result, the frames
+        /// [`FrameRecorder::record`] and on. Returns the pump's result, the frames
         /// passed on, and the frames handed to the recorder.
         async fn pump(
+            sender: FrameSender,
             frames: Vec<tungstenite::Message>,
-            recording_required: bool,
-            base64_framing: bool,
+            required: bool,
+            framing: ChannelFraming,
         ) -> (anyhow::Result<()>, Vec<tungstenite::Message>, Vec<Vec<u8>>) {
             let (recorder_tx, mut recorder_rx) = mpsc::channel(1000);
             let (sink, passed_on) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
-            let recording_failed = CancellationToken::new();
+            let recorder = Arc::new(frame_recorder(sender, Some(recorder_tx), required, framing));
             let result = pump_websocket(
                 futures::stream::iter(frames.into_iter().map(Ok::<_, std::io::Error>)),
                 sink,
                 move |msg| {
-                    let recorder_tx = recorder_tx.clone();
-                    let recording_failed = recording_failed.clone();
+                    let recorder = recorder.clone();
                     async move {
-                        record_stream_frame(
-                            &recorder_tx,
-                            &recording_failed,
-                            recording_required,
-                            base64_framing,
-                            &msg,
-                        )
-                        .await?;
+                        recorder.record(&msg).await?;
                         anyhow::Ok(msg)
                     }
                 },
@@ -2554,22 +2848,25 @@ mod tests {
                 tungstenite::Message::Binary(b"\x00ls\n".to_vec().into()),
                 tungstenite::Message::Ping(Vec::new().into()),
                 tungstenite::Message::Pong(Vec::new().into()),
-                tungstenite::Message::Binary(b"\x01file\n".to_vec().into()),
+                tungstenite::Message::Binary(b"\x00file\n".to_vec().into()),
             ];
             let base64_frames = vec![
-                // "0" then base64 of "ls\n", "1" then base64 of "file\n"
+                // "0" then base64 of "ls\n", and of "file\n"
                 tungstenite::Message::Text("0bHMK".into()),
                 tungstenite::Message::Ping(Vec::new().into()),
                 tungstenite::Message::Pong(Vec::new().into()),
-                tungstenite::Message::Binary(b"1ZmlsZQo=".to_vec().into()),
+                tungstenite::Message::Binary(b"0ZmlsZQo=".to_vec().into()),
             ];
             for required in [true, false] {
-                for (base64_framing, frames) in [(true, &base64_frames), (false, &frames)] {
+                for (framing, frames) in [
+                    (ChannelFraming::Base64, &base64_frames),
+                    (ChannelFraming::Binary, &frames),
+                ] {
                     let (result, passed_on, recorded) =
-                        pump(frames.clone(), required, base64_framing).await;
+                        pump(FrameSender::Client, frames.clone(), required, framing).await;
                     result.unwrap();
                     assert_eq!(&passed_on, frames);
-                    assert_eq!(recorded, [b"\x00ls\n".to_vec(), b"\x01file\n".to_vec()]);
+                    assert_eq!(recorded, [b"\x00ls\n".to_vec(), b"\x00file\n".to_vec()]);
                 }
             }
         }
@@ -2582,71 +2879,266 @@ mod tests {
             for required in [true, false] {
                 let (recorder_tx, recorder_rx) = mpsc::channel(1);
                 drop(recorder_rx);
-                let passed = record_stream_frame(
-                    &recorder_tx,
-                    &CancellationToken::new(),
+                let passed = frame_recorder(
+                    FrameSender::Client,
+                    Some(recorder_tx),
                     required,
-                    false,
-                    &frame,
+                    ChannelFraming::Binary,
                 )
+                .record(&frame)
                 .await;
                 assert_eq!(passed.is_err(), required);
             }
         }
 
-        /// A frame the recording cannot hold (a text frame on a binary
-        /// subprotocol, or one that is not base64 on a base64 one) ends a stream
-        /// whose recording is required, before the frame is passed on. Not
-        /// required, it passes, unrecorded. Frames the recording can read are
-        /// recorded and passed on either way.
+        /// A frame the recording cannot hold (one on a channel it does not know, or
+        /// one that is not base64 on a base64 subprotocol) ends a stream whose
+        /// recording is required, before the frame is passed on. Not required, it
+        /// passes, unrecorded. Frames the recording can read are recorded and passed
+        /// on either way.
         #[tokio::test]
         async fn a_frame_the_recording_cannot_hold_ends_a_stream_whose_recording_is_required() {
-            let stdout = tungstenite::Message::Binary(b"\x01file\n".to_vec().into());
-            let base64_stdout = tungstenite::Message::Binary(b"1ZmlsZQo=".to_vec().into());
-            for (base64_framing, readable, unreadable, stdout) in [
+            let next = tungstenite::Message::Binary(b"\x00file\n".to_vec().into());
+            let base64_next = tungstenite::Message::Binary(b"0ZmlsZQo=".to_vec().into());
+            for (framing, readable, unreadable, next) in [
                 (
-                    false,
-                    tungstenite::Message::Binary(b"\x00ls\n".to_vec().into()),
-                    tungstenite::Message::Text("\x00id\n".into()),
-                    stdout,
+                    ChannelFraming::Binary,
+                    // The cluster takes a text frame for a binary one
+                    tungstenite::Message::Text("\x00ls\n".into()),
+                    tungstenite::Message::Binary(b"\x05id\n".to_vec().into()),
+                    next.clone(),
                 ),
                 (
-                    true,
+                    ChannelFraming::BinaryV5,
+                    tungstenite::Message::Binary(b"\x00ls\n".to_vec().into()),
+                    tungstenite::Message::Binary(b"\xffid\n".to_vec().into()),
+                    next,
+                ),
+                (
+                    ChannelFraming::Base64,
                     // "0" then base64 of "ls\n"
                     tungstenite::Message::Text("0bHMK".into()),
                     tungstenite::Message::Text("0%%%".into()),
-                    base64_stdout.clone(),
+                    base64_next.clone(),
                 ),
                 (
-                    true,
+                    ChannelFraming::Base64,
                     // A binary frame is decoded the same way
                     tungstenite::Message::Binary(b"0bHMK".to_vec().into()),
                     tungstenite::Message::Binary(b"0%%%".to_vec().into()),
-                    base64_stdout,
+                    base64_next,
                 ),
             ] {
                 let readable_frame = b"\x00ls\n".to_vec();
-                let frames = vec![readable.clone(), unreadable.clone(), stdout.clone()];
+                let frames = vec![readable.clone(), unreadable.clone(), next.clone()];
 
                 let (result, passed_on, recorded) =
-                    pump(frames.clone(), true, base64_framing).await;
+                    pump(FrameSender::Client, frames.clone(), true, framing).await;
                 let error = format!("{:#}", result.expect_err("the stream ends"));
                 assert!(
-                    error.contains("Closing the Kubernetes stream: a frame cannot be recorded"),
+                    error.contains("Closing the Kubernetes stream: a frame cannot be recorded ("),
                     "{error}"
                 );
                 assert!(
-                    !passed_on.contains(&unreadable) && !passed_on.contains(&stdout),
+                    !passed_on.contains(&unreadable) && !passed_on.contains(&next),
                     "neither the frame nor anything after it is passed on: {passed_on:?}"
                 );
                 assert_eq!(recorded, [readable_frame.clone()]);
 
                 let (result, passed_on, recorded) =
-                    pump(frames.clone(), false, base64_framing).await;
+                    pump(FrameSender::Client, frames.clone(), false, framing).await;
                 result.unwrap();
                 assert_eq!(passed_on, frames);
-                assert_eq!(recorded, [readable_frame, b"\x01file\n".to_vec()]);
+                assert_eq!(recorded, [readable_frame, b"\x00file\n".to_vec()]);
             }
+        }
+
+        /// Each side's own channels, and the v5 message that ends a channel's
+        /// input, pass whether or not the recording is required, and are recorded as
+        /// they came. An empty frame on the other side's channel passes too.
+        #[tokio::test]
+        async fn each_side_s_own_channels_are_recorded_as_they_came() {
+            let binary = |frame: &[u8]| tungstenite::Message::Binary(frame.to_vec().into());
+            let size = b"\x04{\"Width\":80,\"Height\":24}";
+            for required in [true, false] {
+                let frames = vec![
+                    binary(b"\x00ls\n"),
+                    binary(size),
+                    binary(b"\x01"),
+                    binary(&[255, 0]),
+                ];
+                let (result, passed_on, recorded) = pump(
+                    FrameSender::Client,
+                    frames.clone(),
+                    required,
+                    ChannelFraming::BinaryV5,
+                )
+                .await;
+                result.unwrap();
+                assert_eq!(passed_on, frames);
+                assert_eq!(recorded, [b"\x00ls\n".to_vec(), size.to_vec()]);
+
+                let frames = vec![
+                    binary(b"\x01out"),
+                    binary(b"\x02err"),
+                    binary(b"\x00"),
+                    binary(b"\x03{}"),
+                ];
+                let (result, passed_on, recorded) = pump(
+                    FrameSender::Cluster,
+                    frames.clone(),
+                    required,
+                    ChannelFraming::BinaryV5,
+                )
+                .await;
+                result.unwrap();
+                assert_eq!(passed_on, frames);
+                assert_eq!(
+                    recorded,
+                    [b"\x01out".to_vec(), b"\x02err".to_vec(), b"\x03{}".to_vec()]
+                );
+            }
+        }
+
+        /// What one side sends on a channel of the other is never recorded as the
+        /// other's: required, it ends the stream before it is passed on; otherwise
+        /// it passes and is logged, the client's recorded as its input and the
+        /// cluster's not at all.
+        #[tokio::test]
+        async fn a_frame_on_the_other_side_s_channel_is_not_recorded_as_that_side_s() {
+            warpgate_core::recordings::test_support::log_events();
+            // Channel, then "marker" in the framing
+            let binary = |channel: u8| [&[channel][..], b"marker"].concat();
+            let base64 = |channel: u8| [&[b'0' + channel][..], b"bWFya2Vy"].concat();
+            for framing in [
+                ChannelFraming::Binary,
+                ChannelFraming::BinaryV5,
+                ChannelFraming::Base64,
+            ] {
+                let encode = |channel| {
+                    tungstenite::Message::Binary(
+                        if framing == ChannelFraming::Base64 {
+                            base64(channel)
+                        } else {
+                            binary(channel)
+                        }
+                        .into(),
+                    )
+                };
+                for channel in 1..=3 {
+                    let frames = vec![encode(channel)];
+                    let (result, passed_on, recorded) =
+                        pump(FrameSender::Client, frames.clone(), true, framing).await;
+                    let error = format!("{:#}", result.expect_err("the stream ends"));
+                    assert!(
+                        error.contains("(the client sent it on an output channel)"),
+                        "{error}"
+                    );
+                    assert!(passed_on.is_empty() && recorded.is_empty());
+
+                    let capture = warpgate_common_http::test_log::capture();
+                    let (result, passed_on, recorded) =
+                        pump(FrameSender::Client, frames.clone(), false, framing).await;
+                    let text = capture.text();
+                    result.unwrap();
+                    assert_eq!(passed_on, frames);
+                    assert_eq!(recorded, [b"\x00marker".to_vec()]);
+                    assert!(text.contains("is recorded as its input"), "{text}");
+                    assert!(!text.contains("marker"), "{text}");
+                }
+
+                // On channel 4 a readable size, so that only its sender is wrong
+                let size = if framing == ChannelFraming::Base64 {
+                    b"4eyJXaWR0aCI6ODAsIkhlaWdodCI6MjR9".to_vec()
+                } else {
+                    b"\x04{\"Width\":80,\"Height\":24}".to_vec()
+                };
+                for frame in [encode(0), tungstenite::Message::Binary(size.into())] {
+                    let frames = vec![frame];
+                    let (result, passed_on, recorded) =
+                        pump(FrameSender::Cluster, frames.clone(), true, framing).await;
+                    let error = format!("{:#}", result.expect_err("the stream ends"));
+                    assert!(
+                        error.contains("(the cluster sent it on a channel of the client)"),
+                        "{error}"
+                    );
+                    assert!(passed_on.is_empty() && recorded.is_empty());
+
+                    let capture = warpgate_common_http::test_log::capture();
+                    let (result, passed_on, recorded) =
+                        pump(FrameSender::Cluster, frames.clone(), false, framing).await;
+                    let text = capture.text();
+                    result.unwrap();
+                    assert_eq!(passed_on, frames);
+                    assert!(recorded.is_empty(), "{recorded:?}");
+                    assert!(text.contains("is not in its recording"), "{text}");
+                }
+            }
+        }
+
+        /// A port-forward's channels are its ports' data and errors, in both
+        /// directions: it has no recording, so none of them is refused or logged.
+        #[tokio::test]
+        async fn a_port_forward_s_channels_pass_when_recording_is_required() {
+            let r = test_recordings(true, false).await;
+            let path = "/api/v1/namespaces/default/pods/pod/portforward";
+            let stream = prepare(&r, path, Some("ports=80"), Some(BINARY))
+                .await
+                .unwrap();
+            assert!(stream.recorder.is_none() && !stream.required);
+
+            let capture = warpgate_common_http::test_log::capture();
+            for sender in [FrameSender::Client, FrameSender::Cluster] {
+                let recorder =
+                    frame_recorder(sender, None, stream.required, ChannelFraming::Binary);
+                for channel in 0..=5 {
+                    let frame = tungstenite::Message::Binary(vec![channel, b'x'].into());
+                    recorder.record(&frame).await.unwrap();
+                }
+            }
+            assert_eq!(capture.text(), "");
+        }
+
+        /// Not required, a frame the recording cannot hold is logged, without
+        /// what it holds, and a flood of them in a few lines that end with the
+        /// total. A stream that is not recorded logs none.
+        #[tokio::test]
+        async fn unrecorded_frames_are_logged_without_their_contents() {
+            // `capture` needs a global subscriber that wants every event.
+            warpgate_core::recordings::test_support::log_events();
+            let frame = tungstenite::Message::Text("0marker%".into());
+            let log = |recorder_tx, frames: usize| {
+                let frame = &frame;
+                async move {
+                    let capture = warpgate_common_http::test_log::capture();
+                    let recorder = frame_recorder(
+                        FrameSender::Client,
+                        recorder_tx,
+                        false,
+                        ChannelFraming::Base64,
+                    );
+                    for _ in 0..frames {
+                        recorder.record(frame).await.unwrap();
+                    }
+                    drop(recorder);
+                    capture.text()
+                }
+            };
+            let (recorder_tx, _recorder_rx) = mpsc::channel(1);
+
+            let text = log(Some(recorder_tx.clone()), 1).await;
+            assert_eq!(text.matches("message=").count(), 1, "{text}");
+            assert!(text.contains("not in its recording"), "{text}");
+            assert!(text.contains("reason=\"not base64\""), "{text}");
+            assert!(!text.contains("marker"), "{text}");
+
+            // 1, 2, 4 .. 512, then the total
+            let text = log(Some(recorder_tx), 1000).await;
+            assert_eq!(text.matches("message=").count(), 11, "{text}");
+            assert!(text.contains("count=1000 "), "{text}");
+            assert!(!text.contains("marker"), "{text}");
+
+            assert_eq!(log(None, 3).await, "");
         }
     }
 

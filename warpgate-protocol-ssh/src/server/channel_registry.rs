@@ -98,6 +98,8 @@ pub struct Channel {
     /// A session channel that has had no shell, exec or subsystem request yet,
     /// so nothing it carries can be recorded.
     awaits_request: bool,
+    /// The sides whose data was dropped while the channel waited for its request.
+    dropped_from: Vec<&'static str>,
     /// A session channel, not a forward.
     session: bool,
 }
@@ -121,6 +123,7 @@ impl Channel {
             awaits_exit,
             held_eof: false,
             awaits_request: awaits_exit,
+            dropped_from: vec![],
             session: awaits_exit,
         }
     }
@@ -128,6 +131,16 @@ impl Channel {
     /// Whether a session channel has had no shell, exec or subsystem request yet.
     pub const fn awaits_request(&self) -> bool {
         self.awaits_request
+    }
+
+    /// Notes that data from one side was dropped before the channel's request.
+    /// True the first time for each side, when it is to be logged.
+    pub fn first_drop_before_request(&mut self, from: &'static str) -> bool {
+        let first = !self.dropped_from.contains(&from);
+        if first {
+            self.dropped_from.push(from);
+        }
+        first
     }
 
     /// The channel's shell, exec or subsystem request has arrived.

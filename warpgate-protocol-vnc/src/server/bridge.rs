@@ -190,7 +190,7 @@ pub(super) async fn run_proxy_session(session: ProxySession) -> Result<()> {
                         }
                     }
                     Some(ClientEvent::Clipboard(text)) => {
-                        let input = DesktopInput::Clipboard(text);
+                        let input = DesktopInput::Clipboard(text.into());
                         if let Err(error) = record_input(recorder.as_ref(), &input).await {
                             break Err(error);
                         }

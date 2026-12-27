@@ -1,6 +1,6 @@
 diff -ruN orig/src/channels/mod.rs base/src/channels/mod.rs
---- orig/src/channels/mod.rs	2026-12-26 10:47:18.000000000 +0000
-+++ base/src/channels/mod.rs	2026-12-26 11:52:09.711404138 +0000
+--- orig/src/channels/mod.rs	2026-12-27 05:06:28.981766606 +0000
++++ base/src/channels/mod.rs	2026-12-27 05:06:29.013899341 +0000
 @@ -236,6 +236,11 @@
              .min(*self.window_size.value.lock().await) as usize
      }
@@ -26,8 +26,8 @@ diff -ruN orig/src/channels/mod.rs base/src/channels/mod.rs
          self.write_half.id()
      }
 diff -ruN orig/src/client/encrypted.rs base/src/client/encrypted.rs
---- orig/src/client/encrypted.rs	2026-12-26 11:44:06.589899341 +0000
-+++ base/src/client/encrypted.rs	2026-12-26 11:44:06.657935507 +0000
+--- orig/src/client/encrypted.rs	2026-12-27 05:06:28.981766606 +0000
++++ base/src/client/encrypted.rs	2026-12-27 05:06:29.020899341 +0000
 @@ -638,7 +638,18 @@
                      .get(&channel_num)
                      .is_some_and(|chan| !chan.is_closed());
@@ -69,8 +69,8 @@ diff -ruN orig/src/client/encrypted.rs base/src/client/encrypted.rs
                          DataReceived::Accepted => {}
                          DataReceived::WindowAdjusted => {
 diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
---- orig/src/client/mod.rs	2026-12-26 11:44:06.589899341 +0000
-+++ base/src/client/mod.rs	2026-12-26 11:44:06.659899341 +0000
+--- orig/src/client/mod.rs	2026-12-27 05:06:28.980742425 +0000
++++ base/src/client/mod.rs	2026-12-27 05:06:29.020899341 +0000
 @@ -238,6 +238,8 @@
          language_tag: String,
      },
@@ -145,9 +145,16 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
              self.common.received_data = false;
              // Set whenever the keepalive timer elapses, even if no keepalive
              // could be sent yet, so that the timer is always re-armed below.
-@@ -1568,7 +1593,11 @@
+@@ -1566,9 +1591,17 @@
+                     debug!("timeout");
+                     return Err(crate::Error::InactivityTimeout.into());
                  }
-                 Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+-                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
++                // Warpgate: with `window_adjust_on_receipt` off the reports of what
++                // was read are dropped below, so they are also taken during a
++                // re-key: a peer that never answers it would make them pile up.
++                // What the end of a channel's reader writes waits for the new keys.
++                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() || !self.common.config.window_adjust_on_receipt => {
                      let target = self.common.config.window_size;
 -                    if let Some(ref mut enc) = self.common.encrypted
 +                    // Warpgate: with `window_adjust_on_receipt` off only
@@ -158,7 +165,7 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
                          && enc.data_read(channel, bytes, target)?
                      {
                          let window = handler.adjust_window(channel, self.target_window_size);
-@@ -1588,7 +1617,10 @@
+@@ -1588,7 +1621,10 @@
                      };
  
                      // eagerly take all outgoing messages so writes are batched
@@ -170,7 +177,7 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
                          self.drain_priority_msgs()?;
                          match self.receiver.try_recv() {
                              Ok(next) => self.handle_msg(next)?,
-@@ -1613,7 +1645,10 @@
+@@ -1613,7 +1649,10 @@
                      }
  
                      // eagerly take all outgoing messages so writes are batched
@@ -182,7 +189,7 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
                          self.drain_priority_msgs()?;
                          match self.inbound_channel_receiver.try_recv() {
                              Ok(next) => self.handle_msg(next)?,
-@@ -1793,6 +1828,11 @@
+@@ -1793,6 +1832,11 @@
                  description,
                  language_tag,
              } => self.disconnect(reason, &description, &language_tag)?,
@@ -194,7 +201,7 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
              Msg::Channel(id, ChannelMsg::Data { data }) => self.data(id, data)?,
              Msg::Channel(id, ChannelMsg::Eof) => {
                  self.eof(id)?;
-@@ -2103,15 +2143,8 @@
+@@ -2103,15 +2147,8 @@
                  if kex.peer_kexinit_received() {
                      return Err(crate::Error::Inconsistent.into());
                  }
@@ -212,7 +219,7 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
                  if session.pending_len > session.pending_limit {
                      return Err(crate::Error::Pending.into());
                  }
-@@ -2584,6 +2617,7 @@
+@@ -2584,6 +2621,7 @@
          drop(sender);
          let mut handle = Handle::<TestHandler> {
              sender: handle_sender,
@@ -220,7 +227,61 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
              receiver: replies,
              join: russh_util::runtime::spawn(async { Ok(()) }),
              channel_buffer_size: 8,
-@@ -3498,6 +3532,12 @@
+@@ -3183,6 +3221,53 @@
+         );
+     }
+ 
++    /// Warpgate: the reports of what was read don't pile up while a server
++    /// leaves our re-key unanswered (`Config::window_adjust_on_receipt` off).
++    #[tokio::test]
++    async fn reads_are_taken_during_an_unanswered_rekey_without_window_adjust_on_receipt() {
++        let (mut session, _sender, _replies) = keyboard_interactive_session();
++        allow_rekey(
++            &mut session,
++            crate::Limits::new(1 << 30, 1 << 30, Duration::from_millis(50)),
++        );
++        Arc::get_mut(&mut session.common.config)
++            .unwrap()
++            .window_adjust_on_receipt = false;
++        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
++        let reads = session.reads_sender.clone();
++        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
++        {
++            let (stream_read, mut stream_write) = SshRead::new(stream).split();
++            let mut handler = TestHandler;
++            let mut kex_done_signal = None;
++            let event_loop = session.run_inner(
++                stream_read,
++                &mut stream_write,
++                &mut handler,
++                &mut kex_done_signal,
++            );
++            tokio::pin!(event_loop);
++            let peer_reads_our_kexinit = async {
++                let mut buffer = SSHBuffer::new();
++                let mut opening_key = cipher::clear::Key;
++                cipher::read(&mut peer, &mut buffer, &mut opening_key)
++                    .await
++                    .unwrap();
++                assert_eq!(buffer.buffer.get(5), Some(&msg::KEXINIT));
++                for _ in 0..1000 {
++                    reads.send((ChannelId(0), Some(1))).unwrap();
++                }
++                tokio::time::sleep(Duration::from_millis(200)).await;
++            };
++            tokio::select! {
++                r = &mut event_loop => panic!("event loop ended: {:?}", r.map(drop)),
++                () = peer_reads_our_kexinit => {}
++            }
++        }
++        assert!(session.kex.active(), "the peer never answers this rekey");
++        assert_eq!(session.reads_receiver.len(), 0);
++    }
++
+     #[tokio::test]
+     async fn time_limit_starts_rekey_from_the_event_loop() {
+         let (mut session, _sender, _replies) = keyboard_interactive_session();
+@@ -3498,6 +3583,12 @@
      pub gex: GexParams,
      /// If active, invoke `set_nodelay(true)` on the ssh socket; disabled by default (i.e. Nagle's algorithm is active).
      pub nodelay: bool,
@@ -233,7 +294,7 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
  }
  
  impl Default for Config {
-@@ -3521,6 +3561,7 @@
+@@ -3521,6 +3612,7 @@
              anonymous: false,
              gex: Default::default(),
              nodelay: false,
@@ -242,8 +303,8 @@ diff -ruN orig/src/client/mod.rs base/src/client/mod.rs
      }
  }
 diff -ruN orig/src/kex/dh/groups.rs base/src/kex/dh/groups.rs
---- orig/src/kex/dh/groups.rs	2026-12-26 11:44:06.598540809 +0000
-+++ base/src/kex/dh/groups.rs	2026-12-26 11:44:06.662836500 +0000
+--- orig/src/kex/dh/groups.rs	2026-12-27 05:06:28.980742425 +0000
++++ base/src/kex/dh/groups.rs	2026-12-27 05:06:29.022992808 +0000
 @@ -369,32 +369,4 @@
              assert!(key >= BigUint::from(2u8) && key < BigUint::from(11u8));
          }
@@ -278,8 +339,8 @@ diff -ruN orig/src/kex/dh/groups.rs base/src/kex/dh/groups.rs
 -    }
  }
 diff -ruN orig/src/msg.rs base/src/msg.rs
---- orig/src/msg.rs	2026-12-26 11:44:06.613899341 +0000
-+++ base/src/msg.rs	2026-12-26 11:44:06.681899341 +0000
+--- orig/src/msg.rs	2026-12-27 05:06:28.980742425 +0000
++++ base/src/msg.rs	2026-12-27 05:06:29.033899341 +0000
 @@ -175,6 +175,24 @@
      NEWKEYS,
  ];
@@ -306,8 +367,8 @@ diff -ruN orig/src/msg.rs base/src/msg.rs
      ALL_KEX_MESSAGES.contains(&msg)
  }
 diff -ruN orig/src/server/encrypted.rs base/src/server/encrypted.rs
---- orig/src/server/encrypted.rs	2026-12-26 11:44:06.616961144 +0000
-+++ base/src/server/encrypted.rs	2026-12-26 11:44:06.681899341 +0000
+--- orig/src/server/encrypted.rs	2026-12-27 05:06:28.980742425 +0000
++++ base/src/server/encrypted.rs	2026-12-27 05:06:29.034892538 +0000
 @@ -706,6 +706,55 @@
          );
      }
@@ -476,8 +537,8 @@ diff -ruN orig/src/server/encrypted.rs base/src/server/encrypted.rs
                          DataReceived::Accepted => {}
                          DataReceived::WindowAdjusted => {
 diff -ruN orig/src/server/mod.rs base/src/server/mod.rs
---- orig/src/server/mod.rs	2026-12-26 11:44:06.619899341 +0000
-+++ base/src/server/mod.rs	2026-12-26 11:44:06.681899341 +0000
+--- orig/src/server/mod.rs	2026-12-27 05:06:28.980607834 +0000
++++ base/src/server/mod.rs	2026-12-27 05:06:29.034899341 +0000
 @@ -105,6 +105,13 @@
      pub keepalive_max: usize,
      /// If active, invoke `set_nodelay(true)` on client sockets; disabled by default (i.e. Nagle's algorithm is active).
@@ -527,8 +588,8 @@ diff -ruN orig/src/server/mod.rs base/src/server/mod.rs
                      return Err(crate::Error::Pending.into());
                  }
 diff -ruN orig/src/server/session.rs base/src/server/session.rs
---- orig/src/server/session.rs	2026-12-26 11:44:06.620899341 +0000
-+++ base/src/server/session.rs	2026-12-26 11:44:06.681899341 +0000
+--- orig/src/server/session.rs	2026-12-27 05:06:28.980026644 +0000
++++ base/src/server/session.rs	2026-12-27 05:06:29.034899341 +0000
 @@ -89,6 +89,8 @@
          language_tag: String,
      },
@@ -611,9 +672,15 @@ diff -ruN orig/src/server/session.rs base/src/server/session.rs
                          break;
                      }
                  }
-@@ -793,7 +822,10 @@
+@@ -791,9 +820,15 @@
+                     debug!("timeout");
+                     return Err(crate::Error::InactivityTimeout.into());
                  }
-                 Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+-                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
++                // Warpgate: with `window_adjust_on_receipt` off the reports are dropped
++                // below, so they are also taken during a re-key, where they would
++                // pile up.
++                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() || !self.common.config.window_adjust_on_receipt => {
                      let target = self.target_window_size;
 -                    if let Some(ref mut enc) = self.common.encrypted
 +                    // Warpgate: with `window_adjust_on_receipt` off only
@@ -623,7 +690,7 @@ diff -ruN orig/src/server/session.rs base/src/server/session.rs
                          && enc.data_read(channel, bytes, target)?
                      {
                          let window = handler.adjust_window(channel, self.target_window_size);
-@@ -1905,6 +1937,39 @@
+@@ -1905,6 +1940,39 @@
          assert_eq!(handler.0, MAX_CHANNELS);
      }
  
@@ -664,8 +731,8 @@ diff -ruN orig/src/server/session.rs base/src/server/session.rs
      fn no_rekey_deadline_when_the_kex_cannot_be_repeated() {
          let mut session = authenticated_session();
 diff -ruN orig/src/session.rs base/src/session.rs
---- orig/src/session.rs	2026-12-26 11:44:06.623899341 +0000
-+++ base/src/session.rs	2026-12-26 11:44:06.681899341 +0000
+--- orig/src/session.rs	2026-12-27 05:06:28.980026644 +0000
++++ base/src/session.rs	2026-12-27 05:06:29.034899341 +0000
 @@ -128,7 +128,18 @@
      }
  }
@@ -786,8 +853,8 @@ diff -ruN orig/src/session.rs base/src/session.rs
  
      #[test]
 diff -ruN orig/src/sshbuffer.rs base/src/sshbuffer.rs
---- orig/src/sshbuffer.rs	2026-12-26 11:44:06.623899341 +0000
-+++ base/src/sshbuffer.rs	2026-12-26 11:44:06.681899341 +0000
+--- orig/src/sshbuffer.rs	2026-12-27 05:06:28.979838394 +0000
++++ base/src/sshbuffer.rs	2026-12-27 05:06:29.034899341 +0000
 @@ -586,6 +586,11 @@
          &mut self.write_buffer
      }
@@ -802,7 +869,7 @@ diff -ruN orig/src/sshbuffer.rs base/src/sshbuffer.rs
          self.write_buffer.bytes
 diff -ruN orig/tests/test_closed_channels.rs base/tests/test_closed_channels.rs
 --- orig/tests/test_closed_channels.rs	1970-01-01 00:00:00.000000000 +0000
-+++ base/tests/test_closed_channels.rs	2026-12-26 11:44:06.693899341 +0000
++++ base/tests/test_closed_channels.rs	2026-12-27 05:06:29.036899341 +0000
 @@ -0,0 +1,97 @@
 +//! Warpgate: a channel this side closed is forgotten, in both roles. Whoever
 +//! still reads it sees its end, and nothing of it stays with the connection.
@@ -903,7 +970,7 @@ diff -ruN orig/tests/test_closed_channels.rs base/tests/test_closed_channels.rs
 +}
 diff -ruN orig/tests/test_window_grant.rs base/tests/test_window_grant.rs
 --- orig/tests/test_window_grant.rs	1970-01-01 00:00:00.000000000 +0000
-+++ base/tests/test_window_grant.rs	2026-12-26 11:44:06.693899341 +0000
++++ base/tests/test_window_grant.rs	2026-12-27 05:06:29.038899341 +0000
 @@ -0,0 +1,191 @@
 +//! Warpgate: with `server::Config::window_adjust_on_receipt` off, reading a
 +//! channel gives the client no window back; only `Handle::grant_window` does.

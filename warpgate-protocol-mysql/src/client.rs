@@ -178,9 +178,7 @@ impl MySqlClient {
                 }
                 Some(&0xff) => {
                     let error = ErrPacket::decode_with(payload, options.capabilities)?;
-                    return Err(MySqlError::ProtocolError(format!(
-                        "handshake failed: {error:?}"
-                    )));
+                    return Err(MySqlError::from_target("handshake failed", &error));
                 }
                 Some(&0xfe) => {
                     let req = AuthSwitchRequest::decode(payload)?;
@@ -235,9 +233,10 @@ impl MySqlClient {
             };
             if payload.first() == Some(&0xff) {
                 let error = ErrPacket::decode_with(payload, options.capabilities)?;
-                return Err(MySqlError::ProtocolError(format!(
-                    "could not select database {database:?}: {error:?}"
-                )));
+                return Err(MySqlError::from_target(
+                    &format!("could not select database {database:?}"),
+                    &error,
+                ));
             }
         }
 

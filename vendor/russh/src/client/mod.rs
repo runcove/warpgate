@@ -1591,7 +1591,11 @@ impl Session {
                     debug!("timeout");
                     return Err(crate::Error::InactivityTimeout.into());
                 }
-                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+                // Warpgate: with `window_adjust_on_receipt` off the reports of what
+                // was read are dropped below, so they are also taken during a
+                // re-key: a peer that never answers it would make them pile up.
+                // What the end of a channel's reader writes waits for the new keys.
+                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() || !self.common.config.window_adjust_on_receipt => {
                     let target = self.common.config.window_size;
                     // Warpgate: with `window_adjust_on_receipt` off only
                     // `Handle::grant_window` gives the window of a channel
@@ -3215,6 +3219,53 @@ mod tests {
             first_packet_from_event_loop(session, &mut peer, stream).await,
             Some(msg::KEXINIT)
         );
+    }
+
+    /// Warpgate: the reports of what was read don't pile up while a server
+    /// leaves our re-key unanswered (`Config::window_adjust_on_receipt` off).
+    #[tokio::test]
+    async fn reads_are_taken_during_an_unanswered_rekey_without_window_adjust_on_receipt() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(1 << 30, 1 << 30, Duration::from_millis(50)),
+        );
+        Arc::get_mut(&mut session.common.config)
+            .unwrap()
+            .window_adjust_on_receipt = false;
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let reads = session.reads_sender.clone();
+        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+        {
+            let (stream_read, mut stream_write) = SshRead::new(stream).split();
+            let mut handler = TestHandler;
+            let mut kex_done_signal = None;
+            let event_loop = session.run_inner(
+                stream_read,
+                &mut stream_write,
+                &mut handler,
+                &mut kex_done_signal,
+            );
+            tokio::pin!(event_loop);
+            let peer_reads_our_kexinit = async {
+                let mut buffer = SSHBuffer::new();
+                let mut opening_key = cipher::clear::Key;
+                cipher::read(&mut peer, &mut buffer, &mut opening_key)
+                    .await
+                    .unwrap();
+                assert_eq!(buffer.buffer.get(5), Some(&msg::KEXINIT));
+                for _ in 0..1000 {
+                    reads.send((ChannelId(0), Some(1))).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            tokio::select! {
+                r = &mut event_loop => panic!("event loop ended: {:?}", r.map(drop)),
+                () = peer_reads_our_kexinit => {}
+            }
+        }
+        assert!(session.kex.active(), "the peer never answers this rekey");
+        assert_eq!(session.reads_receiver.len(), 0);
     }
 
     #[tokio::test]

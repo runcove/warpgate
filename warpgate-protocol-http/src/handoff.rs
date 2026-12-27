@@ -11,8 +11,11 @@
 //!    control plane's [`START_PATH`] with the challenge.
 //! 2. The control plane, once the browser is signed in there and the user may
 //!    use the target, mints a token for the challenge ([`mint`]) and sends the
-//!    browser back to the bound host's [`REDEEM_PATH`] with it. A challenge
-//!    the server did not issue, or one already used, mints nothing.
+//!    browser back to the bound host's [`REDEEM_PATH`] with it. Where the two
+//!    hosts share a domain, the address holds only half of the token; the
+//!    other half, the key, is in a short-lived HttpOnly cookie for that domain
+//!    ([`split_token`]). A challenge the server did not issue, or one already
+//!    used, mints nothing.
 //! 3. The bound host deletes the handoff by the token's hash before checking
 //!    anything ([`redeem`]), then requires the same binding and the nonce
 //!    cookie the challenge was issued with. Only then does it give the
@@ -21,6 +24,16 @@
 //! The nonce ties the token to the browser that started the handoff: a link
 //! carrying someone else's challenge or token completes nothing in a victim's
 //! browser, which holds no matching nonce.
+//!
+//! The key ties the token to the browser it was minted for. The bound host's
+//! pages belong to the app, which can read any address on that host (a popup
+//! or frame it opened, a service worker that sees every navigation) and can
+//! open a handoff of its own, whose nonce it then knows. It can read neither
+//! the key's cookie nor a `Cookie` header, so the address alone redeems
+//! nothing. Where the hosts share no domain (an IP address, or names under
+//! different domains) no cookie reaches both, and the whole token is in the
+//! address. There, and everywhere else too, no page is shown at an address
+//! whose token still counts: the redeem spends it before it answers.
 //!
 //! Challenge and token travel in a URL's query: both are single-use and
 //! short-lived, the redirects that carry them say `Referrer-Policy:
@@ -41,7 +54,7 @@ use poem::session::Session;
 use poem::web::Data;
 use poem::web::cookie::CookieJar;
 use poem::{FromRequest, Request, Response};
-use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use warpgate_common::helpers::hash::{generate_ticket_secret, hash_secret};
@@ -64,8 +77,8 @@ use crate::app_names::{count_opening, request_app_name};
 use crate::catchall::{bound_to_host, get_target_by_request_host};
 use crate::common::{
     BoundSessionAuthorization, GatewayPages, HANDOFF_COOKIE_NAME, SessionExt, SessionRotation,
-    bound_host_return_url, force_step_up, gateway_pages_for, gateway_redirect_with,
-    http_step_up_interval, is_https_navigation, open_handoff,
+    bound_host_return_url, decoded_cookie_name, force_step_up, gateway_pages_for,
+    gateway_redirect_with, http_step_up_interval, is_https_navigation, open_handoff,
 };
 use crate::middleware::target_bound_to_request_host;
 use crate::session::{SESSION_ID_SESSION_KEY, SessionStore};
@@ -101,6 +114,20 @@ pub const HANDOFF_TOKEN_PARAM: &str = warpgate_common_http::ticket_query::HANDOF
 /// browser that blocks this host's cookies never holds the nonce. Removed
 /// again from the page a handoff completes on.
 pub const HANDOFF_RETRY_PARAM: &str = "warpgate-handoff-retry";
+
+/// The start of the name of the cookie holding a token's key ([`split_token`]);
+/// the hash of the token's half in the address follows, so that handoffs side
+/// by side each keep their own. Not one of
+/// [`crate::common::WARPGATE_COOKIE_NAMES`]: its path is [`REDEEM_PATH`], where
+/// Warpgate answers everything itself, and the proxy takes it out of any other
+/// request ([`is_key_cookie_name`]).
+const KEY_COOKIE_PREFIX: &str = "__Secure-warpgate-handoff-key-";
+/// The length of each half of a token that is split ([`split_token`]): 128
+/// random bits, in hex.
+const TOKEN_HALF: usize = 32;
+/// The most cookies of one name tried as a token's key. A browser sends the
+/// one Warpgate set; more are planted by another host of the shared domain.
+const MAX_KEYS: usize = 4;
 
 /// How long an opened handoff waits for the control plane. A sign-in there
 /// that takes longer leaves the browser on a refusal saying so
@@ -468,6 +495,95 @@ pub async fn redeem<C: ConnectionTrait + TransactionTrait>(
     }))
 }
 
+/// Whether one of `tokens` could still be redeemed. Only reads.
+async fn any_minted<C: ConnectionTrait>(
+    db: &C,
+    tokens: &[String],
+    now: OffsetDateTime,
+) -> Result<bool, WarpgateError> {
+    if tokens.is_empty() {
+        return Ok(false);
+    }
+    Ok(HttpHandoff::Entity::find()
+        .filter(HttpHandoff::Column::TokenHash.is_in(tokens.iter().map(|token| hash_secret(token))))
+        .filter(HttpHandoff::Column::Expires.gt(now))
+        .one(db)
+        .await?
+        .is_some())
+}
+
+/// The domain a cookie can be set for on `control_plane` and be sent to
+/// `bound` as well: the longest one both names are in. `None` for an IP
+/// address, or when they share less than two labels. Whether a browser takes
+/// a cookie for it is not known here: it refuses one for a public suffix
+/// (`co.uk`), and then the handoff does not complete ([`key_missing`]).
+fn shared_domain(control_plane: &str, bound: &str) -> Option<String> {
+    let domain = |host: &str| {
+        let url = url::Url::parse(&format!("https://{host}")).ok()?;
+        url.domain().map(ToOwned::to_owned)
+    };
+    let (control_plane, bound) = (domain(control_plane)?, domain(bound)?);
+    let mut shared: Vec<&str> = control_plane
+        .rsplit('.')
+        .zip(bound.rsplit('.'))
+        .take_while(|(ours, theirs)| ours == theirs && !ours.is_empty())
+        .map(|(label, _)| label)
+        .collect();
+    if shared.len() < 2 {
+        return None;
+    }
+    shared.reverse();
+    Some(shared.join("."))
+}
+
+/// `token` as the half that goes into the address and the half that is its
+/// key, for the cookie.
+fn split_token(token: &str) -> Option<(&str, &str)> {
+    token.split_at_checked(TOKEN_HALF)
+}
+
+/// The name of the cookie holding the key to `half`, a token's half in the
+/// address.
+fn key_cookie_name(half: &str) -> String {
+    format!("{KEY_COOKIE_PREFIX}{}", hash_secret(half))
+}
+
+/// Whether a raw cookie name reads as one of a token's key, trimmed,
+/// percent-decoded and in any letter case, as
+/// [`crate::common::is_warpgate_cookie_name`] reads the others.
+pub(crate) fn is_key_cookie_name(raw: &str) -> bool {
+    let name = decoded_cookie_name(raw);
+    name.trim()
+        .get(..KEY_COOKIE_PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(KEY_COOKIE_PREFIX))
+}
+
+/// The whole tokens `req` presents: the one in its query, or, for half a
+/// token, that half joined with each key the browser sent for it. Empty when
+/// there is no token, or no key to the half.
+///
+/// The `Cookie` headers are read here, not through the cookie jar: another
+/// host of the shared domain can plant a cookie of the same name, and the jar
+/// keeps only one.
+fn presented_tokens(req: &Request, token: Option<&str>) -> Vec<String> {
+    let Some(token) = token else {
+        return vec![];
+    };
+    if token.len() != TOKEN_HALF {
+        return vec![token.to_owned()];
+    }
+    let name = key_cookie_name(token);
+    req.headers()
+        .get_all(http::header::COOKIE)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
+        .filter_map(|pair| std::str::from_utf8(pair.trim_ascii()).ok())
+        .filter_map(|pair| pair.strip_prefix(name.as_str())?.strip_prefix('='))
+        .take(MAX_KEYS)
+        .map(|key| format!("{token}{key}"))
+        .collect()
+}
+
 /// Deletes expired handoffs; run with the session sweep.
 pub async fn purge_expired<C: ConnectionTrait>(
     db: &C,
@@ -487,7 +603,8 @@ pub(crate) fn on_plain_http_listener(req: &Request) -> bool {
 
 /// Whether `req` is not a framed or embedded load: its `Sec-Fetch-Dest`, when
 /// the browser sends one, is `document`. A browser too old to send it passes,
-/// as it does the `Sec-Fetch-Mode` check of [`is_navigation_request`].
+/// as it does the `Sec-Fetch-Mode` check of [`is_navigation_request`]: what a
+/// framed handoff could be read from holds no whole token ([`split_token`]).
 fn is_top_level_document(req: &Request) -> bool {
     req.headers()
         .get("sec-fetch-dest")
@@ -552,7 +669,8 @@ pub async fn begin_endpoint(req: &Request) -> poem::Result<Response> {
 /// The control plane's [`START_PATH`]: mints a token for the challenge in the
 /// query and sends the browser back to the bound host's [`REDEEM_PATH`].
 ///
-/// Only a top-level navigation signed in by session (not a ticket or token)
+/// Only a top-level navigation (one a browser says is framed is refused,
+/// [`is_top_level_document`]) signed in by session (not a ticket or token)
 /// gets a token, and only for an opened handoff whose target is still bound
 /// to the handoff's hostname and which the user may use. Without one, the
 /// target being gone, not shared with the user or never there, it gets one
@@ -561,6 +679,10 @@ pub async fn begin_endpoint(req: &Request) -> poem::Result<Response> {
 /// the request asks for it ([`password_form_requested`]).
 #[poem::handler]
 pub async fn start_endpoint(req: &Request, session: &Session) -> poem::Result<Response> {
+    start(req, session).await.map(without_opener)
+}
+
+async fn start(req: &Request, session: &Session) -> poem::Result<Response> {
     if on_plain_http_listener(req) {
         return Err(NotFoundError.into());
     }
@@ -568,7 +690,7 @@ pub async fn start_endpoint(req: &Request, session: &Session) -> poem::Result<Re
     if !matches!(gateway_pages_for(req).await, GatewayPages::Here) {
         return Err(NotFoundError.into());
     }
-    if !is_navigation_request(req) {
+    if !is_navigation_request(req) || !is_top_level_document(req) {
         return Ok(refusal(StatusCode::FORBIDDEN));
     }
     if !within_rate_limit(req, ctx.services(), Step::Start).await {
@@ -653,12 +775,30 @@ pub async fn start_endpoint(req: &Request, session: &Session) -> poem::Result<Re
     else {
         return Ok(sign_in_too_slow());
     };
+    let shared = ctx
+        .trusted_hostname(req)
+        .and_then(|host| shared_domain(&host, &row.hostname));
+    let (in_address, key_cookie) = match shared.zip(split_token(&token)) {
+        Some((domain, (half, key))) => {
+            let name = key_cookie_name(half);
+            let cookie = format!(
+                "{name}={key}; Domain={domain}; Path=/@warpgate{REDEEM_PATH}; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
+                TOKEN_LIFETIME.as_secs()
+            );
+            (half, Some(cookie))
+        }
+        None => (token.as_str(), None),
+    };
     let mut redeem = url::form_urlencoded::Serializer::new(format!("/@warpgate{REDEEM_PATH}?"));
-    redeem.append_pair(HANDOFF_TOKEN_PARAM, &token);
+    redeem.append_pair(HANDOFF_TOKEN_PARAM, in_address);
     let Some(location) = bound_host_return_url("https", &row.hostname, &redeem.finish()) else {
         return Err(NotFoundError.into());
     };
-    Ok(see_other(&location).finish())
+    let mut response = see_other(&location);
+    if let Some(key_cookie) = key_cookie {
+        response = response.header(http::header::SET_COOKIE, key_cookie);
+    }
+    Ok(response.finish())
 }
 
 /// The bound host's [`REDEEM_PATH`]: turns the token in the query into a
@@ -689,10 +829,33 @@ pub async fn start_endpoint(req: &Request, session: &Session) -> poem::Result<Re
 /// this host is not retried: it goes back to the page unmarked. The marker
 /// never reaches the target (the proxy strips it from the query).
 ///
+/// Half a token without its key ([`split_token`]) is not tried again, as the
+/// next one would go the same way: the browser is sent to this route without
+/// it, where a 403 says what is missing ([`key_missing`]).
+///
+/// No answer leaves a token that still counts in the address it is given at.
+/// Past the rate limit a token that can be redeemed still is, and only any
+/// other gets the 429; a failure (a 5xx) is answered at this route's address
+/// without the token.
+///
 /// On an unknown app name ([`crate::app_names`]) every token is refused, as a
 /// target's host refuses one minted for another target.
 #[poem::handler]
 pub async fn redeem_endpoint(req: &Request, session: &Session) -> poem::Result<Response> {
+    let answer = match redeem_request(req, session).await {
+        Err(error)
+            if error.status().is_server_error()
+                && query_value(req, HANDOFF_TOKEN_PARAM).is_some() =>
+        {
+            tracing::error!(%error, "Could not redeem a target-host handoff");
+            Ok(see_other(&format!("/@warpgate{REDEEM_PATH}")).finish())
+        }
+        answer => answer,
+    };
+    answer.map(without_opener)
+}
+
+async fn redeem_request(req: &Request, session: &Session) -> poem::Result<Response> {
     if on_plain_http_listener(req) {
         return Err(NotFoundError.into());
     }
@@ -707,30 +870,42 @@ pub async fn redeem_endpoint(req: &Request, session: &Session) -> poem::Result<R
             None => return Err(NotFoundError.into()),
         },
     };
-    if !within_rate_limit(req, ctx.services(), Step::Redeem).await {
+    let services = ctx.services();
+    let token = query_value(req, HANDOFF_TOKEN_PARAM);
+    let tokens = presented_tokens(req, token.as_deref());
+    let now = OffsetDateTime::now_utc();
+    // A token that counts was limited when it was minted (`Step::Start`), and
+    // an answer without spending it would leave it in the address.
+    if !within_rate_limit(req, services, Step::Redeem).await
+        && !any_minted(&services.db, &tokens, now).await?
+    {
         return Ok(rate_limited());
     }
+    if token.is_none() && query_value(req, HANDOFF_RETRY_PARAM).is_some() {
+        return Ok(key_missing());
+    }
+    let has_no_key = token.is_some() && tokens.is_empty();
     let nonce = <&CookieJar>::from_request_without_body(req)
         .await?
         .get(HANDOFF_COOKIE_NAME)
         .map(|cookie| cookie.value_str().to_owned());
-    let redeemed = match query_value(req, HANDOFF_TOKEN_PARAM) {
-        Some(token) => {
-            let services = ctx.services();
-            redeem(
-                &services.db,
-                &token,
-                target
-                    .as_ref()
-                    .map_or(HttpHandoff::NO_TARGET, |target| target.id),
-                &binding,
-                nonce.as_deref(),
-                OffsetDateTime::now_utc(),
-            )
-            .await?
+    let mut redeemed = Err(RedeemRefusal::UnknownToken);
+    for token in &tokens {
+        redeemed = redeem(
+            &services.db,
+            token,
+            target
+                .as_ref()
+                .map_or(HttpHandoff::NO_TARGET, |target| target.id),
+            &binding,
+            nonce.as_deref(),
+            now,
+        )
+        .await?;
+        if redeemed != Err(RedeemRefusal::UnknownToken) {
+            break;
         }
-        None => Err(RedeemRefusal::UnknownToken),
-    };
+    }
     let (outcome, spent, next) = match redeemed {
         Ok(redeemed) => {
             let next = redeemed.next.clone();
@@ -748,7 +923,12 @@ pub async fn redeem_endpoint(req: &Request, session: &Session) -> poem::Result<R
                 RedeemRefusal::WrongNonce { next } => Some(next.clone()),
                 _ => None,
             };
-            (Err(refusal.reason().to_owned()), spent, next)
+            let reason = if has_no_key {
+                "MissingKey"
+            } else {
+                refusal.reason()
+            };
+            (Err(reason.to_owned()), spent, next)
         }
     };
     let mut response = match outcome {
@@ -769,6 +949,9 @@ pub async fn redeem_endpoint(req: &Request, session: &Session) -> poem::Result<R
                 .is_some_and(|bound| bound.counts_on(here, &http::Method::GET, "/"));
             let retry = if signed_in_here {
                 bound_host_return_url("https", &binding, &without_retry_marker(&next))
+            } else if has_no_key {
+                let path = format!("/@warpgate{REDEEM_PATH}");
+                bound_host_return_url("https", &binding, &with_retry_marker(&path))
             } else {
                 (!has_retry_marker(&next))
                     .then(|| bound_host_return_url("https", &binding, &with_retry_marker(&next)))
@@ -928,6 +1111,16 @@ fn cookies_needed() -> Response {
 const COOKIES_NEEDED: &str =
     "Signing in to this site needs cookies. Allow cookies for this host, then reload the page.\n";
 
+/// The refusal of half a token whose key the browser did not send: it keeps no
+/// cookie for the domain this host shares with the control plane, or took
+/// longer than [`TOKEN_LIFETIME`] to get here. Reloading this address helps
+/// neither.
+fn key_missing() -> Response {
+    plain(StatusCode::FORBIDDEN, KEY_MISSING)
+}
+
+const KEY_MISSING: &str = "Signing in to this site did not complete. It needs cookies: allow them, then open the page you were going to again.\n";
+
 /// The refusal of a handoff that is gone by the time the control plane would
 /// mint it: most often a sign-in that took longer than [`OPEN_LIFETIME`].
 /// Opening the page again starts a new handoff.
@@ -971,6 +1164,16 @@ fn see_other(location: &str) -> poem::ResponseBuilder {
         .header(http::header::LOCATION, location)
         .header(http::header::REFERRER_POLICY, "no-referrer")
         .header(http::header::CACHE_CONTROL, "no-store")
+}
+
+/// `response` cut off from the page that opened its window, if one did: a
+/// page of the app that opened the handoff in a popup keeps no hold on it.
+fn without_opener(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        http::header::HeaderName::from_static("cross-origin-opener-policy"),
+        http::HeaderValue::from_static("same-origin"),
+    );
+    response
 }
 
 fn refusal(status: StatusCode) -> Response {

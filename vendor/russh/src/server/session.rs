@@ -820,7 +820,10 @@ impl Session {
                     debug!("timeout");
                     return Err(crate::Error::InactivityTimeout.into());
                 }
-                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+                // Warpgate: with `window_adjust_on_receipt` off the reports are dropped
+                // below, so they are also taken during a re-key, where they would
+                // pile up.
+                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() || !self.common.config.window_adjust_on_receipt => {
                     let target = self.target_window_size;
                     // Warpgate: with `window_adjust_on_receipt` off only
                     // `Handle::grant_window` gives the window back.

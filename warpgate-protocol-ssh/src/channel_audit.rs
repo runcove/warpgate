@@ -2,6 +2,7 @@ use bytes::Bytes;
 use tracing::{info, warn};
 use uuid::Uuid;
 use warpgate_common::helpers::logging::{WITHHELD, command_program};
+use warpgate_core::ScreenLoss;
 use warpgate_core::recordings::{self, TerminalRecorder, TerminalRecordingStreamId};
 
 use crate::command_detector::CommandDetector;
@@ -140,26 +141,27 @@ impl ChannelAudit {
     pub(crate) fn start_counted_command_detection(&mut self, cols: u16, rows: u16, share: Share) {
         self.detector = CommandDetector::new(cols, rows, share);
         if self.detector.is_none() {
-            self.warn_undetected();
+            self.warn_undetected(ScreenLoss::NoRoom);
         }
     }
 
-    /// Ends the detection if its screen had no room to grow, and says so.
+    /// Ends the detection if it lost its screen, and says so.
     fn check_detector(&mut self) {
-        if self
-            .detector
-            .as_ref()
-            .is_some_and(CommandDetector::is_out_of_room)
-        {
+        if let Some(loss) = self.detector.as_ref().and_then(CommandDetector::lost) {
             self.detector = None;
-            self.warn_undetected();
+            self.warn_undetected(loss);
         }
     }
 
-    fn warn_undetected(&self) {
+    fn warn_undetected(&self, loss: ScreenLoss) {
+        let why = if loss == ScreenLoss::NoRoom {
+            ", as this user's connections hold as much memory as one user may on this node, or those with one ticket as much as it may"
+        } else {
+            ""
+        };
         warn!(
             channel_id=%self.channel_id,
-            "Commands are not detected in this terminal from now on: there is no room for its screen, as this user's connections hold as much memory as one user may on this node, or those with one ticket as much as it may"
+            "Commands are not detected in this terminal from now on: {loss}{why}"
         );
     }
 
@@ -174,7 +176,7 @@ impl ChannelAudit {
     pub async fn on_output(&mut self, data: &[u8]) -> recordings::Result<()> {
         self.record(TerminalRecordingStreamId::Output, data).await?;
         if let Some(detector) = self.detector.as_mut()
-            && let Some(command) = detector.on_output(data)
+            && let Some(command) = detector.on_output(data).await
         {
             // After a history search the text can start at an argument.
             let program = if command.searched {
@@ -335,6 +337,33 @@ mod tests {
                 (WITHHELD.to_owned(), ARGUMENTS.len().to_string()),
                 ("ls".to_owned(), "6".to_owned())
             ]
+        );
+    }
+
+    /// A terminal whose screen is lost says so once, and goes on.
+    #[tokio::test]
+    async fn a_lost_screen_is_logged_once() {
+        warpgate_core::recordings::test_support::log_events();
+        let channel = Uuid::new_v4();
+        let mut audit = ChannelAudit::new(channel);
+        audit.start_command_detection(1024, 256);
+        let output = b"\x1b[2J".repeat(8192);
+        for _ in 0..2 {
+            audit.on_output(&output).await.unwrap();
+        }
+        let channel = channel.to_string();
+        let events = warpgate_core::recordings::test_support::log_events()
+            .lock()
+            .unwrap()
+            .clone();
+        let lines: Vec<_> = events
+            .iter()
+            .filter(|values| values.get("channel_id") == Some(&channel))
+            .map(|values| values["message"].as_str())
+            .collect();
+        assert!(
+            matches!(lines.as_slice(), [line] if line.ends_with("takes too much work")),
+            "{lines:?}"
         );
     }
 }

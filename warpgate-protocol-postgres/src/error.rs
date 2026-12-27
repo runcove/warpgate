@@ -13,7 +13,7 @@ use crate::stream::PostgresStreamError;
 pub enum PostgresError {
     #[error("protocol error: {0}")]
     ProtocolError(String),
-    #[error("remote error: {0:?}")]
+    #[error("remote error: severity {:?}, code {:?}", error_field(.0, b'S'), error_field(.0, b'C'))]
     RemoteError(ErrorResponse),
     #[error("decode: {0}")]
     Decode(#[from] PgWireError),
@@ -45,8 +45,37 @@ pub enum PostgresError {
     Warpgate(#[from] WarpgateError),
 }
 
+/// One field of a target's error. Only the severity (`S`) and the code (`C`) are
+/// for the log: the message and the other fields can quote the statement, or name
+/// the account Warpgate signs in with.
+pub fn error_field(error: &ErrorResponse, wanted: u8) -> Option<&str> {
+    let (_, value) = error.fields.iter().find(|(code, _)| *code == wanted)?;
+    Some(value.as_str())
+}
+
 impl From<ErrorResponse> for PostgresError {
     fn from(e: ErrorResponse) -> Self {
         Self::RemoteError(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_error_is_shown_without_its_message() {
+        let error = PostgresError::from(ErrorResponse::new(vec![
+            (b'S', "FATAL".into()),
+            (b'C', "28P01".into()),
+            (
+                b'M',
+                "password authentication failed for user \"marker\"".into(),
+            ),
+        ]));
+        assert_eq!(
+            error.to_string(),
+            r#"remote error: severity Some("FATAL"), code Some("28P01")"#
+        );
     }
 }

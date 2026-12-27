@@ -22,7 +22,7 @@
 //!   command is marked as `searched`.
 //! - Text right of the cursor containing a wide run of spaces is cut there.
 
-use warpgate_core::TerminalScreen;
+use warpgate_core::{ScreenLoss, TerminalScreen};
 
 use crate::input_budget::Share;
 
@@ -81,7 +81,7 @@ pub struct DetectedCommand {
 pub struct CommandDetector {
     screen: TerminalScreen,
     state: State,
-    out_of_room: bool,
+    lost: Option<ScreenLoss>,
 }
 
 impl CommandDetector {
@@ -91,22 +91,37 @@ impl CommandDetector {
         Some(Self {
             screen: TerminalScreen::counted(cols, rows, Box::new(share))?,
             state: State::Idle,
-            out_of_room: false,
+            lost: None,
         })
     }
 
-    /// There was no room for what the screen became: it is no longer what the
-    /// client sees, and no more commands can be read from it.
-    pub const fn is_out_of_room(&self) -> bool {
-        self.out_of_room
+    /// Why the screen no longer is what the client sees, once it is not: no more
+    /// commands can be read from it.
+    pub const fn lost(&self) -> Option<ScreenLoss> {
+        self.lost
     }
 
-    fn show(&mut self, data: &[u8]) {
-        self.out_of_room |= !self.screen.feed(data);
+    async fn show(&mut self, data: &[u8]) {
+        if self.lost.is_none() {
+            self.lost = self.screen.feed(data).await.err();
+        }
+    }
+
+    /// What `read` finds on the screen; `None` once that is lost.
+    fn read<T>(&mut self, read: impl FnOnce(&vt100::Screen) -> T) -> Option<T> {
+        if self.lost.is_some() {
+            return None;
+        }
+        self.screen
+            .read(read)
+            .inspect_err(|&loss| self.lost = Some(loss))
+            .ok()
     }
 
     pub fn on_resize(&mut self, cols: u16, rows: u16) {
-        self.out_of_room |= !self.screen.resize(cols, rows);
+        if self.lost.is_none() {
+            self.lost = self.screen.resize(cols, rows).err();
+        }
         self.state = match self.state {
             State::Editing { .. } => State::Discarding,
             State::Submitted { scanned, .. } => State::Discarded { scanned },
@@ -121,8 +136,10 @@ impl CommandDetector {
             match self.state {
                 State::Idle | State::Submitted { .. } | State::Discarded { .. } => {}
                 State::Output => {
-                    if !self.screen.screen().alternate_screen() {
-                        let (row, col) = self.screen.screen().cursor_position();
+                    let cursor = self.read(|screen| {
+                        (!screen.alternate_screen()).then(|| screen.cursor_position())
+                    });
+                    if let Some((row, col)) = cursor.flatten() {
                         self.state = State::Editing {
                             row,
                             col,
@@ -139,16 +156,16 @@ impl CommandDetector {
     /// Feed target output. Returns a command when one has just been submitted
     /// and fully rendered.
     #[must_use]
-    pub fn on_output(&mut self, data: &[u8]) -> Option<DetectedCommand> {
+    pub async fn on_output(&mut self, data: &[u8]) -> Option<DetectedCommand> {
         if matches!(self.state, State::Idle) {
             self.state = State::Output;
         }
 
         if let State::Discarded { scanned } = self.state {
-            self.show(data);
+            self.show(data).await;
             let scanned = scanned.saturating_add(data.len());
             if data.iter().any(|&b| b == LF || b == CR)
-                || self.screen.screen().alternate_screen()
+                || self.shows_alternate_screen()
                 || scanned >= MAX_PENDING_OUTPUT
             {
                 self.state = State::Output;
@@ -165,7 +182,7 @@ impl CommandDetector {
             scanned,
         } = self.state
         else {
-            self.show(data);
+            self.show(data).await;
             return None;
         };
 
@@ -176,36 +193,30 @@ impl CommandDetector {
         // is guaranteed rendered.
         if let Some(p) = data.iter().position(|&b| b == LF || b == CR) {
             let (before, after) = data.split_at(p);
-            self.show(before);
-            // Without room for its output the screen shows only part of it.
-            let command = if self.out_of_room {
-                None
-            } else {
-                self.extract(row, col, searched)
-            };
-            self.show(after);
+            self.show(before).await;
+            let command = self
+                .read(|screen| extract(screen, row, col, searched))
+                .flatten();
+            self.show(after).await;
             self.state = State::Output;
             return command;
         }
 
-        self.show(data);
+        self.show(data).await;
         let scanned = scanned.saturating_add(data.len());
 
         // A full-screen app (vim/less/…) launched by the command switches to
         // the alternate screen before any newline; give up rather than read the
         // alternate buffer.
-        if self.screen.screen().alternate_screen() {
+        if self.shows_alternate_screen() {
             self.state = State::Output;
             return None;
         }
 
         if scanned >= MAX_PENDING_OUTPUT {
-            // Without room for its output the screen shows only part of it.
-            let command = if self.out_of_room {
-                None
-            } else {
-                self.extract(row, col, searched)
-            };
+            let command = self
+                .read(|screen| extract(screen, row, col, searched))
+                .flatten();
             self.state = State::Output;
             return command;
         }
@@ -217,6 +228,10 @@ impl CommandDetector {
             scanned,
         };
         None
+    }
+
+    fn shows_alternate_screen(&mut self) -> bool {
+        self.read(vt100::Screen::alternate_screen).unwrap_or(false)
     }
 
     const fn step_input(&mut self, b: u8) {
@@ -245,55 +260,54 @@ impl CommandDetector {
             _ => {}
         }
     }
+}
 
-    /// Read the typed text from the prompt boundary to the end of the input.
-    /// The end is found on the screen, not from the cursor: readline accepts a
-    /// line without moving the cursor, so after Home/←+Enter the cursor can be
-    /// anywhere in the input. Soft-wrapped continuation rows are followed and
-    /// joined without a newline. On the last row the input ends at the first
-    /// run of `RPROMPT_GAP` blank cells, which keeps a zsh RPROMPT out; the
-    /// cursor still counts as inside the input, so a shell that moves it to
-    /// the end (zsh) is read exactly. A password prompt echoes nothing, so the
-    /// range is empty.
-    fn extract(&self, row: u16, col: u16, searched: bool) -> Option<DetectedCommand> {
-        let screen = self.screen.screen();
-        let (rows, cols) = screen.size();
-        let mut last_row = row;
-        while last_row.saturating_add(1) < rows && screen.row_wrapped(last_row) {
-            last_row = last_row.saturating_add(1);
+/// Read the typed text from the prompt boundary to the end of the input.
+/// The end is found on the screen, not from the cursor: readline accepts a
+/// line without moving the cursor, so after Home/←+Enter the cursor can be
+/// anywhere in the input. Soft-wrapped continuation rows are followed and
+/// joined without a newline. On the last row the input ends at the first
+/// run of `RPROMPT_GAP` blank cells, which keeps a zsh RPROMPT out; the
+/// cursor still counts as inside the input, so a shell that moves it to
+/// the end (zsh) is read exactly. A password prompt echoes nothing, so the
+/// range is empty.
+fn extract(screen: &vt100::Screen, row: u16, col: u16, searched: bool) -> Option<DetectedCommand> {
+    let (rows, cols) = screen.size();
+    let mut last_row = row;
+    while last_row.saturating_add(1) < rows && screen.row_wrapped(last_row) {
+        last_row = last_row.saturating_add(1);
+    }
+    let start = if last_row == row { col } else { 0 };
+    let mut end = start;
+    let mut blanks = 0;
+    for c in start..cols {
+        let blank = !screen
+            .cell(last_row, c)
+            .is_some_and(vt100::Cell::has_contents);
+        blanks = if blank { blanks + 1 } else { 0 };
+        if blanks >= RPROMPT_GAP {
+            break;
         }
-        let start = if last_row == row { col } else { 0 };
-        let mut end = start;
-        let mut blanks = 0;
-        for c in start..cols {
-            let blank = !screen
-                .cell(last_row, c)
-                .is_some_and(vt100::Cell::has_contents);
-            blanks = if blank { blanks + 1 } else { 0 };
-            if blanks >= RPROMPT_GAP {
-                break;
-            }
-            if !blank {
-                end = c.saturating_add(1);
-            }
+        if !blank {
+            end = c.saturating_add(1);
         }
-        let (cur_row, cur_col) = screen.cursor_position();
-        if cur_row == last_row {
-            end = end.max(cur_col);
-        }
-        if end <= start {
-            return None;
-        }
-        let text = screen.contents_between(row, col, last_row, end);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(DetectedCommand {
-                text: trimmed.to_string(),
-                searched,
-            })
-        }
+    }
+    let (cur_row, cur_col) = screen.cursor_position();
+    if cur_row == last_row {
+        end = end.max(cur_col);
+    }
+    if end <= start {
+        return None;
+    }
+    let text = screen.contents_between(row, col, last_row, end);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(DetectedCommand {
+            text: trimmed.to_string(),
+            searched,
+        })
     }
 }
 
@@ -306,21 +320,28 @@ mod tests {
         CommandDetector::new(cols, rows, Budget::new(usize::MAX).share()).unwrap()
     }
 
+    fn output(d: &mut CommandDetector, data: &[u8]) -> Option<DetectedCommand> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(d.on_output(data))
+    }
+
     /// Drive a prompt appearing on screen (positions the cursor).
     fn prompt(d: &mut CommandDetector, s: &str) {
-        assert!(d.on_output(s.as_bytes()).is_none());
+        assert!(output(d, s.as_bytes()).is_none());
     }
 
     /// Simulate the user typing `s`, with the shell echoing it verbatim.
     fn typed(d: &mut CommandDetector, s: &str) {
         d.on_input(s.as_bytes());
-        assert!(d.on_output(s.as_bytes()).is_none());
+        assert!(output(d, s.as_bytes()).is_none());
     }
 
     /// Simulate pressing Enter: the shell echoes CR/LF, finalizing the line.
     fn enter(d: &mut CommandDetector) -> Option<String> {
         d.on_input(b"\r");
-        text(d.on_output(b"\r\n"))
+        text(output(d, b"\r\n"))
     }
 
     fn text(command: Option<DetectedCommand>) -> Option<String> {
@@ -346,8 +367,8 @@ mod tests {
     fn degenerate_pty_size_does_not_panic() {
         // A 0x0 pty-req (e.g. an `expect` spawn with no controlling tty) must
         // not build an emulator small enough to underflow vt100 on wrapping
-        // output — under release `panic = "abort"` that aborts the whole
-        // process. The detector falls back to 80x24 and still works.
+        // output, which would end the detection. The detector falls back to
+        // 80x24 and still works.
         let mut d = detector(0, 0);
         prompt(&mut d, "user@host:~$ ");
         typed(&mut d, "echo hello world");
@@ -375,7 +396,7 @@ mod tests {
         // Up-arrow: input carries only an escape sequence; the recalled command
         // appears purely as echoed output.
         d.on_input(b"\x1b[A");
-        assert!(d.on_output(b"git status").is_none());
+        assert!(output(&mut d, b"git status").is_none());
         assert_eq!(enter(&mut d).as_deref(), Some("git status"));
     }
 
@@ -384,22 +405,16 @@ mod tests {
         let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         d.on_input(b"\x12");
-        assert!(d.on_output(b"\r(reverse-i-search)`': ").is_none());
+        assert!(output(&mut d, b"\r(reverse-i-search)`': ").is_none());
         d.on_input(b"git");
-        assert!(
-            d.on_output(b"\r(reverse-i-search)`git': mysql -pgit")
-                .is_none()
-        );
+        assert!(output(&mut d, b"\r(reverse-i-search)`git': mysql -pgit").is_none());
         d.on_input(b"\r");
-        assert!(d.on_output(b"\r\n").is_some_and(|command| command.searched));
+        assert!(output(&mut d, b"\r\n").is_some_and(|command| command.searched));
 
         prompt(&mut d, "$ ");
         typed(&mut d, "ls");
         d.on_input(b"\r");
-        assert!(
-            d.on_output(b"\r\n")
-                .is_some_and(|command| !command.searched)
-        );
+        assert!(output(&mut d, b"\r\n").is_some_and(|command| !command.searched));
     }
 
     #[test]
@@ -408,7 +423,7 @@ mod tests {
         prompt(&mut d, "$ ");
         // User types "gi\t"; the shell echoes the expansion.
         d.on_input(b"gi\t");
-        assert!(d.on_output(b"git ").is_none());
+        assert!(output(&mut d, b"git ").is_none());
         typed(&mut d, "log");
         assert_eq!(enter(&mut d).as_deref(), Some("git log"));
     }
@@ -420,7 +435,7 @@ mod tests {
         typed(&mut d, "sl");
         // Two backspaces: shell moves left and clears to end of line.
         d.on_input(b"\x7f\x7f");
-        assert!(d.on_output(b"\x08\x08\x1b[K").is_none());
+        assert!(output(&mut d, b"\x08\x08\x1b[K").is_none());
         typed(&mut d, "ls");
         assert_eq!(enter(&mut d).as_deref(), Some("ls"));
     }
@@ -431,7 +446,7 @@ mod tests {
         prompt(&mut d, "$ ");
         typed(&mut d, "date");
         // zsh RPROMPT is painted to the right of the cursor before Enter.
-        assert!(d.on_output(b"\x1b7\x1b[75G12:00\x1b8").is_none());
+        assert!(output(&mut d, b"\x1b7\x1b[75G12:00\x1b8").is_none());
         assert_eq!(enter(&mut d).as_deref(), Some("date"));
     }
 
@@ -442,7 +457,7 @@ mod tests {
         typed(&mut d, "ls /tmp");
         // Four ← presses: readline echoes a cursor move, nothing else.
         d.on_input(b"\x1b[D\x1b[D\x1b[D\x1b[D");
-        assert!(d.on_output(b"\x1b[4D").is_none());
+        assert!(output(&mut d, b"\x1b[4D").is_none());
         assert_eq!(enter(&mut d).as_deref(), Some("ls /tmp"));
     }
 
@@ -452,7 +467,7 @@ mod tests {
         prompt(&mut d, "$ ");
         typed(&mut d, "ls /tmp");
         d.on_input(b"\x01");
-        assert!(d.on_output(b"\x1b[3G").is_none());
+        assert!(output(&mut d, b"\x1b[3G").is_none());
         assert_eq!(enter(&mut d).as_deref(), Some("ls /tmp"));
     }
 
@@ -461,9 +476,9 @@ mod tests {
         let mut d = detector(80, 24);
         prompt(&mut d, "$ ");
         typed(&mut d, "date");
-        assert!(d.on_output(b"\x1b7\x1b[75G12:00\x1b8").is_none());
+        assert!(output(&mut d, b"\x1b7\x1b[75G12:00\x1b8").is_none());
         d.on_input(b"\x1b[D\x1b[D");
-        assert!(d.on_output(b"\x1b[2D").is_none());
+        assert!(output(&mut d, b"\x1b[2D").is_none());
         assert_eq!(enter(&mut d).as_deref(), Some("date"));
     }
 
@@ -476,10 +491,10 @@ mod tests {
         // Cursor back up onto the first row; readline's accept-line then only
         // prints newlines to get below the input.
         d.on_input(b"\x1b[A");
-        assert!(d.on_output(b"\x1b[A").is_none());
+        assert!(output(&mut d, b"\x1b[A").is_none());
         d.on_input(b"\r");
         assert_eq!(
-            text(d.on_output(b"\n\r\n")).as_deref(),
+            text(output(&mut d, b"\n\r\n")).as_deref(),
             Some("echo abcdefghij")
         );
     }
@@ -491,9 +506,9 @@ mod tests {
         // Whole burst (command + Enter) arrives on input before any echo.
         d.on_input(b"ls\r");
         // Echo of the command arrives first, without a terminator yet.
-        assert!(d.on_output(b"ls").is_none());
+        assert!(output(&mut d, b"ls").is_none());
         // The terminating newline arrives in a later chunk.
-        assert_eq!(text(d.on_output(b"\r\n")).as_deref(), Some("ls"));
+        assert_eq!(text(output(&mut d, b"\r\n")).as_deref(), Some("ls"));
     }
 
     #[test]
@@ -513,9 +528,9 @@ mod tests {
         typed(&mut d, "sudo id");
         assert_eq!(enter(&mut d).as_deref(), Some("sudo id"));
         // sudo prints a prompt, then reads the password without echoing it.
-        assert!(d.on_output(b"[sudo] password for user: ").is_none());
+        assert!(output(&mut d, b"[sudo] password for user: ").is_none());
         d.on_input(b"hunter2\r");
-        assert_eq!(d.on_output(b"\r\n"), None);
+        assert_eq!(output(&mut d, b"\r\n"), None);
     }
 
     #[test]
@@ -524,7 +539,7 @@ mod tests {
         prompt(&mut d, "$ ");
         typed(&mut d, "rm -rf /");
         d.on_input(b"\x03");
-        assert!(d.on_output(b"^C\r\n").is_none());
+        assert!(output(&mut d, b"^C\r\n").is_none());
         prompt(&mut d, "$ ");
         typed(&mut d, "ls");
         assert_eq!(enter(&mut d).as_deref(), Some("ls"));
@@ -537,12 +552,12 @@ mod tests {
         typed(&mut d, "vim");
         assert_eq!(enter(&mut d).as_deref(), Some("vim"));
         // vim switches to the alternate screen.
-        assert!(d.on_output(b"\x1b[?1049h").is_none());
+        assert!(output(&mut d, b"\x1b[?1049h").is_none());
         // Keystrokes inside vim, including Enter, must not be captured.
         d.on_input(b"iHello, world\x1b:wq\r");
-        assert!(d.on_output(b"redrawing").is_none());
+        assert!(output(&mut d, b"redrawing").is_none());
         // Back to the main screen.
-        assert!(d.on_output(b"\x1b[?1049l").is_none());
+        assert!(output(&mut d, b"\x1b[?1049l").is_none());
         prompt(&mut d, "$ ");
         typed(&mut d, "pwd");
         assert_eq!(enter(&mut d).as_deref(), Some("pwd"));
@@ -558,7 +573,7 @@ mod tests {
         // wedge the detector: a best-effort capture fires and returns to Output.
         let mut emitted = None;
         for _ in 0..40 {
-            if let Some(c) = d.on_output(&[b'y'; 100]) {
+            if let Some(c) = output(&mut d, &[b'y'; 100]) {
                 emitted = Some(c);
                 break;
             }
@@ -603,5 +618,32 @@ mod tests {
         prompt(&mut d, "$ ");
         typed(&mut d, "pwd");
         assert_eq!(enter(&mut d).as_deref(), Some("pwd"));
+    }
+
+    /// A screen that takes too much work ends the detection, and nothing else.
+    #[test]
+    fn expensive_output_ends_the_detection() {
+        let mut d = detector(1024, 256);
+        prompt(&mut d, "$ ");
+        typed(&mut d, "ls");
+        assert_eq!(d.lost(), None);
+        d.on_input(b"\r");
+        assert_eq!(output(&mut d, &b"\x1b[2J".repeat(8192)), None);
+        assert_eq!(d.lost(), Some(ScreenLoss::TooMuchWork));
+        d.on_resize(80, 24);
+        assert_eq!(enter(&mut d), None);
+    }
+
+    /// So does a screen the emulator fails on: here at a wide character that a
+    /// smaller size cut.
+    #[test]
+    fn a_failing_emulator_ends_the_detection() {
+        let mut d = detector(80, 24);
+        prompt(&mut d, "\x1b[79G\u{4e2d}");
+        d.on_resize(79, 24);
+        assert_eq!(d.lost(), None);
+        assert_eq!(output(&mut d, b"\x1b[79Gx"), None);
+        assert_eq!(d.lost(), Some(ScreenLoss::Failed));
+        assert_eq!(enter(&mut d), None);
     }
 }

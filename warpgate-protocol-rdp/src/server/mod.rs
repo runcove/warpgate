@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
-use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
 use warpgate_common::{ListenEndpoint, Protocol, TargetRdpOptions, WarpgateError};
@@ -45,7 +45,7 @@ mod rdp;
 
 use bridge::connect_backend;
 use hold_screen::{hold_while, run_banner_screen, run_hold_screen};
-use protocol::{AuthVerdict, Event as ServerEvent, Input as ServerInput};
+use protocol::{AuthVerdict, EVENT_CAPACITY, Event as ServerEvent, Input as ServerInput};
 use warpgate_desktop_auth::{
     AdmissionHold, DesktopAuthOutcome, admit_desktop_session, authenticate, finalize_user_auth,
 };
@@ -163,7 +163,7 @@ async fn handle_connection(
 ) -> Result<()> {
     // Warpgate owns the viewer socket and the session; `rdp` runs the RDP server state
     // machine over it and terminates TLS toward the viewer.
-    let (server_out_tx, server_out_rx) = unbounded_channel::<ServerEvent>();
+    let (server_out_tx, server_out_rx) = channel::<ServerEvent>(EVENT_CAPACITY);
     // Bounded so a slow viewer backpressures the target losslessly; `frame_bridge` frames
     // and control_loop's occasional auth verdicts share this one ordered feed.
     let (server_in_tx, server_in_rx) = channel::<ServerInput>(SERVER_INPUT_CAPACITY);
@@ -209,7 +209,7 @@ async fn control_loop(
     services: Services,
     server_handle: Arc<tokio::sync::Mutex<WarpgateServerHandle>>,
     remote_address: SocketAddr,
-    mut events: UnboundedReceiver<ServerEvent>,
+    mut events: Receiver<ServerEvent>,
     server_in_tx: Sender<ServerInput>,
 ) -> Result<()> {
     let mut backend: Option<BackendBridge> = None;
@@ -487,7 +487,7 @@ enum BannerOutcome {
 /// Show the login banner, if one is configured, and wait for the viewer to acknowledge it.
 async fn acknowledge_banner(
     services: &Services,
-    events: &mut UnboundedReceiver<ServerEvent>,
+    events: &mut Receiver<ServerEvent>,
     server_in_tx: &Sender<ServerInput>,
     screen: &mut warpgate_desktop_ui::Screen,
 ) -> Result<BannerOutcome> {
@@ -518,7 +518,7 @@ async fn dial_if_pending(
     server_handle: &Arc<tokio::sync::Mutex<WarpgateServerHandle>>,
     server_in_tx: &Sender<ServerInput>,
     remote_address: SocketAddr,
-    events: &mut UnboundedReceiver<ServerEvent>,
+    events: &mut Receiver<ServerEvent>,
     screen: &mut warpgate_desktop_ui::Screen,
 ) -> Result<bool> {
     if backend.is_none()

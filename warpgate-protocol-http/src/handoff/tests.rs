@@ -533,6 +533,33 @@ fn unit_handoff_rate_limit_counts_ipv6_by_its_64() {
     assert!(limit.allows(Step::Open, ip("192.0.2.8")));
 }
 
+/// The domain both hosts are in, the narrowest one; none for an address, a
+/// single label or names under different domains.
+#[test]
+fn the_shared_domain_is_the_narrowest_both_hosts_are_in() {
+    for (control_plane, bound, shared) in [
+        ("warp.example", "vm1.warp.example", Some("warp.example")),
+        ("admin.warp.example", "warp.example", Some("warp.example")),
+        (
+            "Gate.Corp.example",
+            "a.apps.corp.example:8443",
+            Some("corp.example"),
+        ),
+        ("warp.example", "notwarp.example", None),
+        ("gate.test", "app.example", None),
+        ("localhost", "app.localhost", None),
+        ("10.0.1.1", "10.0.2.1", None),
+        ("127.0.0.1", "app.example.com", None),
+        ("[::1]", "[::1]:8443", None),
+    ] {
+        assert_eq!(
+            shared_domain(control_plane, bound).as_deref(),
+            shared,
+            "{control_plane} and {bound}"
+        );
+    }
+}
+
 mod endpoint {
     //! The redeem route behind the session middleware production uses.
     use poem::session::ServerSession;
@@ -694,9 +721,11 @@ mod endpoint {
     }
 
     /// Past its rate limit a source address gets a plain 429 from the
-    /// redeem route, which then spends and changes nothing.
+    /// redeem route for a token that counts for nothing, and nothing changes.
+    /// A token that counts is spent all the same: refused with a 429 it would
+    /// stay good, in an address the app's own page can read.
     #[tokio::test]
-    async fn redeem_past_the_rate_limit_is_refused() {
+    async fn redeem_past_the_rate_limit_still_spends_a_token() {
         let db = memory_db().await;
         let target = bound_target(&db).await;
         let limit = Arc::new(RateLimit::per_minute(NonZeroU32::new(1).unwrap()));
@@ -704,6 +733,11 @@ mod endpoint {
         let path = format!("/@warpgate{REDEEM_PATH}?{HANDOFF_TOKEN_PARAM}=junk");
         let resp = cli.get(&path).header("host", HOST).send().await;
         resp.assert_status(StatusCode::SEE_OTHER);
+
+        let resp = cli.get(&path).header("host", HOST).send().await;
+        resp.assert_status(StatusCode::TOO_MANY_REQUESTS);
+        resp.assert_header("cache-control", "no-store");
+        assert!(!clears_the_nonce(&resp));
 
         let token = token_for(&db, target, "/page").await;
         let resp = cli
@@ -713,14 +747,44 @@ mod endpoint {
             .header("host", HOST)
             .send()
             .await;
-        resp.assert_status(StatusCode::TOO_MANY_REQUESTS);
-        resp.assert_header("cache-control", "no-store");
-        assert!(!clears_the_nonce(&resp));
+        resp.assert_status(StatusCode::SEE_OTHER);
+        resp.assert_header(
+            "location",
+            format!("https://{HOST}/page?{HANDOFF_RETRY_PARAM}=1"),
+        );
         assert_eq!(
             HttpHandoff::count(&db).await.unwrap(),
-            1,
-            "a refused redeem spent the handoff"
+            0,
+            "the token is still good"
         );
+    }
+
+    /// A redeem that fails is answered at an address without the token, which
+    /// may not have been spent.
+    #[tokio::test]
+    async fn a_failed_redeem_leaves_no_token_in_the_address() {
+        use sea_orm::ConnectionTrait;
+
+        let db = memory_db().await;
+        let target = bound_target(&db).await;
+        let token = token_for(&db, target, "/page").await;
+        let cli = TestClient::new(app(db.clone()).await);
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_redeem BEFORE DELETE ON cove_http_handoffs \
+             BEGIN SELECT RAISE(ABORT, 'redeem failed'); END",
+        )
+        .await
+        .unwrap();
+        let resp = cli
+            .get(format!(
+                "/@warpgate{REDEEM_PATH}?{HANDOFF_TOKEN_PARAM}={token}"
+            ))
+            .header("host", HOST)
+            .send()
+            .await;
+        resp.assert_status(StatusCode::SEE_OTHER);
+        resp.assert_header("location", format!("/@warpgate{REDEEM_PATH}"));
+        assert_eq!(HttpHandoff::count(&db).await.unwrap(), 1);
     }
 
     /// A junk token in a browser already signed in on this host for its
@@ -1430,10 +1494,14 @@ mod endpoint {
                 .strip_prefix(&format!("https://{HOST}"))
                 .expect("sent to the bound host")
                 .to_owned();
+            let key = key_set_by(&resp);
             let resp = cli
                 .get(&redeem)
                 .header("host", HOST)
-                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={}", opened.nonce))
+                .header(
+                    "cookie",
+                    format!("{HANDOFF_COOKIE_NAME}={}; {key}", opened.nonce),
+                )
                 .send()
                 .await;
             resp.assert_status(StatusCode::SEE_OTHER);
@@ -1503,10 +1571,14 @@ mod endpoint {
                 .strip_prefix(&format!("https://{HOST}"))
                 .expect("sent to the bound host")
                 .to_owned();
+            let key = key_set_by(&resp);
             let resp = cli
                 .get(&redeem)
                 .header("host", HOST)
-                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={}", opened.nonce))
+                .header(
+                    "cookie",
+                    format!("{HANDOFF_COOKIE_NAME}={}; {key}", opened.nonce),
+                )
                 .send()
                 .await;
             resp.assert_status(StatusCode::SEE_OTHER);
@@ -1549,7 +1621,8 @@ mod endpoint {
         }
 
         /// Signs in, opens a handoff and mints its token: the path of the
-        /// redeem the browser is sent to, and the handoff's nonce.
+        /// redeem the browser is sent to, and what the browser holds for it,
+        /// the handoff's nonce followed by the key's cookie.
         async fn minted_redeem(
             cli: &TestClient<impl poem::Endpoint>,
             db: &DatabaseConnection,
@@ -1564,7 +1637,8 @@ mod endpoint {
                 .strip_prefix(&format!("https://{HOST}"))
                 .expect("sent to the bound host")
                 .to_owned();
-            (cookie, redeem, opened.nonce)
+            let nonce = format!("{}; {}", opened.nonce, key_set_by(&resp));
+            (cookie, redeem, nonce)
         }
 
         /// Redeems `redeem` on [`HOST`] with its nonce and asserts the
@@ -1739,10 +1813,14 @@ mod endpoint {
                 .strip_prefix(&format!("https://{host}"))
                 .expect("sent to the bound host")
                 .to_owned();
+            let key = key_set_by(&resp);
             let resp = cli
                 .get(&redeem)
                 .header("host", host)
-                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={}", opened.nonce))
+                .header(
+                    "cookie",
+                    format!("{HANDOFF_COOKIE_NAME}={}; {key}", opened.nonce),
+                )
                 .send()
                 .await;
             resp.assert_status(StatusCode::SEE_OTHER);
@@ -2067,6 +2145,15 @@ mod endpoint {
                 .to_owned()
         }
 
+        /// The cookie `resp` sets that holds the token's key, as a
+        /// `name=value` pair.
+        fn key_set_by(resp: &TestResponse) -> String {
+            set_cookies(resp)
+                .into_iter()
+                .find(|pair| pair.starts_with(KEY_COOKIE_PREFIX))
+                .expect("a key cookie")
+        }
+
         /// `GET` the begin route on `host` for `next` (sent encoded as
         /// given), as a top-level navigation, with `headers`.
         async fn begin(
@@ -2115,20 +2202,21 @@ mod endpoint {
         }
 
         /// Mints the token for `challenge` signed in as `user`: the path
-        /// of the redeem on [`HOST`].
+        /// of the redeem on [`HOST`], and the cookie with the token's key.
         async fn redeem_for(
             cli: &TestClient<impl poem::Endpoint>,
             control: &str,
             user: UserId,
             challenge: &str,
-        ) -> String {
+        ) -> (String, String) {
             let resp = start(cli, control, user, challenge).await;
             resp.assert_status(StatusCode::SEE_OTHER);
             let location = resp.0.headers()["location"].to_str().unwrap().to_owned();
-            location
+            let path = location
                 .strip_prefix(&format!("https://{HOST}"))
                 .unwrap()
-                .to_owned()
+                .to_owned();
+            (path, key_set_by(&resp))
         }
 
         /// The begin route opens a handoff back to the target's configured
@@ -2274,11 +2362,11 @@ mod endpoint {
                 .await;
             resp.assert_status_is_ok();
             let control = session_cookie(&resp);
-            let redeem = redeem_for(&cli, &control, user, &challenge).await;
+            let (redeem, key) = redeem_for(&cli, &control, user, &challenge).await;
             let resp = cli
                 .get(&redeem)
                 .header("host", HOST)
-                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}"))
+                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}; {key}"))
                 .send()
                 .await;
             resp.assert_status(StatusCode::SEE_OTHER);
@@ -2609,11 +2697,11 @@ mod endpoint {
                 .await;
             resp.assert_status_is_ok();
             let control = session_cookie(&resp);
-            let redeem = redeem_for(&cli, &control, user, &challenge).await;
+            let (redeem, key) = redeem_for(&cli, &control, user, &challenge).await;
             let resp = cli
                 .get(&redeem)
                 .header("host", HOST)
-                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}"))
+                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}; {key}"))
                 .send()
                 .await;
             resp.assert_status(StatusCode::SEE_OTHER);
@@ -2685,12 +2773,17 @@ mod endpoint {
             for nonce in [Some(other_nonce.as_str()), None] {
                 let (challenge, own_nonce) = begun(&cli, "/page").await;
                 assert_ne!(challenge, other_challenge);
-                let redeem = redeem_for(&cli, &control, user, &challenge).await;
-                let mut req = cli.get(&redeem).header("host", HOST);
-                if let Some(nonce) = nonce {
-                    req = req.header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}"));
-                }
-                let resp = req.send().await;
+                let (redeem, key) = redeem_for(&cli, &control, user, &challenge).await;
+                let cookie = nonce.map_or_else(
+                    || key.clone(),
+                    |nonce| format!("{HANDOFF_COOKIE_NAME}={nonce}; {key}"),
+                );
+                let resp = cli
+                    .get(&redeem)
+                    .header("host", HOST)
+                    .header("cookie", cookie)
+                    .send()
+                    .await;
                 resp.assert_status(StatusCode::SEE_OTHER);
                 resp.assert_header("location", &refused_to);
                 assert!(
@@ -2704,7 +2797,10 @@ mod endpoint {
                 let resp = cli
                     .get(&redeem)
                     .header("host", HOST)
-                    .header("cookie", format!("{HANDOFF_COOKIE_NAME}={own_nonce}"))
+                    .header(
+                        "cookie",
+                        format!("{HANDOFF_COOKIE_NAME}={own_nonce}; {key}"),
+                    )
                     .send()
                     .await;
                 resp.assert_status(StatusCode::SEE_OTHER);
@@ -2716,11 +2812,11 @@ mod endpoint {
 
             // Its own nonce completes it, once.
             let (challenge, nonce) = begun(&cli, "/page").await;
-            let redeem = redeem_for(&cli, &control, user, &challenge).await;
+            let (redeem, key) = redeem_for(&cli, &control, user, &challenge).await;
             let resp = cli
                 .get(&redeem)
                 .header("host", HOST)
-                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}"))
+                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}; {key}"))
                 .send()
                 .await;
             resp.assert_status(StatusCode::SEE_OTHER);
@@ -2729,7 +2825,7 @@ mod endpoint {
             let resp = cli
                 .get(&redeem)
                 .header("host", HOST)
-                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}"))
+                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}; {key}"))
                 .send()
                 .await;
             resp.assert_status(StatusCode::SEE_OTHER);
@@ -2765,12 +2861,313 @@ mod endpoint {
             let user = user_for(&db, target).await;
             let (control, _, _) = signed_in(&cli, &db, target, user, 10).await;
             let (challenge, nonce) = begun(&cli, "/page").await;
-            let redeem = redeem_for(&cli, &control, user, &challenge).await;
+            let (redeem, key) = redeem_for(&cli, &control, user, &challenge).await;
             TargetRoleAssignment::Entity::delete_many()
                 .exec(&db)
                 .await
                 .unwrap();
+            let nonce = format!("{nonce}; {key}");
             assert_refused_and_nothing_stored(&cli, &db, &redeem, &nonce).await;
+        }
+
+        /// The address of a redeem is not enough for whoever reads it, a page
+        /// of the app that opened the handoff itself and so knows its nonce
+        /// included: without the browser's key it gives no session, and says
+        /// so at an address without it. The browser it was minted for still
+        /// completes it.
+        #[tokio::test]
+        async fn a_redeem_address_gives_nothing_without_its_key() {
+            let db = memory_db().await;
+            let target = bound_target(&db).await;
+            let user = user_for(&db, target).await;
+            let cli = TestClient::new(begin_app(db.clone(), false).await);
+            let (control, _, _) = signed_in(&cli, &db, target, user, 10).await;
+            let (challenge, nonce) = begun(&cli, "/page").await;
+            let resp = start(&cli, &control, user, &challenge).await;
+            let cookie = resp
+                .0
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .find(|value| value.starts_with(KEY_COOKIE_PREFIX))
+                .expect("a key cookie")
+                .to_owned();
+            for attribute in [
+                "Domain=warp.example",
+                "Path=/@warpgate/handoff",
+                "Secure",
+                "HttpOnly",
+                "SameSite=Lax",
+                "Max-Age=60",
+            ] {
+                assert!(
+                    cookie.split("; ").any(|part| part == attribute),
+                    "{attribute}: {cookie}"
+                );
+            }
+            let key = key_set_by(&resp);
+            let (name, value) = key.split_once('=').unwrap();
+            let location = resp.0.headers()["location"].to_str().unwrap().to_owned();
+            assert!(!location.contains(value), "{location}");
+            let redeem = location.strip_prefix(&format!("https://{HOST}")).unwrap();
+
+            for cookies in [
+                format!("{HANDOFF_COOKIE_NAME}={nonce}"),
+                format!("{HANDOFF_COOKIE_NAME}={nonce}; {name}={}", "0".repeat(32)),
+            ] {
+                let resp = cli
+                    .get(redeem)
+                    .header("host", HOST)
+                    .header("cookie", &cookies)
+                    .send()
+                    .await;
+                resp.assert_status(StatusCode::SEE_OTHER);
+                let next = resp.0.headers()["location"].to_str().unwrap();
+                assert!(!next.contains(&format!("{HANDOFF_TOKEN_PARAM}=")), "{next}");
+                assert!(set_cookies(&resp).is_empty(), "{:?}", set_cookies(&resp));
+            }
+            let missing = format!("/@warpgate{REDEEM_PATH}?{HANDOFF_RETRY_PARAM}=1");
+            let resp = cli
+                .get(redeem)
+                .header("host", HOST)
+                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={nonce}"))
+                .send()
+                .await;
+            resp.assert_header("location", format!("https://{HOST}{missing}"));
+            let resp = cli.get(&missing).header("host", HOST).send().await;
+            resp.assert_status(StatusCode::FORBIDDEN);
+            resp.assert_text(KEY_MISSING).await;
+
+            // Another host of the domain planted a cookie of the same name:
+            // the browser's own key still counts.
+            let resp = cli
+                .get(redeem)
+                .header("host", HOST)
+                .header(
+                    "cookie",
+                    format!("{name}=planted; {HANDOFF_COOKIE_NAME}={nonce}; {key}"),
+                )
+                .send()
+                .await;
+            resp.assert_status(StatusCode::SEE_OTHER);
+            resp.assert_header("location", format!("https://{HOST}/page"));
+            session_cookie(&resp);
+        }
+
+        /// Whether `resp` completed a handoff: it gives a session and leads to
+        /// the page.
+        fn completed(resp: &TestResponse) -> bool {
+            let given = set_cookies(resp).iter().any(|pair| {
+                pair.strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+                    .is_some_and(|value| !value.is_empty())
+            });
+            let to_the_page = resp.0.headers()["location"].as_bytes()
+                == format!("https://{HOST}/page").as_bytes();
+            assert_eq!(given, to_the_page, "{:?}", resp.0.headers());
+            given
+        }
+
+        async fn redeem_with(
+            cli: &TestClient<impl poem::Endpoint>,
+            token: &str,
+            cookies: &str,
+        ) -> TestResponse {
+            cli.get(format!(
+                "/@warpgate{REDEEM_PATH}?{HANDOFF_TOKEN_PARAM}={token}"
+            ))
+            .header("host", HOST)
+            .header("cookie", cookies)
+            .send()
+            .await
+        }
+
+        /// The halves of two handoffs of one user and target complete nothing
+        /// when mixed, and each pair completes its own handoff once: after
+        /// that neither half does anything, alone, together or with the other
+        /// handoff's.
+        #[tokio::test]
+        async fn the_halves_of_a_token_count_once_and_only_together() {
+            let db = memory_db().await;
+            let target = bound_target(&db).await;
+            let user = user_for(&db, target).await;
+            let limit = Arc::new(RateLimit::per_minute(NonZeroU32::new(1000).unwrap()));
+            let cli = TestClient::new(app(db.clone()).await.data(limit));
+
+            let mut handoffs = vec![];
+            for _ in 0..2 {
+                let (_, redeem, held) = minted_redeem(&cli, &db, target, user).await;
+                let (_, half) = redeem.split_once('=').unwrap();
+                let (nonce, key) = held.split_once("; ").unwrap();
+                let (_, key) = key.split_once('=').unwrap();
+                handoffs.push((half.to_owned(), key.to_owned(), nonce.to_owned()));
+            }
+            // Every half and key as the address and as the key, or joined in the
+            // address, with every nonce. A half with its own key is left out
+            // unless its handoff is `used`: that would complete or spend it.
+            let attempts = |used: Option<usize>| {
+                let mut attempts = vec![];
+                for (_, _, nonce) in &handoffs {
+                    let nonce = format!("{HANDOFF_COOKIE_NAME}={nonce}");
+                    for (a, (half, own_key, _)) in handoffs.iter().enumerate() {
+                        for first in [half, own_key] {
+                            let name = key_cookie_name(first);
+                            attempts.push((first.clone(), nonce.clone()));
+                            for (b, (other_half, key, _)) in handoffs.iter().enumerate() {
+                                for second in [other_half, key] {
+                                    let pairs = first == half && second == key && a == b;
+                                    if pairs && used != Some(a) {
+                                        continue;
+                                    }
+                                    attempts
+                                        .push((first.clone(), format!("{nonce}; {name}={second}")));
+                                    attempts.push((format!("{first}{second}"), nonce.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                attempts
+            };
+
+            for (token, cookies) in attempts(None) {
+                let resp = redeem_with(&cli, &token, &cookies).await;
+                assert!(!completed(&resp), "{token} with {cookies}");
+            }
+            assert_eq!(
+                HttpHandoff::count(&db).await.unwrap(),
+                2,
+                "a mixed attempt spent a handoff"
+            );
+            for (index, (half, key, nonce)) in handoffs.iter().enumerate() {
+                let cookies = format!(
+                    "{HANDOFF_COOKIE_NAME}={nonce}; {}={key}",
+                    key_cookie_name(half)
+                );
+                assert!(completed(&redeem_with(&cli, half, &cookies).await));
+                for (token, cookies) in attempts(Some(index)) {
+                    let resp = redeem_with(&cli, &token, &cookies).await;
+                    assert!(!completed(&resp), "{token} with {cookies}, once used");
+                }
+            }
+        }
+
+        /// Two redeems of one handoff at once, on two nodes with one
+        /// database, give one session.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn two_redeems_at_once_give_one_session() {
+            let (db, _file) = crate::test_db::file_db(Duration::from_secs(30)).await;
+            let target = bound_target(&db).await;
+            let user = user_for(&db, target).await;
+            let node_a = TestClient::new(app(db.clone()).await);
+            let node_b = TestClient::new(app(db.clone()).await);
+
+            for round in 1..=5 {
+                let (_, redeem, held) = minted_redeem(&node_a, &db, target, user).await;
+                let (_, half) = redeem.split_once('=').unwrap();
+                let cookies = format!("{HANDOFF_COOKIE_NAME}={held}");
+                let (first, second) = tokio::join!(
+                    redeem_with(&node_a, half, &cookies),
+                    redeem_with(&node_b, half, &cookies)
+                );
+                assert!(
+                    completed(&first) != completed(&second),
+                    "round {round}: {} and {}",
+                    completed(&first),
+                    completed(&second)
+                );
+                let bound = HttpSession::Entity::find()
+                    .all(&db)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row.data.contains(crate::common::BOUND_AUTH_SESSION_KEY))
+                    .count();
+                assert_eq!(bound, round, "sessions stored after round {round}");
+            }
+        }
+
+        /// On a control plane that shares no domain with the bound host no
+        /// cookie reaches both: the address holds the whole token, which
+        /// completes with the nonce alone.
+        #[tokio::test]
+        async fn a_handoff_between_unrelated_hosts_needs_no_key() {
+            let db = memory_db().await;
+            let target = bound_target(&db).await;
+            let user = user_for(&db, target).await;
+            let cli = TestClient::new(app(db.clone()).await);
+            let (control, opened, _) = signed_in(&cli, &db, target, user, 10).await;
+            let resp = cli
+                .get(format!(
+                    "/@warpgate{START_PATH}?{HANDOFF_CHALLENGE_PARAM}={}",
+                    opened.challenge
+                ))
+                .header("host", "gateway.test")
+                .header("accept", "text/html")
+                .header("cookie", &control)
+                .header("x-test-user", user.to_string())
+                .send()
+                .await;
+            resp.assert_status(StatusCode::SEE_OTHER);
+            assert!(
+                !set_cookies(&resp)
+                    .iter()
+                    .any(|pair| pair.starts_with(KEY_COOKIE_PREFIX))
+            );
+            let location = resp.0.headers()["location"].to_str().unwrap().to_owned();
+            let resp = cli
+                .get(location.strip_prefix(&format!("https://{HOST}")).unwrap())
+                .header("host", HOST)
+                .header("cookie", format!("{HANDOFF_COOKIE_NAME}={}", opened.nonce))
+                .send()
+                .await;
+            resp.assert_status(StatusCode::SEE_OTHER);
+            resp.assert_header("location", format!("https://{HOST}/page"));
+        }
+
+        /// The start mints for a top-level page only, or for a browser that
+        /// does not say what it loads for, and every answer of the start and
+        /// the redeem cuts off the page that opened the window.
+        #[tokio::test]
+        async fn a_framed_start_mints_nothing_and_answers_drop_the_opener() {
+            let db = memory_db().await;
+            let target = bound_target(&db).await;
+            let user = user_for(&db, target).await;
+            let cli = TestClient::new(app(db.clone()).await);
+            let (control, opened, _) = signed_in(&cli, &db, target, user, 10).await;
+            let start_as = |challenge: String, dest: Option<&'static str>| {
+                let mut req = cli
+                    .get(format!(
+                        "/@warpgate{START_PATH}?{HANDOFF_CHALLENGE_PARAM}={challenge}"
+                    ))
+                    .header("host", CONTROL_PLANE)
+                    .header("accept", "text/html")
+                    .header("sec-fetch-mode", "navigate")
+                    .header("cookie", &control)
+                    .header("x-test-user", user.to_string());
+                if let Some(dest) = dest {
+                    req = req.header("sec-fetch-dest", dest);
+                }
+                req.send()
+            };
+            for dest in ["iframe", "frame", "embed", "object", "empty", ""] {
+                let resp = start_as(opened.challenge.clone(), Some(dest)).await;
+                resp.assert_status(StatusCode::FORBIDDEN);
+                resp.assert_header("cross-origin-opener-policy", "same-origin");
+                assert!(resp.0.headers().get("location").is_none(), "{dest}");
+            }
+            for dest in [Some("document"), None] {
+                let (_, opened, _) = signed_in(&cli, &db, target, user, 10).await;
+                let resp = start_as(opened.challenge, dest).await;
+                resp.assert_status(StatusCode::SEE_OTHER);
+                resp.assert_header("cross-origin-opener-policy", "same-origin");
+            }
+            let resp = cli
+                .get(format!("/@warpgate{REDEEM_PATH}"))
+                .header("host", HOST)
+                .send()
+                .await;
+            resp.assert_header("cross-origin-opener-policy", "same-origin");
         }
 
         /// Handed off to two hosts, each served by a node of its own, a

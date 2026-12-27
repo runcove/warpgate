@@ -754,6 +754,51 @@ async fn data_before_a_session_channels_request_is_dropped_when_required() {
     }
 }
 
+/// What the target sends on a session channel before its shell, exec or
+/// subsystem request has nowhere to be recorded either: dropped when required,
+/// one line for all of it, and passed otherwise. Output after the request
+/// reaches the client.
+#[tokio::test]
+async fn output_before_a_session_channels_request_is_dropped_when_required() {
+    for refuse in [true, false] {
+        let mut h = harness(refuse, true, Root::Usable).await;
+        h.connect().await;
+        let (ch, channel) = h.open_session_channel(1);
+        let _client = attach_client(&mut h.session).await;
+        let output = || RCEvent::Output(channel, Bytes::from_static(b"output"));
+        let error_output = || RCEvent::ExtendedData {
+            channel,
+            data: Bytes::from_static(b"output"),
+            ext: 1,
+        };
+
+        let queued = h.session.channel_writer.data_queued();
+        for event in [output(), error_output(), output()] {
+            h.session.handle_remote_event(event).await.unwrap();
+        }
+        let passed = h.session.channel_writer.data_queued() - queued;
+        assert_eq!(passed, if refuse { 0 } else { 3 }, "refuse: {refuse}");
+        let lines = log_events()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|values| values.get("channel") == Some(&channel.to_string()))
+            .filter(|values| values.get("from").is_some_and(|from| from == "target"))
+            .count();
+        assert_eq!(lines, usize::from(refuse), "refuse: {refuse}");
+
+        assert_eq!(h.exec_request(ch).await, Some(true));
+        let queued = h.session.channel_writer.data_queued();
+        for event in [output(), error_output()] {
+            h.session.handle_remote_event(event).await.unwrap();
+        }
+        let passed = h.session.channel_writer.data_queued() - queued;
+        assert_eq!(passed, 2, "refuse: {refuse}: after the request");
+        assert!(!h.session.recording_refused);
+        assert!(!h.closed());
+    }
+}
+
 /// An exec request that is refused before it is recorded (its command is not
 /// UTF-8) is no request: what the client sends next has no recording, so it is
 /// still dropped when a recording is required.

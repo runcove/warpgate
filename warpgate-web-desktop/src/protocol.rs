@@ -90,7 +90,7 @@ impl From<ClientMessage> for Option<DesktopInput> {
             },
             ClientMessage::Clipboard { mut text } => {
                 truncate_clipboard_contents_in_place(&mut text, MAX_CLIPBOARD_BYTES);
-                DesktopInput::Clipboard(text)
+                DesktopInput::Clipboard(text.into())
             }
             ClientMessage::Refresh => DesktopInput::Refresh,
             ClientMessage::Resize { width, height } => DesktopInput::Resize { width, height },
@@ -166,6 +166,22 @@ impl ServerMessage {
         )
     }
 
+    /// The size of the image it carries, if any.
+    pub const fn image_bytes(&self) -> usize {
+        match self {
+            Self::RawImage { data, .. }
+            | Self::JpegImage { data, .. }
+            | Self::PngImage { data, .. }
+            | Self::Keyframe { data, .. }
+            | Self::Cursor { data, .. } => data.len(),
+            Self::State(_)
+            | Self::Resize { .. }
+            | Self::CopyRect { .. }
+            | Self::Clipboard { .. }
+            | Self::Bell => 0,
+        }
+    }
+
     /// Encode for the WebSocket. Pixel-carrying frames are sent as compact **binary**
     /// (`[kind: u8][x,y,w,h: u16 LE][pixels…]`) so large buffers avoid the base64 +
     /// JSON-string cost that otherwise pins a core on the hot path; everything else stays
@@ -212,6 +228,8 @@ pub const fn phase_for(state: DesktopState) -> Option<LiveSessionPhase> {
 
 impl ServerMessage {
     /// `None` for state changes and errors, which are reported as a session phase instead.
+    /// Images and texts are copied: a message can wait for a browser that is away, and would
+    /// keep the target waiting for the connection's room for them all that time.
     pub fn from_event(event: DesktopEvent) -> Option<Self> {
         Some(match event {
             // The browser client doesn't draw the target's cursor shape, so there is nothing
@@ -222,15 +240,15 @@ impl ServerMessage {
             DesktopEvent::Resize { width, height } => Self::Resize { width, height },
             DesktopEvent::RawImage { rect, data } => Self::RawImage {
                 rect: rect.into(),
-                data,
+                data: Bytes::copy_from_slice(&data),
             },
             DesktopEvent::JpegImage { rect, data } => Self::JpegImage {
                 rect: rect.into(),
-                data,
+                data: Bytes::copy_from_slice(&data),
             },
             DesktopEvent::PngImage { rect, data } => Self::PngImage {
                 rect: rect.into(),
-                data,
+                data: Bytes::copy_from_slice(&data),
             },
             DesktopEvent::CopyRect { dst, src_x, src_y } => Self::CopyRect {
                 dst: dst.into(),
@@ -239,9 +257,11 @@ impl ServerMessage {
             },
             DesktopEvent::Cursor { rect, data } => Self::Cursor {
                 rect: rect.into(),
-                data,
+                data: Bytes::copy_from_slice(&data),
             },
-            DesktopEvent::Clipboard(text) => Self::Clipboard { text },
+            DesktopEvent::Clipboard(text) => Self::Clipboard {
+                text: text.to_string(),
+            },
             DesktopEvent::Bell => Self::Bell,
             DesktopEvent::Error(_) => return None,
         })

@@ -50,7 +50,7 @@ pub fn run_on_thread<S>(
     stream: S,
     tls: PostQuantumPreferringServerConfig,
     size: (u16, u16),
-    out_tx: mpsc::UnboundedSender<Event>,
+    out_tx: mpsc::Sender<Event>,
     in_rx: mpsc::Receiver<Input>,
 ) -> oneshot::Receiver<Result<()>>
 where
@@ -82,7 +82,7 @@ async fn run<S>(
     stream: S,
     tls: PostQuantumPreferringServerConfig,
     size: (u16, u16),
-    out_tx: mpsc::UnboundedSender<Event>,
+    out_tx: mpsc::Sender<Event>,
     in_rx: mpsc::Receiver<Input>,
 ) -> Result<()>
 where
@@ -158,7 +158,7 @@ where
 /// Shared display state used while routing Warpgate framebuffer messages.
 struct DisplayRouteState {
     size: Arc<Mutex<DesktopSize>>,
-    out: mpsc::UnboundedSender<Event>,
+    out: mpsc::Sender<Event>,
 }
 
 /// Route Warpgate's messages to the display backend (framebuffer updates) and the
@@ -198,7 +198,7 @@ async fn route_input(
                 if frame_tx.send(DisplayUpdate::Resize(new)).await.is_err() {
                     break;
                 }
-                let _ = display.out.send(Event::Size {
+                let _ = display.out.try_send(Event::Size {
                     width: new.width,
                     height: new.height,
                 });
@@ -225,7 +225,7 @@ async fn route_input(
                     break;
                 }
             }
-            Input::Clipboard(text) => clipboard.offer(text),
+            Input::Clipboard(text) => clipboard.offer(text.to_string()),
             Input::Shutdown => break,
         }
     }
@@ -338,7 +338,7 @@ struct DisplayHandler {
     // deactivation-reactivation (e.g. an mstsc / MS Remote Desktop resize), so a
     // one-shot receiver would fail the second connection with "already taken".
     updates: Arc<Mutex<mpsc::Receiver<DisplayUpdate>>>,
-    out: mpsc::UnboundedSender<Event>,
+    out: mpsc::Sender<Event>,
 }
 
 #[async_trait::async_trait]
@@ -372,7 +372,7 @@ impl RdpServerDisplay for DisplayHandler {
         let size = clamp_desktop_size(client_size);
         debug!(?client_size, adopted = ?size, "initial viewer size negotiated");
         *self.size.lock().await = size;
-        let _ = self.out.send(Event::Size {
+        let _ = self.out.try_send(Event::Size {
             width: size.width,
             height: size.height,
         });
@@ -400,7 +400,7 @@ impl RdpServerDisplay for DisplayHandler {
             return;
         }
         debug!(requested = ?size, "viewer requested a dynamic resize");
-        let _ = self.out.send(Event::ResizeRequest {
+        let _ = self.out.try_send(Event::ResizeRequest {
             width: size.width,
             height: size.height,
         });
@@ -425,7 +425,7 @@ impl RdpServerDisplayUpdates for DisplayUpdatesReceiver {
 /// Credential validator: forwards the viewer's credentials to Warpgate and awaits its
 /// verdict on a per-request reply channel.
 struct Validator {
-    out: mpsc::UnboundedSender<Event>,
+    out: mpsc::Sender<Event>,
 }
 
 #[async_trait::async_trait]
@@ -437,14 +437,14 @@ impl CredentialValidator for Validator {
         let (reply, verdict) = oneshot::channel();
         if self
             .out
-            .send(Event::AuthRequest {
+            .try_send(Event::AuthRequest {
                 username: credentials.username.clone(),
                 password: credentials.password.clone(),
                 reply,
             })
             .is_err()
         {
-            // Warpgate hung up before we could ask.
+            // Warpgate hung up before we could ask, or is flooded.
             return Ok(CredentialDecision::Reject);
         }
         match verdict.await {
@@ -458,7 +458,7 @@ impl CredentialValidator for Validator {
 /// Input handler: normalises IronRDP keyboard/mouse events onto the shared
 /// `DesktopInput` stream.
 struct InputHandler {
-    out: mpsc::UnboundedSender<Event>,
+    out: mpsc::Sender<Event>,
     x: u16,
     y: u16,
     buttons: u8,
@@ -466,7 +466,7 @@ struct InputHandler {
 
 impl InputHandler {
     fn emit_pointer(&self) {
-        let _ = self.out.send(Event::Input(DesktopInput::Pointer {
+        let _ = self.out.try_send(Event::Input(DesktopInput::Pointer {
             x: self.x,
             y: self.y,
             buttons: self.buttons,
@@ -474,7 +474,7 @@ impl InputHandler {
     }
 
     fn send_key(&self, keysym: Option<u32>, scancode: Option<Scancode>, down: bool) {
-        let _ = self.out.send(Event::Input(DesktopInput::Key {
+        let _ = self.out.try_send(Event::Input(DesktopInput::Key {
             keysym,
             scancode,
             down,
@@ -539,7 +539,7 @@ impl RdpServerInputHandler for InputHandler {
                 self.set_button(button_bit(button), pressed);
             }
             MouseEvent::VerticalScroll { value } => {
-                let _ = self.out.send(Event::Input(DesktopInput::Wheel {
+                let _ = self.out.try_send(Event::Input(DesktopInput::Wheel {
                     x: self.x,
                     y: self.y,
                     vertical: true,
@@ -550,7 +550,7 @@ impl RdpServerInputHandler for InputHandler {
                 // High-resolution (ainput) 2D scroll: prefer the vertical axis.
                 let (vertical, magnitude) = if y != 0 { (true, y) } else { (false, x) };
                 if magnitude != 0 {
-                    let _ = self.out.send(Event::Input(DesktopInput::Wheel {
+                    let _ = self.out.try_send(Event::Input(DesktopInput::Wheel {
                         x: self.x,
                         y: self.y,
                         vertical,
@@ -669,9 +669,9 @@ mod desktop_size_tests {
     fn display_handler(
         committed: DesktopSize,
         initial_size_negotiated: bool,
-    ) -> (DisplayHandler, mpsc::UnboundedReceiver<Event>) {
+    ) -> (DisplayHandler, mpsc::Receiver<Event>) {
         let (_tx, rx) = mpsc::channel(1);
-        let (out, events) = mpsc::unbounded_channel();
+        let (out, events) = mpsc::channel(16);
         let display = DisplayHandler {
             size: Arc::new(Mutex::new(committed)),
             initial_size_negotiated,
@@ -869,7 +869,7 @@ mod tls_tests {
         .unwrap();
 
         let (mut viewer, server_io) = tokio::io::duplex(65536);
-        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = mpsc::channel(16);
         let (_in_tx, in_rx) = mpsc::channel(1);
         let _done = run_on_thread(server_io, tls, (1024, 768), out_tx, in_rx);
 

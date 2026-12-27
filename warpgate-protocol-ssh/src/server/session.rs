@@ -2065,6 +2065,9 @@ impl ServerSession {
                 if self.recording_refused {
                     return Ok(());
                 }
+                if self.drops_before_request(channel, "target") {
+                    return Ok(());
+                }
                 if let Some(channel_state) = self.channels.get_mut(&channel)
                     && let Err(error) = channel_state.record_output(&data).await
                 {
@@ -2148,6 +2151,9 @@ impl ServerSession {
                 // Once closed for its recording, nothing more reaches the
                 // client, whatever is still queued ahead of the disconnect.
                 if self.recording_refused {
+                    return Ok(());
+                }
+                if self.drops_before_request(channel, "target") {
                     return Ok(());
                 }
                 if let Some(channel_state) = self.channels.get_mut(&channel)
@@ -2950,6 +2956,27 @@ impl ServerSession {
         Ok(false)
     }
 
+    /// Whether data on `channel_id` is dropped because the channel has had no
+    /// shell, exec or subsystem request yet: it has no recording to go to. With
+    /// unrecorded sessions refused, neither side's data passes, as with OpenSSH's
+    /// server for the client's. One line is logged for each channel and side.
+    fn drops_before_request(&mut self, channel_id: Uuid, from: &'static str) -> bool {
+        if !self.services.recordings.refuses_unrecorded_sessions() {
+            return false;
+        }
+        let Some(channel) = self
+            .channels
+            .get_mut(&channel_id)
+            .filter(|channel| channel.awaits_request())
+        else {
+            return false;
+        };
+        if channel.first_drop_before_request(from) {
+            warn!(channel=%channel_id, %from, "Dropping data sent before the channel's request: it cannot be recorded");
+        }
+        true
+    }
+
     /// Passes the client's input on to the target, or holds it for its
     /// recording.
     async fn data_for_target(&mut self, channel_id: Uuid, data: Bytes) -> Result<()> {
@@ -2967,17 +2994,9 @@ impl ServerSession {
             return Ok(());
         }
 
-        // Data on a session channel before its shell, exec or subsystem request
-        // has no recording to go to, yet the target's session channel is already
-        // open and some servers hand such data to the command's stdin. With
-        // unrecorded sessions refused it is dropped, as OpenSSH's server does.
-        if self.services.recordings.refuses_unrecorded_sessions()
-            && self
-                .channels
-                .get(&channel_id)
-                .is_some_and(Channel::awaits_request)
-        {
-            debug!(channel=%channel_id, "Dropping data sent before the channel's request: it cannot be recorded");
+        // The target's session channel is already open, and some servers hand
+        // data sent before the request to the command's stdin.
+        if self.drops_before_request(channel_id, "client") {
             return Ok(());
         }
 

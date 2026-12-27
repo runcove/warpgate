@@ -1751,13 +1751,19 @@ async fn a_failed_s3_push_is_reported_and_follows_the_setting() {
             .await
             .unwrap()
             .unwrap();
-        // More than one S3 part, so the first part is pushed, and fails.
+        // More than one S3 part, so the first part is pushed, and fails. The queue
+        // holds less than this, so the failure may be known before the last write:
+        // a required recording refuses writes from then on, any other takes them all.
         let chunk = vec![b'x'; 64 * 1024];
         for _ in 0..96 {
-            recorder
+            match recorder
                 .write(TerminalRecordingStreamId::Output, &chunk)
                 .await
-                .unwrap();
+            {
+                Ok(()) => (),
+                Err(Error::Closed) if required => break,
+                Err(error) => panic!("required={required}: {error}"),
+            }
         }
         for _ in 0..1000 {
             if h.recordings.failed_recordings() > 0 {
@@ -1806,6 +1812,29 @@ impl crate::ScreenRoom for RoomFor {
     }
 }
 
+/// The items in `file` of the harness's one recording.
+async fn recorded(h: &Harness, file: RecordingFile) -> Vec<serde_json::Value> {
+    let recording = h.recording().await;
+    let path = h
+        .root
+        .join("data/recordings")
+        .join(recording.session_id.to_string())
+        .join(recording.name)
+        .join(file.filename());
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Moves the clock on, for the next snapshot.
+async fn a_second_passes() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(1100)).await;
+    tokio::time::resume();
+}
+
 /// A recording whose screen has no room, from its start or once the terminal
 /// grows, holds all the same what the terminal showed: only snapshots are
 /// missing from then on.
@@ -1829,35 +1858,129 @@ async fn a_recording_without_room_for_its_screen_only_lacks_snapshots() {
                 .await
                 .unwrap();
             if rows == 1000 {
+                a_second_passes().await;
                 recorder.write_pty_resize(1000, rows).await.unwrap();
             }
         }
         drop(recorder);
         h.wait_for_writers(0).await;
 
-        let recording = h.recording().await;
-        let dir = h
-            .root
-            .join("data/recordings")
-            .join(recording.session_id.to_string())
-            .join(recording.name);
-        let lines = |file: RecordingFile| {
-            std::fs::read_to_string(dir.join(file.filename()))
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                .collect::<Vec<_>>()
-        };
-        let data = lines(RecordingFile::NDJsonData);
+        let data = recorded(&h, RecordingFile::NDJsonData).await;
         let having = |field: &str| data.iter().filter(|item| item.get(field).is_some()).count();
         assert_eq!(having("snapshot"), snapshots, "with room for {room}");
         assert_eq!((having("data"), having("cols")), (2, 2));
         let largest = data.iter().filter_map(|item| item.get("rows")?.as_u64());
         assert_eq!(largest.max(), Some(256));
-        let index = lines(RecordingFile::Index);
+        let index = recorded(&h, RecordingFile::Index).await;
         let of = |kind: &str| index.iter().filter(|entry| entry["type"] == kind).count();
         // One more: the start of the recording, where playback can always begin.
         assert_eq!(of("keyframe"), snapshots + 1);
         assert_eq!((of("resize"), of("end")), (2, 1));
     }
+}
+
+/// A recording that lost its screen to what the terminal showed holds all of
+/// that, and what came after.
+#[tokio::test]
+async fn a_recording_that_loses_its_screen_goes_on() {
+    let expensive = "\x1b[2J".repeat(8192);
+    // A wide character in the last column, which the second size cuts.
+    let wide = "\x1b[1023G\u{4e2d}";
+    for (output, cols) in [(expensive.as_str(), 1024), ("\x1b[1023Gx", 1023)] {
+        let h = Harness::new(None).await;
+        let recorder: TerminalRecorder = h
+            .recordings
+            .start_for(&test_owner(), &h.session_id, ())
+            .await
+            .unwrap()
+            .unwrap();
+        let write = async |output: &str| {
+            recorder
+                .write(TerminalRecordingStreamId::Output, output.as_bytes())
+                .await
+                .unwrap();
+        };
+        recorder.write_pty_resize(1024, 256).await.unwrap();
+        write(wide).await;
+        recorder.write_pty_resize(cols, 256).await.unwrap();
+        assert!(recorder.has_screen().await);
+        write(output).await;
+        assert!(!recorder.has_screen().await);
+        write("after").await;
+        drop(recorder);
+        h.wait_for_writers(0).await;
+
+        let data = recorded(&h, RecordingFile::NDJsonData).await;
+        let shown: Vec<u8> = data
+            .iter()
+            .filter_map(|item| item.get("data")?.as_str())
+            .flat_map(|data| data_encoding::BASE64.decode(data.as_bytes()).unwrap())
+            .collect();
+        assert_eq!(shown, [wide, output, "after"].concat().as_bytes());
+        assert_eq!(h.recordings.failed_recordings(), 0);
+    }
+}
+
+/// The sizes and the snapshots in a recording, in order: a snapshot as `None`.
+async fn sizes_and_snapshots(h: &Harness) -> Vec<Option<(u64, u64)>> {
+    let data = recorded(h, RecordingFile::NDJsonData).await;
+    let size =
+        |item: &serde_json::Value| Some((item.get("cols")?.as_u64()?, item["rows"].as_u64()?));
+    data.iter()
+        .filter(|item| item.get("cols").or_else(|| item.get("snapshot")).is_some())
+        .map(size)
+        .collect()
+}
+
+/// A size told again makes no snapshot, however long after.
+#[tokio::test]
+async fn an_unchanged_size_makes_no_snapshot() {
+    let h = Harness::new(None).await;
+    let recorder: TerminalRecorder = h
+        .recordings
+        .start_for(&test_owner(), &h.session_id, ())
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..3 {
+        recorder.write_pty_resize(80, 24).await.unwrap();
+        a_second_passes().await;
+    }
+    drop(recorder);
+    h.wait_for_writers(0).await;
+    let size = Some((80, 24));
+    assert_eq!(sizes_and_snapshots(&h).await, [size, None, size, size]);
+}
+
+/// Of many sizes in a second each is recorded, and the last one has a snapshot
+/// with what is written after that second.
+#[tokio::test]
+async fn a_burst_of_sizes_ends_with_the_last_one() {
+    let h = Harness::new(None).await;
+    let recorder: TerminalRecorder = h
+        .recordings
+        .start_for(&test_owner(), &h.session_id, ())
+        .await
+        .unwrap()
+        .unwrap();
+    // The clock stands still meanwhile.
+    tokio::time::pause();
+    for cols in 81..=90 {
+        recorder.write_pty_resize(cols, 24).await.unwrap();
+    }
+    tokio::time::resume();
+    a_second_passes().await;
+    for _ in 0..2 {
+        recorder
+            .write(TerminalRecordingStreamId::Output, b"later")
+            .await
+            .unwrap();
+    }
+    drop(recorder);
+    h.wait_for_writers(0).await;
+
+    let mut expected: Vec<_> = (81..=90).map(|cols| Some((cols, 24))).collect();
+    expected.insert(1, None);
+    expected.push(None);
+    assert_eq!(sizes_and_snapshots(&h).await, expected);
 }

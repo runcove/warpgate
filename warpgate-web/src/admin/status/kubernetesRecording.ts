@@ -1,17 +1,18 @@
 import type { Recording } from 'admin/lib/api'
 import { fetchNdjson } from 'admin/player/rangeStream'
+import { bodyBytes, type StoredBody } from './kubernetesBody'
 
 // First generation in which Kubernetes API recordings have an `index.ndjson`
 const INDEXED_GENERATION = 4
 
-// A `data.ndjson` line. The request body is base64 and the response body a byte array
+// A `data.ndjson` line
 interface DataLine {
     timestamp: string
     request_method: string
     request_path: string
     response_status?: number | null
     request_body: string
-    response_body?: number[] | null
+    response_body?: StoredBody
 }
 
 // An `index.ndjson` line: an exchange's summary and the byte range of its data line
@@ -100,10 +101,8 @@ async function fetchDataLine(
 
 function bodies(line: DataLine): ExchangeBodies {
     return {
-        request: decodeJson(
-            Uint8Array.from(atob(line.request_body), c => c.charCodeAt(0)),
-        ),
-        response: decodeJson(Uint8Array.from(line.response_body ?? [])),
+        request: decodeJson(bodyBytes(line.request_body)),
+        response: decodeJson(bodyBytes(line.response_body)),
     }
 }
 

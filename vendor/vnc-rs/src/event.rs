@@ -153,5 +153,5 @@ pub enum X11Event {
     ///
     /// Only Latin-1 character set is allowed
     ///
-    CopyText(String),
+    CopyText(bytes::Bytes),
 }

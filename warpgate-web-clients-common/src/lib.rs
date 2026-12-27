@@ -97,7 +97,23 @@ impl SessionHandle for WebSessionHandle {
 /// framebuffer deltas but never a resize. Each crate's `ServerMessage` implements this.
 pub trait Sheddable {
     fn is_droppable(&self) -> bool;
+
+    /// What a droppable message counts towards [`MAX_DROPPABLE_BYTES`]; `0` for one of
+    /// a kind that is small enough to be limited by number alone.
+    fn droppable_bytes(&self) -> usize {
+        0
+    }
+
+    /// Whether `earlier` no longer matters once this message is queued. It is then
+    /// removed, even if it may not be shed.
+    fn supersedes(&self, _earlier: &Self) -> bool {
+        false
+    }
 }
+
+/// How many bytes of droppable messages are kept for a slow or disconnected client,
+/// besides the newest one.
+const MAX_DROPPABLE_BYTES: usize = 32 * 1024 * 1024;
 
 /// outbound queue and latest phase
 struct Outbox<M> {
@@ -119,19 +135,28 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
         }
     }
 
-    /// Queue a message, shedding the oldest droppable messages beyond `shed_cap` (never a
-    /// structural one). The buffer stays small, so the scan is over a handful of items.
+    /// Queue a message, shedding the oldest droppable messages beyond `shed_cap` or
+    /// [`MAX_DROPPABLE_BYTES`] (never a structural one, nor `msg` itself). The buffer stays
+    /// small, so the scan is over a handful of items.
     fn enqueue(&mut self, msg: M) {
         let droppable = msg.is_droppable();
+        self.buffer.retain(|earlier| !msg.supersedes(earlier));
         self.buffer.push_back(msg);
         if droppable {
-            while self.buffer.iter().filter(|m| m.is_droppable()).count() > self.shed_cap {
+            while self.over_budget() {
                 let Some(idx) = self.buffer.iter().position(Sheddable::is_droppable) else {
                     break;
                 };
                 self.buffer.remove(idx);
             }
         }
+    }
+
+    fn over_budget(&self) -> bool {
+        let droppable = || self.buffer.iter().filter(|m| m.is_droppable());
+        let count = droppable().count();
+        let bytes: usize = droppable().map(Sheddable::droppable_bytes).sum();
+        count > self.shed_cap || (count > 1 && bytes > MAX_DROPPABLE_BYTES)
     }
 
     fn transition(&mut self, phase: SessionPhase) {
@@ -585,5 +610,39 @@ mod tests {
         outbox.replay_phase();
 
         assert_eq!(outbox.drain(), vec![TestMessage(SessionPhase::Connected)]);
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Frame(usize);
+
+    impl From<SessionPhase> for Frame {
+        fn from(_: SessionPhase) -> Self {
+            Self(0)
+        }
+    }
+
+    impl Sheddable for Frame {
+        fn is_droppable(&self) -> bool {
+            self.0 > 0
+        }
+
+        fn droppable_bytes(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[test]
+    fn large_frames_are_shed_by_bytes_but_never_the_newest() {
+        let mut outbox = Outbox::<Frame>::new(0, 16);
+        outbox.transition(SessionPhase::Connected);
+        for _ in 0..3 {
+            outbox.enqueue(Frame(MAX_DROPPABLE_BYTES / 2));
+        }
+        assert_eq!(outbox.buffer.len(), 3);
+        outbox.enqueue(Frame(2 * MAX_DROPPABLE_BYTES));
+        assert_eq!(
+            outbox.drain(),
+            vec![Frame(0), Frame(2 * MAX_DROPPABLE_BYTES)]
+        );
     }
 }

@@ -296,6 +296,8 @@ def test_api_recording_index_locates_each_exchange(shared_wg, ticket_setup):
         assert response.status_code == 206, response.status_code
         line = json.loads(response.text)
         assert [line[k] for k in summary] == [entry[k] for k in summary]
+        body = json.loads(base64.b64decode(line["response_body"], validate=True))
+        assert body["path"] == urlparse(entry["request_path"]).path
     assert sorted(urlparse(e["request_path"]).path for e in entries) == sorted(paths)
 
 

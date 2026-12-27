@@ -10293,6 +10293,7 @@ version = "0.6.1"
 dependencies = [
  "aes 0.8.4",
  "async_io_stream",
+ "bytes",
  "flate2",
  "futures",
  "getrandom 0.2.17",

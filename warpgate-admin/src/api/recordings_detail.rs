@@ -20,7 +20,7 @@ use tracing::error;
 use uuid::Uuid;
 use warpgate_common::{AdminPermission, WarpgateError};
 use warpgate_common_http::AuthenticatedRequestContext;
-use warpgate_core::recordings::{FileAccess, LiveChunk, RecordingFile};
+use warpgate_core::recordings::{FileAccess, LiveChunk, LiveReceiver, RecordingFile};
 use warpgate_db_entities::Recording::{self, RecordingKind};
 use warpgate_db_entities::TargetSession;
 
@@ -280,7 +280,7 @@ async fn send_message<S: futures::Sink<Message> + Unpin>(
 
 /// next item retained in the received, ignoring Lagged errors
 /// None if the receiver is closed (recording ended)
-async fn next_retained(receiver: &mut broadcast::Receiver<LiveChunk>) -> Option<LiveChunk> {
+async fn next_retained(receiver: &mut LiveReceiver) -> Option<LiveChunk> {
     loop {
         match receiver.recv().await {
             Ok(chunk) => return Some(chunk),
@@ -360,7 +360,7 @@ async fn replay_scratch_span_awaiting<S: futures::Sink<Message> + Unpin>(
 async fn serve_live_stream(
     mut sink: SplitSink<WebSocketStream, Message>,
     mut source: SplitStream<WebSocketStream>,
-    mut receiver: broadcast::Receiver<LiveChunk>,
+    mut receiver: LiveReceiver,
     path: &Path,
 ) -> anyhow::Result<()> {
     // Everything already in the scratch has been fetched by the
@@ -430,7 +430,7 @@ async fn serve_live_stream(
 /// browser session it was opened from ends (a fixed time after its sign-in).
 fn live_stream_response(
     ws: WebSocket,
-    live: Option<(broadcast::Receiver<LiveChunk>, std::path::PathBuf)>,
+    live: Option<(LiveReceiver, std::path::PathBuf)>,
     session_ends_at: Option<std::time::SystemTime>,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| async move {

@@ -733,9 +733,9 @@ pub struct HttpConfig {
     ///   and port that match an SSH target it created; the rest of the
     ///   configuration stays refused.
     /// - It can check the SSH host key of, and name as a jump host, only a
-    ///   target it created, and issue a ticket only for a user it created or
-    ///   one that holds a role inside its prefix that is not revoked. The
-    ///   secret backends' resolve test and usage list are refused.
+    ///   target it created, and issue a ticket only for a target it created.
+    ///   The ticket's user can be anybody. The secret backends' resolve test
+    ///   and usage list are refused.
     ///
     /// A start-up error is raised for an empty username or prefix, one with
     /// leading or trailing whitespace, two usernames equal ignoring case, and

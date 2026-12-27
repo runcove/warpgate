@@ -126,10 +126,25 @@ impl PendingCloses {
     }
 }
 
+/// Closes taken from the queue and not yet tried. Dropped with some left (the
+/// sweep's time limit cut the retry off), it puts them back.
+struct Untried<'a> {
+    queue: &'a PendingCloses,
+    ids: BTreeSet<UserSessionId>,
+}
+
+impl Drop for Untried<'_> {
+    fn drop(&mut self) {
+        if !self.ids.is_empty() {
+            self.queue.push(std::mem::take(&mut self.ids));
+        }
+    }
+}
+
 impl Services {
     /// Retries every owed close: the sessions queued in memory or recorded in
-    /// the database, and the users recorded in the database. Run by the
-    /// ticket expiry sweep.
+    /// the database, and the users recorded in the database. The ticket
+    /// expiry sweep runs the two one by one, each with a time limit.
     pub async fn retry_pending_closes(&self) {
         self.retry_pending_session_closes().await;
         self.retry_pending_user_closes().await;
@@ -143,16 +158,19 @@ impl Services {
     /// One summary line is logged per sweep that had anything to retry, however
     /// many ids failed. Nothing is ever dropped from the queue.
     pub(crate) async fn retry_pending_session_closes(&self) -> CloseRetryOutcome {
-        let mut ids = self.pending_closes.take();
+        let mut untried = Untried {
+            queue: &self.pending_closes,
+            ids: self.pending_closes.take(),
+        };
         // Closes recorded in the database survive a restart, which the
         // in-memory queue does not.
         match PendingSessionClose::pending(&self.db).await {
-            Ok(persisted) => ids.extend(persisted),
+            Ok(persisted) => untried.ids.extend(persisted),
             Err(error) => {
                 warn!(%error, "Could not read the sessions waiting to be closed; retrying the queued ones only");
             }
         }
-        let ids: Vec<UserSessionId> = ids.into_iter().collect();
+        let ids: Vec<UserSessionId> = untried.ids.iter().copied().collect();
         let mut outcome = CloseRetryOutcome {
             retried: ids.len(),
             ..Default::default()
@@ -165,14 +183,18 @@ impl Services {
                 .await
                 .is_ok()
             {
+                for id in chunk {
+                    untried.ids.remove(id);
+                }
                 self.forget_persisted_closes(chunk).await;
                 continue;
             }
             for id in chunk {
-                match self
+                let closed = self
                     .close_sessions(SessionsFilter::Sessions { ids: vec![*id] })
-                    .await
-                {
+                    .await;
+                untried.ids.remove(id);
+                match closed {
                     Ok(()) => self.forget_persisted_closes(&[*id]).await,
                     Err(error) => {
                         outcome.record_failure(*id, &error);
@@ -199,7 +221,7 @@ impl Services {
     /// sweep interval before this sweep read the table: a newer record of the
     /// same user is kept, and so is one a session still opening (its user not
     /// yet set) could have escaped, which the next sweep closes again.
-    async fn retry_pending_user_closes(&self) {
+    pub(crate) async fn retry_pending_user_closes(&self) {
         let read_at = OffsetDateTime::now_utc();
         let users = match PendingUserClose::pending(&self.db).await {
             Ok(users) => users,

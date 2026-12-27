@@ -583,7 +583,7 @@ impl DesktopRecorder {
             },
             DesktopInput::Clipboard(text) => DesktopRecordingItem::ClipboardInput {
                 time,
-                text: text.clone(),
+                text: text.to_string(),
             },
             // The target's response to a resize arrives as a recorded DesktopEvent::Resize,
             // so the request itself carries no playback value.

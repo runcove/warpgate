@@ -2,6 +2,7 @@ use std::error::Error;
 
 use warpgate_common::WarpgateError;
 use warpgate_database_protocols::error::Error as SqlxError;
+use warpgate_database_protocols::mysql::protocol::response::ErrPacket;
 use warpgate_tls::{MaybeTlsStreamError, RustlsSetupError};
 
 use crate::stream::MySqlStreamError;
@@ -46,5 +47,35 @@ impl MySqlError {
             SqlxError::Decode(err) => Self::Decode(err),
             _ => Self::Sqlx(err),
         }
+    }
+
+    /// An error the target answered with, without its message, which can name the
+    /// account Warpgate signs in with.
+    pub fn from_target(failed: &str, error: &ErrPacket) -> Self {
+        Self::ProtocolError(format!(
+            "{failed}: error {}, SQL state {:?}",
+            error.error_code, error.sql_state
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_error_is_shown_without_its_message() {
+        let error = MySqlError::from_target(
+            "handshake failed",
+            &ErrPacket {
+                error_code: 1045,
+                sql_state: Some("28000".into()),
+                error_message: "Access denied for user 'marker'@'10.0.0.1'".into(),
+            },
+        );
+        assert_eq!(
+            error.to_string(),
+            r#"protocol error: handshake failed: error 1045, SQL state Some("28000")"#
+        );
     }
 }

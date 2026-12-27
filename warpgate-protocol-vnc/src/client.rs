@@ -2,16 +2,17 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, channel, unbounded_channel};
 use tracing::{Instrument, debug, error, info_span, warn};
 use vnc::{
     ClientKeyEvent, PixelFormat, VncClient, VncConnector, VncEncoding, VncError, VncEvent, X11Event,
 };
 use warpgate_common::{SecretResolver, TargetVncOptions, VncTargetAuth};
 use warpgate_core::{
-    AdmittedTarget, DESKTOP_CONNECT_TIMEOUT, DESKTOP_HANDSHAKE_TIMEOUT,
+    AdmittedTarget, DESKTOP_CONNECT_TIMEOUT, DESKTOP_EVENT_CAPACITY, DESKTOP_HANDSHAKE_TIMEOUT,
     DESKTOP_INPUT_CHANNEL_CAPACITY, DesktopClientHandles, DesktopConnectionError, DesktopEvent,
-    DesktopInput, DesktopRect, DesktopState, LogonState, check_desktop_size, within_deadline,
+    DesktopEventSender, DesktopInput, DesktopRect, DesktopState, LogonState, check_desktop_size,
+    within_deadline,
 };
 
 const fn rect_from(r: vnc::Rect) -> DesktopRect {
@@ -58,7 +59,7 @@ fn map_input(input: DesktopInput) -> Vec<X11Event> {
             }
             events
         }
-        DesktopInput::Clipboard(text) => vec![X11Event::CopyText(text)],
+        DesktopInput::Clipboard(text) => vec![X11Event::CopyText(Bytes::from_owner(text))],
         DesktopInput::Refresh => vec![X11Event::FullRefresh],
         // Dynamic resize toward a VNC target is not supported.
         DesktopInput::Resize { .. } => vec![],
@@ -123,7 +124,7 @@ fn spawn_client(
     encodings: &'static [VncEncoding],
     secrets: Arc<dyn SecretResolver>,
 ) -> DesktopClientHandles {
-    let (event_tx, event_rx) = channel::<DesktopEvent>(1024);
+    let (event_tx, event_rx) = DesktopEventSender::channel(DESKTOP_EVENT_CAPACITY);
     let (input_tx, input_rx) = channel::<DesktopInput>(DESKTOP_INPUT_CHANNEL_CAPACITY);
     let (abort_tx, abort_rx) = unbounded_channel::<()>();
 
@@ -166,7 +167,7 @@ fn spawn_client(
 async fn run(
     options: TargetVncOptions,
     encodings: &'static [VncEncoding],
-    event_tx: tokio::sync::mpsc::Sender<DesktopEvent>,
+    event_tx: DesktopEventSender,
     mut input_rx: Receiver<DesktopInput>,
     mut abort_rx: UnboundedReceiver<()>,
     secrets: Arc<dyn SecretResolver>,
@@ -224,7 +225,7 @@ async fn run(
 
 async fn pump(
     client: &VncClient,
-    event_tx: &Sender<DesktopEvent>,
+    event_tx: &DesktopEventSender,
     input_rx: &mut Receiver<DesktopInput>,
     abort_rx: &mut UnboundedReceiver<()>,
 ) -> Result<(), DesktopConnectionError> {
@@ -237,10 +238,9 @@ async fn pump(
 
     loop {
         tokio::select! {
-            permit = event_tx.reserve(), if outgoing.is_some() => {
-                let Ok(permit) = permit else { break };
-                if let Some(event) = outgoing.take() {
-                    permit.send(event);
+            sent = event_tx.send_pending(&mut outgoing), if outgoing.is_some() => {
+                if sent.is_err() {
+                    break;
                 }
             }
             event = client.recv_event(), if outgoing.is_none() => {
@@ -359,7 +359,7 @@ fn map_event(event: VncEvent) -> Option<DesktopEvent> {
             rect: rect_from(rect),
             data: Bytes::from(data),
         },
-        VncEvent::Text(text) => DesktopEvent::Clipboard(text),
+        VncEvent::Text(text) => DesktopEvent::Clipboard(text.into()),
         VncEvent::Bell => DesktopEvent::Bell,
         VncEvent::Error(message) => {
             error!(%message, "VNC backend reported an error");
@@ -379,9 +379,9 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc::{channel, unbounded_channel};
-    use vnc::{PixelFormat, Rect, VncConnector, VncEncoding, VncError, VncEvent};
+    use vnc::{PixelFormat, Rect, VncClient, VncConnector, VncEncoding, VncError, VncEvent};
     use warpgate_common::UserFacingReason;
-    use warpgate_core::{DesktopConnectionError, DesktopEvent, DesktopInput};
+    use warpgate_core::{DesktopConnectionError, DesktopEvent, DesktopEventSender, DesktopInput};
 
     use super::{checked_event, map_event, pump};
 
@@ -540,22 +540,28 @@ mod tests {
 
     const RECTS: u16 = 8;
 
-    /// No-auth RFB 3.8 server. Sends one update of `RECTS` raw rectangles and returns
-    /// the (full, incremental) request counts seen before the first pointer event
-    async fn fake_server(mut s: DuplexStream) -> (usize, usize) {
-        let mut buf = [0u8; 64];
+    /// The handshake of a no-auth RFB 3.8 server with a desktop of `width`x`height`
+    async fn serve_handshake(s: &mut DuplexStream, width: u16, height: u16) {
+        let mut buf = [0u8; 12];
         s.write_all(b"RFB 003.008\n").await.unwrap();
         s.read_exact(&mut buf[..12]).await.unwrap();
         s.write_all(&[1, 1]).await.unwrap();
         s.read_exact(&mut buf[..1]).await.unwrap();
         s.write_all(&[0; 4]).await.unwrap();
         s.read_exact(&mut buf[..1]).await.unwrap();
-        // 16x16, a 16-byte pixel format the client overrides, empty name
-        let mut init = vec![0, 16, 0, 16];
+        // The size, a 16-byte pixel format the client overrides, empty name
+        let mut init = [width.to_be_bytes(), height.to_be_bytes()].concat();
         init.extend([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
         init.extend([0; 4]);
         s.write_all(&init).await.unwrap();
+    }
 
+    /// Sends one update of `RECTS` raw rectangles and returns the (full, incremental)
+    /// request counts seen before the first pointer event
+    async fn fake_server(mut s: DuplexStream) -> (usize, usize) {
+        serve_handshake(&mut s, 16, 16).await;
+
+        let mut buf = [0u8; 64];
         let mut update = vec![0, 0];
         update.extend(RECTS.to_be_bytes());
         for _ in 0..RECTS {
@@ -588,14 +594,10 @@ mod tests {
         }
     }
 
-    /// (full, incremental) request counts from [`fake_server`]
-    async fn request_counts(viewer_reads: bool) -> (usize, usize) {
-        let (ours, theirs) = tokio::io::duplex(1 << 16);
-        let server = tokio::spawn(fake_server(theirs));
-
-        let client = VncConnector::new(ours)
+    async fn client(stream: DuplexStream, encoding: VncEncoding) -> VncClient {
+        VncConnector::new(stream)
             .set_auth_method(async { Ok::<_, VncError>(String::new()) })
-            .add_encoding(VncEncoding::Raw)
+            .add_encoding(encoding)
             .set_pixel_format(PixelFormat::bgra())
             .build()
             .unwrap()
@@ -603,9 +605,17 @@ mod tests {
             .await
             .unwrap()
             .finish()
-            .unwrap();
+            .unwrap()
+    }
 
-        let (event_tx, mut event_rx) = channel(1);
+    /// (full, incremental) request counts from [`fake_server`]
+    async fn request_counts(viewer_reads: bool) -> (usize, usize) {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(fake_server(theirs));
+
+        let client = client(ours, VncEncoding::Raw).await;
+
+        let (event_tx, mut event_rx) = DesktopEventSender::channel(1);
         let (input_tx, mut input_rx) = channel(1);
         let (_abort_tx, mut abort_rx) = unbounded_channel();
         let session =
@@ -650,5 +660,58 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn one_request_follows_each_complete_update() {
         assert_eq!(request_counts(true).await, (1, 1));
+    }
+
+    /// Each rectangle is 16 bytes from the target and 33 MB once decoded.
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_of_one_colour_images_waits_for_the_viewer_and_can_be_aborted() {
+        const FLOOD: u16 = 50;
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            serve_handshake(&mut theirs, 3840, 2160).await;
+            let mut update = vec![0, 0];
+            update.extend(FLOOD.to_be_bytes());
+            for _ in 0..FLOOD {
+                // 3840x2160 at 0,0 in Tight encoding: a fill, and its colour
+                update.extend([0, 0, 0, 0, 15, 0, 8, 112, 0, 0, 0, 7, 0x80, 1, 2, 3]);
+            }
+            theirs.write_all(&update).await.unwrap();
+            // A closed connection would end the session
+            std::future::pending::<()>().await;
+        });
+        let client = client(ours, VncEncoding::Tight).await;
+
+        let (event_tx, mut event_rx) = DesktopEventSender::channel(1024);
+        let (_input_tx, mut input_rx) = channel(1);
+        let (abort_tx, mut abort_rx) = unbounded_channel();
+        let session =
+            tokio::spawn(
+                async move { pump(&client, &event_tx, &mut input_rx, &mut abort_rx).await },
+            );
+
+        // The paused clock only moves on once nothing else can
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!session.is_finished());
+        let mut images = 0;
+        // The desktop's size, and then two images: a third exceeds the limit
+        assert_eq!(event_rx.len(), 3);
+        for _ in 0..3 {
+            if let Some(DesktopEvent::RawImage { data, .. }) = event_rx.recv().await {
+                assert_eq!(data.len(), 3840 * 2160 * 4);
+                images += 1;
+            }
+        }
+        assert_eq!(images, 2);
+
+        // Those were freed, so two more came, and the next one waits again
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(event_rx.len(), 2);
+        abort_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 }

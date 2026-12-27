@@ -1,6 +1,15 @@
 diff -ru vnc-rs-0.6.1/src/client/connection.rs base/vnc-rs/src/client/connection.rs
---- vnc-rs-0.6.1/src/client/connection.rs	2026-11-20 20:10:13.648506548 +0100
-+++ base/vnc-rs/src/client/connection.rs	2026-11-20 20:10:13.656682202 +0100
+--- vnc-rs-0.6.1/src/client/connection.rs
++++ base/vnc-rs/src/client/connection.rs
+@@ -19,7 +19,7 @@
+ use tracing::*;
+ 
+ use crate::{codec, PixelFormat, Rect, VncEncoding, VncError, VncEvent, X11Event};
+-const NETWORK_CHANNEL_SIZE: usize = 4096;
++const NETWORK_CHANNEL_SIZE: usize = 64;
+ const INPUT_CHANNEL_SIZE: usize = 4096;
+ const OUTPUT_CHANNEL_SIZE: usize = 2;
+ 
 @@ -615,6 +615,7 @@
                      desktop.observe(&update);
                      output_func(VncEvent::DesktopUpdate(update)).await?;
@@ -9,9 +18,30 @@ diff -ru vnc-rs-0.6.1/src/client/connection.rs base/vnc-rs/src/client/connection
              }
              // SetColorMapEntries,
              ServerMsg::Bell => {
+diff -ru vnc-rs-0.6.1/src/client/messages.rs base/vnc-rs/src/client/messages.rs
+--- vnc-rs-0.6.1/src/client/messages.rs
++++ base/vnc-rs/src/client/messages.rs
+@@ -8,7 +8,7 @@
+     FramebufferUpdateRequest(Rect, u8),
+     KeyEvent(u32, bool),
+     PointerEvent(u16, u16, u8),
+-    ClientCutText(String),
++    ClientCutText(bytes::Bytes),
+     #[cfg(not(target_arch = "wasm32"))]
+     SetDesktopSize(crate::DesktopLayout),
+ }
+@@ -135,7 +135,7 @@
+                 //   +--------------+--------------+--------------+
+                 let mut payload = vec![6_u8, 0, 0, 0];
+                 payload.write_u32(s.len() as u32).await?;
+-                payload.write_all(s.as_bytes()).await?;
++                payload.write_all(&s).await?;
+                 writer.write_all(&payload).await?;
+                 Ok(())
+             }
 diff -ru vnc-rs-0.6.1/src/event.rs base/vnc-rs/src/event.rs
---- vnc-rs-0.6.1/src/event.rs	2026-11-20 20:10:13.645188328 +0100
-+++ base/vnc-rs/src/event.rs	2026-11-20 20:10:13.653675900 +0100
+--- vnc-rs-0.6.1/src/event.rs
++++ base/vnc-rs/src/event.rs
 @@ -84,6 +84,8 @@
      /// According to [RFC6143](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.6.4)
      ///
@@ -21,3 +51,22 @@ diff -ru vnc-rs-0.6.1/src/event.rs base/vnc-rs/src/event.rs
      /// If any unexpected error happens in the async process routines
      /// This event will propagate the error to the current context
      Error(String),
+@@ -151,5 +153,5 @@
+     ///
+     /// Only Latin-1 character set is allowed
+     ///
+-    CopyText(String),
++    CopyText(bytes::Bytes),
+ }
+diff -ru vnc-rs-0.6.1/src/client/connection/tests.rs base/vnc-rs/src/client/connection/tests.rs
+--- vnc-rs-0.6.1/src/client/connection/tests.rs
++++ base/vnc-rs/src/client/connection/tests.rs
+@@ -273,7 +273,7 @@
+     let (input_ch, mut input) = channel(INPUT_CHANNEL_SIZE);
+     for _ in 0..INPUT_CHANNEL_SIZE {
+         input_ch
+-            .try_send(ClientMsg::ClientCutText(String::new()))
++            .try_send(ClientMsg::ClientCutText(bytes::Bytes::new()))
+             .unwrap();
+     }
+     let (_events, output_ch) = channel(OUTPUT_CHANNEL_SIZE);

@@ -41,13 +41,14 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::{debug, warn};
 use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::{RdpTargetAuth, RdpTargetCompression, SecretResolver, TargetRdpOptions};
 use warpgate_core::{
     DESKTOP_CONNECT_TIMEOUT, DESKTOP_HANDSHAKE_TIMEOUT, DesktopConnectionError, DesktopEvent,
-    DesktopInput, DesktopRect, DesktopState, check_desktop_size, within_deadline,
+    DesktopEventSender, DesktopInput, DesktopRect, DesktopState, check_desktop_size,
+    within_deadline,
 };
 
 pub use self::logon::LogonWatcher;
@@ -88,7 +89,7 @@ impl ClipboardSink for ClientClipboardSink {
 pub async fn run(
     options: TargetRdpOptions,
     (width, height): (u16, u16),
-    event_tx: Sender<DesktopEvent>,
+    event_tx: DesktopEventSender,
     input_rx: Receiver<DesktopInput>,
     mut abort_rx: UnboundedReceiver<()>,
     logon: LogonWatcher,
@@ -156,7 +157,7 @@ async fn active_loop(
     mut framed: Framed,
     image: &mut DecodedImage,
     mut input_rx: Receiver<DesktopInput>,
-    event_tx: &Sender<DesktopEvent>,
+    event_tx: &DesktopEventSender,
     abort_rx: &mut UnboundedReceiver<()>,
     clipboard: &Clipboard<ClientClipboardSink>,
     mut clipboard_rx: UnboundedReceiver<ClipboardOut>,
@@ -235,7 +236,7 @@ async fn active_loop(
                 {
                     match input {
                         DesktopInput::Resize { width, height } => resize = Some((width, height)),
-                        DesktopInput::Clipboard(text) => clipboard.offer(text),
+                        DesktopInput::Clipboard(text) => clipboard.offer(text.to_string()),
                         other => input::translate(&other, &mut ops),
                     }
                 }
@@ -394,7 +395,7 @@ async fn handle_clipboard_out(
     out: ClipboardOut,
     framed: &mut Framed,
     active_stage: &mut ActiveStage,
-    event_tx: &Sender<DesktopEvent>,
+    event_tx: &DesktopEventSender,
     abort_rx: &mut UnboundedReceiver<()>,
 ) -> Result<bool> {
     match out {
@@ -405,7 +406,7 @@ async fn handle_clipboard_out(
         ClipboardOut::Text(text) => {
             Ok(
                 // false = receiver gone
-                send_event(event_tx, abort_rx, DesktopEvent::Clipboard(text))
+                send_event(event_tx, abort_rx, DesktopEvent::Clipboard(text.into()))
                     .await
                     .is_ok(),
             )
@@ -617,7 +618,7 @@ async fn process_outputs(
     image: &DecodedImage,
     reported_size: &mut Option<(u16, u16)>,
     outputs: Vec<ActiveStageOutput>,
-    event_tx: &Sender<DesktopEvent>,
+    event_tx: &DesktopEventSender,
     abort_rx: &mut UnboundedReceiver<()>,
 ) -> Result<bool, Aborted> {
     let mut terminate = false;
@@ -664,7 +665,7 @@ async fn report_size(
     image: &DecodedImage,
     reported_size: &mut Option<(u16, u16)>,
     keyframe: Option<DesktopEvent>,
-    event_tx: &Sender<DesktopEvent>,
+    event_tx: &DesktopEventSender,
     abort_rx: &mut UnboundedReceiver<()>,
 ) -> Result<(), Aborted> {
     let size = (image.width(), image.height());
@@ -689,7 +690,7 @@ async fn report_size(
 /// Send one event, racing the (possibly blocking) send against abort so a slow consumer
 /// can't starve abort handling while the target floods us with updates.
 async fn send_event(
-    event_tx: &Sender<DesktopEvent>,
+    event_tx: &DesktopEventSender,
     abort_rx: &mut UnboundedReceiver<()>,
     event: DesktopEvent,
 ) -> Result<(), Aborted> {

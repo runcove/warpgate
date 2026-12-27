@@ -31,6 +31,12 @@ from websocket import WebSocketBadStatusException, create_connection
 
 from .conftest import ProcessManager
 from .test_http_common import *  # noqa
+from .test_http_handoff import (
+    KEY_COOKIE_PATHS,
+    raw_request,
+    recording_app,
+    requests_with_the_key,
+)
 from .util import alloc_port, wait_port
 
 ADMIN_TOKEN = {"X-Warpgate-Token": "token-value"}
@@ -233,6 +239,21 @@ def _browser_headers(sender, origin, other_origin, mode="cors"):
 
 
 class TestHTTPLoopbackMode:
+    def test_the_handoff_path_never_reaches_the_target(self, setup):
+        with recording_app() as (port, seen):
+            target = setup.create_target({"url": f"http://127.0.0.1:{port}"})
+            session = setup.login()
+            response = session.get(f"{setup.url}/page?warpgate-target={target['name']}")
+            assert response.status_code == 200, response.text
+            assert seen
+            seen.clear()
+            for path in KEY_COOKIE_PATHS:
+                for prefixed in (path, path.replace("/@", "/_", 1)):
+                    for method, headers in requests_with_the_key(_cookie_header(session)):
+                        status = raw_request(setup.url, method, prefixed, headers)
+                        assert status != 101, (method, prefixed)
+                        assert not seen, (method, prefixed, status, seen)
+
     def test_admin_api_with_a_session_cookie_needs_its_own_origin(self, setup):
         body = {"name": f"role-{uuid4()}"}
         response = setup.admin("POST", "/roles", body, expect_ok=False)

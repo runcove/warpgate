@@ -22,7 +22,45 @@ pub struct KubernetesRecordingItem {
     #[serde(with = "warpgate_common::helpers::serde_base64")]
     pub request_body: Bytes,
     pub response_status: Option<u16>,
-    pub response_body: Option<Vec<u8>>,
+    #[serde(default, with = "response_body")]
+    pub response_body: Option<Bytes>,
+}
+
+/// Base64. Recordings made before it was hold a list of numbers, which is still
+/// read.
+mod response_body {
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use warpgate_common::helpers::serde_base64;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Base64(#[serde(with = "serde_base64")] Bytes),
+        Numbers(Vec<u8>),
+    }
+
+    #[allow(clippy::ref_option, reason = "serde passes the field by reference")]
+    pub fn serialize<S: Serializer>(
+        body: &Option<Bytes>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match body {
+            Some(body) => serde_base64::serialize(body, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Bytes>, D::Error> {
+        Ok(
+            Option::<Stored>::deserialize(deserializer)?.map(|stored| match stored {
+                Stored::Base64(body) => body,
+                Stored::Numbers(body) => body.into(),
+            }),
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -105,7 +143,7 @@ impl KubernetesRecorder {
                 request_headers: headers,
                 request_body: Bytes::from(request_body.to_vec()),
                 response_status: Some(status),
-                response_body: Some(response_body.to_vec()),
+                response_body: Some(Bytes::from(response_body.to_vec())),
             })
             .await?;
         *next_offset += length as u64;
@@ -287,6 +325,38 @@ pub(crate) mod tests {
     fn corrupt_gzip_is_recorded_empty() {
         let body = Bytes::from_static(b"definitely not gzip");
         assert!(decode(Some(&header("gzip")), &body, 1024).is_empty());
+    }
+
+    /// The response body is stored as base64; a line of an older recording, with
+    /// a list of numbers, reads the same.
+    #[test]
+    fn a_response_body_is_stored_as_base64_and_read_in_both_forms() {
+        use super::KubernetesRecordingItem;
+
+        let item = |response_body| KubernetesRecordingItem {
+            timestamp: time::OffsetDateTime::UNIX_EPOCH,
+            request_method: "GET".into(),
+            request_path: "/version".into(),
+            request_headers: std::collections::HashMap::new(),
+            request_body: Bytes::new(),
+            response_status: Some(200),
+            response_body,
+        };
+        let mut line = serde_json::to_value(item(Some(Bytes::from_static(b"{}\xff")))).unwrap();
+        assert_eq!(line["response_body"], "e33/");
+        for (stored, body) in [
+            (serde_json::json!("e33/"), Some(&b"{}\xff"[..])),
+            (serde_json::json!([123, 125, 255]), Some(b"{}\xff")),
+            (serde_json::json!(""), Some(b"")),
+            (serde_json::json!([]), Some(b"")),
+            (serde_json::Value::Null, None),
+        ] {
+            line["response_body"] = stored;
+            let read: KubernetesRecordingItem = serde_json::from_value(line.clone()).unwrap();
+            assert_eq!(read.response_body.as_deref(), body);
+        }
+        let unanswered = serde_json::to_value(item(None)).unwrap();
+        assert!(unanswered["response_body"].is_null());
     }
 
     /// A recordings service on a real disk root, for the recording tests.

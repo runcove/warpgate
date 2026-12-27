@@ -40,6 +40,7 @@ use warpgate_web::lookup_built_file;
 
 use crate::client_cache::{HttpClientCache, build_client, execute};
 use crate::common::{SessionExt, is_warpgate_cookie_name, session_cookie_base_host};
+use crate::handoff::is_key_cookie_name;
 use crate::public_target::is_public_session_authorization;
 use crate::step_up::StepUpSessionExt;
 use crate::unix_socket::{checked_unix_socket, connect_target_websocket};
@@ -626,7 +627,7 @@ fn set_cookie_name_for_log(value: &HeaderValue) -> Option<String> {
 }
 
 /// Whether a target's `Set-Cookie` value is dropped: it is nameless, or names
-/// Warpgate's session cookie. The name is read as the browser stores it
+/// one of Warpgate's cookies, a handoff's key included. The name is read as the browser stores it
 /// (RFC 6265: the text before the first `=` of the first `;`-separated part,
 /// trimmed; with no `=` the cookie is nameless) and compared through the same
 /// helper as the request side ([`is_warpgate_cookie_name`]: decoded, trimmed,
@@ -635,11 +636,11 @@ fn target_set_cookie_is_dropped(value: &HeaderValue) -> bool {
     let value = String::from_utf8_lossy(value.as_bytes());
     let pair = value.split(';').next().unwrap_or_default();
     let name = pair.split_once('=').map_or("", |(name, _)| name);
-    name.trim().is_empty() || is_warpgate_cookie_name(name)
+    name.trim().is_empty() || is_warpgate_cookie_name(name) || is_key_cookie_name(name)
 }
 
 /// The caller's `Cookie` headers as the target receives them: every cookie
-/// except Warpgate's own, joined into one header. A header is read as UTF-8,
+/// except Warpgate's own, a handoff's key included, joined into one header. A header is read as UTF-8,
 /// not only visible ASCII; a header that is not UTF-8, or a part that is
 /// not a cookie, is left out. Never an error: a cookie the browser holds,
 /// planted for a parent domain or not, must not stop the page being served.
@@ -654,7 +655,7 @@ fn cookie_header_for_target(req: &Request) -> Option<String> {
             let Ok(cookie) = cookie else {
                 continue;
             };
-            if !is_warpgate_cookie_name(cookie.name()) {
+            if !is_warpgate_cookie_name(cookie.name()) && !is_key_cookie_name(cookie.name()) {
                 cookies.push(cookie.stripped().to_string());
             }
         }
@@ -3670,6 +3671,23 @@ mod tests {
         assert_eq!(names, ["app", "other"]);
     }
 
+    /// The key of a handoff never reaches a target, whatever its name is
+    /// spelled like and on whatever path it was sent.
+    #[test]
+    fn a_handoffs_key_is_not_forwarded() {
+        assert_eq!(
+            forwarded_cookie_header(&[
+                "app=1; __Secure-warpgate-handoff-key-0a1b=secret",
+                "__secure-Warpgate-handoff-key-=secret; %5F%5FSecure-warpgate-handoff-key-x=secret; b=2",
+            ]),
+            Some("app=1; b=2".to_string())
+        );
+        assert_eq!(
+            forwarded_cookie_header(&["__Secure-warpgate-handoff-key-0a1b=secret"]),
+            None
+        );
+    }
+
     #[test]
     fn target_set_cookie_check_drops_warpgate_names_and_look_alikes() {
         let is_dropped =
@@ -3697,6 +3715,8 @@ mod tests {
             "%5F%5FHost-warpgate-http-session=x; Domain=example.com",
             "__Host-warpgate-handoff=x",
             "__HOST-Warpgate-Handoff=x",
+            "__Secure-warpgate-handoff-key-0a1b=x; Path=/@warpgate/handoff",
+            "%5F%5FSecure-Warpgate-Handoff-Key-0a1b=x; Domain=example.com",
         ] {
             assert!(is_dropped(value), "{value:?} must be dropped");
         }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use tokio::sync::mpsc::{Sender, UnboundedReceiver};
+use tokio::sync::mpsc::{Receiver, Sender};
 use warpgate_core::{AuthorizedIdentity, DesktopInput, Scancode, Services};
 use warpgate_desktop_auth::{
     Deadline, HoldEvent, HoldFrame, HoldInputSource, HoldPainter as HoldPainterExt,
@@ -29,7 +29,7 @@ const HOLD_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) async fn run_hold_screen(
     services: &Services,
     interactive: &InteractiveAuth,
-    events: &mut UnboundedReceiver<ServerEvent>,
+    events: &mut Receiver<ServerEvent>,
     server_in_tx: &Sender<ServerInput>,
     screen: &mut ui::Screen,
 ) -> Result<Option<AuthorizedIdentity>> {
@@ -51,7 +51,7 @@ pub(super) async fn run_hold_screen(
 /// Await `wait` while rendering hold UI, see [hold_while_driver]
 pub(super) async fn hold_while<T>(
     wait: impl Future<Output = T>,
-    events: &mut UnboundedReceiver<ServerEvent>,
+    events: &mut Receiver<ServerEvent>,
     server_in_tx: &Sender<ServerInput>,
     screen: &mut ui::Screen,
     frame: impl Fn() -> HoldFrame<'static>,
@@ -70,7 +70,7 @@ struct RdpHold<'a> {
 
 impl<'a> RdpHold<'a> {
     fn new(
-        events: &'a mut UnboundedReceiver<ServerEvent>,
+        events: &'a mut Receiver<ServerEvent>,
         server_in_tx: &Sender<ServerInput>,
         screen: ui::Screen,
     ) -> Self {
@@ -98,7 +98,7 @@ impl<'a> RdpHold<'a> {
 /// Reads RDP viewer input for the hold screen, mapping scancodes / Unicode keys to OTP
 /// actions and tracking the viewer's negotiated size.
 struct RdpHoldInput<'a> {
-    events: &'a mut UnboundedReceiver<ServerEvent>,
+    events: &'a mut Receiver<ServerEvent>,
     screen: Arc<Mutex<ui::Screen>>,
 }
 
@@ -155,7 +155,7 @@ impl HoldPainterExt for RdpHoldPainter {
 /// the viewer's negotiated size in `screen` while it holds the event stream.
 pub(super) async fn run_banner_screen(
     banner: &str,
-    events: &mut UnboundedReceiver<ServerEvent>,
+    events: &mut Receiver<ServerEvent>,
     server_in_tx: &Sender<ServerInput>,
     screen: &mut ui::Screen,
 ) -> Result<bool> {
@@ -310,9 +310,10 @@ fn key_otp_action(keysym: u32) -> Option<OtpAction> {
 
 #[cfg(test)]
 mod hold_while_tests {
-    use tokio::sync::mpsc::{channel, unbounded_channel};
+    use tokio::sync::mpsc::channel;
 
     use super::*;
+    use crate::server::protocol::EVENT_CAPACITY;
 
     fn pointer() -> ServerEvent {
         ServerEvent::Input(DesktopInput::Pointer {
@@ -336,20 +337,19 @@ mod hold_while_tests {
         tx
     }
 
-    /// The channel is unbounded and the hold lasts as long as an administrator
-    /// takes, so anything the viewer sends meanwhile has to be taken off it —
-    /// otherwise a client that keeps typing grows the gateway's memory for the
-    /// length of the window.
+    /// The hold lasts as long as an administrator takes, so anything the viewer
+    /// sends meanwhile has to be taken off the channel — otherwise a client that
+    /// keeps typing fills it, and a new size no longer gets through.
     ///
     /// The hold here never resolves, which is the case that matters: the drain
     /// has to happen *during* the wait, not after it.
     #[tokio::test(start_paused = true)]
     async fn viewer_input_does_not_pile_up_behind_the_hold() {
-        let (tx, mut events) = unbounded_channel();
+        let (tx, mut events) = channel(EVENT_CAPACITY);
         let mut screen = screen();
 
         for _ in 0..1000 {
-            tx.send(pointer()).unwrap();
+            tx.try_send(pointer()).unwrap();
         }
 
         let held = std::future::pending::<()>();
@@ -374,7 +374,7 @@ mod hold_while_tests {
     /// What the hold produced still reaches the caller.
     #[tokio::test]
     async fn the_held_outcome_is_returned() {
-        let (_tx, mut events) = unbounded_channel::<ServerEvent>();
+        let (_tx, mut events) = channel::<ServerEvent>(EVENT_CAPACITY);
         let mut screen = screen();
 
         assert_eq!(
@@ -395,16 +395,16 @@ mod hold_while_tests {
     /// the size actually being shown, not the one negotiated before the wait.
     #[tokio::test]
     async fn a_size_settled_during_the_hold_is_kept() {
-        let (tx, mut events) = unbounded_channel();
+        let (tx, mut events) = channel(EVENT_CAPACITY);
         let mut screen = screen();
 
-        tx.send(ServerEvent::Size {
+        tx.try_send(ServerEvent::Size {
             width: 1024,
             height: 768,
         })
         .unwrap();
-        tx.send(pointer()).unwrap();
-        tx.send(ServerEvent::Size {
+        tx.try_send(pointer()).unwrap();
+        tx.try_send(ServerEvent::Size {
             width: 1920,
             height: 1080,
         })
@@ -427,10 +427,10 @@ mod hold_while_tests {
     /// connection that no longer exists.
     #[tokio::test]
     async fn a_departed_viewer_ends_the_hold() {
-        let (tx, mut events) = unbounded_channel::<ServerEvent>();
+        let (tx, mut events) = channel::<ServerEvent>(EVENT_CAPACITY);
         let mut screen = screen();
 
-        tx.send(pointer()).unwrap();
+        tx.try_send(pointer()).unwrap();
         drop(tx);
 
         assert!(
@@ -452,7 +452,7 @@ mod hold_while_tests {
     /// freezing on whatever it showed last.
     #[tokio::test]
     async fn the_viewer_is_painted_during_the_hold() {
-        let (_tx, mut events) = unbounded_channel::<ServerEvent>();
+        let (_tx, mut events) = channel::<ServerEvent>(EVENT_CAPACITY);
         let (viewer_tx, mut viewer_rx) = channel(16);
         let mut screen = screen();
 

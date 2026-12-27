@@ -10,6 +10,8 @@ use warpgate_tls::TlsCertificateAndPrivateKey;
 pub const DATABASE_TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 mod desktop;
+mod desktop_events;
+mod desktop_text;
 pub mod framebuffer;
 mod handle;
 mod screen_room;
@@ -21,11 +23,13 @@ pub use desktop::{
     DesktopState, LogonState, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_DIM, Scancode, check_desktop_size,
     truncate_clipboard_contents, truncate_clipboard_contents_in_place, within_deadline,
 };
+pub use desktop_events::{DESKTOP_EVENT_CAPACITY, DesktopEventSender};
+pub use desktop_text::{ClipboardRoom, DesktopText};
 pub use framebuffer::{Framebuffer, PngEncodeError, Rect, decode_png_rgba};
 pub use handle::{AdmittedTarget, SessionHandle, TargetSessionStart, WarpgateServerHandle};
 pub use screen_room::ScreenRoom;
 pub use terminal_screen::{
-    MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, TerminalScreen, sane_terminal_size,
+    MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, ScreenLoss, TerminalScreen, sane_terminal_size,
 };
 
 pub trait ProtocolServer {

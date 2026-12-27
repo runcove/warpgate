@@ -574,8 +574,10 @@ session. There is no setting that logs them. What a line carries instead:
 - **`query_length`:** the length of the whole statement in bytes. A prepared
   statement's name is logged as its length only, `query_name_length`.
 
-A PostgreSQL error is logged with its severity and code only. The full text of
-a command is in the session's recording:
+A PostgreSQL error is logged with its severity and code only, also when it is
+the answer to Warpgate's sign-in at the target. A MySQL error at that sign-in
+is logged with its number and SQL state only. The full text of a command is in
+the session's recording:
 
 - **A command typed in a shell** is in the terminal recording as it was typed
   and shown.
@@ -720,9 +722,10 @@ default) is such a request; `scp -O` is an exec and is recorded as one.
 
 With the option on, a Kubernetes exec or attach stream that has a recording
 goes on only in a form the recording can hold: one of the `channel.k8s.io`
-subprotocols (`channel.k8s.io` and `v2.` to `v5.channel.k8s.io`, in binary
-websocket frames, or `base64.channel.k8s.io` and `v4.base64.channel.k8s.io`,
-in text frames). Of the subprotocols the client asks for, Warpgate asks the
+subprotocols (`channel.k8s.io` and `v2.` to `v5.channel.k8s.io`, or
+`base64.channel.k8s.io` and `v4.base64.channel.k8s.io`). A frame is read the
+same way whether it is a text or a binary websocket frame, as the cluster does.
+Of the subprotocols the client asks for, Warpgate asks the
 cluster only for these, so the cluster is not asked for a stream the
 recording cannot hold. A
 client that names none of them is refused before the stream reaches the
@@ -733,10 +736,24 @@ it was not asked for, or with none, the stream fails as it opens, before any
 frame passes; the cluster has accepted the stream by then, so an exec's
 command (which is in the recording's metadata) may have started, with no input.
 The stream is closed at the first frame from either side that the recording
-cannot hold (a text frame, or on a base64 subprotocol a text or binary frame
-that is not base64), before that frame is passed on, and the proxy
-logs `Closing the Kubernetes stream: a frame cannot be recorded`. Ping,
-pong and close frames carry no stream data and pass.
+cannot hold, before that frame is passed on, and the proxy
+logs `Closing the Kubernetes stream: a frame cannot be recorded` with the
+reason. Such a frame is:
+
+- on a base64 subprotocol, one that is not base64. Line breaks in it and
+  leftover bits at its end are allowed, since the cluster allows them;
+- one on a channel other than 0 to 4;
+- one on a channel that belongs to the other side: 1 to 3 from the client, 0 or
+  4 from the cluster;
+- a terminal size (channel 4) that cannot be read.
+
+Channel 3, on which the cluster says how the command ended, is recorded with
+the error output, so a replay shows it as the last line. Ping, pong, close and
+empty frames, and the `v5.channel.k8s.io` message that ends a channel's input,
+carry no stream data and pass. With the option off, what the client sends on
+channels 1 to 3 passes and is recorded as its input (`"stream": "Input"`), never
+as output; a replay does not show input, so Warpgate also logs `A frame the
+client sent on an output channel of a Kubernetes stream is recorded as its input`.
 
 With the option on, a recording that fails mid-session closes the session
 too: in SSH (the client is shown `session closed: its recording failed`), the
@@ -747,15 +764,18 @@ recorded twice in its `data.ndjson`: a line with the request and no response
 (`response_status` and `response_body` are `null`) before the request is
 sent, and a line with the request and its response afterwards; a request
 with the first line only was not answered, and may not have reached the
-cluster. With the option on,
+cluster. Both bodies are base64; in a recording made by an earlier release
+`response_body` is a list of byte values instead. With the option on,
 the first line is waited for before the request is sent, and if that write
 fails the request is refused (HTTP 503, `session closed: its recording
 failed`) and never reaches the cluster. A Kubernetes API request that
 has already been sent to the cluster still gets its response, since failing
 it would hide whether it was applied; but its write is waited for, and once a
 write of a Kubernetes session's recording has failed, every later API request
-of that session is refused (HTTP 503, `session closed: its recording
-failed`) without being forwarded. In native RDP, with the option on, a
+of that session on the same node is refused (HTTP 503, `session closed: its
+recording failed`) without being forwarded. Each node makes its own recording
+of the session, so its requests on the other nodes go on while theirs can be
+written. In native RDP, with the option on, a
 recording that falls behind the session (its queue of 256 frames is full) is
 a failure too, and closes the session before that frame reaches the viewer.
 
@@ -809,8 +829,9 @@ What the option does not cover:
   settings (ConfigEdit): a session whose recording starts under the new root
   is recorded there, and nothing is refused. A Kubernetes session reads the
   setting for its API requests at most every 5 seconds, so for up to 5
-  seconds after recording is switched on its requests can still pass
-  unrecorded.
+  seconds after recording is switched on its new requests can still pass
+  unrecorded. A Kubernetes stream that is open by then (`exec`, `attach`)
+  stays unrecorded until it ends.
 - **What is never recorded**, so never refused for want of a recording:
   `scp` with `record_scp` off while the option is off (only the remote end of
   a transfer, `scp -t` or `scp -f` with nothing a shell could expand into a
@@ -820,13 +841,15 @@ What the option does not cover:
   other exec, and Warpgate logs one warning saying so), SSH
   extended data sent from the client to the target, the environment
   variables, terminal type and signals an SSH client sends (passed on with the
-  option on too), an SSH exec's command line (it is in the log, as `Exec
-  command`, not in the recording), Kubernetes port-forward,
-  Kubernetes exec and attach websocket text frames on a subprotocol that is
-  not base64, and every frame of an
-  exec or attach stream on a subprotocol other than the `channel.k8s.io`
-  ones above, with the option off (with it on the first close the stream and
-  the second is not opened, above), every other Kubernetes WebSocket upgrade
+  option on too), Kubernetes port-forward,
+  Kubernetes exec and attach frames that the recording cannot hold (above),
+  with the option off (with it on they close the stream; with it off Warpgate
+  logs `A frame of a Kubernetes stream is not in its recording` with the
+  reason and the count so far, for the 1st, 2nd, 4th, 8th such frame and so on,
+  and the total when the stream ends), exec and attach streams on a
+  subprotocol other than the `channel.k8s.io` ones above, whose frames may be
+  recorded wrongly or not at all with the option off (with it on they are not
+  opened, above), every other Kubernetes WebSocket upgrade
   with the option off (with it on it is refused, above),
   the bodies of streamed Kubernetes API responses to reads (`watch`, `logs -f`
   and other chunked responses) and of any Kubernetes API response over 3 MiB,
@@ -948,6 +971,9 @@ What a user at the limit sees:
   recording goes on and holds everything, but without snapshots of the screen from
   then on, so jumping to a point in it takes longer. Warpgate logs one warning for
   that recording, `The recording of this terminal goes on without snapshots`.
+- The same two things happen, with the same warnings, to a terminal whose output
+  takes too much work to follow, or on which the terminal emulator fails. That is
+  not a matter of the user's limit. The session and its recording go on.
 - Other users are not affected.
 - Room comes back as channels and connections end. Input that was sent to a
   target before its channel was closed counts until the target has taken it, or
@@ -961,9 +987,15 @@ sets aside four times what it is longer, for as long as it lasts.
 
 Not counted:
 
-- A session recording that waits for a slow disk: up to 1,024 pieces of output
-  per recorded channel, about 44 MiB if all are of the largest size, and a copy
-  of the screen for each time the terminal's size changed.
+- A session recording that waits for a slow disk: up to 16 MiB for each recorded
+  channel, the copies of its screen included, and then the session waits too. A
+  single piece larger than that waits alone. A copy of the screen is made when
+  the terminal's size changed, not when the same size is sent again, and at most
+  once a second.
+- What an administrator who watches a recording live has not received yet: up to
+  the last 1,024 pieces of it and 16 MiB, once for all who watch it. A single
+  piece larger than that is kept alone. Who falls further behind is sent the rest
+  from the recording's file.
 - SSH sessions in the browser. They have the limits per channel and connection
   only, and each keeps its last 2,048 pieces of output for a page that
   reconnects, up to about 64 MiB. A user can have 100 of them. The copies of a
@@ -1198,6 +1230,11 @@ browser's session there. Through that session the page can:
 - Send the browser to the handoff's redeem route (`/@warpgate/handoff`). It
   signs a browser in, on this host only, with a token handed off for this
   host's target to that same browser.
+- Register a service worker, which then sees every navigation on this host,
+  Warpgate's own redirects through it included. Warpgate does not refuse one:
+  apps depend on them. What such a worker, or a page that opened the sign-in
+  in a window of its own, can read of a handoff is described in "Starting a
+  sign-in from a target's host".
 
 Every other route under `/@warpgate` and `/_warpgate` on that host answers
 404, and the session counts nowhere else: not on the control-plane host and
@@ -1258,10 +1295,55 @@ refused; a browser that sends no `Sec-Fetch-Dest` is not).
   page and comes back through the same handoff once it is. A user without
   access to the target is refused there, with a 404 page that does not say
   whether the target exists, and gets no session on the target's host. The
-  handoff completes only in the browser that began it (the cookie holds a
-  nonce the redeem checks); it is single-use and lasts 120 seconds.
+  handoff completes only in a browser that holds the nonce of the one that
+  began it (the cookie above); it is single-use and lasts 120 seconds.
+- The control plane's handoff start, too, takes a top-level navigation only:
+  one whose `Sec-Fetch-Dest` is present and not `document` gets 403. A browser
+  that sends no `Sec-Fetch-Dest` passes, and is protected by the key below.
+- The start and the redeem answer with `Cross-Origin-Opener-Policy:
+  same-origin`. A page that opens a sign-in in a popup loses its hold on that
+  window: it cannot message it, and sees it as closed.
 - A request that is not a navigation, is framed, or is not over HTTPS, gets 403.
   On a plain-HTTP loopback listener the handoff's routes answer 404.
+
+The target's own pages can read the address a browser is sent back to with
+its token, and can begin a handoff themselves, whose nonce they then know. So
+the address holds only half of the token. The other half, the key, is in a
+cookie the control plane sets when it sends the browser back:
+
+- **The cookie** is `__Secure-warpgate-handoff-key-<hash>`: Secure, HttpOnly,
+  SameSite=Lax, for 60 seconds, with the path `/@warpgate/handoff` and as its
+  domain the narrowest one that the control-plane host and the target's host
+  are both in. No script and no service worker can read it. No target receives
+  it: Warpgate answers that path and everything below it itself, and takes the
+  cookie out of every request it passes on. Each half counts once, and only
+  with the other. Half a token without its key signs nobody in; the browser gets
+  a 403 that says sign-in needs cookies.
+- **Requirement: whoever runs a gateway must trust every web server below the
+  name that the gateway and its apps share**, on any port. With the gateway at
+  `gate.example.com` and an app at `shop.example.com`, that is every web server
+  at `example.com` and below it; with the app at `shop.gate.example.com`, only
+  those at `gate.example.com` and below it. A web server there that is not
+  behind Warpgate is sent the cookie when a browser is led to that path on it,
+  and together with a page of an app whoever runs it could take over a
+  visitor's sign-in to that app. Where not every such server is trusted, put
+  the apps below the gateway's own name and serve nothing else there.
+- **The domain must be one a browser takes cookies for.** It is not when the
+  two hosts share only a public suffix (`gate.co.uk` and `app.co.uk`, or two
+  names under a dynamic DNS provider's domain): no sign-in on the target's
+  host completes then, and the log says `MissingKey`. Put the target's host
+  under the control-plane host's own name instead.
+- **Hosts that share no domain** of two labels or more (`gate.example.com` and
+  `app.example.net`, an IP address, `localhost`) have no such cookie, and the
+  whole token is in the address. It is spent before the redeem answers, so a
+  window or a frame shows no address with a token that still counts. A service worker of the target
+  still sees it first, and can use it to sign in elsewhere as that visitor, on
+  this target only. Bind a target whose pages are not trusted with that under
+  a domain it shares with the control plane.
+
+While nodes of a cluster run different releases, a sign-in started on one and
+completed on another can be refused; opening the page again on nodes of one
+release completes it.
 
 ## Public web targets (`public: true`)
 
@@ -1431,7 +1513,9 @@ routes when the pin moves.
 
 ## Sign-in handoff limits
 
-Each step of a handoff is rate-limited per client address, on each node.
+Each step of a handoff is rate-limited per client address, on each node. A
+redeem past the limit gets 429 only if its token counts for nothing: one that
+can still be redeemed is, as its start was limited already.
 
 - Behind a reverse proxy or tunnel that connects to Warpgate from 127.0.0.1
   (nginx, cloudflared), every client has that one address, so all of them
@@ -1476,7 +1560,13 @@ order:
 ## Limited accounts: whose sessions they see and close
 
 An account listed in `http.access_role_name_prefixes` shares the gateway with
-other instances. In the admin API (`/@warpgate/admin/api`):
+other instances.
+
+**Do not list an account yet.** The targets it creates can still name things it
+has no right to: stored keys, the credentials of shared users, known hosts and
+Unix sockets.
+
+In the admin API (`/@warpgate/admin/api`):
 
 - `GET /sessions` and `GET /sessions/{id}` show it an open or ended session
   that touched a target it created, without the session's other targets, and a
@@ -1597,6 +1687,22 @@ An entry stays with the old name: it no longer applies to the renamed user, who
 is then not limited by `http.access_role_name_prefixes`, and it applies to a
 user who takes the old name later. Whoever renames a user listed in one of them
 must change the entry together with the rename.
+
+## A role that expires ends the sessions it allowed
+
+Every 5 seconds each node looks for open sessions on targets other than web
+targets whose user no longer holds a role for the target, and closes them. For a
+web target every request is checked on its own. A session opened with a ticket
+that does not depend on a role is not affected.
+
+- **While the database cannot be read at all, no session is closed for this,**
+  also when its role expires in the meantime: Warpgate then cannot tell whose
+  role expired. It logs `Failed to close sessions without role access` and
+  closes them at the first check after the database can be read again.
+- When only one user's access cannot be read, that user's sessions are closed
+  if one of their roles has just expired, and stay open otherwise.
+- Requests that are running through a web target (WebSockets, downloads) are
+  ended when their access cannot be checked.
 
 ## A browser session ends a fixed time after sign-in
 

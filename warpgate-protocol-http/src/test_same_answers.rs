@@ -463,12 +463,20 @@ impl Gateway {
         let minted = self.follow(opened.location(), &self.signed_in()).await;
         let origin = format!("https://{host}");
         let path = minted.location().strip_prefix(&origin).unwrap().to_owned();
+        let key = minted
+            .headers
+            .iter()
+            .filter(|(key, _)| key == "set-cookie")
+            .filter_map(|(_, value)| value.split(';').next())
+            .find(|pair| pair.starts_with("__Secure-warpgate-handoff-key-"))
+            .expect("the cookie with the token's key");
+        let cookies = format!("{nonce}; {key}");
         let redeemed = self
             .ask(
                 "GET",
                 &host,
                 &path,
-                &[&NAVIGATION[..], &[("cookie", nonce.as_str())]].concat(),
+                &[&NAVIGATION[..], &[("cookie", cookies.as_str())]].concat(),
             )
             .await;
         assert_eq!(redeemed.location(), format!("{origin}/page"));

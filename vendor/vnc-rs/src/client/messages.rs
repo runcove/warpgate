@@ -8,7 +8,7 @@ pub(super) enum ClientMsg {
     FramebufferUpdateRequest(Rect, u8),
     KeyEvent(u32, bool),
     PointerEvent(u16, u16, u8),
-    ClientCutText(String),
+    ClientCutText(bytes::Bytes),
     #[cfg(not(target_arch = "wasm32"))]
     SetDesktopSize(crate::DesktopLayout),
 }
@@ -135,7 +135,7 @@ impl ClientMsg {
                 //   +--------------+--------------+--------------+
                 let mut payload = vec![6_u8, 0, 0, 0];
                 payload.write_u32(s.len() as u32).await?;
-                payload.write_all(s.as_bytes()).await?;
+                payload.write_all(&s).await?;
                 writer.write_all(&payload).await?;
                 Ok(())
             }

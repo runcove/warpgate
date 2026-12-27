@@ -268,7 +268,23 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
          conn.client_supports_heartbeat = result
              .client_early_capability_flags
              .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
-@@ -6303,6 +6350,8 @@
+@@ -5522,12 +5569,13 @@
+                 }
+ 
+                 unexpected => {
+-                    warn!(?unexpected, "Unexpected share data pdu");
++                    // Only its name: a PDU can hold what the client typed or copied.
++                    warn!(pdu = unexpected.as_short_name(), "Unexpected share data pdu");
+                 }
+             },
+ 
+             unexpected => {
+-                warn!(?unexpected, "Unexpected share control");
++                warn!(pdu = unexpected.as_short_name(), "Unexpected share control");
+             }
+         }
+ 
+@@ -6303,6 +6351,8 @@
                  remotefx_quant: Quant::default(),
                  remotefx_entropy_coder: None,
                  udp_bind_addr: None,
