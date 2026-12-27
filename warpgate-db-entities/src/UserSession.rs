@@ -1,3 +1,4 @@
+use sea_orm::ActiveValue::Set;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Expr, IntoCondition};
 use sea_orm::{DatabaseTransaction, QuerySelect, TransactionTrait};
@@ -161,8 +162,11 @@ pub async fn revoke(db: &DatabaseConnection, id: UserSessionId) -> Result<(), Wa
 }
 
 /// [`revoke`], except that the stored browser session `keep` (by its id),
-/// which the calling request goes on to write, is left to that request. Every
-/// other browser session of the login is deleted.
+/// which the calling request goes on to write, is emptied rather than deleted:
+/// the row stays for that write. It must not keep its contents, because a
+/// request answered with an error writes nothing back, and the cookie would
+/// then stay signed in to a login that has ended. Every other browser session
+/// of the login is deleted.
 pub async fn revoke_keeping(
     db: &DatabaseConnection,
     id: UserSessionId,
@@ -174,6 +178,19 @@ pub async fn revoke_keeping(
         HttpSession::Entity::delete_many().filter(HttpSession::Column::UserSessionId.eq(id));
     if let Some(keep) = keep {
         others = others.filter(HttpSession::Column::Id.ne(keep));
+        HttpSession::Entity::update_many()
+            .set(HttpSession::ActiveModel {
+                data: Set("{}".to_owned()),
+                user_session_id: Set(None),
+                sso_provider: Set(None),
+                sso_subject: Set(None),
+                sso_sid: Set(None),
+                ..Default::default()
+            })
+            .filter(HttpSession::Column::Id.eq(keep))
+            .filter(HttpSession::Column::UserSessionId.eq(id))
+            .exec(&transaction)
+            .await?;
     }
     others.exec(&transaction).await?;
     transaction.commit().await?;
