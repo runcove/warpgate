@@ -764,8 +764,9 @@ recorded twice in its `data.ndjson`: a line with the request and no response
 (`response_status` and `response_body` are `null`) before the request is
 sent, and a line with the request and its response afterwards; a request
 with the first line only was not answered, and may not have reached the
-cluster. Both bodies are base64; in a recording made by an earlier release
-`response_body` is a list of byte values instead. With the option on,
+cluster. Such a request is only in `data.ndjson`: the recording's page in the
+admin UI does not list it. Both bodies are base64; in a recording made by an
+earlier release `response_body` is a list of byte values instead. With the option on,
 the first line is waited for before the request is sent, and if that write
 fails the request is refused (HTTP 503, `session closed: its recording
 failed`) and never reaches the cluster. A Kubernetes API request that
@@ -1000,8 +1001,23 @@ Not counted:
   only, and each keeps its last 2,048 pieces of output for a page that
   reconnects, up to about 64 MiB. A user can have 100 of them. The copies of a
   terminal's screen are of the same sizes as above, up to 32 MiB each.
-- The copy of the screen for the recording of a Kubernetes `exec` or `attach`:
-  the same sizes.
+
+### Desktops (RDP and VNC)
+
+These limits hold for each connection:
+
+- **Images and clipboard texts from the target: 64 MiB**, over all queues on
+  their way to the viewer. When that is full, Warpgate takes nothing more from the
+  target until the viewer has caught up. An image larger than that waits alone.
+- **Clipboard texts from the viewer: 32 MiB** on their way to the target, in the
+  browser and in a native RDP client. A text that no longer fits is dropped. From
+  a native VNC client a single text is limited to 8 KiB instead.
+- **Input from a native RDP client: 4,096 events.** Input beyond that is
+  dropped; while the user is still signing in, the sign-in is refused instead.
+
+The 64 MiB count an image from the moment it is queued. Before that a VNC
+connection can hold up to four decoded images, about 133 MB for the largest
+desktop, and an RDP connection one image of up to 256 MiB.
 
 ## Web targets need a hostname of their own
 
@@ -1331,8 +1347,11 @@ cookie the control plane sets when it sends the browser back:
 - **The domain must be one a browser takes cookies for.** It is not when the
   two hosts share only a public suffix (`gate.co.uk` and `app.co.uk`, or two
   names under a dynamic DNS provider's domain): no sign-in on the target's
-  host completes then, and the log says `MissingKey`. Put the target's host
-  under the control-plane host's own name instead.
+  host completes then, the browser gets a 403, and the log says `MissingKey`.
+- **What operators do on upgrade:** look for targets whose host shares only a
+  public suffix with the control-plane host. Sign-in on them worked in earlier
+  releases and ends in a 403 with this one. Before taking the release, give each a
+  host under the control-plane host's own name.
 - **Hosts that share no domain** of two labels or more (`gate.example.com` and
   `app.example.net`, an IP address, `localhost`) have no such cookie, and the
   whole token is in the address. It is spent before the redeem answers, so a
@@ -1562,9 +1581,7 @@ order:
 An account listed in `http.access_role_name_prefixes` shares the gateway with
 other instances.
 
-**Do not list an account yet.** The targets it creates can still name things it
-has no right to: stored keys, the credentials of shared users, known hosts and
-Unix sockets.
+**Do not list an account yet.**
 
 In the admin API (`/@warpgate/admin/api`):
 
@@ -1688,17 +1705,22 @@ is then not limited by `http.access_role_name_prefixes`, and it applies to a
 user who takes the old name later. Whoever renames a user listed in one of them
 must change the entry together with the rename.
 
-## A role that expires ends the sessions it allowed
+## A role or ticket that expires ends the sessions it allowed
 
-Every 5 seconds each node looks for open sessions on targets other than web
-targets whose user no longer holds a role for the target, and closes them. For a
-web target every request is checked on its own. A session opened with a ticket
-that does not depend on a role is not affected.
+Every 5 seconds each node looks for two kinds of open sessions and closes them:
+
+- those opened with a ticket that has expired;
+- those on targets other than web targets whose user no longer holds a role for
+  the target. For a web target every request is checked on its own. A session
+  opened with a ticket that does not depend on a role is not affected by roles.
+
+What happens when that cannot be checked:
 
 - **While the database cannot be read at all, no session is closed for this,**
-  also when its role expires in the meantime: Warpgate then cannot tell whose
-  role expired. It logs `Failed to close sessions without role access` and
-  closes them at the first check after the database can be read again.
+  also when its role or ticket expires in the meantime: Warpgate then cannot tell
+  whose expired. It logs `Failed to close sessions without role access` and
+  `Failed to close sessions of expired tickets`, and closes them at the first
+  check after the database can be read again.
 - When only one user's access cannot be read, that user's sessions are closed
   if one of their roles has just expired, and stay open otherwise.
 - Requests that are running through a web target (WebSockets, downloads) are
@@ -1730,13 +1752,13 @@ after its sign-in, however it is used. Using it does not extend it, unlike
 ## Rolling back to the previous release
 
 The way back from this release is to deploy the previous release,
-v0.30.2-cove.50. It refuses to start on a database this release has migrated
+v0.30.2-cove.51. It refuses to start on a database this release has migrated
 (`Migration file of version '...' is missing`), so the database goes back
 first. `migrate-database -<count> --destructive` reverts the last `<count>`
 migrations in this release's list, last one first, whatever the order they
 were applied in.
 
-The list starts with v0.30.2-cove.50's own, unchanged. The 17 migrations this
+The list starts with v0.30.2-cove.51's own, unchanged. The 17 migrations this
 release adds follow it: `m00095_kubernetes_sessions` to
 `m00103_ldap_object_uuid_type`, then `m00105_sso_credential_subject` to
 `m00112_cove_http_signed_in`. The count depends on the release you go back
@@ -1744,6 +1766,7 @@ to:
 
 | Back to | Count | Rows left in `seaql_migrations` | Also reverted, after the 17 |
 |---|---|---|---|
+| v0.30.2-cove.51 | `-17` | 108 | nothing |
 | v0.30.2-cove.50 | `-17` | 108 | nothing |
 | v0.30.2-cove.49 | `-18` | 107 | `m00104_ticket_origin` |
 | v0.30.2-cove.46 to cove.48 | `-19` | 106 | and `m00100_cove_target_creator` |
@@ -1792,8 +1815,8 @@ again and go on as above.
 
 ### What is lost
 
-Back to v0.30.2-cove.50, only what this release added. The statement signing
-keys, the creators of targets and users, the sign-in times on keys,
+Back to v0.30.2-cove.51 or cove.50, only what this release added. The statement
+signing keys, the creators of targets and users, the sign-in times on keys,
 certificates and approvals, the login protection's exempt addresses,
 `sso_auto_redirect`, ticket origins and pending closes all stay, and the
 database keeps every browser session. Dropped are:
@@ -1821,6 +1844,8 @@ Some changes stay, because their revert does not undo them:
   (`client-mldsa44-ed25519`) stays in the key list. The older release is
   built without that key type: a target set to use this key fails there, so
   choose another key for it;
+- Kubernetes recordings this release made stay readable, but the older release
+  shows the responses' bodies in them as missing;
 - a blank S3 key prefix stays `/`, which reads the same recordings, and
   `users.ldap_object_uuid` keeps the type every release expects;
 - on SQLite, `credentials_sso.email` stays nullable, with no empty (NULL)
