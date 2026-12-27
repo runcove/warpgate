@@ -42,7 +42,7 @@ use crate::common::{
 };
 use crate::session::SessionStore;
 use crate::session_storage::{LoginSnapshot, SharedSessionStorage};
-use crate::step_up::StepUpSessionExt;
+use crate::step_up::{StepUpSessionExt, needs_fresh_sign_in};
 pub struct Api;
 
 #[derive(Object)]
@@ -129,6 +129,16 @@ struct AuthStateResponseInternal {
     /// When web-approval caching is enabled, the caching window in seconds;
     /// `None` when caching is disabled.
     pub web_approval_caching_grace_seconds: Option<i64>,
+    /// Set when this session must sign in again before it can approve the
+    /// request. Only on a single request (`get_auth_state`), not in the list.
+    pub fresh_sign_in: Option<FreshSignIn>,
+}
+
+/// The session's sign-in is too old to approve this request.
+#[derive(Object)]
+struct FreshSignIn {
+    /// The SSO provider the session signed in with, when it is known.
+    pub sso_provider: Option<String>,
 }
 
 #[derive(Object)]
@@ -142,6 +152,9 @@ enum ApprovalActionResponse {
     Ok,
     #[oai(status = 404)]
     NotFound,
+    /// Nothing was recorded: this session must sign in again first
+    #[oai(status = 409)]
+    FreshSignInNeeded(Json<FreshSignIn>),
 }
 
 #[derive(ApiResponse)]
@@ -347,6 +360,7 @@ impl Api {
     )]
     async fn api_auth_state(
         &self,
+        session: &Session,
         ctx: AuthedSession,
         Path(id): Path<UserSessionId>,
     ) -> poem::Result<AuthStateResponse> {
@@ -355,10 +369,14 @@ impl Api {
         };
 
         match SAR::find_user_approval(&ctx.services().db, user.username(), id).await? {
-            Some(row) => request_to_auth_state(ctx.services(), row)
-                .await
-                .map(Json)
-                .map(AuthStateResponse::Ok),
+            Some(row) => {
+                let fresh_sign_in = fresh_sign_in_for(ctx.services(), session, &row.protocol).await;
+                let state = request_to_auth_state(ctx.services(), row).await?;
+                Ok(AuthStateResponse::Ok(Json(AuthStateResponseInternal {
+                    fresh_sign_in,
+                    ..state
+                })))
+            }
             None => Ok(AuthStateResponse::NotFound),
         }
     }
@@ -376,14 +394,15 @@ impl Api {
         body: Json<ApproveAuthRequest>,
     ) -> poem::Result<ApprovalActionResponse> {
         // The approving session's own SSO stamp travels with the decision: an
-        // SSH step-up is met by it only when it is fresh, so a stale (e.g.
-        // password-only, week-old) session can approve a login but never
-        // vouch for a key.
+        // SSH step-up is met by it only when it is fresh. An approval from a
+        // session whose stamp is too old for that is refused and not recorded
+        // (`needs_fresh_sign_in`); one without a stamp can approve a login but
+        // never vouch for a key.
         resolve_own_approval(
             &ctx,
             UserSessionId(*id),
             ApprovalDecision::Approved(body.scope),
-            session.get_last_sso_at(),
+            Some(session),
         )
         .await
     }
@@ -412,7 +431,7 @@ async fn resolve_own_approval(
     ctx: &AuthenticatedRequestContext,
     session_id: UserSessionId,
     decision: ApprovalDecision,
-    approver_sso_at: Option<OffsetDateTime>,
+    approver_session: Option<&Session>,
 ) -> poem::Result<ApprovalActionResponse> {
     let Some(user) = ctx.auth.as_full_user() else {
         return Ok(ApprovalActionResponse::NotFound);
@@ -423,16 +442,22 @@ async fn resolve_own_approval(
     else {
         return Ok(ApprovalActionResponse::NotFound);
     };
+    let protocol = row.protocol.clone();
     let Some(pending) = PendingApproval::parse(ctx, row).await? else {
         return Ok(ApprovalActionResponse::NotFound);
     };
+    if let (ApprovalDecision::Approved(_), Some(session)) = (&decision, approver_session)
+        && let Some(needed) = fresh_sign_in_for(ctx.services(), session, &protocol).await
+    {
+        return Ok(ApprovalActionResponse::FreshSignInNeeded(Json(needed)));
+    }
 
     if !resolve_pending_approval(
         ctx,
         Approver::TheUserThemselves,
         pending,
         decision,
-        approver_sso_at,
+        approver_session.and_then(StepUpSessionExt::get_last_sso_at),
     )
     .await?
     {
@@ -450,6 +475,32 @@ async fn resolve_own_approval(
         warn!(%error, %session_id, "Failed to deliver a freshly recorded approval");
     }
     Ok(ApprovalActionResponse::Ok)
+}
+
+/// What the browser session has to do before it can approve a login over
+/// `protocol`, if anything ([`needs_fresh_sign_in`]).
+async fn fresh_sign_in_for(
+    services: &Services,
+    session: &Session,
+    protocol: &str,
+) -> Option<FreshSignIn> {
+    let ssh_interval = services
+        .config
+        .lock()
+        .await
+        .store
+        .step_up_interval
+        .as_ref()
+        .and_then(|s| s.ssh);
+    needs_fresh_sign_in(
+        protocol,
+        session.get_last_sso_at(),
+        ssh_interval,
+        OffsetDateTime::now_utc(),
+    )
+    .then(|| FreshSignIn {
+        sso_provider: session.get_sso_login_state().map(|state| state.provider),
+    })
 }
 
 pub(crate) async fn record_failed_login_attempt(
@@ -845,6 +896,7 @@ async fn request_to_auth_state(
         // and those always carry the code the user reads back.
         identification_string: request.identification_string.unwrap_or_default(),
         web_approval_caching_grace_seconds,
+        fresh_sign_in: None,
     })
 }
 
@@ -883,6 +935,7 @@ async fn serialize_auth_state_inner(
         state: state.verify().into(),
         identification_string: state.identification_string().to_owned(),
         web_approval_caching_grace_seconds,
+        fresh_sign_in: None,
     })
 }
 

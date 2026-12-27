@@ -1,6 +1,7 @@
 <script lang="ts">
     import {
         Alert,
+        Button,
         ButtonGroup,
         Dropdown,
         DropdownItem,
@@ -17,7 +18,13 @@
         ApprovalScope,
         type AuthStateResponseInternal,
         api,
+        FreshSignInFromJSON,
+        ResponseError,
     } from 'gateway/lib/api'
+    import {
+        claimAutomaticSignIn,
+        freshSignInUrl,
+    } from 'gateway/lib/freshSignIn'
 
     interface Props {
         params: { stateId: string }
@@ -26,6 +33,7 @@
     let { params }: Props = $props()
 
     let authState: AuthStateResponseInternal | undefined = $state()
+    let signInAlreadyTried = $state(false)
 
     let cachingGrace = $derived(authState?.webApprovalCachingGraceSeconds ?? 0)
     let cachingEnabled = $derived(cachingGrace > 0)
@@ -45,6 +53,25 @@
             }
             throw err
         }
+        if (authState.freshSignIn) {
+            requireFreshSignIn()
+        }
+    }
+
+    // The request stays pending while the person signs in again, and they
+    // still authorize it themselves when they come back.
+    function requireFreshSignIn() {
+        if (claimAutomaticSignIn(params.stateId)) {
+            signInAgain()
+        } else {
+            signInAlreadyTried = true
+        }
+    }
+
+    function signInAgain() {
+        location.assign(
+            freshSignInUrl(params.stateId, authState?.freshSignIn?.ssoProvider),
+        )
     }
 
     // The endpoints return only whether the decision was recorded, and the
@@ -60,10 +87,27 @@
     }
 
     async function approve(scope: ApprovalScope) {
-        await api.approveAuth({
-            id: params.stateId,
-            approveAuthRequest: { scope },
-        })
+        try {
+            await api.approveAuth({
+                id: params.stateId,
+                approveAuthRequest: { scope },
+            })
+        } catch (err) {
+            // The sign-in got too old while the page was open.
+            if (
+                authState &&
+                err instanceof ResponseError &&
+                err.response.status === 409
+            ) {
+                authState = {
+                    ...authState,
+                    freshSignIn: FreshSignInFromJSON(await err.response.json()),
+                }
+                requireFreshSignIn()
+                return
+            }
+            throw err
+        }
         resolved(ApiAuthState.Success)
     }
 
@@ -85,6 +129,16 @@
         }
     }
 </style>
+
+{#snippet rejectButton()}
+    <AsyncButton
+        color="secondary"
+        class="d-flex align-items-center ms-2"
+        click={reject}
+    >
+        Reject
+    </AsyncButton>
+{/snippet}
 
 <Loadable promise={init()}>
     {#if authState}
@@ -119,6 +173,23 @@
             <Alert color="success"> Approved </Alert>
         {:else if authState.state === ApiAuthState.Failed}
             <Alert color="danger"> Rejected </Alert>
+        {:else if authState.freshSignIn}
+            <Alert color="warning">
+                {#if signInAlreadyTried}
+                    You still need to sign in again before you can authorize
+                    this request. If that keeps failing, sign out first.
+                {:else}
+                    Your sign-in is too old to authorize this request. Sign in
+                    again, then authorize it here.
+                {/if}
+            </Alert>
+            <div class="d-flex">
+                <div class="ms-auto"></div>
+                <Button color="primary" on:click={signInAgain}>
+                    Sign in again
+                </Button>
+                {@render rejectButton()}
+            </div>
         {:else}
             <div class="d-flex">
                 <div class="ms-auto"></div>
@@ -160,13 +231,7 @@
                         Authorize
                     </AsyncButton>
                 {/if}
-                <AsyncButton
-                    color="secondary"
-                    class="d-flex align-items-center ms-2"
-                    click={reject}
-                >
-                    Reject
-                </AsyncButton>
+                {@render rejectButton()}
             </div>
         {/if}
     {/if}

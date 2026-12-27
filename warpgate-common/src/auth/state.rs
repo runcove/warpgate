@@ -530,6 +530,15 @@ impl AuthState {
                 .contains(&ValidCredential::WebUserApproval)
     }
 
+    /// Whether this attempt has its web approval and the step-up gate still
+    /// wants one: the approval came from a browser session whose sign-in does
+    /// not count for the gate. The decision on a request is final, so waiting
+    /// longer cannot help. Meaningful right after the gate has run.
+    #[must_use]
+    pub fn web_approval_did_not_count(&self) -> bool {
+        self.pending_step_up && self.has_real_web_approval()
+    }
+
     pub fn reject(&mut self) {
         self.force_rejected = true;
         self.maybe_update_verification_state();
@@ -927,6 +936,26 @@ mod tests {
             matches!(state.verify(), AuthResult::Accepted { .. }),
             "WebUserApproval must clear the step-up flag"
         );
+    }
+
+    /// Only an approval of this attempt that the step-up gate turned down is
+    /// one that did not count: not a wait for one, nor a remembered one.
+    #[test]
+    fn unit_only_an_approval_the_gate_turned_down_did_not_count() {
+        let mut state = make_state(&[CredentialKind::WebUserApproval]);
+        assert!(!state.web_approval_did_not_count());
+        state.require_step_up();
+        assert!(!state.web_approval_did_not_count(), "still waiting");
+
+        let _ = state.add_web_user_approval();
+        assert!(!state.web_approval_did_not_count(), "the gate has not run");
+        state.require_step_up();
+        assert!(state.web_approval_did_not_count());
+
+        let mut state = make_state(&[CredentialKind::WebUserApproval]);
+        let _ = state.add_web_user_approval_via_grace_bypass();
+        state.require_step_up();
+        assert!(!state.web_approval_did_not_count(), "a remembered approval");
     }
 
     /// An approval injected by the grace-period bypass is not a fresh SSO: it

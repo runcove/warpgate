@@ -231,6 +231,16 @@
           },
           "404": {
             "description": ""
+          },
+          "409": {
+            "description": "Nothing was recorded: this session must sign in again first",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreshSignIn"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1852,6 +1862,16 @@
             "type": "integer",
             "format": "int64",
             "description": "When web-approval caching is enabled, the caching window in seconds;\n`None` when caching is disabled."
+          },
+          "fresh_sign_in": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FreshSignIn"
+              },
+              {
+                "description": "Set when this session must sign in again before it can approve the\nrequest. Only on a single request (`get_auth_state`), not in the list."
+              }
+            ]
           }
         }
       },
@@ -3014,6 +3034,16 @@
           },
           "target_kind": {
             "$ref": "#/components/schemas/TargetKind"
+          }
+        }
+      },
+      "FreshSignIn": {
+        "type": "object",
+        "description": "The session's sign-in is too old to approve this request.",
+        "properties": {
+          "sso_provider": {
+            "type": "string",
+            "description": "The SSO provider the session signed in with, when it is known."
           }
         }
       }
