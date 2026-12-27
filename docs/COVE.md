@@ -1203,6 +1203,18 @@ when the role is removed.
   admin token whenever it was approved (before the rollback too), comes back
   as `role_access`.
 
+## Approving an SSH login needs a recent sign-in
+
+With `step_up_interval.ssh` set, an approval in the browser counts for a stale
+key only when that browser session signed in with SSO within the interval. A
+session whose SSO sign-in is older is asked to sign in again before it can
+approve an SSH login: the approval page sends the browser through SSO once and
+back to the same request, and the approve call answers 409 without recording
+anything. This asks for every SSH request, also one whose key is still fresh.
+
+A session that signed in with a password can approve, but its approval never
+counts for a stale key. SSH then says so and ends the login.
+
 ## A step-up ends older target-host sessions
 
 A browser gets a session on a target's own hostname through a one-time

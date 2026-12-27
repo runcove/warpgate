@@ -54,6 +54,25 @@ use warpgate_db_entities::HttpSsoStamp;
 
 use crate::common::SessionExt;
 
+/// Whether the browser session has to sign in again before it may approve this
+/// login: the login is an SSH one, SSH step-up is on, and the session's own
+/// SSO stamp is too old for it. SSH would not count the approval, and the
+/// decision on a request is final, so it must not be recorded.
+///
+/// A session with no stamp (a password sign-in) is not held back: its user may
+/// have no SSO at all and still approve a login their policy sends to the
+/// browser. SSH tells them if the approval did not count.
+pub fn needs_fresh_sign_in(
+    protocol: &str,
+    last_sso_at: Option<OffsetDateTime>,
+    ssh_interval: Option<Duration>,
+    now: OffsetDateTime,
+) -> bool {
+    protocol == warpgate_common::Protocol::Ssh.to_string()
+        && ssh_interval
+            .is_some_and(|interval| last_sso_at.is_some() && !is_fresh(last_sso_at, interval, now))
+}
+
 /// Session claim key under which we persist the last SSO handshake timestamp
 /// for the HTTP surface. Stored as `i64` unix seconds to sidestep
 /// serialization of `OffsetDateTime` through Poem's session encoder (which
@@ -182,7 +201,22 @@ mod tests {
     use uuid::Uuid;
     use warpgate_common_http::SessionAuthorization;
 
-    use super::is_session_step_up_stale;
+    use super::{is_session_step_up_stale, needs_fresh_sign_in};
+
+    #[test]
+    fn unit_only_a_too_old_stamp_needs_a_fresh_sign_in_for_ssh() {
+        let now = OffsetDateTime::now_utc();
+        let hour = Duration::from_secs(3600);
+        let ago = |secs| Some(now - Duration::from_secs(secs));
+
+        assert!(needs_fresh_sign_in("SSH", ago(3601), Some(hour), now));
+        assert!(!needs_fresh_sign_in("SSH", ago(3600), Some(hour), now));
+        assert!(!needs_fresh_sign_in("SSH", ago(0), Some(hour), now));
+        // A password sign-in, another protocol, SSH step-up off.
+        assert!(!needs_fresh_sign_in("SSH", None, Some(hour), now));
+        assert!(!needs_fresh_sign_in("HTTP", ago(3601), Some(hour), now));
+        assert!(!needs_fresh_sign_in("SSH", ago(3601), None, now));
+    }
 
     fn user_auth() -> SessionAuthorization {
         SessionAuthorization::User {

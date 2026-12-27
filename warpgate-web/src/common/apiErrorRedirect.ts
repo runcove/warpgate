@@ -5,8 +5,16 @@ interface PostContext {
     response: Response
 }
 
+// The approval page's calls (`/api/auth/state/<id>` and its actions) need a
+// signed-in session, unlike the rest of `/api/auth/`, which the login page
+// calls while signed out.
 function is401ExpectedEndpoint(url: string): boolean {
-    return /\/api\/(auth|sso)\//.test(url)
+    return /\/api\/(auth|sso)\//.test(url) && !/\/api\/auth\/state\//.test(url)
+}
+
+// `#/login/<id>` is the approval page, not the login page.
+function onLoginPage(): boolean {
+    return /^#\/login\/?(\?|$)/.test(location.hash)
 }
 
 function redirectTo(hashRoute: string): void {
@@ -30,7 +38,7 @@ export const apiErrorRedirectMiddleware = {
         if (
             response.status === 401 &&
             !is401ExpectedEndpoint(url) &&
-            !location.hash.startsWith('#/login')
+            !onLoginPage()
         ) {
             const next = location.pathname + location.hash
             redirectTo(`/login?next=${encodeURIComponent(next)}`)

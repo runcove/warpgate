@@ -382,6 +382,9 @@ pub struct ServerSession {
     /// so the count survives `self.auth_state = None`, every terminal reject, and
     /// any number of fresh `USERAUTH_REQUEST`s.
     web_auth_waits_used: u8,
+    /// The auth state (by its security key) whose user has been told that the
+    /// browser approval did not count; its login is refused from then on.
+    uncounted_approval_told: Option<String>,
 }
 
 async fn sleep_or_never(wait: Option<Duration>) {
@@ -513,6 +516,10 @@ fn host_key_prompt_consumes_input(has_pty: bool, prompt_active: &AtomicBool) -> 
 /// carries no message field.
 const WEB_AUTH_NOT_CONFIRMED_MESSAGE: &str =
     "\n[!] Browser authentication was not confirmed, please try again.\n";
+
+/// Text shown when the browser approval came, but its sign-in does not count for
+/// the SSH step-up. Delivered like [`WEB_AUTH_NOT_CONFIRMED_MESSAGE`].
+const WEB_AUTH_DID_NOT_COUNT_MESSAGE: &str = "\n[!] The approval came from a browser session without a recent single sign-on, so it doesn't count for SSH.\n    Sign in again in the browser with single sign-on, then connect again.\n";
 
 /// Whether a web-approval round has produced the whole `Auth` reply itself, or
 /// whether the caller should keep assembling one.
@@ -751,6 +758,7 @@ impl ServerSession {
             probe_before_attempt: ProbeState::NoAttempt,
             pre_auth,
             web_auth_waits_used: 0,
+            uncounted_approval_told: None,
             protocol_task: Some(protocol_task),
         };
 
@@ -3282,6 +3290,12 @@ impl ServerSession {
                 if kinds.contains(&CredentialKind::WebUserApproval) {
                     auth_state.lock().await.awaiting_web_approval(*TIMEOUT);
 
+                    if let Some(auth) = self
+                        .refuse_uncounted_approval(&auth_state, &mut next_pending)
+                        .await
+                    {
+                        return Ok(auth);
+                    }
                     // Two implementations, selected at configuration level.
                     // Within a connection there is no fallback: auto-continue
                     // never degrades to a manual prompt mid-flight, because a
@@ -3537,6 +3551,14 @@ impl ServerSession {
         // stamp exactly as it is today.
         let verdict = self.try_auth_lazy(selector, None).await?;
 
+        if matches!(verdict, AuthResult::Need(_))
+            && let Some(auth) = self
+                .refuse_uncounted_approval(auth_state, next_pending)
+                .await
+        {
+            return Ok(WebApprovalRoundOutcome::Return(auth));
+        }
+
         match next_web_auth_step(Instant::now(), Some(deadline), wait.url_shown, &verdict) {
             WebAuthStep::Accept => Ok(WebApprovalRoundOutcome::Return(russh::server::Auth::Accept)),
             WebAuthStep::Reject { message: None } => Ok(WebApprovalRoundOutcome::Return(
@@ -3567,6 +3589,41 @@ impl ServerSession {
                 next_pending.web_approval_wait = Some(wait);
                 Ok(self.emit_round(String::new(), instructions, vec![], next_pending))
             }
+        }
+    }
+
+    /// Ends a login whose browser approval came but did not count for the
+    /// step-up: says why in a zero-prompt round, then refuses it. `None` when
+    /// there is no such approval and the login goes on as usual.
+    ///
+    /// The refusal changes no verdict: it is asked only after the step-up gate
+    /// has asked for another approval, which this request can no longer get.
+    async fn refuse_uncounted_approval(
+        &mut self,
+        auth_state: &Arc<Mutex<AuthState>>,
+        next_pending: &mut PendingKeyboardInteractiveAuth,
+    ) -> Option<russh::server::Auth> {
+        let state_key = {
+            let state = auth_state.lock().await;
+            if !state.web_approval_did_not_count() {
+                return None;
+            }
+            state.identification_string().to_owned()
+        };
+        // Once per login: a client may start over after the refusal.
+        if self.uncounted_approval_told.as_ref() == Some(&state_key) {
+            return Some(russh::server::Auth::reject());
+        }
+        info!("Browser approval does not count for SSH step-up: no recent SSO sign-in");
+        self.uncounted_approval_told = Some(state_key);
+        match self.emit_round(
+            String::new(),
+            WEB_AUTH_DID_NOT_COUNT_MESSAGE.to_owned(),
+            vec![],
+            next_pending,
+        ) {
+            WebApprovalRoundOutcome::Return(auth) => Some(auth),
+            WebApprovalRoundOutcome::Continue => None,
         }
     }
 

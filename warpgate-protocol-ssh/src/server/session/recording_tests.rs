@@ -212,6 +212,7 @@ async fn harness(refuse: bool, enable: bool, root: Root) -> Harness {
         pre_auth: PreAuth::for_test(),
         protocol_task: Some(protocol_task),
         web_auth_waits_used: 0,
+        uncounted_approval_told: None,
     };
     Harness {
         session,
