@@ -182,6 +182,12 @@ class TestStepUpFreshSignIn:
         out, err = client.communicate(timeout=30)
         assert (client.returncode, out) == (0, b"in\n"), err
 
+        # The approval vouched for the key: the next login asks for none.
+        again = gw.ssh()
+        out, err = again.communicate(timeout=30)
+        assert (again.returncode, out) == (0, b"in\n"), err
+        assert b"in your browser" not in err
+
     @pytest.mark.parametrize("auto_continue", [True, False], ids=["auto", "manual"])
     def test_approval_without_sso_ends_the_login_with_a_reason(
         self, processes: ProcessManager, wg_c_ed25519_pubkey: Path, idp, auto_continue
