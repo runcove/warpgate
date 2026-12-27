@@ -34,7 +34,8 @@ the same Cargo.lock and toolchain give the same bytes):
      under IN_TREE): name, version, where it came from, the licence it
      declares and the licence texts (by number) it is taken under;
   3. the notice and copyright files those crates ship (NOTICE*, COPYRIGHT*),
-     and the licence files of the crates in VERBATIM;
+     the licence files of the crates in VERBATIM and the notices in
+     SOURCE_NOTICES' source files;
   4. the licence texts, each once, with the crates it applies to;
   5. the licence files of native (C, assembly) code crates bundle and compile
      in, from NATIVE_CODE below, and the notices their C sources carry
@@ -126,16 +127,19 @@ OWN_FILES = ("LICENSE",)
 # neither here nor in IN_TREE fails the build: review it, then add it in a
 # reviewed change.
 WARPGATE_OWN_CRATES = frozenset((
-    "warpgate", "warpgate-admin", "warpgate-aws", "warpgate-ca", "warpgate-common", "warpgate-common-cache",
-    "warpgate-common-http", "warpgate-core", "warpgate-db-entities", "warpgate-db-migrations",
-    "warpgate-desktop-auth", "warpgate-desktop-ui", "warpgate-ldap", "warpgate-protocol-http",
-    "warpgate-protocol-kubernetes", "warpgate-protocol-mysql", "warpgate-protocol-postgres",
-    "warpgate-protocol-rdp", "warpgate-protocol-ssh", "warpgate-protocol-vnc", "warpgate-secrets-vault",
-    "warpgate-sso", "warpgate-tls", "warpgate-version", "warpgate-web", "warpgate-web-clients-common",
-    "warpgate-web-desktop", "warpgate-web-ssh"))
+    "warpgate", "warpgate-admin", "warpgate-aws", "warpgate-azure", "warpgate-ca", "warpgate-common",
+    "warpgate-common-cache", "warpgate-common-http", "warpgate-core", "warpgate-db-entities",
+    "warpgate-db-migrations", "warpgate-desktop-auth", "warpgate-desktop-ui", "warpgate-gitops", "warpgate-ldap",
+    "warpgate-protocol-http", "warpgate-protocol-kubernetes", "warpgate-protocol-mysql",
+    "warpgate-protocol-postgres", "warpgate-protocol-rdp", "warpgate-protocol-ssh", "warpgate-protocol-vnc",
+    "warpgate-resources", "warpgate-secrets-vault", "warpgate-sso", "warpgate-tls", "warpgate-version",
+    "warpgate-web", "warpgate-web-clients-common", "warpgate-web-desktop", "warpgate-web-ssh"))
 # Other people's code the fork carries in its own tree (no registry source):
 # laid out with the third-party crates, under their own licence texts. The
-# directory, relative to the tree, and what it is.
+# directory, relative to the tree, and what it is. ironrdp-svc (v0.32.0) is
+# 0.10.0 from crates.io with the fork's warpgate.patch (a limit on a channel's
+# message size) and one lint line in its Cargo.toml; its LICENSE-MIT and
+# LICENSE-APACHE are byte for byte the package's.
 IN_TREE = {
     "warpgate-database-protocols": ("warpgate-database-protocols", "derived from SQLx's database protocol code"),
     "ironrdp-async": ("vendor/ironrdp-async", "a patched copy of the crates.io crate"),
@@ -146,10 +150,18 @@ IN_TREE = {
     "ironrdp-pdu": ("vendor/ironrdp-pdu", "a patched copy of the crates.io crate"),
     "ironrdp-server": ("vendor/ironrdp-server", "a patched copy of the crates.io crate"),
     "ironrdp-session": ("vendor/ironrdp-session", "a patched copy of the crates.io crate"),
+    "ironrdp-svc": ("vendor/ironrdp-svc", "a patched copy of the crates.io crate"),
     "picky": ("vendor/picky", "a patched copy of the crates.io crate"),
     "russh": ("vendor/russh", "a patched copy of the crates.io crate"),
     "sspi": ("vendor/sspi", "a patched copy of the crates.io crate"),
     "vnc-rs": ("vendor/vnc-rs", "a patched copy of the crates.io crate"),
+}
+# A version of an IN_TREE crate that came from somewhere else than the entry says:
+# what it is instead. ironrdp-server 0.14.0 (v0.32.0) was copied from the IronRDP
+# repository before a 0.14.0 was on crates.io; the v0.30.2 line's 0.13.0 is the
+# crates.io one. Its two licence files are byte for byte that commit's.
+IN_TREE_VERSION = {
+    ("ironrdp-server", "0.14.0"): "a patched copy of the crate in github.com/Devolutions/IronRDP at commit 1f4dee6b",
 }
 # The licences a release may carry, in the order one is chosen when a crate
 # offers several: the `accepted` list of warpgate-notices-run.sh's cargo-about
@@ -173,11 +185,38 @@ GENERIC_TEXT_IS_WHOLE = ("Apache-2.0", "MPL-2.0")
 # 3.6.2 and sea-bae 0.2.2 (v0.32.0; 17 Dec 2026): still no licence file in the
 # package (lazy-regex-proc_macros' file list is that of 3.6.0; sea-bae adds only
 # Cargo.lock), the same MIT declaration, authors and repository; the v0.30.2 line
-# still pins 3.6.0 and 0.2.1.
+# still pins 3.6.0 and 0.2.1. The eleven v0.32.0 brings in (27 Dec 2026), each
+# package's checksum that of the fork's Cargo.lock and its whole file list read:
+# azure_core, azure_core_macros, azure_identity, azure_storage_blob,
+# azure_storage_common, azure_storage_sas, typespec, typespec_client_core and
+# typespec_macros (MIT, author Microsoft, github.com/azure/azure-sdk-for-rust),
+# dua-core (MIT, Sebastian Thiel, github.com/Byron/dua-cli) and vaultrs 0.8.0
+# (MIT, Joshua Gilman, github.com/jmgilman/vaultrs; 0.7.4, the v0.30.2 line's,
+# ships a LICENSE): no licence, notice or copyright file at any depth. typespec
+# and typespec_client_core carry other people's MIT notice in a source file:
+# SOURCE_NOTICES below.
 NO_LICENCE_FILE = frozenset((
-    ("base64-simd", "0.8.0"), ("dotenv", "0.15.0"), ("governor", "0.10.4"), ("lazy-regex-proc_macros", "3.6.0"),
-    ("lazy-regex-proc_macros", "3.6.2"), ("phf", "0.8.0"), ("phf_shared", "0.8.0"), ("rustify_derive", "0.5.5"),
-    ("sea-bae", "0.2.1"), ("sea-bae", "0.2.2"), ("seahash", "4.1.0"), ("vsimd", "0.8.0"), ("vtparse", "0.6.2"), ("wezterm-input-types", "0.1.0")))
+    ("azure_core", "1.1.0"), ("azure_core_macros", "1.0.0"), ("azure_identity", "1.0.0"),
+    ("azure_storage_blob", "1.1.0"), ("azure_storage_common", "1.0.0"), ("azure_storage_sas", "1.0.0"),
+    ("base64-simd", "0.8.0"), ("dotenv", "0.15.0"), ("dua-core", "4.2.0"), ("governor", "0.10.4"),
+    ("lazy-regex-proc_macros", "3.6.0"), ("lazy-regex-proc_macros", "3.6.2"), ("phf", "0.8.0"),
+    ("phf_shared", "0.8.0"), ("rustify_derive", "0.5.5"), ("sea-bae", "0.2.1"), ("sea-bae", "0.2.2"),
+    ("seahash", "4.1.0"), ("typespec", "1.1.0"), ("typespec_client_core", "1.1.0"), ("typespec_macros", "1.0.0"),
+    ("vaultrs", "0.8.0"), ("vsimd", "0.8.0"), ("vtparse", "0.6.2"), ("wezterm-input-types", "0.1.0")))
+# Versions of a NO_LICENCE_FILE crate that do ship a licence file, which cargo-about
+# matches, so they need no entry above: listed for --check-lock alone, which
+# otherwise reads the older line's version as a pin that moved. vaultrs 0.7.4
+# (the v0.30.2 line) ships its MIT text as LICENSE.
+SHIPS_ITS_LICENCE = frozenset((("vaultrs", "0.7.4"),))
+# Crates of NO_LICENCE_FILE with someone else's MIT notice at the top of a Rust
+# source file, which that licence requires be reproduced and the standard text
+# would drop: the file's opening `//` comment is laid out verbatim in part 3.
+# Each entry speaks for one version from crates.io, as above; the whole package
+# was searched for copyright lines and licence words (27 Dec 2026).
+SOURCE_NOTICES = {
+    ("typespec", "1.1.0"): ("src/http/status_code.rs",),
+    ("typespec_client_core", "1.1.0"): ("src/http/method.rs",),
+}
 # Crates whose own licence file cargo-about cannot match to the licence they
 # declare (a combined file, extra notices, a narrower layout, another text),
 # so it supplies the generic text: their files are laid out VERBATIM in part
@@ -257,10 +296,18 @@ NATIVE_CODE = {
     "libz-sys": (("1.1.31", ("src/zlib/LICENSE",), "the zlib C library, compiled by its build script"),
                  ("1.1.33", ("src/zlib/LICENSE",), "the zlib C library, compiled by its build script")),
     "linux-raw-sys": (("0.12.1", (), "a -sys name only: Rust bindings generated from Linux's headers"),),
+    # 0.31.4 and 0.32.0 (v0.32.0): that C file, the build script (cfg aliases only, no C) and the LICENSE
+    # are byte for byte 0.31.3's, and there is no other native file.
     "nix": (("0.29.0", (), "the C under test/ is a test kernel module, never compiled in"),
             ("0.30.1", (), "the C under test/ is a test kernel module, never compiled in"),
-            ("0.31.3", (), "the C under test/ is a test kernel module, never compiled in")),
+            ("0.31.3", (), "the C under test/ is a test kernel module, never compiled in"),
+            ("0.31.4", (), "the C under test/ is a test kernel module, never compiled in"),
+            ("0.32.0", (), "the C under test/ is a test kernel module, never compiled in")),
     "pgwire": (("0.40.7", (), "the C under tests-integration/ is a test client, never compiled in"),),
+    # psm and stacker (v0.32.0, the macOS build alone: pest_stack_guard takes them there and not on musl).
+    # Neither package names another author or licence in any assembly or C file.
+    "psm": (("0.1.32", (), "the assembly under src/arch/, one file of it compiled by its build script, is the "
+                           "crate's own code, under the crate's licence"),),
     "rayon-core": (("1.13.0", (), "a `links` key only, to keep one copy of the crate; no C"),),
     "ring": (("0.17.14",
               ("LICENSE", "LICENSE-BoringSSL", "LICENSE-other-bits", "third_party/fiat/LICENSE",
@@ -269,6 +316,7 @@ NATIVE_CODE = {
     "security-framework-sys": (("2.17.0", (), "a -sys name only: Rust declarations of the Security "
                                              "framework's C API; no build script, no C"),),
     "signal-hook": (("0.3.18", (), "src/low_level/extract.c is the crate's own code, under the crate's licence"),),
+    "stacker": (("0.1.25", (), "src/arch/windows.c is compiled for Windows targets only"),),
     "system-configuration-sys": (("0.6.0", (), "a -sys name only: Rust declarations of the "
                                                "SystemConfiguration framework; its build script only links it"),),
     "walkdir": (("2.5.0", (), "compare/nftw.c is a benchmark comparison, never compiled in"),
@@ -378,6 +426,27 @@ def satisfied(engine, expression, have):
     return engine.satisfied(WITH.sub("+WITH+", expression), {WITH.sub("+WITH+", h) for h in have})
 
 
+def source_notice(engine, directory, rel, problems, label):
+    """The opening `//` comment of the source file `rel`, verbatim, or None with
+    the reason in `problems`: it must hold a copyright line and the whole MIT
+    licence (the engine's NOTICE_KINDS), and the file no second such notice."""
+    body = engine.read_inside(directory, rel, problems, f"{label}: {rel}")
+    if body is None:
+        return None
+    lines = body.split("\n")
+    end = next((n for n, line in enumerate(lines) if not line.startswith("//")), len(lines))
+    notice = "\n".join(lines[:end])
+    opening, parts, _ = engine.NOTICE_KINDS["MIT"]
+    missing = None if "Copyright (c)" in notice else "a Copyright line"
+    missing = missing or engine.in_order(notice, parts)
+    if missing or body.count(opening) != 1:
+        problems.append(f"{label}: {rel} does not open with one whole MIT notice "
+                        f"({f'without {missing!r}' if missing else 'it holds more than one'}): SOURCE_NOTICES in "
+                        "warpgate-notices.py cannot copy it")
+        return None
+    return notice + "\n"
+
+
 def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, target=MUSL):
     """Parts 1 to 6 of the file, or engine.Refused with every reason. For the
     darwin target there is no zig: libSystem is the operating system's."""
@@ -393,7 +462,7 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
     for label, value in (("rustc", rustc_version),) + ((("zig", zig_version),) if musl else ()):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}", value or ""):
             problems.append(f"the {label} version {value!r} is not one plain line")
-    toolchain = []
+    toolchain, exceptions = [], []
     page = read(rust_doc, engine.RUST_COPYRIGHT, problems, f"the Rust toolchain's {engine.RUST_COPYRIGHT}")
     if page is not None:
         text, unknown = engine.html_text(page)
@@ -403,9 +472,7 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
         if "Copyright notices for The Rust Standard Library" not in text:
             problems.append(f"the Rust toolchain's {engine.RUST_COPYRIGHT} is not the standard library's "
                             "copyright page")
-        in_tree = text.partition("## In-tree files")[2].partition("## Out-of-tree dependencies")[0]
-        named = set(re.findall(r"[A-Za-z0-9.+-]+", " ".join(re.findall(r"^License: (.*)$", in_tree, re.M))))
-        unlisted = sorted(named - {"AND", "OR", "WITH"} - set(engine.RUST_LICENCES))
+        exceptions, unlisted, named = engine.rust_licences(text)
         if unlisted or not named:
             problems.append(f"the Rust standard library's own tree names the licences {unlisted or 'none'}, "
                             f"whose text RUST_LICENCES in third-party-notices.py does not carry")
@@ -413,6 +480,10 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
     for lid in engine.RUST_LICENCES:
         body = read(rust_doc, f"licenses/{lid}.txt", problems, f"the Rust toolchain's licenses/{lid}.txt")
         toolchain.append((f"Rust standard library ({rustc_version}): licenses/{lid}.txt", body))
+    for lid in exceptions:
+        body = read(rust_doc, f"licenses/{lid}.txt", problems, f"the Rust toolchain's licenses/{lid}.txt")
+        toolchain.append((f"Rust standard library ({rustc_version}): licenses/{lid}.txt (an exception to "
+                          f"{engine.RUST_EXCEPTIONS[lid]}, whose text is above)", body))
     for rel, label in engine.ZIG_FILES if musl else ():
         body = read(zig_dir, rel, problems, f"zig's {rel}")
         toolchain.append((f"{label.replace('static binaries are', 'static binary is')}, from zig {zig_version}: "
@@ -539,6 +610,10 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
                 body = read(d, rel, problems, f"{label}: {rel}")
                 if body is not None:
                     extras.append((key, f"{rel} ({kept[1]})", body))
+        for rel in SOURCE_NOTICES.get((key[0], key[1]), ()) if engine.origin(key[2]) == "crates.io" else ():
+            body = source_notice(engine, d, rel, problems, label)
+            if body is not None:
+                extras.append((key, f"the notice at the top of {rel}", body))
         for name in sorted(os.listdir(d)) if d.is_dir() else []:
             if engine.EXTRA_FILE.fullmatch(name):
                 body = read(d, name, problems, f"{label}: {name}", may_be_empty=True)
@@ -589,6 +664,7 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
         if key[2]:
             return engine.origin(key[2])
         where, what = IN_TREE[key[0]]
+        what = IN_TREE_VERSION.get(key[:2], what)
         return f"the Warpgate source tree, {where} ({what})"
 
     out = []
@@ -652,6 +728,8 @@ def build(engine, about, src, rust_doc, rustc_version, zig_dir, zig_version, tar
                 w(f"    author: {a}")
             if rec["repository"]:
                 w(f"    repository: {rec['repository']}")
+            if (name, version) in SOURCE_NOTICES:
+                w("  a notice in its source, verbatim in part 3: " + ", ".join(SOURCE_NOTICES[(name, version)]))
     w("")
     w(rule)
     w(f"3. LICENCE, NOTICE AND COPYRIGHT FILES SHIPPED BY THOSE CRATES ({len(extras)})")
@@ -1240,7 +1318,7 @@ def check_lock(lock_path):
         if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and isinstance(pkg.get("version"), str):
             seen.setdefault(pkg["name"], []).append((pkg["version"], pkg.get("source")))
     nlf = {}
-    for name, version in NO_LICENCE_FILE:
+    for name, version in NO_LICENCE_FILE | SHIPS_ITS_LICENCE:
         nlf.setdefault(name, []).append(version)
     verbatim = {}
     for name, version in VERBATIM:
