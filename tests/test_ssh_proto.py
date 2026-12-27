@@ -1777,6 +1777,8 @@ class Test:
                 except Exception:
                     pass
 
+    # 192 MiB through one Python client: about five minutes on a busy machine.
+    @pytest.mark.timeout(900)
     def test_input_over_many_channels_is_held_per_channel(
         self,
         processes: ProcessManager,
