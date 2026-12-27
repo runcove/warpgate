@@ -570,8 +570,7 @@ class TestAutoContinue:
         never be reached and this case would be vacuous.
 
         Connection 1: the approval lands (HTTP 200) but the gate re-arms, so
-        the client is never accepted; once `web_auth_wait_timeout` ends it
-        sees the "not confirmed" farewell. Connection 2 needs approval again.
+        the client is refused and told why. Connection 2 needs approval again.
         """
         wg, url, ssh_port, log_path, _ = self._start_step_up_wg(
             processes, wg_c_ed25519_pubkey, wait_timeout="8s"
@@ -596,7 +595,7 @@ class TestAutoContinue:
         assert ssh_client_1.returncode != 0
         assert stdout_1 == b""
         assert b"Please verify the SSH authentication request" in stderr_1
-        assert b"not confirmed" in stderr_1
+        assert b"without a recent single sign-on" in stderr_1
 
         # --- Connection 2: nothing was stamped, so approval is needed again. ---
         ssh_client_2 = self._step_up_ssh_client(processes, wg, user, ssh_target)
