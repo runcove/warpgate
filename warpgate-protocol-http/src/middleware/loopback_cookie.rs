@@ -1,13 +1,24 @@
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cookie::{Cookie, SameSite};
 use http::{HeaderValue, header};
+use poem::session::SessionStorage;
+use poem::web::cookie::CookieJar;
 use poem::{Endpoint, IntoResponse, Middleware, Request, Response};
+use tracing::warn;
 
-use crate::common::{LOOPBACK_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, decoded_cookie_name};
+use crate::common::{
+    LOOPBACK_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, decoded_cookie_name, storage_session_id,
+};
 
 /// The longest a loopback session cookie is kept, whatever `cookie_max_age` says.
 pub const LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP: Duration = Duration::from_hours(12);
+
+/// The most loopback session cookies of one request that are looked up,
+/// repeats and empty ones counted.
+const MAX_LOOPBACK_SESSION_COOKIES: usize = 8;
 
 /// The session cookie on a plain-HTTP loopback listener
 /// (`http.plain_http_on_loopback`), installed outside `ServerSession` and
@@ -21,37 +32,47 @@ pub const LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP: Duration = Duration::from_hours(1
 /// and given exactly `HttpOnly`, `SameSite=Strict`, no `Domain` (host-only),
 /// no `Secure` (Safari drops a `Secure` cookie on `http://localhost`) and a
 /// `Max-Age` of at most [`LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP`].
-#[derive(Clone)]
-pub struct LoopbackSessionCookieMiddleware {
+///
+/// When a request carries several cookies of this name, they are looked up in
+/// `storage`, the session middleware's own, and the one valid session is used,
+/// whatever their order. When none is valid, two different ones are, or there
+/// are more than [`MAX_LOOPBACK_SESSION_COOKIES`], the request has no session.
+/// A single cookie is passed on without a lookup.
+pub struct LoopbackSessionCookieMiddleware<S> {
     max_age: Duration,
+    storage: Arc<S>,
 }
 
-impl LoopbackSessionCookieMiddleware {
-    /// `max_age` is the session's own lifetime (`cookie_max_age`), capped here.
-    pub fn new(max_age: Duration) -> Self {
+impl<S> LoopbackSessionCookieMiddleware<S> {
+    /// `max_age` is the session's own lifetime (`cookie_max_age`), capped
+    /// here; `storage` is where the session middleware loads sessions from.
+    pub fn new(max_age: Duration, storage: S) -> Self {
         Self {
             max_age: max_age.min(LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP),
+            storage: Arc::new(storage),
         }
     }
 }
 
-impl<E: Endpoint> Middleware<E> for LoopbackSessionCookieMiddleware {
-    type Output = LoopbackSessionCookieEndpoint<E>;
+impl<S: SessionStorage, E: Endpoint> Middleware<E> for LoopbackSessionCookieMiddleware<S> {
+    type Output = LoopbackSessionCookieEndpoint<S, E>;
 
     fn transform(&self, inner: E) -> Self::Output {
         LoopbackSessionCookieEndpoint {
             inner,
             max_age: self.max_age,
+            storage: self.storage.clone(),
         }
     }
 }
 
-pub struct LoopbackSessionCookieEndpoint<E: Endpoint> {
+pub struct LoopbackSessionCookieEndpoint<S, E> {
     inner: E,
     max_age: Duration,
+    storage: Arc<S>,
 }
 
-impl<E: Endpoint> Endpoint for LoopbackSessionCookieEndpoint<E> {
+impl<S: SessionStorage, E: Endpoint> Endpoint for LoopbackSessionCookieEndpoint<S, E> {
     type Output = Response;
 
     async fn call(&self, mut req: Request) -> poem::Result<Self::Output> {
@@ -67,6 +88,7 @@ impl<E: Endpoint> Endpoint for LoopbackSessionCookieEndpoint<E> {
             .partition(|value| value.to_str().is_ok());
         let translated = request_cookie_header(text.iter().filter_map(|value| value.to_str().ok()));
         if let Some(cookies) = translated {
+            let cookies = with_one_session(cookies, self.storage.as_ref()).await?;
             let headers = req.headers_mut();
             headers.remove(header::COOKIE);
             if !cookies.is_empty()
@@ -96,11 +118,72 @@ impl<E: Endpoint> Endpoint for LoopbackSessionCookieEndpoint<E> {
     }
 }
 
+/// `cookies`, a translated `Cookie` header, with at most one session pair: a
+/// single one as it is, of several the one [`only_valid_session`] finds.
+async fn with_one_session<S: SessionStorage>(cookies: String, storage: &S) -> poem::Result<String> {
+    let (sessions, others): (Vec<&str>, Vec<&str>) = cookies.split("; ").partition(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(name, _)| name == SESSION_COOKIE_NAME)
+    });
+    if sessions.len() <= 1 {
+        return Ok(cookies);
+    }
+    let session = only_valid_session(&sessions, storage).await?;
+    if session.is_none() {
+        warn!(
+            count = sessions.len(),
+            "Ignored several loopback session cookies: not exactly one valid session among them"
+        );
+    }
+    Ok(session
+        .into_iter()
+        .chain(others)
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+/// The pair of `sessions` that names the one valid session among them: one
+/// the session middleware would load, read from the pair as it reads it.
+/// `None` when none or two different ones are valid, or, without a lookup,
+/// when there are more than [`MAX_LOOPBACK_SESSION_COOKIES`]. A failed lookup
+/// fails the request, as it does for a single cookie.
+async fn only_valid_session<'a, S: SessionStorage>(
+    sessions: &[&'a str],
+    storage: &S,
+) -> poem::Result<Option<&'a str>> {
+    if sessions.len() > MAX_LOOPBACK_SESSION_COOKIES {
+        return Ok(None);
+    }
+    let mut seen = HashSet::new();
+    let mut valid = None;
+    for pair in sessions {
+        let id = pair
+            .parse::<CookieJar>()
+            .ok()
+            .and_then(|jar| storage_session_id(&jar))
+            // Never a session's; PostgreSQL fails a query for an id with a
+            // NUL, which would fail the request.
+            .filter(|id| !id.is_empty() && !id.contains('\0'));
+        let Some(id) = id else {
+            continue;
+        };
+        if seen.contains(&id) {
+            continue;
+        }
+        if storage.load_session(&id).await?.is_some() && valid.replace(*pair).is_some() {
+            return Ok(None);
+        }
+        seen.insert(id);
+    }
+    Ok(valid)
+}
+
 /// The request's `Cookie` header as Warpgate reads it on a loopback listener:
 /// the loopback cookie under the session cookie's name, and any cookie sent
 /// under the session cookie's own name dropped. Names are compared decoded,
-/// as poem decodes them. Every other pair is kept as sent. `None` when there
-/// is nothing to change.
+/// as poem decodes them. Every other pair is kept as sent, and so is every
+/// loopback cookie when there are several (see [`with_one_session`]). `None`
+/// when there is nothing to change.
 fn request_cookie_header<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Option<String> {
     let mut changed = false;
     let mut pairs = Vec::new();
@@ -191,7 +274,10 @@ mod tests {
                 session_cookie_config().max_age(max_age),
                 MemoryStorage::new(),
             ))
-            .with_if(loopback, LoopbackSessionCookieMiddleware::new(max_age))
+            .with_if(
+                loopback,
+                LoopbackSessionCookieMiddleware::new(max_age, MemoryStorage::new()),
+            )
     }
 
     fn set_cookies(resp: &TestResponse) -> Vec<Cookie<'static>> {
@@ -306,7 +392,7 @@ mod tests {
     #[tokio::test]
     async fn unit_loopback_request_keeps_a_cookie_header_that_is_not_text() {
         let cli = TestClient::new(Route::new().at("/echo", get(echo_cookie_bytes)).with(
-            LoopbackSessionCookieMiddleware::new(Duration::from_hours(1)),
+            LoopbackSessionCookieMiddleware::new(Duration::from_hours(1), MemoryStorage::new()),
         ));
         let utf8 = http::HeaderValue::from_bytes("app=caf\u{e9}".as_bytes()).unwrap();
         let resp = cli
@@ -370,5 +456,344 @@ mod tests {
             super::loopback_set_cookie("app=1; Path=/; Secure", Duration::from_hours(1)),
             None
         );
+    }
+
+    /// Several loopback session cookies in one request.
+    mod several {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use http::StatusCode;
+        use poem::endpoint::BoxEndpoint;
+        use poem::session::{ServerSession, Session, SessionStorage};
+        use poem::test::TestClient;
+        use poem::{EndpointExt, IntoResponse, Response, Route, get, handler};
+        use sea_orm::{DatabaseConnection, EntityTrait};
+        use serde_json::Value;
+        use warpgate_common_http::auth::UnauthenticatedRequestContext;
+        use warpgate_db_entities::HttpSession;
+
+        use super::super::LoopbackSessionCookieMiddleware;
+        use super::{login, only_set_cookie};
+        use crate::common::{
+            HOST_SESSION_COOKIE_NAME, LOOPBACK_SESSION_COOKIE_NAME, session_cookie_config,
+        };
+        use crate::middleware::CookieGateMiddleware;
+        use crate::session_storage::SharedSessionStorage;
+        use crate::test_db::{memory_db, services};
+
+        const MAX_AGE: Duration = Duration::from_hours(1);
+
+        /// The session's user, or 401 without one.
+        #[handler]
+        async fn whoami(session: &Session) -> Response {
+            session.get::<String>("user").map_or_else(
+                || StatusCode::UNAUTHORIZED.into_response(),
+                IntoResponse::into_response,
+            )
+        }
+
+        /// The shared storage, noting each id looked up through it.
+        struct Noting {
+            inner: SharedSessionStorage,
+            lookups: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl SessionStorage for Noting {
+            async fn load_session<'a>(
+                &'a self,
+                session_id: &'a str,
+            ) -> poem::Result<Option<BTreeMap<String, Value>>> {
+                self.lookups.lock().unwrap().push(session_id.to_owned());
+                self.inner.load_session(session_id).await
+            }
+
+            async fn update_session<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a BTreeMap<String, Value>,
+                _: Option<Duration>,
+            ) -> poem::Result<()> {
+                panic!("a lookup never writes a session")
+            }
+
+            async fn remove_session<'a>(&'a self, _: &'a str) -> poem::Result<()> {
+                panic!("a lookup never removes a session")
+            }
+        }
+
+        struct Stack {
+            cli: TestClient<BoxEndpoint<'static>>,
+            db: DatabaseConnection,
+            storage: SharedSessionStorage,
+            /// The ids the loopback middleware looked up.
+            lookups: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Stack {
+            /// The session wiring of `lib.rs`, the cookie gate included, over
+            /// a database with the sessions `alice` and `bob`, and `expired`.
+            async fn new(plain_http: bool) -> Self {
+                let db = memory_db().await;
+                let storage = SharedSessionStorage::new(db.clone());
+                for (id, expires) in [
+                    ("alice", MAX_AGE),
+                    ("bob", MAX_AGE),
+                    ("expired", Duration::ZERO),
+                ] {
+                    let entries = BTreeMap::from([("user".to_owned(), Value::from(id))]);
+                    storage
+                        .update_session(id, &entries, Some(expires))
+                        .await
+                        .unwrap();
+                }
+                let lookups = Arc::new(Mutex::new(Vec::new()));
+                let noting = Noting {
+                    inner: storage.clone(),
+                    lookups: lookups.clone(),
+                };
+                let ctx = UnauthenticatedRequestContext::new(services(db.clone()).await).await;
+                let app = Route::new()
+                    .at("/login", get(login))
+                    .at("/whoami", get(whoami))
+                    .with(ServerSession::new(
+                        session_cookie_config().max_age(MAX_AGE),
+                        storage.clone(),
+                    ))
+                    .with_if(
+                        plain_http,
+                        LoopbackSessionCookieMiddleware::new(MAX_AGE, noting),
+                    )
+                    .with(CookieGateMiddleware::new(plain_http, None))
+                    .data(ctx)
+                    .map_to_response()
+                    .boxed();
+                Self {
+                    cli: TestClient::new(app),
+                    db,
+                    storage,
+                    lookups,
+                }
+            }
+
+            /// Who a request with these `Cookie` headers is; `None` for a 401.
+            async fn user(&self, headers: &[String]) -> Option<String> {
+                self.lookups.lock().unwrap().clear();
+                let mut req = self.cli.get("/whoami").header("host", "localhost");
+                for header in headers {
+                    req = req.header("cookie", header);
+                }
+                let resp = req.send().await;
+                if resp.0.status() == StatusCode::UNAUTHORIZED {
+                    return None;
+                }
+                resp.assert_status_is_ok();
+                Some(resp.0.into_body().into_string().await.unwrap())
+            }
+
+            /// [`Self::user`] for one header with a loopback session cookie
+            /// per value.
+            async fn user_of(&self, values: &[&str]) -> Option<String> {
+                self.user(&[pairs(values).join("; ")]).await
+            }
+
+            fn looked_up(&self) -> Vec<String> {
+                self.lookups.lock().unwrap().clone()
+            }
+
+            async fn rows(&self) -> Vec<HttpSession::Model> {
+                HttpSession::Entity::find().all(&self.db).await.unwrap()
+            }
+        }
+
+        fn pairs(values: &[&str]) -> Vec<String> {
+            values
+                .iter()
+                .map(|value| format!("{LOOPBACK_SESSION_COOKIE_NAME}={value}"))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_the_one_valid_session_is_used_in_any_order() {
+            let stack = Stack::new(true).await;
+            for values in [
+                ["alice", "x", "y"],
+                ["x", "alice", "y"],
+                ["x", "y", "alice"],
+                ["", "alice", ""],
+                ["expired", "alice", "x"],
+                // Not UTF-8 once decoded, and a NUL: no session's.
+                ["%FF", "%00", "alice"],
+            ] {
+                assert_eq!(
+                    stack.user_of(&values).await.as_deref(),
+                    Some("alice"),
+                    "{values:?}"
+                );
+            }
+            assert_eq!(stack.looked_up(), ["alice"]);
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_no_valid_session_among_several_is_refused() {
+            let stack = Stack::new(true).await;
+            for values in [&["x", "y"][..], &["x", "x"], &["", ""], &["expired", "x"]] {
+                assert_eq!(stack.user_of(values).await, None, "{values:?}");
+            }
+        }
+
+        /// The same session twice is one session, also when one of the pairs
+        /// spells it percent-encoded, as poem decodes it.
+        #[tokio::test]
+        async fn unit_loopback_the_same_valid_session_twice_is_used() {
+            let stack = Stack::new(true).await;
+            assert_eq!(
+                stack.user_of(&["alice", "alice"]).await.as_deref(),
+                Some("alice")
+            );
+            assert_eq!(stack.looked_up(), ["alice"]);
+            for values in [
+                ["alice", "alice", "x"],
+                ["alice", "x", "alice"],
+                ["alice", "x", "%61lice"],
+            ] {
+                assert_eq!(
+                    stack.user_of(&values).await.as_deref(),
+                    Some("alice"),
+                    "{values:?}"
+                );
+                assert_eq!(stack.looked_up().len(), 2, "{values:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_two_different_valid_sessions_are_refused() {
+            let stack = Stack::new(true).await;
+            for values in [
+                &["alice", "bob"][..],
+                &["bob", "alice"],
+                &["alice", "x", "bob"],
+                &["alice", "alice", "bob"],
+            ] {
+                assert_eq!(stack.user_of(values).await, None, "{values:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_eight_session_cookies_are_looked_up_and_nine_are_not() {
+            let stack = Stack::new(true).await;
+            let eight = ["1", "2", "3", "4", "5", "6", "7", "alice"];
+            assert_eq!(stack.user_of(&eight).await.as_deref(), Some("alice"));
+            assert_eq!(stack.looked_up(), eight);
+
+            for nine in [
+                ["1", "2", "3", "4", "5", "6", "7", "8", "alice"],
+                ["alice", "1", "2", "3", "4", "5", "6", "7", "8"],
+                // Repeats and empty values count.
+                ["alice"; 9],
+                ["", "", "", "", "", "", "", "", "alice"],
+            ] {
+                assert_eq!(stack.user_of(&nine).await, None, "{nine:?}");
+                assert!(stack.looked_up().is_empty(), "{nine:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_session_cookies_in_several_headers_count_together() {
+            let stack = Stack::new(true).await;
+            assert_eq!(
+                stack.user(&pairs(&["x", "alice"])).await.as_deref(),
+                Some("alice")
+            );
+            assert_eq!(stack.user(&pairs(&["alice", "bob"])).await, None);
+            let nine = ["1", "2", "3", "4", "5", "6", "7", "8", "alice"];
+            assert_eq!(stack.user(&pairs(&nine)).await, None);
+            assert!(stack.looked_up().is_empty());
+        }
+
+        /// The gate drops a name that is not byte-exact before the choice, so
+        /// it neither counts nor is read.
+        #[tokio::test]
+        async fn unit_loopback_an_encoded_session_cookie_name_is_not_a_choice() {
+            let stack = Stack::new(true).await;
+            let encoded = "warpgate%2Dloopback%2Dsession=bob";
+            assert_eq!(
+                stack
+                    .user(&[format!("{encoded}; {}", pairs(&["x", "alice"]).join("; "))])
+                    .await
+                    .as_deref(),
+                Some("alice")
+            );
+            assert_eq!(stack.looked_up(), ["x", "alice"]);
+            assert_eq!(stack.user(&[encoded.to_owned()]).await, None);
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_a_single_session_cookie_is_not_looked_up_here() {
+            let stack = Stack::new(true).await;
+            assert_eq!(stack.user_of(&["alice"]).await.as_deref(), Some("alice"));
+            assert_eq!(stack.user_of(&["x"]).await, None);
+            assert_eq!(stack.user_of(&["expired"]).await, None);
+            assert!(stack.looked_up().is_empty());
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_choosing_a_session_changes_no_stored_session() {
+            let stack = Stack::new(true).await;
+            let before = stack.rows().await;
+            assert_eq!(before.len(), 3);
+            assert!(stack.user_of(&["x", "alice"]).await.is_some());
+            assert!(stack.user_of(&["bob", "alice"]).await.is_none());
+            assert!(stack.user_of(&["x", "expired"]).await.is_none());
+            assert_eq!(stack.rows().await, before);
+        }
+
+        /// A sign-in beside cookies that name no session starts a session of
+        /// its own, and the next request, with all of them, has it.
+        #[tokio::test]
+        async fn unit_loopback_a_sign_in_beside_other_session_cookies_holds() {
+            let stack = Stack::new(true).await;
+            for others in [&["x"][..], &["x", "y"]] {
+                let resp = stack
+                    .cli
+                    .get("/login")
+                    .header("host", "localhost")
+                    .header("cookie", pairs(others).join("; "))
+                    .send()
+                    .await;
+                resp.assert_status_is_ok();
+                let new = only_set_cookie(&resp);
+                assert_eq!(new.name(), LOOPBACK_SESSION_COOKIE_NAME);
+                assert!(!others.contains(&new.value()));
+                assert!(
+                    stack
+                        .storage
+                        .load_session(new.value())
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+
+                let after: Vec<&str> = others.iter().copied().chain([new.value()]).collect();
+                assert_eq!(stack.user_of(&after).await.as_deref(), Some("alice"));
+            }
+        }
+
+        /// On a TLS listener two session cookies leave none, valid or not.
+        #[tokio::test]
+        async fn unit_host_session_cookie_sent_twice_is_refused() {
+            let stack = Stack::new(false).await;
+            let cookie = |value: &str| format!("{HOST_SESSION_COOKIE_NAME}={value}");
+            assert_eq!(
+                stack.user(&[cookie("alice")]).await.as_deref(),
+                Some("alice")
+            );
+            for (a, b) in [("alice", "x"), ("x", "alice"), ("alice", "alice")] {
+                let sent = format!("{}; {}", cookie(a), cookie(b));
+                assert_eq!(stack.user(&[sent]).await, None, "{a} {b}");
+            }
+            assert!(stack.looked_up().is_empty());
+        }
     }
 }

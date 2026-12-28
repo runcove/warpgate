@@ -423,7 +423,10 @@ impl ProtocolServer for HTTPProtocolServer {
             .boxed()
             .with_if(
                 plain_http,
-                LoopbackSessionCookieMiddleware::new(session_cookie_max_age),
+                LoopbackSessionCookieMiddleware::new(
+                    session_cookie_max_age,
+                    session_storage.clone(),
+                ),
             )
             // Outside every reader of the session cookie: the only place the
             // browser's Warpgate cookies are read and written.

@@ -20,8 +20,10 @@
 //! session decodes names, so a sibling host could otherwise plant
 //! `%77arpgate-http-session` or `%5F%5FHost-…` (which a browser accepts with a
 //! `Domain`) and have it read as the session. Two exact pairs of one name
-//! (a shadowing attempt) leave no cookie of that name, and are logged. The
-//! old domain-wide [`SESSION_COOKIE_NAME`] cookie is never read: it is dropped
+//! (a shadowing attempt) leave no cookie of that name, and are logged; only
+//! [`LOOPBACK_SESSION_COOKIE_NAME`] is passed on as often as it was sent, for
+//! `LoopbackSessionCookieMiddleware` to keep the one valid session. The old
+//! domain-wide [`SESSION_COOKIE_NAME`] cookie is never read: it is dropped
 //! and expired, so an upgrade signs every browser in once more.
 //!
 //! The headers are read as bytes, and the Warpgate pairs kept are passed on
@@ -120,6 +122,7 @@ struct Gated {
     /// The old domain-wide session cookie was sent.
     legacy: bool,
     /// Names sent in more than one exact pair; none of their pairs is kept.
+    /// Never the loopback session cookie, whose pairs are all passed on.
     duplicates: Vec<&'static str>,
     /// Look-alike names dropped.
     look_alikes: usize,
@@ -186,7 +189,9 @@ fn gate_request_cookies<S: AsRef<[u8]>>(
 
     let mut pairs = Vec::new();
     for (name, value) in &ours {
-        if ours.iter().filter(|(other, _)| other == name).count() > 1 {
+        if *name != LOOPBACK_SESSION_COOKIE_NAME
+            && ours.iter().filter(|(other, _)| other == name).count() > 1
+        {
             if !gated.duplicates.contains(name) {
                 gated.duplicates.push(name);
             }
@@ -463,6 +468,36 @@ mod tests {
             HTTPS,
         );
         assert_eq!(joined(&g).as_deref(), Some(""));
+    }
+
+    /// Every loopback session pair is passed on, in order, for
+    /// `LoopbackSessionCookieMiddleware` to choose from; one under another
+    /// spelling is still dropped.
+    #[test]
+    fn unit_gate_passes_on_every_loopback_session_pair() {
+        let g = gate_request_cookies(
+            [
+                b"warpgate-loopback-session=A; a=1; warpgate%2Dloopback-session=B".as_slice(),
+                b"warpgate-loopback-session=; warpgate-loopback-session=C",
+            ],
+            LOOPBACK,
+        );
+        assert_eq!(
+            joined(&g).as_deref(),
+            Some(
+                "warpgate-loopback-session=A; warpgate-loopback-session=; \
+                 warpgate-loopback-session=C; a=1"
+            )
+        );
+        assert!(g.duplicates.is_empty());
+        assert_eq!(g.look_alikes, 1);
+        for listener in [LOOPBACK_EXTERNAL, HTTPS] {
+            let g = gated(
+                "warpgate-loopback-session=A; warpgate-loopback-session=B",
+                listener,
+            );
+            assert_eq!(joined(&g).as_deref(), Some(""), "{listener:?}");
+        }
     }
 
     #[test]

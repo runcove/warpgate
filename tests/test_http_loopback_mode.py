@@ -16,6 +16,7 @@ while it talks to it.
 """
 
 import contextlib
+import http.client
 import http.server
 import json
 import os
@@ -214,6 +215,37 @@ def _cookie_header(session):
     return "; ".join(f"{c.name}={c.value}" for c in session.cookies)
 
 
+SESSION_COOKIE = "warpgate-loopback-session"
+
+
+def _signed_in_username(setup, values, separate=False):
+    """The username of a request with one session cookie per value, in this
+    order, in one `Cookie` header or (`separate`) one each; `None` when the
+    request has no session, which a signed-in route then answers with 401."""
+    pairs = [f"{SESSION_COOKIE}={value}" for value in values]
+    headers = pairs if separate else ["; ".join(pairs)]
+
+    def get(path):
+        conn = http.client.HTTPConnection("127.0.0.1", setup.port, timeout=15)
+        try:
+            conn.putrequest("GET", path)
+            for header in headers:
+                conn.putheader("Cookie", header)
+            conn.endheaders()
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    status, body = get("/@warpgate/api/info")
+    assert status == 200, status
+    username = json.loads(body).get("username")
+    if username is None:
+        status, _ = get("/@warpgate/api/targets")
+        assert status == 401, status
+    return username
+
+
 def _browser_headers(sender, origin, other_origin, mode="cors"):
     if sender == "own":
         return {
@@ -385,3 +417,69 @@ class TestHTTPLoopbackMode:
             expect_ok=False,
         )
         assert response.status_code == 400, response.status_code
+
+    def test_the_one_valid_session_among_several_cookies_is_used(self, setup):
+        name = setup.user["username"]
+        a = setup.login().cookies[SESSION_COOKIE]
+        b = setup.login().cookies[SESSION_COOKIE]
+        assert a != b
+        other = [uuid4().hex for _ in range(8)]
+        for values, expected in [
+            ([a], name),
+            ([b], name),
+            ([a, other[0]], name),
+            ([other[0], a], name),
+            ([other[0], a, other[1]], name),
+            (["", a], name),
+            ([a, a], name),
+            ([*other[:7], a], name),
+            ([other[0]], None),
+            (other[:3], None),
+            (["", other[0]], None),
+            ([a, b], None),
+            ([b, a], None),
+            ([a, other[0], b], None),
+            ([*other, a], None),
+            ([a, *other], None),
+            ([a] * 9, None),
+        ]:
+            for separate in (False, True):
+                case = (len(values), values.count(a), values.count(b), separate)
+                got = _signed_in_username(setup, values, separate)
+                assert got == expected, case
+        # Neither session was ended by the refusals.
+        assert _signed_in_username(setup, [a]) == name
+        assert _signed_in_username(setup, [b]) == name
+
+    def test_a_ticket_link_opened_beside_another_session_cookie_signs_in(
+        self, setup, echo_server_port
+    ):
+        target = setup.create_target({"url": f"http://localhost:{echo_server_port}"})
+        for others in (["x"], ["x", "y"]):
+            secret = setup.admin(
+                "POST",
+                "/tickets",
+                {
+                    "username": setup.user["username"],
+                    "target_name": target["name"],
+                    "number_of_uses": 1,
+                },
+            ).json()["secret"]
+            cookies = [f"{SESSION_COOKIE}={value}" for value in others]
+            response = requests.get(
+                f"{setup.url}/some/path?warpgate-ticket={secret}",
+                headers={"Cookie": "; ".join(cookies)},
+                allow_redirects=False,
+            )
+            assert response.status_code // 100 in (2, 3), response.status_code
+            new = response.cookies[SESSION_COOKIE]
+            for values in ([*others, new], [new, *others]):
+                response = requests.get(
+                    f"{setup.url}/some/path",
+                    headers={
+                        "Cookie": "; ".join(f"{SESSION_COOKIE}={v}" for v in values)
+                    },
+                    allow_redirects=False,
+                )
+                assert response.status_code == 200, response.status_code
+                assert response.json()["path"] == "/some/path"
