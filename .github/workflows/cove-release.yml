@@ -46,8 +46,10 @@ name: cove-release
 # container, part 7 of the notices and full smoke; `notices_aarch64` writes
 # aarch64's own notices parts 1 to 6 (warpgate-notices-run.sh hard-codes the
 # x86_64 cargo-about and zig, so it runs on an x86_64 runner); `build_aarch64`
-# appends part 7, compiles NATIVELY on an arm runner and RUNS the binary in the
-# smoke (better than the forge's ELF-only check); `publish` re-checks both
+# compiles NATIVELY on an arm runner, beside `build` and not after it, and RUNS
+# the binary in the smoke (better than the forge's ELF-only check);
+# `notices_aarch64_final` appends part 7 to aarch64's notices once `build` and
+# `notices_aarch64` are done, on a runner that compiles nothing; `publish` re-checks both
 # binaries, attests, and creates the Release. On a tag publish waits for BOTH
 # targets, so a GitHub Release always carries both, except under x86_64_only.
 #
@@ -55,7 +57,8 @@ name: cove-release
 # container (create, docker cp in, sandbox-check-install.sh, start, copy out
 # through sandbox-copy-out.sh). The notices containers run none of it: the
 # commit is read as a `git archive` with data-only tools, in a container of
-# its own that is gone before the compile container exists. The hosted
+# its own. x86_64's is gone before the compile container exists; aarch64's is on
+# another runner than the compile. The hosted
 # runner's docker needs no dind; the compile container never gets the runner's
 # docker socket or any DOCKER_* setting (the self-check refuses otherwise).
 # Containers are sized from the runner (nproc and MemTotal).
@@ -65,7 +68,8 @@ name: cove-release
 # THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt. Parts 1 to 6 come from the
 # clean cargo-about container; part 7 (the web interface's npm packages) is
 # written once, by `build`, from its own compile's evidence read as data in a
-# clean container, and appended byte for byte to aarch64's file. THE LICENCE
+# clean container, and appended byte for byte to aarch64's file by
+# `notices_aarch64_final`. THE LICENCE
 # POLICY LIVES IN runcove (warpgate-notices.py); the copy here is read, never
 # changed.
 #
@@ -670,7 +674,7 @@ jobs:
             || { echo "::error::$F is not UTF-8"; exit 1; }
           sha=$(sha256sum < "$N" | cut -d' ' -f1)
           [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::could not take $F's sha256"; exit 1; }
-          echo "$F sha256 $sha (parts 1 to 6, from the clean notices container, before any of the fork's code ran)"
+          echo "$F sha256 $sha (parts 1 to 6, from the clean notices container; this job runs none of the fork's code)"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -681,18 +685,17 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  # THE AARCH64 BUILD, natively on an arm runner. It needs `build` (part 7 of the
-  # notices is that job's) and `notices_aarch64` (parts 1 to 6).
+  # THE AARCH64 BUILD, natively on an arm runner. It needs only `which`: the compile
+  # makes its own web assets and takes nothing from the x86_64 one, so the two run side
+  # by side. Its notices are finished in `notices_aarch64_final`.
   build_aarch64:
-    needs: [which, build, notices_aarch64]
+    needs: which
     if: ${{ needs.which.outputs.aarch64 == 'true' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
     permissions:
       contents: read
     outputs:
-      # The final file's digest (parts 1 to 6 plus the x86_64 file's part 7).
-      notices_sha256: ${{ steps.part7.outputs.sha256 }}
       runner_image: ${{ steps.runner.outputs.image }}
     env:
       DOCKER_PLATFORM: linux/arm64
@@ -700,7 +703,6 @@ jobs:
       WARPGATE_CI: ${{ github.workspace }}/.github/cove-ci
       TARGET: aarch64-unknown-linux-musl
       ZIG_ARCH: aarch64
-      NOTICES_ENGINE: ${{ github.workspace }}/.github/cove-ci/third-party-notices.py
       VERSION: ${{ needs.which.outputs.version }}
       LTO: ${{ needs.which.outputs.lto }}
       IS_RELEASE: ${{ needs.which.outputs.is_release }}
@@ -742,57 +744,6 @@ jobs:
           arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$BUILD_IMAGE")
           [ "$arch" = "$DOCKER_PLATFORM" ] \
             || { echo "::error::the build image is $arch, not $DOCKER_PLATFORM: its digest is single-arch"; exit 1; }
-
-      # PART 7 is the same for both targets: `build` already wrote it (from its
-      # own compile's evidence, in a clean container) in the final x86_64 file.
-      # This job appends exactly those bytes to aarch64's parts 1 to 6, and checks
-      # that it did. Both inputs are artefacts, so DATA; the writer is OURS
-      # (warpgate-notices.py), run with -I.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: notices-x86_64
-          path: ${{ runner.temp }}/notices-x86
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: notices-base-aarch64
-          path: ${{ runner.temp }}/notices
-
-      - name: add the web interface's npm packages to the aarch64 notices (part 7 is the x86_64 file's, read as data)
-        id: part7
-        env:
-          X86_NOTICES_SHA256: ${{ needs.build.outputs.notices_sha256 }}
-          X86_NOTICES_BASE_SHA256: ${{ needs.build.outputs.notices_base_sha256 }}
-          ARM_NOTICES_BASE_SHA256: ${{ needs.notices_aarch64.outputs.sha256 }}
-        run: |
-          set -uo pipefail
-          for d in X86_NOTICES_SHA256 X86_NOTICES_BASE_SHA256 ARM_NOTICES_BASE_SHA256; do
-            [[ "${!d}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::$d is not a sha256 ('${!d}')"; exit 1; }
-          done
-          X="$RUNNER_TEMP/notices-x86/THIRD-PARTY-NOTICES.txt"
-          B="$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt"
-          F="$RUNNER_TEMP/notices-final/THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt"
-          [ "$(ls -A "$RUNNER_TEMP/notices-x86")" = "THIRD-PARTY-NOTICES.txt" ] && [ -f "$X" ] && [ ! -L "$X" ] \
-            || { echo "::error::the x86_64 notices artefact is not exactly one plain THIRD-PARTY-NOTICES.txt"; exit 1; }
-          [ "$(sha256sum < "$X" | cut -d' ' -f1)" = "$X86_NOTICES_SHA256" ] \
-            || { echo "::error::the x86_64 notices artefact is not what the build job wrote"; exit 1; }
-          [ "$(ls -A "$RUNNER_TEMP/notices")" = "THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt" ] && [ -f "$B" ] && [ ! -L "$B" ] \
-            || { echo "::error::the aarch64 notices (parts 1 to 6) are not exactly one plain THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt"; exit 1; }
-          [ "$(sha256sum < "$B" | cut -d' ' -f1)" = "$ARM_NOTICES_BASE_SHA256" ] \
-            || { echo "::error::the aarch64 parts 1 to 6 are not what the clean step wrote"; exit 1; }
-          mkdir -p "$RUNNER_TEMP/notices-final"
-          python3 -I "$WARPGATE_CI/warpgate-notices.py" --engine "$NOTICES_ENGINE" --base "$B" \
-            --part7-from "$X" --part7-after-sha256 "$X86_NOTICES_BASE_SHA256" --out "$F" \
-            || { echo "::error::part 7 could not be appended; the reason is above."; exit 1; }
-          [ "$(ls -A "$RUNNER_TEMP/notices-final")" = "THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt" ] && [ -f "$F" ] && [ ! -L "$F" ] && [ -s "$F" ] \
-            || { echo "::error::the aarch64 final notices are not exactly one plain, non-empty THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt"; exit 1; }
-          # parts 1 to 6 byte for byte, then exactly the x86_64 file's part 7, UTF-8
-          python3 -I -c 'import hashlib, sys; x = open(sys.argv[1], "rb").read(); b = open(sys.argv[2], "rb").read(); f = open(sys.argv[3], "rb").read(); f.decode("utf-8"); tail = len(f) - len(b); ok = 0 < tail < len(x) and f.startswith(b) and x[len(x) - tail:] == f[len(b):] and hashlib.sha256(x[:len(x) - tail]).hexdigest() == sys.argv[4]; sys.exit(0 if ok else 1)' "$X" "$B" "$F" "$X86_NOTICES_BASE_SHA256" \
-            || { echo "::error::THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt is not the aarch64 parts 1 to 6 followed by the x86_64 file's part 7"; exit 1; }
-          sha=$(sha256sum < "$F" | cut -d' ' -f1)
-          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::could not take the aarch64 notices' sha256"; exit 1; }
-          echo "THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt sha256 $sha (parts 1 to 6, sha256 $ARM_NOTICES_BASE_SHA256, then the x86_64 file's part 7)"
-          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
       # One container does all of it: the web assets, the aarch64 musl compile and
       # the smoke, which here RUNS the binary (this runner is aarch64).
@@ -856,6 +807,88 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  # AARCH64'S FINAL NOTICES: parts 1 to 6 from `notices_aarch64`, then part 7 from
+  # `build`. A job of its own, so the aarch64 compile does not wait for the x86_64 one.
+  # It compiles nothing and runs none of the fork's build: two files in, one file out.
+  notices_aarch64_final:
+    needs: [which, build, notices_aarch64]
+    if: ${{ needs.which.outputs.aarch64 == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      # The final file's digest (parts 1 to 6 plus the x86_64 file's part 7).
+      sha256: ${{ steps.part7.outputs.sha256 }}
+    env:
+      WARPGATE_CI: ${{ github.workspace }}/.github/cove-ci
+      NOTICES_ENGINE: ${{ github.workspace }}/.github/cove-ci/third-party-notices.py
+      FORK_SHA: ${{ needs.which.outputs.sha }}
+    steps:
+      # Only our scripts are needed here, not the source or its history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.which.outputs.sha }}
+          fetch-depth: 1
+          sparse-checkout: .github/cove-ci
+
+      - name: the checkout is the commit that was decided on
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$FORK_SHA" ] || { echo "REFUSING: checked out $(git rev-parse HEAD), decided on $FORK_SHA." >&2; exit 64; }
+
+      # PART 7 is the same for both targets: `build` already wrote it (from its
+      # own compile's evidence, in a clean container) in the final x86_64 file.
+      # This job appends exactly those bytes to aarch64's parts 1 to 6, and checks
+      # that it did. Both inputs are artefacts, so DATA; the writer is OURS
+      # (warpgate-notices.py), run with -I.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: notices-x86_64
+          path: ${{ runner.temp }}/notices-x86
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: notices-base-aarch64
+          path: ${{ runner.temp }}/notices
+
+      - name: add the web interface's npm packages to the aarch64 notices (part 7 is the x86_64 file's, read as data)
+        id: part7
+        env:
+          X86_NOTICES_SHA256: ${{ needs.build.outputs.notices_sha256 }}
+          X86_NOTICES_BASE_SHA256: ${{ needs.build.outputs.notices_base_sha256 }}
+          ARM_NOTICES_BASE_SHA256: ${{ needs.notices_aarch64.outputs.sha256 }}
+        run: |
+          set -uo pipefail
+          for d in X86_NOTICES_SHA256 X86_NOTICES_BASE_SHA256 ARM_NOTICES_BASE_SHA256; do
+            [[ "${!d}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::$d is not a sha256 ('${!d}')"; exit 1; }
+          done
+          X="$RUNNER_TEMP/notices-x86/THIRD-PARTY-NOTICES.txt"
+          B="$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt"
+          F="$RUNNER_TEMP/notices-final/THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt"
+          [ "$(ls -A "$RUNNER_TEMP/notices-x86")" = "THIRD-PARTY-NOTICES.txt" ] && [ -f "$X" ] && [ ! -L "$X" ] \
+            || { echo "::error::the x86_64 notices artefact is not exactly one plain THIRD-PARTY-NOTICES.txt"; exit 1; }
+          [ "$(sha256sum < "$X" | cut -d' ' -f1)" = "$X86_NOTICES_SHA256" ] \
+            || { echo "::error::the x86_64 notices artefact is not what the build job wrote"; exit 1; }
+          [ "$(ls -A "$RUNNER_TEMP/notices")" = "THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt" ] && [ -f "$B" ] && [ ! -L "$B" ] \
+            || { echo "::error::the aarch64 notices (parts 1 to 6) are not exactly one plain THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt"; exit 1; }
+          [ "$(sha256sum < "$B" | cut -d' ' -f1)" = "$ARM_NOTICES_BASE_SHA256" ] \
+            || { echo "::error::the aarch64 parts 1 to 6 are not what the clean step wrote"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/notices-final"
+          python3 -I "$WARPGATE_CI/warpgate-notices.py" --engine "$NOTICES_ENGINE" --base "$B" \
+            --part7-from "$X" --part7-after-sha256 "$X86_NOTICES_BASE_SHA256" --out "$F" \
+            || { echo "::error::part 7 could not be appended; the reason is above."; exit 1; }
+          [ "$(ls -A "$RUNNER_TEMP/notices-final")" = "THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt" ] && [ -f "$F" ] && [ ! -L "$F" ] && [ -s "$F" ] \
+            || { echo "::error::the aarch64 final notices are not exactly one plain, non-empty THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt"; exit 1; }
+          # parts 1 to 6 byte for byte, then exactly the x86_64 file's part 7, UTF-8
+          python3 -I -c 'import hashlib, sys; x = open(sys.argv[1], "rb").read(); b = open(sys.argv[2], "rb").read(); f = open(sys.argv[3], "rb").read(); f.decode("utf-8"); tail = len(f) - len(b); ok = 0 < tail < len(x) and f.startswith(b) and x[len(x) - tail:] == f[len(b):] and hashlib.sha256(x[:len(x) - tail]).hexdigest() == sys.argv[4]; sys.exit(0 if ok else 1)' "$X" "$B" "$F" "$X86_NOTICES_BASE_SHA256" \
+            || { echo "::error::THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt is not the aarch64 parts 1 to 6 followed by the x86_64 file's part 7"; exit 1; }
+          sha=$(sha256sum < "$F" | cut -d' ' -f1)
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::could not take the aarch64 notices' sha256"; exit 1; }
+          echo "THIRD-PARTY-NOTICES-aarch64-unknown-linux-musl.txt sha256 $sha (parts 1 to 6, sha256 $ARM_NOTICES_BASE_SHA256, then the x86_64 file's part 7)"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: notices-aarch64
@@ -865,16 +898,17 @@ jobs:
           if-no-files-found: error
 
   # THE PUBLISH. A release only (a proof build has nothing to publish). On a
-  # tag it needs BOTH targets; under x86_64_only the aarch64 jobs are skipped
+  # tag it needs BOTH targets, notices included; under x86_64_only the aarch64 jobs are skipped
   # and only the x86_64 assets go out.
   publish:
-    needs: [which, build, notices_aarch64, build_aarch64]
+    needs: [which, build, notices_aarch64, build_aarch64, notices_aarch64_final]
     if: >-
       ${{ !cancelled()
       && needs.which.outputs.is_release == 'true'
       && needs.build.result == 'success'
       && (needs.which.outputs.x86_only == 'true'
-          || (needs.notices_aarch64.result == 'success' && needs.build_aarch64.result == 'success')) }}
+          || (needs.notices_aarch64.result == 'success' && needs.build_aarch64.result == 'success'
+              && needs.notices_aarch64_final.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -888,7 +922,7 @@ jobs:
       X86_NOTICES_SHA256: ${{ needs.build.outputs.notices_sha256 }}
       X86_NOTICES_BASE_SHA256: ${{ needs.build.outputs.notices_base_sha256 }}
       X86_RUNNER_IMAGE: ${{ needs.build.outputs.runner_image }}
-      ARM_NOTICES_SHA256: ${{ needs.build_aarch64.outputs.notices_sha256 }}
+      ARM_NOTICES_SHA256: ${{ needs.notices_aarch64_final.outputs.sha256 }}
       ARM_NOTICES_BASE_SHA256: ${{ needs.notices_aarch64.outputs.sha256 }}
       ARM_RUNNER_IMAGE: ${{ needs.build_aarch64.outputs.runner_image }}
       GH_REPO: ${{ github.repository }}
@@ -1002,8 +1036,8 @@ jobs:
           assemble() {
             local tgt=$1 info=$2 sums=$3 notices=$4 nsha=$5 nbase=$6 bdir=$7 ndir=$8 rimage=$9 how=${10}
             local outbin="warpgate-$TAG-$tgt" B="$RUNNER_TEMP/dl/$7" N="$RUNNER_TEMP/dl/$8"
-            [[ "$nsha" =~ ^[0-9a-f]{64}$ ]] || { echo "REFUSING: the build passed no notices digest for $tgt ('$nsha')." >&2; exit 64; }
-            [[ "$nbase" =~ ^[0-9a-f]{64}$ ]] || { echo "REFUSING: the build passed no digest of parts 1 to 6 for $tgt ('$nbase')." >&2; exit 64; }
+            [[ "$nsha" =~ ^[0-9a-f]{64}$ ]] || { echo "REFUSING: the run passed no notices digest for $tgt ('$nsha')." >&2; exit 64; }
+            [[ "$nbase" =~ ^[0-9a-f]{64}$ ]] || { echo "REFUSING: the run passed no digest of parts 1 to 6 for $tgt ('$nbase')." >&2; exit 64; }
             local want got
             want=$(printf '%s\n' "$info" "$outbin" "$sums" | LC_ALL=C sort)
             got=$(ls -A "$B" | LC_ALL=C sort)
@@ -1018,7 +1052,7 @@ jobs:
             [ "$(ls -A "$N")" = "$notices" ] && [ -f "$N/$notices" ] && [ ! -L "$N/$notices" ] \
               || { echo "REFUSING: the $tgt notices artefact is not exactly one plain $notices." >&2; exit 64; }
             [ "$(sha256sum < "$N/$notices" | cut -d' ' -f1)" = "$nsha" ] \
-              || { echo "REFUSING: the $tgt notices artefact is not the digest the build job reported ($nsha)." >&2; exit 64; }
+              || { echo "REFUSING: the $tgt notices artefact is not the digest the job that wrote it reported ($nsha)." >&2; exit 64; }
             # cove pins the notices and refuses a file that is not UTF-8.
             python3 -I -c 'import sys; t = open(sys.argv[1], "rb").read().decode("utf-8"); sys.exit(0 if t.strip() else 1)' "$N/$notices" \
               || { echo "REFUSING: $notices is empty or not UTF-8." >&2; exit 64; }
@@ -1034,8 +1068,8 @@ jobs:
               echo "commit: $FORK_SHA"
               echo "binary: $outbin"
               echo "binary sha256: $bin_sha"
-              echo "notices: $notices sha256 $nsha, the final file (parts 1 to 7), checked here against the digest the build job reported; $how"
-              echo "notices parts 1 to 6: sha256 $nbase, written by a clean notices container before the compile container existed (cargo-about over the fork as data, no fork code run); part 7, the web interface's npm packages, was appended from the npm tarballs the fork's package-lock.json pins (integrity checked), the build's bundle manifest and source maps read as data"
+              echo "notices: $notices sha256 $nsha, the final file (parts 1 to 7), checked here against the digest the job that wrote it reported; $how"
+              echo "notices parts 1 to 6: sha256 $nbase, written by a clean notices container, never in a compile container (cargo-about over the fork as data, no fork code run); part 7, the web interface's npm packages, was appended from the npm tarballs the fork's package-lock.json pins (integrity checked), the build's bundle manifest and source maps read as data"
               echo "notices tool: cargo-about $CARGO_ABOUT_VERSION, release archive sha256 $CARGO_ABOUT_SHA256 (checked by the notices step before it ran)"
               echo "workflow run: $RUN_URL"
               echo "build runner image: $rimage"
