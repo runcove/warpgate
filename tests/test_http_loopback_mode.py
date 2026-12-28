@@ -73,7 +73,9 @@ def _give_to_serving_account(path):
         os.chown(path, SERVING_UID, SERVING_UID)
 
 
-def _start_loopback_wg(processes: ProcessManager, **config):
+def _start_loopback_wg(
+    processes: ProcessManager, serve_unbound_http_targets=True, **config
+):
     port = alloc_port()
     wg = processes.start_wg(
         http_port=port,
@@ -82,8 +84,8 @@ def _start_loopback_wg(processes: ProcessManager, **config):
             "http": {
                 "listen": f"127.0.0.1:{port}",
                 "plain_http_on_loopback": True,
-                # Its echo targets have no hostname and are opened by name.
-                "serve_unbound_http_targets": True,
+                # Most echo targets have no hostname and are opened by name.
+                "serve_unbound_http_targets": serve_unbound_http_targets,
             },
             **config,
         },
@@ -259,6 +261,17 @@ def localhost_setup(processes: ProcessManager):
     wg = _start_loopback_wg(processes, external_host="localhost")
     with _as_serving_account():
         yield _Setup(wg.http_port, host="localhost")
+
+
+@pytest.fixture
+def bound_target_setup(processes: ProcessManager):
+    """`setup` for a gateway that serves only targets bound to a host, its own
+    `external_host` being `127.0.0.1`."""
+    wg = _start_loopback_wg(
+        processes, serve_unbound_http_targets=False, external_host="127.0.0.1"
+    )
+    with _as_serving_account():
+        yield _Setup(wg.http_port)
 
 
 def _cookie_header(session):
@@ -594,3 +607,44 @@ class TestHTTPLoopbackMode:
         name = setup.user["username"]
         assert open_link(setup.url, {}) == ([200, 200], name)
         assert open_link(setup.url, navigation) == ([303, 200, 200], name)
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {},
+            {
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "none",
+            },
+        ],
+        ids=["plain", "page-load"],
+    )
+    def test_a_bound_targets_ticket_is_kept_on_another_loopback_name(
+        self, bound_target_setup, echo_server_port, headers
+    ):
+        """A ticket for a target bound to `localhost` does nothing on
+        `127.0.0.1`: no session, no cookie, and it can still be used."""
+        setup = bound_target_setup
+        own = f"localhost:{setup.port}"
+        target = setup.create_target(
+            {"url": f"http://localhost:{echo_server_port}", "external_host": own}
+        )
+        secret = setup.create_ticket(target)
+
+        def open_link(host):
+            """The answers to the ticket's link, redirects included, and the
+            session cookies they set."""
+            response = requests.Session().get(
+                f"http://{host}/some/path?warpgate-ticket={secret}", headers=headers
+            )
+            answers = [*response.history, response]
+            cookies = [a.cookies.get(SESSION_COOKIE) for a in answers]
+            return response.status_code, [c for c in cookies if c]
+
+        assert open_link(f"127.0.0.1:{setup.port}") == (401, [])
+        status, cookies = open_link(own)
+        assert status == 200
+        assert cookies
+        # That was its one use.
+        assert open_link(own) == (401, [])
