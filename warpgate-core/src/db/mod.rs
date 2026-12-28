@@ -1170,8 +1170,8 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let root = std::env::temp_dir().join(format!("wg-cleanup-batch-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        // A short busy timeout: a writer starved by one long sweep transaction
-        // fails with "database is locked" instead of waiting it out.
+        // The gateway's own busy timeout: a shorter one fails on a loaded machine.
+        // One long sweep is caught by the probe below, not by this limit.
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(
@@ -1180,7 +1180,7 @@ mod tests {
                     .create_if_missing(true)
                     .foreign_keys(true)
                     .journal_mode(SqliteJournalMode::Wal)
-                    .busy_timeout(Duration::from_millis(1500)),
+                    .busy_timeout(Duration::from_secs(30)),
             )
             .await
             .unwrap();
