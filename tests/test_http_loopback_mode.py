@@ -73,8 +73,7 @@ def _give_to_serving_account(path):
         os.chown(path, SERVING_UID, SERVING_UID)
 
 
-@pytest.fixture(scope="module")
-def loopback_wg(processes: ProcessManager):
+def _start_loopback_wg(processes: ProcessManager, **config):
     port = alloc_port()
     wg = processes.start_wg(
         http_port=port,
@@ -85,13 +84,19 @@ def loopback_wg(processes: ProcessManager):
                 "plain_http_on_loopback": True,
                 # Its echo targets have no hostname and are opened by name.
                 "serve_unbound_http_targets": True,
-            }
+            },
+            **config,
         },
     )
     # Connecting is enough here: the kernel completes the handshake before
     # Warpgate looks at the connection's owner.
     wait_port(port, for_process=wg.process, recv=False)
-    yield wg
+    return wg
+
+
+@pytest.fixture(scope="module")
+def loopback_wg(processes: ProcessManager):
+    yield _start_loopback_wg(processes)
 
 
 class _UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -139,9 +144,9 @@ def unix_app():
 class _Setup:
     """A user allowed to reach the targets this setup creates."""
 
-    def __init__(self, port):
+    def __init__(self, port, host="127.0.0.1"):
         self.port = port
-        self.url = f"http://127.0.0.1:{port}"
+        self.url = f"http://{host}:{port}"
         self.origin = self.url
         self.other_origin = f"http://127.0.0.1:{port + 1}"
         self.role = self.admin("POST", "/roles", {"name": f"role-{uuid4()}"}).json()
@@ -202,6 +207,42 @@ class _Setup:
         assert response.status_code // 100 == 2, response.text
         return session
 
+    def start_sign_in(self):
+        """The session cookie of a sign-in that still waits for its one-time
+        password: a stored session nobody is signed in to."""
+        username = f"user-{uuid4()}"
+        user = self.admin("POST", "/users", {"username": username}).json()
+        self.admin(
+            "POST", f"/users/{user['id']}/credentials/passwords", {"password": "123"}
+        )
+        self.admin(
+            "PUT",
+            f"/users/{user['id']}",
+            {
+                "username": username,
+                "credential_policy": {"http": ["Password", "Totp"]},
+            },
+        )
+        response = requests.post(
+            f"{self.url}/@warpgate/api/auth/login",
+            json={"username": username, "password": "123"},
+            headers={"Origin": self.origin, "Sec-Fetch-Site": "same-origin"},
+        )
+        assert response.json()["state"] == "OtpNeeded", response.text
+        return response.cookies[SESSION_COOKIE]
+
+    def create_ticket(self, target):
+        """The secret of a ticket for one use of `target`."""
+        return self.admin(
+            "POST",
+            "/tickets",
+            {
+                "username": self.user["username"],
+                "target_name": target["name"],
+                "number_of_uses": 1,
+            },
+        ).json()["secret"]
+
 
 @pytest.fixture
 def setup(loopback_wg):
@@ -211,11 +252,24 @@ def setup(loopback_wg):
         yield _Setup(loopback_wg.http_port)
 
 
+@pytest.fixture
+def localhost_setup(processes: ProcessManager):
+    """`setup` for a gateway whose `external_host` is `localhost`, reached
+    under that name."""
+    wg = _start_loopback_wg(processes, external_host="localhost")
+    with _as_serving_account():
+        yield _Setup(wg.http_port, host="localhost")
+
+
 def _cookie_header(session):
     return "; ".join(f"{c.name}={c.value}" for c in session.cookies)
 
 
 SESSION_COOKIE = "warpgate-loopback-session"
+
+
+def _session_cookies(values):
+    return {"Cookie": "; ".join(f"{SESSION_COOKIE}={value}" for value in values)}
 
 
 def _signed_in_username(setup, values, separate=False):
@@ -431,6 +485,8 @@ class TestHTTPLoopbackMode:
             ([other[0], a], name),
             ([other[0], a, other[1]], name),
             (["", a], name),
+            (["%00", a], name),
+            ([a, "%00"], name),
             ([a, a], name),
             ([*other[:7], a], name),
             ([other[0]], None),
@@ -455,20 +511,12 @@ class TestHTTPLoopbackMode:
         self, setup, echo_server_port
     ):
         target = setup.create_target({"url": f"http://localhost:{echo_server_port}"})
-        for others in (["x"], ["x", "y"]):
-            secret = setup.admin(
-                "POST",
-                "/tickets",
-                {
-                    "username": setup.user["username"],
-                    "target_name": target["name"],
-                    "number_of_uses": 1,
-                },
-            ).json()["secret"]
-            cookies = [f"{SESSION_COOKIE}={value}" for value in others]
+        unfinished = [setup.start_sign_in() for _ in range(2)]
+        for others in (["x"], ["x", "y"], unfinished):
+            secret = setup.create_ticket(target)
             response = requests.get(
                 f"{setup.url}/some/path?warpgate-ticket={secret}",
-                headers={"Cookie": "; ".join(cookies)},
+                headers=_session_cookies(others),
                 allow_redirects=False,
             )
             assert response.status_code // 100 in (2, 3), response.status_code
@@ -476,10 +524,73 @@ class TestHTTPLoopbackMode:
             for values in ([*others, new], [new, *others]):
                 response = requests.get(
                     f"{setup.url}/some/path",
-                    headers={
-                        "Cookie": "; ".join(f"{SESSION_COOKIE}={v}" for v in values)
-                    },
+                    headers=_session_cookies(values),
                     allow_redirects=False,
                 )
                 assert response.status_code == 200, response.status_code
                 assert response.json()["path"] == "/some/path"
+
+    def test_the_signed_in_session_is_used_beside_unfinished_sign_ins(self, setup):
+        name = setup.user["username"]
+        a = setup.login().cookies[SESSION_COOKIE]
+        b = setup.login().cookies[SESSION_COOKIE]
+        started = setup.start_sign_in()
+        other = setup.start_sign_in()
+        assert len({a, b, started, other}) == 4
+        for values, expected in [
+            ([started, a], name),
+            ([started, a, other], name),
+            ([started, other, a], name),
+            ([a, started, "x"], name),
+            ([started, other], None),
+            ([a, started, b], None),
+            ([started, a, b], None),
+        ]:
+            for case in (values, values[::-1]):
+                for separate in (False, True):
+                    got = _signed_in_username(setup, case, separate)
+                    assert got == expected, (values, case, separate)
+
+        # With nobody signed in, the one stored session goes on: the sign-in
+        # still waits for its one-time password.
+        for values in ([started], [started, "x"], ["x", started]):
+            response = requests.get(
+                f"{setup.url}/@warpgate/api/auth/state",
+                headers=_session_cookies(values),
+            )
+            assert response.status_code == 200, (values, response.status_code)
+            assert response.json()["state"] == "OtpNeeded", values
+
+    def test_a_ticket_link_opened_on_another_loopback_name_signs_nobody_in(
+        self, localhost_setup, echo_server_port
+    ):
+        setup = localhost_setup
+        target = setup.create_target({"url": f"http://localhost:{echo_server_port}"})
+        other = f"http://127.0.0.1:{setup.port}"
+        navigation = {
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+        }
+
+        def open_link(url, headers):
+            """Opens a new ticket's link and then the page again, as one
+            browser: the answers, redirects included, and its user."""
+            session = requests.Session()
+            secret = setup.create_ticket(target)
+            first = session.get(
+                f"{url}/some/path?warpgate-ticket={secret}", headers=headers
+            )
+            again = session.get(f"{url}/some/path", headers=headers)
+            info = session.get(f"{url}/@warpgate/api/info").json()
+            statuses = [r.status_code for r in (*first.history, first, again)]
+            return statuses, info.get("username")
+
+        # A page load is first sent on to the address without the ticket.
+        assert open_link(other, {}) == ([401, 401], None)
+        assert open_link(other, navigation) == ([303, 401, 401], None)
+
+        # On the gateway's own name such a link signs in.
+        name = setup.user["username"]
+        assert open_link(setup.url, {}) == ([200, 200], name)
+        assert open_link(setup.url, navigation) == ([303, 200, 200], name)

@@ -22,7 +22,7 @@
 //! `Domain`) and have it read as the session. Two exact pairs of one name
 //! (a shadowing attempt) leave no cookie of that name, and are logged; only
 //! [`LOOPBACK_SESSION_COOKIE_NAME`] is passed on as often as it was sent, for
-//! `LoopbackSessionCookieMiddleware` to keep the one valid session. The old
+//! `LoopbackSessionCookieMiddleware` to keep one of them at most. The old
 //! domain-wide [`SESSION_COOKIE_NAME`] cookie is never read: it is dropped
 //! and expired, so an upgrade signs every browser in once more.
 //!

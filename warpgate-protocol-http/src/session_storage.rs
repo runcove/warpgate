@@ -76,7 +76,7 @@ fn signed_in_at_of(entries: &BTreeMap<String, Value>) -> Option<OffsetDateTime> 
 
 /// Whether the stored entries are signed in: they carry a user or ticket
 /// authorization, or a target-host session's.
-fn is_signed_in(entries: &BTreeMap<String, Value>) -> bool {
+pub fn is_signed_in(entries: &BTreeMap<String, Value>) -> bool {
     entries.contains_key(crate::common::AUTH_SESSION_KEY)
         || entries.contains_key(crate::common::BOUND_AUTH_SESSION_KEY)
 }

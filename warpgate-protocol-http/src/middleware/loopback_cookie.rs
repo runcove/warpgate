@@ -12,6 +12,7 @@ use tracing::warn;
 use crate::common::{
     LOOPBACK_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, decoded_cookie_name, storage_session_id,
 };
+use crate::session_storage::is_signed_in;
 
 /// The longest a loopback session cookie is kept, whatever `cookie_max_age` says.
 pub const LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP: Duration = Duration::from_hours(12);
@@ -34,10 +35,13 @@ const MAX_LOOPBACK_SESSION_COOKIES: usize = 8;
 /// `Max-Age` of at most [`LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP`].
 ///
 /// When a request carries several cookies of this name, they are looked up in
-/// `storage`, the session middleware's own, and the one valid session is used,
-/// whatever their order. When none is valid, two different ones are, or there
-/// are more than [`MAX_LOOPBACK_SESSION_COOKIES`], the request has no session.
-/// A single cookie is passed on without a lookup.
+/// `storage`, the session middleware's own, and the one signed-in session is
+/// used, whatever their order and whatever else is stored. When none is signed
+/// in, the one stored session is used (a sign-in under way keeps its session).
+/// When two different ones are signed in, none is signed in and not exactly
+/// one is stored, or there are more than [`MAX_LOOPBACK_SESSION_COOKIES`]
+/// cookies, the request has no session. A single cookie is passed on without a
+/// lookup.
 pub struct LoopbackSessionCookieMiddleware<S> {
     max_age: Duration,
     storage: Arc<S>,
@@ -119,7 +123,7 @@ impl<S: SessionStorage, E: Endpoint> Endpoint for LoopbackSessionCookieEndpoint<
 }
 
 /// `cookies`, a translated `Cookie` header, with at most one session pair: a
-/// single one as it is, of several the one [`only_valid_session`] finds.
+/// single one as it is, of several the one [`session_to_use`] finds.
 async fn with_one_session<S: SessionStorage>(cookies: String, storage: &S) -> poem::Result<String> {
     let (sessions, others): (Vec<&str>, Vec<&str>) = cookies.split("; ").partition(|pair| {
         pair.split_once('=')
@@ -128,11 +132,11 @@ async fn with_one_session<S: SessionStorage>(cookies: String, storage: &S) -> po
     if sessions.len() <= 1 {
         return Ok(cookies);
     }
-    let session = only_valid_session(&sessions, storage).await?;
+    let session = session_to_use(&sessions, storage).await?;
     if session.is_none() {
         warn!(
             count = sessions.len(),
-            "Ignored several loopback session cookies: not exactly one valid session among them"
+            "Ignored several loopback session cookies: not exactly one signed-in session among them, nor exactly one stored session with none signed in"
         );
     }
     Ok(session
@@ -142,12 +146,14 @@ async fn with_one_session<S: SessionStorage>(cookies: String, storage: &S) -> po
         .join("; "))
 }
 
-/// The pair of `sessions` that names the one valid session among them: one
-/// the session middleware would load, read from the pair as it reads it.
-/// `None` when none or two different ones are valid, or, without a lookup,
-/// when there are more than [`MAX_LOOPBACK_SESSION_COOKIES`]. A failed lookup
-/// fails the request, as it does for a single cookie.
-async fn only_valid_session<'a, S: SessionStorage>(
+/// The pair of `sessions` that names the session to use: the one signed-in
+/// session among them ([`is_signed_in`]), or, when none is signed in, the one
+/// stored session. Each is loaded as the session middleware would load it, its
+/// id read from the pair as it reads it. `None` when two different ones are
+/// signed in, when none is and not exactly one is stored, or, without a
+/// lookup, when there are more than [`MAX_LOOPBACK_SESSION_COOKIES`]. A failed
+/// lookup fails the request, as it does for a single cookie.
+async fn session_to_use<'a, S: SessionStorage>(
     sessions: &[&'a str],
     storage: &S,
 ) -> poem::Result<Option<&'a str>> {
@@ -155,7 +161,8 @@ async fn only_valid_session<'a, S: SessionStorage>(
         return Ok(None);
     }
     let mut seen = HashSet::new();
-    let mut valid = None;
+    let mut signed_in = None;
+    let mut unfinished = Vec::new();
     for pair in sessions {
         let id = pair
             .parse::<CookieJar>()
@@ -170,12 +177,20 @@ async fn only_valid_session<'a, S: SessionStorage>(
         if seen.contains(&id) {
             continue;
         }
-        if storage.load_session(&id).await?.is_some() && valid.replace(*pair).is_some() {
-            return Ok(None);
+        if let Some(entries) = storage.load_session(&id).await? {
+            if !is_signed_in(&entries) {
+                // A signed-in one may still follow.
+                unfinished.push(*pair);
+            } else if signed_in.replace(*pair).is_some() {
+                return Ok(None);
+            }
         }
         seen.insert(id);
     }
-    Ok(valid)
+    Ok(signed_in.or(match unfinished.as_slice() {
+        [pair] => Some(*pair),
+        _ => None,
+    }))
 }
 
 /// The request's `Cookie` header as Warpgate reads it on a loopback listener:
@@ -240,13 +255,21 @@ mod tests {
     use poem::session::{MemoryStorage, ServerSession, Session};
     use poem::test::{TestClient, TestResponse};
     use poem::{Endpoint, EndpointExt, Request, Route, get, handler};
+    use uuid::Uuid;
+    use warpgate_common::UserId;
+    use warpgate_common_http::auth::SessionAuthorization;
 
     use super::{LOOPBACK_SESSION_COOKIE_MAX_AGE_CAP, LoopbackSessionCookieMiddleware};
-    use crate::common::{LOOPBACK_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, session_cookie_config};
+    use crate::common::{
+        LOOPBACK_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, SessionExt, session_cookie_config,
+    };
 
     #[handler]
     async fn login(session: &Session) -> &'static str {
-        session.set("user", "alice");
+        session.set_auth(SessionAuthorization::User {
+            user_id: UserId(Uuid::from_u128(1)),
+            username: "alice".into(),
+        });
         "ok"
     }
 
@@ -471,27 +494,77 @@ mod tests {
         use poem::{EndpointExt, IntoResponse, Response, Route, get, handler};
         use sea_orm::{DatabaseConnection, EntityTrait};
         use serde_json::Value;
-        use warpgate_common_http::auth::UnauthenticatedRequestContext;
+        use uuid::Uuid;
+        use warpgate_common::{TargetId, UserId};
+        use warpgate_common_http::auth::{SessionAuthorization, UnauthenticatedRequestContext};
         use warpgate_db_entities::HttpSession;
 
         use super::super::LoopbackSessionCookieMiddleware;
         use super::{login, only_set_cookie};
         use crate::common::{
-            HOST_SESSION_COOKIE_NAME, LOOPBACK_SESSION_COOKIE_NAME, session_cookie_config,
+            BoundSessionAuthorization, HOST_SESSION_COOKIE_NAME, LOOPBACK_SESSION_COOKIE_NAME,
+            SessionExt, session_cookie_config,
         };
         use crate::middleware::CookieGateMiddleware;
+        use crate::session::SESSION_ID_SESSION_KEY;
         use crate::session_storage::SharedSessionStorage;
-        use crate::test_db::{memory_db, services};
+        use crate::test_db::{insert_open_user_session, memory_db, services};
 
         const MAX_AGE: Duration = Duration::from_hours(1);
 
-        /// The session's user, or 401 without one.
+        /// Whose session it is: the user it is signed in as, or the name an
+        /// unfinished one carries under [`UNFINISHED_KEY`]; 401 without one.
         #[handler]
         async fn whoami(session: &Session) -> Response {
-            session.get::<String>("user").map_or_else(
-                || StatusCode::UNAUTHORIZED.into_response(),
-                IntoResponse::into_response,
-            )
+            session
+                .get_auth()
+                .map(|auth| auth.username().clone())
+                .or_else(|| session.get_bound_auth().map(|bound| bound.username))
+                .or_else(|| session.get::<String>(UNFINISHED_KEY))
+                .map_or_else(
+                    || StatusCode::UNAUTHORIZED.into_response(),
+                    IntoResponse::into_response,
+                )
+        }
+
+        const UNFINISHED_KEY: &str = "unfinished";
+
+        const ALICE: UserId = UserId(Uuid::from_u128(1));
+        const BOB: UserId = UserId(Uuid::from_u128(2));
+        const CAROL: UserId = UserId(Uuid::from_u128(3));
+
+        /// What is stored under `id`: `alice` is signed in as a user
+        /// (`expired` too), `bob` by a ticket, `carol` on a target's host;
+        /// `half` and `half2` have a user session but nobody signed in.
+        async fn stored_entries(db: &DatabaseConnection, id: &str) -> BTreeMap<String, Value> {
+            let user_id = match id {
+                "bob" => BOB,
+                "carol" => CAROL,
+                _ => ALICE,
+            };
+            let username = id.to_owned();
+            let session = Session::default();
+            session.set(
+                SESSION_ID_SESSION_KEY,
+                insert_open_user_session(db, user_id).await,
+            );
+            match id {
+                "half" | "half2" => session.set(UNFINISHED_KEY, id),
+                "bob" => session.set_auth(SessionAuthorization::Ticket {
+                    user_id,
+                    username,
+                    target_id: TargetId(Uuid::from_u128(4)),
+                    ticket_id: Some(Uuid::from_u128(5)),
+                }),
+                "carol" => session.set_bound_auth(BoundSessionAuthorization {
+                    user_id,
+                    username,
+                    target_id: TargetId(Uuid::from_u128(4)),
+                    hostname: "app.example.com".into(),
+                }),
+                _ => session.set_auth(SessionAuthorization::User { user_id, username }),
+            }
+            session.entries()
         }
 
         /// The shared storage, noting each id looked up through it.
@@ -533,16 +606,19 @@ mod tests {
 
         impl Stack {
             /// The session wiring of `lib.rs`, the cookie gate included, over
-            /// a database with the sessions `alice` and `bob`, and `expired`.
+            /// a database with the sessions [`stored_entries`] describes.
             async fn new(plain_http: bool) -> Self {
                 let db = memory_db().await;
                 let storage = SharedSessionStorage::new(db.clone());
                 for (id, expires) in [
                     ("alice", MAX_AGE),
                     ("bob", MAX_AGE),
+                    ("carol", MAX_AGE),
+                    ("half", MAX_AGE),
+                    ("half2", MAX_AGE),
                     ("expired", Duration::ZERO),
                 ] {
-                    let entries = BTreeMap::from([("user".to_owned(), Value::from(id))]);
+                    let entries = stored_entries(&db, id).await;
                     storage
                         .update_session(id, &entries, Some(expires))
                         .await
@@ -680,6 +756,84 @@ mod tests {
             }
         }
 
+        /// The user of a request with these values, the same in both orders.
+        async fn user_in_both_orders(stack: &Stack, values: &[&str]) -> Option<String> {
+            let user = stack.user_of(values).await;
+            let reversed: Vec<&str> = values.iter().rev().copied().collect();
+            assert_eq!(stack.user_of(&reversed).await, user, "{values:?}");
+            user
+        }
+
+        /// Signed in as a user, by a ticket or on a target's host: each is
+        /// used beside sessions nobody is signed in to, however many.
+        #[tokio::test]
+        async fn unit_loopback_the_signed_in_session_is_used_beside_unfinished_ones() {
+            let stack = Stack::new(true).await;
+            for signed_in in ["alice", "bob", "carol"] {
+                for values in [
+                    &[signed_in, "half"][..],
+                    &[signed_in, "half", "x"],
+                    &["half", signed_in, "x"],
+                    &[signed_in, "half", "half2"],
+                    &["half", signed_in, "half2"],
+                ] {
+                    assert_eq!(
+                        user_in_both_orders(&stack, values).await.as_deref(),
+                        Some(signed_in),
+                        "{values:?}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_two_different_signed_in_sessions_are_refused() {
+            let stack = Stack::new(true).await;
+            for values in [
+                &["alice", "bob"][..],
+                &["alice", "carol"],
+                &["bob", "carol"],
+                &["alice", "half", "bob"],
+                &["half", "alice", "bob"],
+            ] {
+                assert_eq!(
+                    user_in_both_orders(&stack, values).await,
+                    None,
+                    "{values:?}"
+                );
+            }
+        }
+
+        /// With nobody signed in, the one stored session is used, so a
+        /// sign-in under way goes on in it.
+        #[tokio::test]
+        async fn unit_loopback_one_unfinished_session_is_used_when_none_is_signed_in() {
+            let stack = Stack::new(true).await;
+            for values in [
+                &["half", "x"][..],
+                &["half", "half"],
+                &["half", "expired", "x"],
+            ] {
+                assert_eq!(
+                    user_in_both_orders(&stack, values).await.as_deref(),
+                    Some("half"),
+                    "{values:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn unit_loopback_two_unfinished_sessions_are_refused() {
+            let stack = Stack::new(true).await;
+            for values in [&["half", "half2"][..], &["half", "x", "half2"]] {
+                assert_eq!(
+                    user_in_both_orders(&stack, values).await,
+                    None,
+                    "{values:?}"
+                );
+            }
+        }
+
         #[tokio::test]
         async fn unit_loopback_eight_session_cookies_are_looked_up_and_nine_are_not() {
             let stack = Stack::new(true).await;
@@ -742,19 +896,22 @@ mod tests {
         async fn unit_loopback_choosing_a_session_changes_no_stored_session() {
             let stack = Stack::new(true).await;
             let before = stack.rows().await;
-            assert_eq!(before.len(), 3);
+            assert_eq!(before.len(), 6);
             assert!(stack.user_of(&["x", "alice"]).await.is_some());
             assert!(stack.user_of(&["bob", "alice"]).await.is_none());
             assert!(stack.user_of(&["x", "expired"]).await.is_none());
+            assert!(stack.user_of(&["half", "alice"]).await.is_some());
+            assert!(stack.user_of(&["half", "half2"]).await.is_none());
             assert_eq!(stack.rows().await, before);
         }
 
-        /// A sign-in beside cookies that name no session starts a session of
-        /// its own, and the next request, with all of them, has it.
+        /// A sign-in beside cookies that give the request no session starts a
+        /// session of its own, and the next request, with all of them in any
+        /// order, has it.
         #[tokio::test]
         async fn unit_loopback_a_sign_in_beside_other_session_cookies_holds() {
             let stack = Stack::new(true).await;
-            for others in [&["x"][..], &["x", "y"]] {
+            for others in [&["x"][..], &["x", "y"], &["half", "half2"]] {
                 let resp = stack
                     .cli
                     .get("/login")
@@ -775,7 +932,9 @@ mod tests {
                         .is_some()
                 );
 
-                let after: Vec<&str> = others.iter().copied().chain([new.value()]).collect();
+                let mut after: Vec<&str> = others.iter().copied().chain([new.value()]).collect();
+                assert_eq!(stack.user_of(&after).await.as_deref(), Some("alice"));
+                after.reverse();
                 assert_eq!(stack.user_of(&after).await.as_deref(), Some("alice"));
             }
         }
