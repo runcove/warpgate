@@ -22,9 +22,9 @@ use super::storage::{RecordingSink, RemoteUpload};
 use super::*;
 
 /// A recording made of two files, like a terminal recording's data + index.
-struct TwoFiles {
-    data: RawRecordingWriter,
-    index: RawRecordingWriter,
+pub(super) struct TwoFiles {
+    pub(super) data: RawRecordingWriter,
+    pub(super) index: RawRecordingWriter,
 }
 
 impl Recorder for TwoFiles {
@@ -42,7 +42,7 @@ impl Recorder for TwoFiles {
 
 /// Just enough of the S3 multipart API, with a failure knob per call.
 #[derive(Default)]
-struct FakeS3 {
+pub(super) struct FakeS3 {
     fail_create: Option<&'static str>,
     fail_part: Option<(&'static str, u32)>,
     fail_complete: Option<&'static str>,
@@ -149,17 +149,17 @@ impl FakeS3 {
 
 const NODE_ID: NodeId = NodeId(Uuid::from_u128(1));
 
-struct Harness {
+pub(super) struct Harness {
     db: DatabaseConnection,
-    recordings: SessionRecordings,
-    root: PathBuf,
-    session_id: TargetSessionId,
+    pub(super) recordings: SessionRecordings,
+    pub(super) root: PathBuf,
+    pub(super) session_id: TargetSessionId,
     s3: Arc<std::sync::Mutex<FakeS3>>,
     s3_config: Option<S3StorageConfig>,
 }
 
 impl Harness {
-    async fn new(s3: Option<FakeS3>) -> Self {
+    pub(super) async fn new(s3: Option<FakeS3>) -> Self {
         Self::with_securing(s3, false, false).await
     }
 
@@ -243,7 +243,7 @@ impl Harness {
         }
     }
 
-    async fn wait_for_writers(&self, remaining: usize) {
+    pub(super) async fn wait_for_writers(&self, remaining: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while self.recordings.shutdown_tracker.len() != remaining {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -261,7 +261,7 @@ impl Harness {
             .unwrap()
     }
 
-    async fn ended(&self) -> Option<OffsetDateTime> {
+    pub(super) async fn ended(&self) -> Option<OffsetDateTime> {
         self.recording().await.ended
     }
 
@@ -317,6 +317,14 @@ async fn serve(s3: Arc<std::sync::Mutex<FakeS3>>) -> std::net::SocketAddr {
     });
     tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(app));
     address
+}
+
+/// Fails a wait for a writer that never answers, which would block the whole suite.
+/// The limit leaves room for a loaded machine.
+pub(super) async fn in_time<T>(wait: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .unwrap()
 }
 
 fn exists(path: &Path) -> bool {
@@ -522,8 +530,8 @@ async fn a_failed_local_write_does_not_end() {
     .await
     .unwrap();
     let written = b"first\n".len() + b"second\n".len();
-    writer.write(b"first\n").await.unwrap();
-    writer.write(b"second\n").await.unwrap();
+    in_time(writer.write(b"first\n")).await.unwrap();
+    in_time(writer.write(b"second\n")).await.unwrap();
     drop(writer);
     h.wait_for_writers(0).await;
 
@@ -1553,9 +1561,8 @@ async fn harness_requiring(required: bool) -> Harness {
 /// Writes to `recorder` until a write fails, as a session would keep doing.
 async fn write_until_failure(recorder: &TerminalRecorder) -> Error {
     for _ in 0..1000 {
-        if let Err(error) = recorder
-            .write(TerminalRecordingStreamId::Output, b"output")
-            .await
+        if let Err(error) =
+            in_time(recorder.write(TerminalRecordingStreamId::Output, b"output")).await
         {
             return error;
         }
@@ -1593,8 +1600,7 @@ async fn a_recording_failing_mid_session_is_reported_once_and_counted() {
         for _ in 0..3 {
             assert_eq!(recorder.write_failed(&error), required);
             assert!(
-                recorder
-                    .write(TerminalRecordingStreamId::Input, b"more")
+                in_time(recorder.write(TerminalRecordingStreamId::Input, b"more"))
                     .await
                     .is_err()
             );
@@ -1636,7 +1642,7 @@ async fn a_header_that_cannot_be_written_is_reported_with_its_real_cause() {
             .unwrap()
             .unwrap();
         assert!(test_support::fail_open_recording_files(&h.root) >= 2);
-        let error = recorder.write_header().await.unwrap_err();
+        let error = in_time(recorder.write_header()).await.unwrap_err();
         assert!(matches!(error, Error::Closed), "{error}");
         assert!(recorder.write_failed(&error));
         let lines = failed_recording_lines(&h.session_id);
@@ -1756,10 +1762,7 @@ async fn a_failed_s3_push_is_reported_and_follows_the_setting() {
         // a required recording refuses writes from then on, any other takes them all.
         let chunk = vec![b'x'; 64 * 1024];
         for _ in 0..96 {
-            match recorder
-                .write(TerminalRecordingStreamId::Output, &chunk)
-                .await
-            {
+            match in_time(recorder.write(TerminalRecordingStreamId::Output, &chunk)).await {
                 Ok(()) => (),
                 Err(Error::Closed) if required => break,
                 Err(error) => panic!("required={required}: {error}"),
@@ -1813,7 +1816,7 @@ impl crate::ScreenRoom for RoomFor {
 }
 
 /// The items in `file` of the harness's one recording.
-async fn recorded(h: &Harness, file: RecordingFile) -> Vec<serde_json::Value> {
+pub(super) async fn recorded(h: &Harness, file: RecordingFile) -> Vec<serde_json::Value> {
     let recording = h.recording().await;
     let path = h
         .root

@@ -249,8 +249,12 @@ impl RawRecordingWriter {
                     }
                 }
 
-                // Drain receiver in case writer was shut down
-                while let Ok(item) = receiver.try_recv() {
+                // Closed first when the writer was shut down: a later write then
+                // fails instead of being accepted and lost. What was accepted is
+                // still written, also from a sender that has its place in the
+                // queue but has not filled it yet, which only `recv` waits for.
+                receiver.close();
+                while let Some(item) = receiver.recv().await {
                     write_queued(&mut sink, item, &task_reporter).await?;
                 }
                 Ok::<(), anyhow::Error>(())
@@ -262,9 +266,10 @@ impl RawRecordingWriter {
                 task_reporter.sink_failed(&format_args!("{error:#}"));
                 // Every later write then fails at once instead of filling the
                 // queue and blocking its session while the sink finalizes, and a
-                // waiting flush is answered (as failed) now.
+                // waiting flush is answered (as failed) now, also one whose sender
+                // has its place in the queue but has not filled it yet.
                 receiver.close();
-                while receiver.try_recv().is_ok() {}
+                while receiver.recv().await.is_some() {}
             });
 
             // Crashed writer leaves the recording scratch as-is
@@ -544,6 +549,97 @@ mod tests {
         assert!(next.as_mut().now_or_never().is_none());
         drop(receiver);
         assert!(matches!(next.await, Err(Error::Closed)));
+    }
+
+    /// Who waits for a place in the queue learns at once that it has closed, and who
+    /// waits for room as soon as the items before it are taken out.
+    #[tokio::test]
+    async fn a_queue_emptied_after_its_close_keeps_no_one_waiting() {
+        let (queue, mut receiver) = Queue::new();
+        queue.push(item(LIMIT - 1)).await.unwrap();
+        while queue
+            .sender
+            .try_send(Queued::Flush(oneshot::channel().0))
+            .is_ok()
+        {}
+        let mut for_place = Box::pin(queue.push(item(1)));
+        assert!(for_place.as_mut().now_or_never().is_none());
+        let mut for_room = Box::pin(queue.push(item(LIMIT)));
+        assert!(for_room.as_mut().now_or_never().is_none());
+
+        receiver.close();
+        assert!(matches!(for_place.await, Err(Error::Closed)));
+        assert!(for_room.as_mut().now_or_never().is_none());
+        while receiver.recv().await.is_some() {}
+        assert!(matches!(for_room.await, Err(Error::Closed)));
+        assert_eq!(queue.room.available_permits(), LIMIT);
+    }
+
+    /// A sender takes its place in the queue and then fills it, and the queue can close
+    /// in between. These tests hold such a place over the close.
+    #[cfg(feature = "sqlite")]
+    mod a_place_held_over_the_close {
+        use super::super::super::RecordingFile;
+        use super::super::super::tests::{Harness, TwoFiles, in_time, recorded};
+        use super::*;
+
+        async fn start(h: &Harness) -> TwoFiles {
+            let recording = h.recordings.start(&h.session_id, ()).await;
+            recording.unwrap().unwrap()
+        }
+
+        /// Gives a writer that does not wait for the held place the time to end.
+        async fn let_the_writer_go_on() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        /// A flush put there after the writer has failed is answered, as failed. The
+        /// session waiting for it holds the writer, so nothing else would end its wait.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_flush_is_answered_when_the_writer_fails() {
+            let h = Harness::new(None).await;
+            let TwoFiles { data, index } = start(&h).await;
+            let sender = &data.queue.sender;
+            let place = sender.clone().reserve_owned().await.unwrap();
+            assert!(super::super::super::test_support::fail_open_recording_files(&h.root) >= 2);
+            data.write(b"1\n").await.unwrap();
+            in_time(sender.closed()).await;
+            let_the_writer_go_on().await;
+
+            let (ack, acked) = oneshot::channel();
+            place.send(Queued::Flush(ack));
+            assert!(in_time(acked).await.is_err());
+            assert_eq!(h.recordings.failed_recordings(), 1);
+            drop(index);
+            h.wait_for_writers(0).await;
+        }
+
+        /// An item put there after the shutdown has begun is written before the
+        /// recording ends; a write that comes later is refused.
+        #[tokio::test]
+        async fn an_item_is_written_when_the_writer_is_shut_down() {
+            let h = Harness::new(None).await;
+            let recording = start(&h).await;
+            let data = &recording.data;
+            data.write(b"1\n").await.unwrap();
+            let line = Bytes::from_static(b"2\n");
+            let room = data.queue.room.clone();
+            let room = room.acquire_many_owned(queue_room(&line)).await.unwrap();
+            let sender = &data.queue.sender;
+            let place = sender.clone().reserve_owned().await.unwrap();
+            h.recordings.shutdown.cancel();
+            in_time(sender.closed()).await;
+            let_the_writer_go_on().await;
+
+            let refused = in_time(data.write(b"3\n")).await;
+            assert!(matches!(refused, Err(Error::Closed)));
+            place.send(Queued::Data(line, room));
+            h.wait_for_writers(0).await;
+            assert_eq!(recorded(&h, RecordingFile::NDJsonData).await, [1, 2]);
+            assert!(h.ended().await.is_some());
+            assert_eq!(h.recordings.failed_recordings(), 0);
+        }
     }
 
     fn send_live(live: &LiveSender, lengths: &[usize]) {
