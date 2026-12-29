@@ -6,7 +6,7 @@ use poem::web::websocket::WebSocket;
 use poem::{Endpoint, EndpointExt, FromRequest, IntoResponse, Request, Response};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use url::Url;
 use uuid::Uuid;
 use warpgate_admin::api::cluster_proxy::{Owner, forward_websocket};
@@ -23,9 +23,9 @@ use warpgate_core::{
     ConfigProvider, Services, SessionsFilter, TargetAuthorization, authorize_for_target,
 };
 use warpgate_db_entities as entities;
-use warpgate_sso::{SsoClient, SsoError, SsoProviderConfig};
+use warpgate_sso::{SsoClient, SsoError, SsoProviderConfig, WarpgateIdToken};
 
-use crate::common::{LoginProvider, SessionExt, SsoLoginState};
+use crate::common::{LoginProvider, SessionExt};
 use crate::session::SessionStore;
 
 pub fn emit_unknown_authentication_failed_event(
@@ -119,23 +119,25 @@ pub enum ProviderSignOut {
     UnknownProvider,
 }
 
-/// Works out where `login`'s sign-in at the provider is ended. An address in
+/// Works out where a sign-in at the provider `name` is ended. An address in
 /// the settings (`sign_out_url`) wins and is given exactly as written, with
 /// nothing about the user or the login added. One from the provider's metadata
-/// carries the login's ID token and `return_url`, as OpenID Connect
-/// RP-Initiated Logout has it, so it goes nowhere but to the browser.
+/// carries `return_url` and the login's ID token, as OpenID Connect
+/// RP-Initiated Logout has it, so it goes nowhere but to the browser. Without
+/// a `token`, when it is no longer known, the provider asks the user instead.
 ///
 /// Asks the provider over the network when its metadata is not cached. End the
 /// Warpgate login first: a provider that cannot be reached must not keep it.
 pub async fn provider_sign_out(
     services: &Services,
-    login: SsoLoginState,
+    name: &str,
+    token: Option<&WarpgateIdToken>,
     return_url: Url,
 ) -> Result<ProviderSignOut, WarpgateError> {
     // The configuration lock is not held across the provider's network calls.
     let provider = {
         let config = services.config.lock().await;
-        let Some(provider) = provider_of(&login.provider, &config) else {
+        let Some(provider) = provider_of(name, &config) else {
             return Ok(ProviderSignOut::UnknownProvider);
         };
         if let Some(address) = &provider.sign_out_url {
@@ -149,7 +151,7 @@ pub async fn provider_sign_out(
             .service_crypto_level(PostQuantumService::Sso)
             .await?,
     )?;
-    match client.logout(login.token, return_url).await {
+    match client.logout(token, return_url).await {
         Ok(address) => Ok(ProviderSignOut::Address(address.into())),
         Err(SsoError::LogoutNotSupported) => Ok(ProviderSignOut::NoAddress),
         Err(error) => Err(error.into()),
@@ -381,7 +383,7 @@ mod logout_tests {
     use warpgate_sso::WarpgateIdToken;
 
     use super::*;
-    use crate::common::{SESSION_COOKIE_NAME, session_cookie_config};
+    use crate::common::{SESSION_COOKIE_NAME, SsoLoginState, session_cookie_config};
     use crate::session_storage::SharedSessionStorage;
     use crate::test_db::{file_db, hold_write_lock, memory_db, services};
 

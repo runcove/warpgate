@@ -1308,7 +1308,7 @@ the sign-in at the SSO provider too. It takes an ordinary form post:
 | Field | Values | |
 |---|---|---|
 | `scope` | `all` (default), `gateway` | `gateway` leaves the sign-in at the provider alone |
-| `target` | a target's name | on the control plane only: return to that target's return page |
+| `target` | a target's name | on the control plane only: return to that target's return path, on the gateway's own host |
 
 It answers `303` with a `Location`, never with the address in a body:
 
@@ -1320,6 +1320,12 @@ It answers `303` with a `Location`, never with the address in a body:
 - to the return page with `?ended=none` when this call ended nothing: the
   browser was not signed in on this host. A sign-in may still be open on the
   gateway's own host, such as a newer one that this host has not taken over.
+
+A second press within 30 seconds, as in a double click, leads to the provider's
+sign-out once more, because browsers follow only the last answer. Then the
+gateway no longer has the ID token, so a provider that names its own address asks
+the user to confirm. For those seconds the browser keeps its session cookie, which
+opens nothing any more, and this node keeps a hash of it and the provider's name.
 
 It answers `403` and ends nothing when the `Origin` header is missing, `null` or
 any origin but the address's own, when the request is authorized by a ticket or

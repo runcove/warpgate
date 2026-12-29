@@ -252,6 +252,31 @@ class TestHTTPSignOut:
         setup.assert_signed_out(browser, setup.app_url, setup.plain_url)
         _assert_closes(ws)
 
+    def test_a_second_press_goes_on_to_the_provider_too(self, setup):
+        """As in a double click: the browser follows the second answer only."""
+        browser = setup.signed_in(setup.app_url)
+        cookie = _cookie(browser, SESSION_COOKIE, setup.app_url)
+
+        setup.sign_out(browser, setup.app_url, setup.app_url)
+        assert _cookie(browser, SESSION_COOKIE, setup.app_url) == cookie
+        setup.assert_signed_out(browser, setup.app_url)
+        response = setup.sign_out(browser, setup.app_url, setup.app_url)
+
+        assert response.status_code == 303, response.text
+        address, _, query = response.headers["location"].partition("?")
+        assert address == setup.idp.sign_out_url
+        query = parse_qs(query)
+        assert query["post_logout_redirect_uri"] == [f"{setup.app_url}{RETURN_PATH}"]
+        assert query["client_id"] == [CLIENT_ID]
+        # The ID token went with the login, so the provider asks the user.
+        assert "id_token_hint" not in query
+
+        # A browser without that cookie is told that nothing ended.
+        other = setup.sign_out(_browser(), setup.app_url, setup.app_url)
+        assert (
+            other.headers["location"] == f"{setup.app_url}{RETURN_PATH}?ended=none"
+        )
+
     def test_scope_gateway_leaves_the_provider_alone(self, setup):
         browser = setup.signed_in(setup.app_url)
 

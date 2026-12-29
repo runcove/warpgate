@@ -14,6 +14,7 @@ mod not_answering_page;
 mod path_matcher;
 pub mod proxy;
 mod public_target;
+mod second_press;
 mod session;
 mod session_handle;
 mod session_storage;
@@ -419,7 +420,8 @@ impl ProtocolServer for HTTPProtocolServer {
             .with(ServerSession::new(
                 crate::common::session_cookie_config().max_age(session_cookie_max_age),
                 session_storage.clone(),
-            ))
+            ));
+        let app = second_press::keep_cookie_for_second_press(app)
             .boxed()
             .with_if(
                 plain_http,

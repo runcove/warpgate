@@ -26,6 +26,7 @@ use crate::common::{
     BoundSessionAuthorization, LoginProvider, SESSION_COOKIE_NAME, session_cookie_config,
 };
 use crate::middleware::{ManagementScopeMiddleware, OriginCheckMiddleware};
+use crate::second_press::keep_cookie_for_second_press;
 use crate::session::SESSION_ID_SESSION_KEY;
 use crate::session_storage::SharedSessionStorage;
 use crate::test_db::{
@@ -151,6 +152,7 @@ async fn world_over(db: DatabaseConnection) -> World<impl Endpoint> {
         config.store.http.external_port = Some(443);
     }
     let ctx = UnauthenticatedRequestContext::new(services.clone()).await;
+    let session_store = SessionStore::new();
     let app = Route::new()
         .at("/seed", get(seed))
         .nest(
@@ -171,12 +173,13 @@ async fn world_over(db: DatabaseConnection) -> World<impl Endpoint> {
                 .with(OriginCheckMiddleware)
                 .with(ManagementScopeMiddleware),
         )
-        .data(SessionStore::new())
+        .data(session_store.clone())
         .data(ctx)
         .with(ServerSession::new(
             session_cookie_config(),
             SharedSessionStorage::new(db.clone()),
         ));
+    let app = keep_cookie_for_second_press(app).data(session_store);
     World {
         app: Arc::new(app),
         db,
@@ -1037,4 +1040,136 @@ async fn the_settings_apply_when_the_control_planes_session_is_gone() {
         let on_target = browser_session_stored(&world.db, &login.on_target).await;
         assert_eq!((open, on_target), (!ends, !ends), "{form}");
     }
+}
+
+/// The session cookie a response sets: its value and how long it is kept.
+fn session_cookie(resp: &TestResponse) -> Option<(String, Option<i64>)> {
+    resp.0
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| cookie::Cookie::parse(value.to_str().ok()?).ok())
+        .find(|cookie| cookie.name() == SESSION_COOKIE_NAME)
+        .map(|cookie| {
+            (
+                format!("{}={}", cookie.name(), cookie.value()),
+                cookie.max_age().map(|age| age.whole_seconds()),
+            )
+        })
+}
+
+/// A double click: the browser follows the second answer only, so that one
+/// leads to the provider too. It carries no ID token, which is gone.
+#[tokio::test]
+async fn a_second_press_leads_to_the_provider_again() {
+    let world = world().await;
+    let issuer = stand_in_idp(true).await;
+    for (settings, fixed) in [
+        (serde_json::json!({"sign_out_url": FIXED}), true),
+        (serde_json::json!({}), false),
+    ] {
+        world.configure(provider(&issuer, settings)).await;
+        for (host, page) in [
+            (MAIN, "https://warp.example.com/"),
+            (TRUSTED, "https://app.example.com:3000/signed-out"),
+        ] {
+            let login = world.sign_in(Some("idp")).await;
+            let cookie = if host == MAIN {
+                &login.control_plane
+            } else {
+                &login.on_target
+            };
+            let first = world.sign_out(host, cookie, "").await;
+            assert!(world.has_ended(&login).await);
+            assert_eq!(session_cookie(&first), Some((cookie.clone(), Some(30))));
+
+            let second = location(&world.sign_out(host, cookie, "").await);
+            if fixed {
+                assert_eq!(second, FIXED, "{host}");
+            } else {
+                let second = Url::parse(&second).unwrap();
+                assert!(second.as_str().starts_with(&format!("{issuer}/end?")));
+                let params: std::collections::HashMap<_, _> =
+                    second.query_pairs().into_owned().collect();
+                assert_eq!(params["post_logout_redirect_uri"], page);
+                assert_eq!(params["client_id"], "client");
+                assert!(!params.contains_key("id_token_hint"));
+            }
+            // The kept cookie opens nothing.
+            let info = world
+                .send(
+                    Method::POST,
+                    "/@warpgate/api/sso/logout",
+                    MAIN,
+                    Some(&format!("https://{MAIN}")),
+                    Some(cookie),
+                    "",
+                )
+                .await;
+            assert_ne!(info.0.status(), StatusCode::OK);
+        }
+    }
+}
+
+/// Only the browser that signed out, from its own page, and only where the
+/// first press led to the provider.
+#[tokio::test]
+async fn a_second_press_is_led_on_for_the_same_cookie_only() {
+    let world = world().await;
+    let issuer = stand_in_idp(true).await;
+    world
+        .configure(provider(
+            &issuer,
+            serde_json::json!({"sign_out_url": FIXED}),
+        ))
+        .await;
+    let origin = format!("https://{MAIN}");
+    let nothing = "https://warp.example.com/?ended=none";
+
+    let login = world.sign_in(Some("idp")).await;
+    world.sign_out(MAIN, &login.control_plane, "").await;
+    let other = format!("{SESSION_COOKIE_NAME}=another-value");
+    for cookie in [None, Some(other.as_str())] {
+        let resp = world.post(MAIN, Some(&origin), cookie, "").await;
+        assert_eq!(location(&resp), nothing);
+    }
+    let foreign = world
+        .post(
+            MAIN,
+            Some("https://evil.example.org"),
+            Some(&login.control_plane),
+            "",
+        )
+        .await;
+    assert_eq!(foreign.0.status(), StatusCode::FORBIDDEN);
+    let resp = world
+        .sign_out(MAIN, &login.control_plane, "scope=gateway")
+        .await;
+    assert_eq!(location(&resp), nothing);
+
+    // Nothing is held, and the cookie goes at once, when the first press left
+    // the provider's sign-in alone or there was none.
+    for (provider, form) in [(Some("idp"), "scope=gateway"), (None, "")] {
+        let login = world.sign_in(provider).await;
+        let first = world.sign_out(MAIN, &login.control_plane, form).await;
+        let (_, kept_for) = session_cookie(&first).expect("the cookie's removal");
+        assert_eq!(kept_for, Some(0), "{form}");
+        let resp = world.sign_out(MAIN, &login.control_plane, "").await;
+        assert_eq!(location(&resp), nothing, "{form}");
+    }
+}
+
+/// The provider went away between the two presses.
+#[tokio::test]
+async fn a_second_press_says_when_the_provider_cannot_be_asked() {
+    let world = world().await;
+    let issuer = stand_in_idp(true).await;
+    world
+        .configure(provider(&issuer, serde_json::json!({})))
+        .await;
+    let login = world.sign_in(Some("idp")).await;
+    world.sign_out(MAIN, &login.control_plane, "").await;
+    world.services.config.lock().await.store.sso_providers = vec![];
+    let resp = world.sign_out(MAIN, &login.control_plane, "").await;
+    assert_eq!(location(&resp), "https://warp.example.com/?provider=kept");
 }
