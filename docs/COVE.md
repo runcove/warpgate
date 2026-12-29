@@ -615,7 +615,7 @@ existing target that none of their roles gives them:
 
 | Field | Value |
 |---|---|
-| `session_id` | the user session; absent for a request made with an API token |
+| `session_id` | the user session; absent for an HTTP request made with an API token, and for a Kubernetes request, whose session ends with the refusal (unless it joins one opened on another node) |
 | `client_ip` | the client's address; absent when it is not known |
 | `user_id`, `username` | who asked |
 | `target_id`, `target_name` | the target |
@@ -628,15 +628,16 @@ existing target that none of their roles gives them:
   within 10 minutes of it are only counted. If there were any, one more entry is
   written when the 10 minutes are over, with the number counted since the first
   as `attempts`, and the session and client address of the latest. The sum of
-  `attempts` is the number of refusals. The counts are in memory, so a restart
-  may lose one that is not yet written. A node counts at most 10,000 at a time;
-  past that each refusal is written at once with `attempts` 1.
+  `attempts` is the number of refusals; parallel requests of one `kubectl`
+  command that wait for the same check count as one. The counts are in memory,
+  so a restart may lose one that is not yet written. A node counts at most
+  10,000 at a time; past that each refusal is written at once with `attempts` 1.
 - A name or id that matches no target writes no entry, and neither does a
   visitor who is not signed in. What the client is told is the same as before
   this entry existed.
 - A ticket is for one target, so a ticket session writes none. Nor does asking
-  for a ticket to a target the user may not use, or a web target asked for on
-  a host that does not serve it.
+  for a ticket to a target the user may not use, or a target asked for over
+  HTTP on a host that does not serve it, such as an SSH target.
 
 **`actor_user_id`** is the id of the user who made a change, in every entry
 about a change to users, credentials, roles, admin roles, tickets, a user's

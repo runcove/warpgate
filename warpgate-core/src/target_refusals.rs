@@ -36,7 +36,8 @@ const NOT_AUTHORIZED: &str = "not authorized";
 
 /// Where a request for a target came from.
 pub struct RequestOrigin {
-    /// `None` for a request made with an API token
+    /// `None` for an HTTP request made with an API token, and for a Kubernetes
+    /// request that would have opened a session
     pub session_id: Option<UserSessionId>,
     pub client_ip: Option<String>,
 }

@@ -648,7 +648,8 @@ async fn join_admitted(
         let resolved = match identity {
             KubernetesIdentity::User { user, .. } => {
                 let session_id = handle.lock().await.user_session_id();
-                authorize_kubernetes_join(&user, target, session_id, services).await?
+                authorize_kubernetes_join(&user, target, session_id, key.ip.clone(), services)
+                    .await?
             }
             KubernetesIdentity::Ticket(ticket) => ticket.join().narrow()?,
         };

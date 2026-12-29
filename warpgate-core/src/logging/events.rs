@@ -350,7 +350,8 @@ pub enum AuditEvent {
     /// for a name that matches no target. See [`crate::target_refusals`] for
     /// how often it is logged.
     TargetAccessRefused {
-        /// `None` for a request made with an API token
+        /// `None` for an HTTP request made with an API token, and for a
+        /// Kubernetes request that would have opened a session
         session_id: Option<Uuid>,
         client_ip: Option<String>,
         user_id: UserId,

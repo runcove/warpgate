@@ -211,7 +211,9 @@ pub async fn authorize_kubernetes_target(
     let identity =
         authorize_kubernetes_identity(services, user, client_ip, &target.name, session_id).await?;
     let origin = RequestOrigin {
-        session_id: Some(session_id),
+        // Not named: the session is only provisional here, and mostly deleted
+        // again once the target is refused.
+        session_id: None,
         client_ip: client_ip.map(|ip| ip.to_string()),
     };
     authorize_k8s_target(services, target, &identity, origin).await
@@ -223,12 +225,13 @@ pub async fn authorize_kubernetes_join(
     user: &User,
     target: Target,
     session_id: UserSessionId,
+    client_ip: Option<String>,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
     let identity = AuthorizedIdentity::for_authenticated_session(user.into(), crate::PROTOCOL_NAME);
     let origin = RequestOrigin {
         session_id: Some(session_id),
-        client_ip: None,
+        client_ip,
     };
     authorize_k8s_target(services, target, &identity, origin).await
 }
