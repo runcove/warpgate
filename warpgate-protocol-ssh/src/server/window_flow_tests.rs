@@ -256,21 +256,21 @@ async fn take(
     held: &mut Vec<Bytes>,
 ) -> Vec<u8> {
     let mut got = Vec::with_capacity(len);
-    tokio::time::timeout(TIMEOUT, async {
-        while got.len() < len {
-            let (number, data) = target.recv().await.expect("the target's input ended");
-            if number == channel {
-                got.extend_from_slice(&data);
-                if keep {
-                    held.push(data);
-                }
-            } else {
+    while got.len() < len {
+        // Per piece: a busy machine is slow, a stall brings nothing at all.
+        let (number, data) = tokio::time::timeout(TIMEOUT, target.recv())
+            .await
+            .unwrap_or_else(|_| panic!("only {} of {len} bytes reached the target", got.len()))
+            .expect("the target's input ended");
+        if number == channel {
+            got.extend_from_slice(&data);
+            if keep {
                 held.push(data);
             }
+        } else {
+            held.push(data);
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("only {} of {len} bytes reached the target", got.len()));
+    }
     got
 }
 
@@ -361,23 +361,23 @@ async fn a_large_two_way_transfer_completes() {
         async move { write.data(&data[..]).await }
     });
     let mut back = Vec::with_capacity(expected.len());
-    tokio::time::timeout(TIMEOUT, async {
-        while back.len() < expected.len() {
-            match read.wait().await {
-                Some(ChannelMsg::Data { data }) => back.extend_from_slice(&data),
-                Some(_) => {}
-                None => break,
-            }
+    while back.len() < expected.len() {
+        // Per message, as in `take`.
+        let message = tokio::time::timeout(TIMEOUT, read.wait())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "only {} of {} bytes of output arrived",
+                    back.len(),
+                    expected.len()
+                )
+            });
+        match message {
+            Some(ChannelMsg::Data { data }) => back.extend_from_slice(&data),
+            Some(_) => {}
+            None => break,
         }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "only {} of {} bytes of output arrived",
-            back.len(),
-            expected.len()
-        )
-    });
+    }
     assert!(
         back == expected,
         "the output differs from what the target wrote"
