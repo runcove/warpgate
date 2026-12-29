@@ -1114,6 +1114,9 @@ headers and body at every step, signed out or signed in, with
   liveness route `/api/health` and the assets included. Probes use the
   control-plane host, an IP address or a bare name, where the liveness route
   answers as ever.
+- **The sign-out of the whole sign-in** (`POST /api/auth/sign-out`, see
+  "Signing out everywhere") is a 404 on an unknown name, and on a private app's
+  host without a session for it, whatever the app's options.
 - **On a private app's host, without a session for it**, the assets are a 404
   too, and a sign-out answers 201 and ends nothing. With a session both work
   as described in "What a target's page can do on its own host". No page
@@ -1252,6 +1255,8 @@ browser's session there. Through that session the page can:
 - Sign that host's browser session out (`POST /@warpgate/api/auth/logout`).
   That ends the session on this host only; the control-plane sign-in and the
   sessions on other target hosts go on.
+- Sign the user out as a whole, only on a target with `sign_out_return` set
+  (see "Signing out everywhere").
 - Send the browser to the handoff's begin route
   (`/@warpgate/handoff/begin?next=<path>`), which starts a sign-in (see
   "Starting a sign-in from a target's host").
@@ -1269,21 +1274,114 @@ Every other route under `/@warpgate` and `/_warpgate` on that host answers
 not on another target's host. The target never receives a Warpgate cookie,
 and a cookie it sets under a Warpgate cookie name never reaches the browser.
 
-A target-host session never ends the control-plane sign-in it was handed off
-from. Signing out, a sign-in started on that host (as the same user or
-another, which gets a sign-in of its own) and its user being deleted or no
-longer admitted from the request's address end that host's browser session
-only. A ticket presented with it is ignored and keeps its uses, whoever it
-was issued to. A handoff token refused on that host leaves the session there
-as it is, with one exception: a token whose control-plane sign-in has ended,
-or is not this user's HTTP sign-in, ends that host's browser session. Either
-way, a refused token never leaves a session signed in on that host.
+Except through that option, a target-host session never ends the control-plane
+sign-in it was handed off from. Signing out, a sign-in started on that host (as
+the same user or another, which gets a sign-in of its own) and its user being
+deleted or no longer admitted from the request's address end that host's
+browser session only. A ticket presented with it is ignored and keeps its uses,
+whoever it was issued to. A handoff token refused on that host leaves the
+session there as it is, with one exception: a token whose control-plane sign-in
+has ended, or is not this user's HTTP sign-in, ends that host's browser
+session. Either way, a refused token never leaves a session signed in on that
+host.
 
 On a plain-HTTP loopback listener (`http.plain_http_on_loopback`) a bound
 target cannot be reached by a signed-in session: the handoff needs HTTPS (its
 cookie is a `__Host-` cookie, which that listener neither reads nor sets), so
 the browser never gets a session on the target's host there. This fails
 closed: the target is not served as the signed-in user.
+
+## Signing out everywhere
+
+`POST /@warpgate/api/auth/sign-out` ends one whole sign-in: the browser's
+session on the control plane, those handed off from it to targets' own hosts,
+and what is still open under it on every node. The person's other sign-ins,
+in another browser say, go on. By default it then sends the browser on to end
+the sign-in at the SSO provider too. It takes an ordinary form post:
+
+```html
+<form method="post" action="/@warpgate/api/auth/sign-out">
+  <button>Sign out</button>
+</form>
+```
+
+| Field | Values | |
+|---|---|---|
+| `scope` | `all` (default), `gateway` | `gateway` leaves the sign-in at the provider alone |
+| `target` | a target's name | on the control plane only: return to that target's return page |
+
+It answers `303` with a `Location`, never with the address in a body:
+
+- to the provider's sign-out, with `scope=all`, when the login came through SSO
+  and the provider has an address for it;
+- otherwise to the return page. `?provider=kept` is added when the login came
+  through SSO and the provider's sign-in was not ended, also when the provider
+  could not be asked. The Warpgate sign-in has ended all the same;
+- to the return page without a marker when the browser was not signed in.
+
+It answers `403` and ends nothing when the `Origin` header is missing, `null` or
+any origin but the address's own, when the request is authorized by a ticket or
+a token, and for `scope=gateway` when the provider's `disable_local_logout`
+applies. An unknown `scope` is a `400`. A `GET` signs nobody out.
+
+### On a target's own host: `sign_out_return`
+
+The call works on the control plane, and on the own host (`external_host`) of
+an HTTP target with `sign_out_return` in its options. That one field is the
+switch and the return page: a path on the target's host, such as `/signed-out`.
+It starts with a single `/` and holds no `\`, `?`, `#`, `%`, whitespace or
+control character; the admin API and GitOps refuse any other. Unset, the
+default, the route is a 404 there.
+
+Set it only for a trusted application of the gateway's operator, never for a
+target that shows people's own content: any page on that host can then sign the
+user out.
+
+The application's pages need two things of their own headers:
+
+- A `Referrer-Policy` other than `no-referrer`, with which browsers send
+  `Origin: null`. `same-origin` works.
+- If they set a `form-action` in their `Content-Security-Policy`, it must allow
+  `'self'` and the origin of the provider's sign-out: some browsers hold the
+  redirect after a form to it as well.
+
+The return page is served through the gateway like any other, so to a browser
+that has just signed out it starts a new sign-in, unless the target serves it
+without one (`public`).
+
+### A provider without a sign-out address: `sign_out_url`
+
+By default the provider's address comes from its metadata
+(`end_session_endpoint`). It is sent the login's ID token (`id_token_hint`) and
+the return page (`post_logout_redirect_uri`), so the provider must allow each
+return page as a post-logout redirect address of Warpgate's client: the front
+page `https://warpgate.example.com/`, and `https://app.example.com/signed-out`
+for a target with that `sign_out_return`.
+
+For a provider whose metadata names no address, set `sign_out_url` on the
+provider. Authelia, for example:
+
+```yaml
+sso_providers:
+  - name: authelia
+    sign_out_url: https://auth.example.com/logout?rd=https://app.example.com/signed-out
+    provider:
+      type: custom
+      issuer_url: https://auth.example.com
+      # ...
+```
+
+The browser is sent to exactly that address. Nothing is added: no token, no user
+name, no return address. A return address has to be part of the setting, in the
+provider's own way, and allowed by the provider. The setting wins over the
+metadata. It must be `https`, or `http` on a loopback address, without a user
+name or password; any other value stops the start, and a reload with one keeps
+the running settings.
+
+### `POST /@warpgate/api/sso/logout`
+
+It stays as it was, and answers `204` when the login has ended but the provider
+has no sign-out address.
 
 ## Starting a sign-in from a target's host
 
