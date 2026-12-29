@@ -1,14 +1,20 @@
 //! The audit entry for a signed-in user who asked for an existing target they
-//! may not use, and the limit on how often it is written.
+//! may not use, and how repeats of it are counted.
 //!
-//! One page load is many requests, and clients retry, so a node writes at most
-//! one entry per user session and target in [`REFUSAL_LOG_WINDOW`]. A name that
-//! matches no target writes nothing.
+//! One page load is many requests, and clients retry. A node logs the first
+//! refusal of a user, target and protocol at once, with `attempts` 1, and only
+//! counts those of the next [`REFUSAL_LOG_WINDOW`]. If there were any, one more
+//! entry at the end of the window has their number as its `attempts` and the
+//! session and client address of the latest. The counts are in memory, so a
+//! restart loses those not yet logged. A name that matches no target writes
+//! nothing.
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use tokio::time::{Instant, sleep_until};
+use tracing::Span;
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::{Protocol, Target, TargetId, UserId, UserSessionId, WarpgateError};
 
@@ -17,11 +23,12 @@ use crate::{
     AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, authorize_for_target,
 };
 
-/// At most one refusal is logged per user session and target in this window.
+/// For how long after the entry of a refusal further ones of the same user,
+/// target and protocol are only counted.
 pub const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// How many logged refusals a node remembers. Past it the oldest is forgotten,
-/// so its next refusal is logged early rather than not at all.
+/// How many windows a node keeps open. Past it a refusal is logged at once and
+/// not tracked, so none is dropped.
 const MAX_REMEMBERED: usize = 10_000;
 
 /// The `reason` of every entry: none of the user's roles gives the target.
@@ -34,48 +41,68 @@ pub struct RequestOrigin {
     pub client_ip: Option<String>,
 }
 
-type Key = (Option<UserSessionId>, UserId, TargetId);
+type Key = (UserId, TargetId, Protocol);
 
-#[derive(Default)]
-struct Logged {
-    keys: HashSet<Key>,
-    /// The same keys, oldest first, with when each was logged.
-    by_age: VecDeque<(Instant, Key)>,
+/// The refusals counted since the one logged at the start of a window.
+struct Repeats {
+    count: u64,
+    /// The entry of the latest one
+    latest: AuditEvent,
+    /// Where the latest one happened: its entry gets the span's fields
+    span: Span,
 }
 
-impl Logged {
-    fn forget_oldest(&mut self) {
-        if let Some((_, key)) = self.by_age.pop_front() {
-            self.keys.remove(&key);
-        }
-    }
-}
-
-/// The refusals this node has logged lately.
+/// The open windows of this node. `None` until a refusal is repeated.
 #[derive(Clone, Default)]
 pub struct TargetRefusals {
-    logged: Arc<Mutex<Logged>>,
+    windows: Arc<Mutex<HashMap<Key, Option<Repeats>>>>,
 }
 
 impl TargetRefusals {
-    /// Whether a refusal of `key` should be logged at `now`; records it if so.
-    fn due_at(&self, key: Key, now: Instant) -> bool {
-        let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
-        while logged
-            .by_age
-            .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= REFUSAL_LOG_WINDOW)
+    fn windows(&self) -> MutexGuard<'_, HashMap<Key, Option<Repeats>>> {
+        self.windows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Logs `entry` and opens a window for `key`, or counts it in the open one.
+    fn record(&self, key: Key, entry: AuditEvent) {
         {
-            logged.forget_oldest();
+            let mut windows = self.windows();
+            if let Some(repeats) = windows.get_mut(&key) {
+                let count = repeats.as_ref().map_or(0, |repeats| repeats.count);
+                *repeats = Some(Repeats {
+                    count: count.saturating_add(1),
+                    latest: entry,
+                    span: Span::current(),
+                });
+                return;
+            }
+            if windows.len() < MAX_REMEMBERED {
+                windows.insert(key, None);
+                let refusals = self.clone();
+                let closes_at = Instant::now() + REFUSAL_LOG_WINDOW;
+                tokio::spawn(async move {
+                    sleep_until(closes_at).await;
+                    refusals.close(key);
+                });
+            }
         }
-        if !logged.keys.insert(key) {
-            return false;
+        entry.emit();
+    }
+
+    /// Forgets the window of `key` and logs its repeats, if it had any.
+    fn close(&self, key: Key) {
+        let repeats = self.windows().remove(&key).flatten();
+        if let Some(Repeats {
+            count,
+            mut latest,
+            span,
+        }) = repeats
+        {
+            if let AuditEvent::TargetAccessRefused { attempts, .. } = &mut latest {
+                *attempts = count;
+            }
+            span.in_scope(|| latest.emit());
         }
-        if logged.by_age.len() >= MAX_REMEMBERED {
-            logged.forget_oldest();
-        }
-        logged.by_age.push_back((now, key));
-        true
     }
 }
 
@@ -118,8 +145,9 @@ impl Services {
         }
     }
 
-    /// Writes the audit entry for a refused target, unless one was written for
-    /// the same user session and target within [`REFUSAL_LOG_WINDOW`].
+    /// Writes the audit entry for a refused target, or counts the refusal if
+    /// one was written for the same user, target and protocol within
+    /// [`REFUSAL_LOG_WINDOW`]. Must be called in a Tokio runtime.
     pub fn audit_target_refused(
         &self,
         user: &AuthStateUserInfo,
@@ -128,83 +156,181 @@ impl Services {
         target_name: &str,
         origin: RequestOrigin,
     ) {
-        // A refused Kubernetes request ends its session, so each request of one
-        // `kubectl` command has another: those count per user and target.
-        let session = origin
-            .session_id
-            .filter(|_| protocol != Protocol::Kubernetes);
-        if !self
-            .target_refusals
-            .due_at((session, user.id, target_id), Instant::now())
-        {
-            return;
-        }
-        AuditEvent::TargetAccessRefused {
-            session_id: origin.session_id.map(|id| id.0),
-            client_ip: origin.client_ip,
-            user_id: user.id,
-            username: user.username.clone(),
-            target_id,
-            target_name: target_name.to_owned(),
-            protocol,
-            reason: NOT_AUTHORIZED,
-        }
-        .emit();
+        self.target_refusals.record(
+            (user.id, target_id, protocol),
+            AuditEvent::TargetAccessRefused {
+                session_id: origin.session_id.map(|id| id.0),
+                client_ip: origin.client_ip,
+                user_id: user.id,
+                username: user.username.clone(),
+                target_id,
+                target_name: target_name.to_owned(),
+                protocol,
+                reason: NOT_AUTHORIZED,
+                attempts: 1,
+            },
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::sleep;
     use uuid::Uuid;
 
     use super::*;
+    use crate::recordings::test_support::log_events;
 
-    fn key(session: u128, target: u128) -> Key {
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn refusals_of(target_id: TargetId) -> Vec<HashMap<&'static str, String>> {
+        log_events()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|values| {
+                values.get("_type").map(String::as_str) == Some("TargetAccessRefused1")
+                    && values.get("target_id") == Some(&target_id.to_string())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The `attempts`, session and client address of each entry of a target.
+    fn logged(target_id: TargetId) -> Vec<(String, String, String)> {
+        refusals_of(target_id)
+            .iter()
+            .map(|entry| {
+                (
+                    entry["attempts"].clone(),
+                    entry["session_id"].clone(),
+                    entry["client_ip"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn line(attempts: u64, session: u128, client_ip: &str) -> (String, String, String) {
         (
-            Some(UserSessionId(Uuid::from_u128(session))),
-            UserId(Uuid::from_u128(1)),
-            TargetId(Uuid::from_u128(target)),
+            attempts.to_string(),
+            Uuid::from_u128(session).to_string(),
+            client_ip.to_owned(),
         )
     }
 
-    /// One entry per window for a user session and target, and again after.
-    #[test]
-    fn a_refusal_is_due_once_per_window() {
-        let refusals = TargetRefusals::default();
-        let t0 = Instant::now();
-        let step = Duration::from_secs;
-        assert!(refusals.due_at(key(1, 1), t0));
-        assert!(!refusals.due_at(key(1, 1), t0 + step(1)));
-        assert!(!refusals.due_at(key(1, 1), t0 + step(599)));
-        // Another session, or another target, has its own window.
-        assert!(refusals.due_at(key(2, 1), t0 + step(1)));
-        assert!(refusals.due_at(key(1, 2), t0 + step(1)));
-        // The window is from the logged one, not the last refusal.
-        assert!(refusals.due_at(key(1, 1), t0 + step(600)));
-        assert!(!refusals.due_at(key(1, 1), t0 + step(601)));
+    fn refuse(refusals: &TargetRefusals, key: Key, session: u128, client_ip: &str) {
+        let (user_id, target_id, protocol) = key;
+        refusals.record(
+            key,
+            AuditEvent::TargetAccessRefused {
+                session_id: Some(Uuid::from_u128(session)),
+                client_ip: Some(client_ip.into()),
+                user_id,
+                username: "alice".into(),
+                target_id,
+                target_name: "box".into(),
+                protocol,
+                reason: NOT_AUTHORIZED,
+                attempts: 1,
+            },
+        );
     }
 
-    /// Memory is bounded: past the limit the oldest refusal is forgotten.
-    #[test]
-    fn only_so_many_refusals_are_remembered() {
+    fn new_key() -> Key {
+        (
+            UserId(Uuid::new_v4()),
+            TargetId(Uuid::new_v4()),
+            Protocol::Ssh,
+        )
+    }
+
+    /// The first refusal is logged at once, the repeats in one entry when the
+    /// window ends, and then the key is forgotten.
+    #[tokio::test(start_paused = true)]
+    async fn repeats_are_counted_into_one_closing_entry() {
+        log_events();
         let refusals = TargetRefusals::default();
-        let now = Instant::now();
-        for n in 0..=MAX_REMEMBERED as u128 {
-            assert!(refusals.due_at(key(n, 1), now));
+        let key = new_key();
+        let target = key.1;
+        let first = line(1, 1, "10.0.0.1");
+
+        refuse(&refusals, key, 1, "10.0.0.1");
+        assert_eq!(logged(target), [first.clone()]);
+        sleep(60 * SECOND).await;
+        refuse(&refusals, key, 2, "10.0.0.2");
+        sleep(500 * SECOND).await;
+        refuse(&refusals, key, 3, "10.0.0.3");
+        sleep(39 * SECOND).await;
+        assert_eq!(logged(target), [first.clone()]);
+
+        sleep(2 * SECOND).await;
+        let closing = line(2, 3, "10.0.0.3");
+        assert_eq!(logged(target), [first.clone(), closing.clone()]);
+        assert!(refusals.windows().is_empty());
+
+        // A new window, in which nothing is repeated.
+        refuse(&refusals, key, 4, "10.0.0.4");
+        let expected = [first, closing, line(1, 4, "10.0.0.4")];
+        assert_eq!(logged(target), expected);
+        sleep(REFUSAL_LOG_WINDOW + SECOND).await;
+        assert_eq!(logged(target), expected);
+        assert!(refusals.windows().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_user_target_or_protocol_is_counted_apart() {
+        log_events();
+        let refusals = TargetRefusals::default();
+        let (user, target, protocol) = new_key();
+        let other_target = TargetId(Uuid::new_v4());
+
+        refuse(&refusals, (user, target, protocol), 1, "10.0.0.1");
+        refuse(
+            &refusals,
+            (UserId(Uuid::new_v4()), target, protocol),
+            2,
+            "10.0.0.2",
+        );
+        refuse(&refusals, (user, target, Protocol::Http), 3, "10.0.0.3");
+        refuse(&refusals, (user, other_target, protocol), 4, "10.0.0.4");
+        assert_eq!(
+            logged(target),
+            [
+                line(1, 1, "10.0.0.1"),
+                line(1, 2, "10.0.0.2"),
+                line(1, 3, "10.0.0.3"),
+            ]
+        );
+        assert_eq!(logged(other_target), [line(1, 4, "10.0.0.4")]);
+
+        refuse(&refusals, (user, target, protocol), 5, "10.0.0.5");
+        sleep(REFUSAL_LOG_WINDOW + SECOND).await;
+        assert_eq!(logged(target).len(), 4);
+        assert_eq!(logged(target).last(), Some(&line(1, 5, "10.0.0.5")));
+        assert_eq!(logged(other_target).len(), 1);
+    }
+
+    /// Memory is bounded: past the limit every refusal is logged as it comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_map_logs_each_refusal_directly() {
+        log_events();
+        let refusals = TargetRefusals::default();
+        for _ in 0..MAX_REMEMBERED {
+            refusals.windows().insert(new_key(), None);
         }
-        {
-            let logged = refusals.logged.lock().unwrap();
-            assert_eq!(logged.keys.len(), MAX_REMEMBERED);
-            assert_eq!(logged.by_age.len(), MAX_REMEMBERED);
-        }
-        assert!(!refusals.due_at(key(1, 1), now));
-        assert!(refusals.due_at(key(0, 1), now));
+        let key = new_key();
+
+        refuse(&refusals, key, 1, "10.0.0.1");
+        refuse(&refusals, key, 2, "10.0.0.2");
+        let expected = [line(1, 1, "10.0.0.1"), line(1, 2, "10.0.0.2")];
+        assert_eq!(logged(key.1), expected);
+        assert_eq!(refusals.windows().len(), MAX_REMEMBERED);
+        sleep(REFUSAL_LOG_WINDOW + SECOND).await;
+        assert_eq!(logged(key.1), expected);
     }
 
     #[cfg(feature = "sqlite")]
     mod audit {
-        use std::collections::HashMap;
-
         use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, Set};
         use warpgate_db_entities::Target as TargetEntity;
         use warpgate_db_entities::Ticket::TicketOrigin;
@@ -212,20 +338,6 @@ mod tests {
         use super::*;
         use crate::approvals::tests::delivery::test_services;
         use crate::approvals::tests::{set_role_revoked, ticket_with_the_users_role};
-        use crate::recordings::test_support::log_events;
-
-        fn refusals_of(target_id: TargetId) -> Vec<HashMap<&'static str, String>> {
-            log_events()
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|values| {
-                    values.get("_type").map(String::as_str) == Some("TargetAccessRefused1")
-                        && values.get("target_id") == Some(&target_id.to_string())
-                })
-                .cloned()
-                .collect()
-        }
 
         async fn migrated_db() -> DatabaseConnection {
             warpgate_db_entities::Parameters::set_config_migration_values(
@@ -244,7 +356,7 @@ mod tests {
         }
 
         /// An allowed target and an unknown name write nothing; a refused
-        /// target writes one entry per session, however often it is asked for.
+        /// target writes one entry per protocol, however often it is asked for.
         #[tokio::test]
         async fn only_an_existing_refused_target_is_audited() {
             log_events();
@@ -295,6 +407,7 @@ mod tests {
             assert_eq!(refused.len(), 1, "{refused:?}");
             assert_eq!(refused[0].get("target_name"), Some(&target_name));
             assert_eq!(refused[0].get("session_id"), Some(&session.to_string()));
+            assert_eq!(refused[0].get("attempts").map(String::as_str), Some("1"));
 
             let unknown = format!("unknown-{}", Uuid::new_v4());
             assert!(!asked(Protocol::Ssh, &unknown, session).await);
@@ -306,7 +419,7 @@ mod tests {
                     .any(|values| values.values().any(|value| value.contains(&unknown)))
             );
 
-            // Each refused Kubernetes request has a session of its own.
+            // Another protocol is counted apart, whatever the session.
             for _ in 0..3 {
                 let session = UserSessionId(Uuid::new_v4());
                 assert!(!asked(Protocol::Kubernetes, &target_name, session).await);

@@ -305,6 +305,7 @@
         target_name: string
         protocol: string
         reason: string
+        attempts?: string
     }
 
     interface CredentialChanged1 {
@@ -777,6 +778,11 @@
                                             name={richEntry.target_name}
                                         />
                                         over {richEntry.protocol}
+                                        {#if Number(richEntry.attempts) > 1}
+                                            <span class="text-muted"
+                                                >({richEntry.attempts} attempts)</span
+                                            >
+                                        {/if}
                                         {#if richEntry.client_ip}
                                             <span class="text-muted"
                                                 >from

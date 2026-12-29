@@ -1401,11 +1401,11 @@ mod request_target_tests {
         }
     }
 
-    /// The many requests of a page write one audit entry for a user session and
-    /// a refused target; an allowed target and an unknown name write none, and
+    /// The many requests of a page write one audit entry for a user and a
+    /// refused target, whatever their session; an allowed target and an unknown name write none, and
     /// the answer is the same for a refused target and an unknown name.
     #[tokio::test]
-    async fn a_refused_target_is_audited_once_per_session() {
+    async fn a_refused_target_is_audited_once_for_a_user() {
         use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
         let db = memory_db().await;
@@ -1486,7 +1486,7 @@ mod request_target_tests {
         );
 
         assert!(!ask("hidden", UserSessionId(Uuid::new_v4())).await);
-        assert_eq!(target_refusals(hidden).len(), 2);
+        assert_eq!(target_refusals(hidden).len(), 1);
     }
 
     /// As shipped (`http.serve_unbound_http_targets` never set), a target

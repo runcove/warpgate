@@ -621,12 +621,16 @@ existing target that none of their roles gives them:
 | `target_id`, `target_name` | the target |
 | `protocol` | `HTTP`, `SSH`, `MySQL`, `PostgreSQL`, `Kubernetes`, `VNC` or `RDP` |
 | `reason` | always `not authorized` |
+| `attempts` | how many refusals the entry stands for |
 
-- Each node writes at most one entry for a user session and a target in 10
-  minutes, because one page load is many requests. For Kubernetes, and for a
-  request without a session, it is one for a user and a target. A node
-  remembers the latest 10,000 refusals; past that, or after a restart, a
-  repeat can be written sooner.
+- One page load is many requests, so each node counts them by user, target and
+  protocol. The first refusal is written at once with `attempts` 1. Further ones
+  within 10 minutes of it are only counted. If there were any, one more entry is
+  written when the 10 minutes are over, with the number counted since the first
+  as `attempts`, and the session and client address of the latest. The sum of
+  `attempts` is the number of refusals. The counts are in memory, so a restart
+  may lose one that is not yet written. A node counts at most 10,000 at a time;
+  past that each refusal is written at once with `attempts` 1.
 - A name or id that matches no target writes no entry, and neither does a
   visitor who is not signed in. What the client is told is the same as before
   this entry existed.

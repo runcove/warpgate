@@ -348,6 +348,8 @@ pub enum AuditEvent {
         target_name: String,
         protocol: Protocol,
         reason: &'static str,
+        /// How many refusals the entry stands for
+        attempts: u64,
     },
     /// An admin made a provider's resource editable by hand again
     ProviderResourceReleased {
@@ -1117,6 +1119,7 @@ impl AuditEvent {
                 target_name,
                 protocol,
                 reason,
+                attempts,
             } => {
                 info!(
                     target: "audit",
@@ -1129,6 +1132,7 @@ impl AuditEvent {
                     target_name = %target_name,
                     protocol = %protocol,
                     reason = %reason,
+                    attempts = *attempts,
                     related_users = %format_related_ids(&[*user_id]),
                     "Target access refused"
                 );
@@ -1293,6 +1297,7 @@ mod tests {
             target_name: "box".into(),
             protocol: Protocol::Ssh,
             reason: "not authorized",
+            attempts: 1,
         }
     }
 
@@ -1314,6 +1319,7 @@ mod tests {
             ("target_name", "box".to_owned()),
             ("protocol", "SSH".to_owned()),
             ("reason", "not authorized".to_owned()),
+            ("attempts", "1".to_owned()),
             ("related_users", format_related_ids(&[user])),
         ] {
             assert_eq!(event.get(field), Some(&value), "{field}");
