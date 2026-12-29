@@ -1322,9 +1322,9 @@ It answers `303` with a `Location`, never with the address in a body:
 It answers `403` and ends nothing when the `Origin` header is missing, `null` or
 any origin but the address's own, when the request is authorized by a ticket or
 a token, and for `scope=gateway` when the provider's `disable_local_logout`
-applies. On a target's own host a wrong `Origin`, and a login that could not be
-ended, lead to the return page instead (`303`, no marker): the page sees for
-itself whether the user is still signed in. An unknown `scope` is a `400`. A `GET` signs nobody out.
+applies. On a target's own host a wrong `Origin`, a refused `scope=gateway` and a
+login that could not be ended lead to the return page instead (`303`, no marker):
+the page sees for itself whether the user is still signed in. An unknown `scope` is a `400`. A `GET` signs nobody out.
 
 ### On a target's own host: `sign_out_return`
 
@@ -1339,13 +1339,20 @@ Set it only for a trusted application of the gateway's operator, never for a
 target that shows people's own content: any page on that host can then sign the
 user out.
 
-The application's pages need two things of their own headers:
+The application's pages need this of their own headers:
 
 - A `Referrer-Policy` other than `no-referrer`, with which browsers send
   `Origin: null`, and nobody is signed out. `same-origin` works.
-- If they set a `form-action` in their `Content-Security-Policy`, it must allow
-  `'self'` and the origin of the provider's sign-out: some browsers hold the
-  redirect after a form to it as well.
+- If the page with the form sets a `form-action` in its
+  `Content-Security-Policy`, that must allow `'self'` and every origin the
+  provider's sign-out passes through. Chromium and WebKit apply the rule to the
+  redirect after a form too, and Chromium to each one that follows. A redirect
+  they hold leaves the page as it was, although the login here has ended; the
+  provider still knows the user, so the next page signs them in again. Where
+  those origins are not known, use `form-action 'self' https:` on a small page
+  that holds nothing but the form, and keep the other pages strict.
+- On a target that is not public, `/signed-out` starts a new sign-in on the
+  gateway's own host, so that origin has to be allowed as well.
 
 Each request the gateway passes to such a target for a signed-in user carries
 `x-warpgate-sign-out`, the scopes that work for this session:

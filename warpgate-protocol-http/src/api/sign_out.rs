@@ -162,7 +162,10 @@ impl Api {
             && let Some(login) = &login
             && local_logout_disabled(login, &*services.config.lock().await)
         {
-            return Ok(SignOutResponse::Refused);
+            return match &bound {
+                Some((_, path)) => Ok(SignOutResponse::see_other(return_page(&own, path)?.into())),
+                None => Ok(SignOutResponse::Refused),
+            };
         }
 
         // An error leaves the browser its session, so it can try again. It is

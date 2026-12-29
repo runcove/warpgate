@@ -367,7 +367,8 @@
                                     <Input
                                         type="text"
                                         placeholder="/signed-out"
-                                        bind:value={target.options.signOutReturn}
+                                        bind:value={target.options
+                                            .signOutReturn}
                                     />
                                 </FormGroup>
                                 <HelpText>

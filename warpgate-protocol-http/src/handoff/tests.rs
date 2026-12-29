@@ -1077,8 +1077,23 @@ mod endpoint {
         /// The user a ticket in these tests was issued to.
         const TICKET_USER: UserId = UserId(Uuid::from_u128(7));
 
+        /// An unsigned ID token: nothing here verifies it.
+        fn id_token() -> String {
+            let segment = |json: &str| data_encoding::BASE64URL_NOPAD.encode(json.as_bytes());
+            format!(
+                "{}.{}.{}",
+                segment(r#"{"alg":"RS256"}"#),
+                segment(
+                    r#"{"iss":"https://idp.invalid","aud":["warpgate"],"exp":4102444800,"iat":1700000000,"sub":"alice"}"#
+                ),
+                segment("signature"),
+            )
+        }
+
         /// Signs the browser in on the control plane as `user`, with its
-        /// last sign-in at the unix time `stamp`.
+        /// last sign-in at the unix time `stamp`. With `provider`, the
+        /// sign-in came through that SSO provider, which named a sign-out
+        /// address if `single_logout` is there.
         #[handler]
         async fn sign_in(req: &Request, session: &Session) -> poem::Result<()> {
             let ctx =
@@ -1105,6 +1120,15 @@ mod endpoint {
                 user_id,
                 username: format!("user-{user_id}"),
             });
+            if let Some(provider) = query_value(req, "provider") {
+                session.set_sso_login_state(crate::common::SsoLoginState {
+                    token: id_token().parse().unwrap(),
+                    provider,
+                    supports_single_logout: query_value(req, "single_logout").is_some(),
+                    subject: None,
+                    sid: None,
+                });
+            }
             // As the SSO return stamps a completed sign-in.
             crate::step_up::stamp_sso(
                 session,
@@ -1515,6 +1539,66 @@ mod endpoint {
                 .send()
                 .await;
             resp.assert_text(stamp.to_string()).await;
+        }
+
+        /// The session a handoff gives on a target's own host records which
+        /// SSO provider the sign-in came through and whether it named a
+        /// sign-out address, and holds no part of the ID token, which stays
+        /// in the control plane's.
+        #[tokio::test]
+        async fn a_handed_off_session_records_the_provider_without_the_id_token() {
+            async fn data(db: &DatabaseConnection, cookie: &str) -> String {
+                let (_, id) = cookie.split_once('=').unwrap();
+                HttpSession::Entity::find_by_id(id.to_owned())
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .expect("a stored session")
+                    .data
+            }
+
+            let db = memory_db().await;
+            let target = bound_target(&db).await;
+            let user = user_for(&db, target).await;
+            let cli = TestClient::new(app(db.clone()).await);
+            let stamp = OffsetDateTime::now_utc().unix_timestamp() - 10;
+            for (sso, recorded) in [
+                ("", None),
+                (
+                    "&provider=idp",
+                    Some(serde_json::json!({"name": "idp", "supports_single_logout": false})),
+                ),
+                (
+                    "&provider=idp&single_logout=1",
+                    Some(serde_json::json!({"name": "idp", "supports_single_logout": true})),
+                ),
+            ] {
+                let resp = cli
+                    .get(format!("/sign-in?user={user}&stamp={stamp}{sso}"))
+                    .header("host", CONTROL_PLANE)
+                    .send()
+                    .await;
+                resp.assert_status_is_ok();
+                let control = session_cookie(&resp);
+                let bound = hand_off(&cli, &db, &control, user, target, HOST).await;
+
+                let on_control_plane = data(&db, &control).await;
+                assert_eq!(
+                    on_control_plane.contains(&id_token()),
+                    recorded.is_some(),
+                    "{sso}"
+                );
+                let on_target = data(&db, &bound).await;
+                let entries: serde_json::Value = serde_json::from_str(&on_target).unwrap();
+                assert_eq!(
+                    entries.get("cove_bound_login_provider"),
+                    recorded.as_ref(),
+                    "{sso}"
+                );
+                for part in id_token().split('.') {
+                    assert!(!on_target.contains(part), "{sso}: {on_target}");
+                }
+            }
         }
 
         /// The same through the cookie gate, mounted outside the session

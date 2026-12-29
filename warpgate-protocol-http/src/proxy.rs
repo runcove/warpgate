@@ -1868,6 +1868,52 @@ mod tests {
         );
     }
 
+    /// A request let in by a token is told nothing of the sign-out, which
+    /// refuses it, whatever session it carries.
+    #[tokio::test]
+    async fn a_token_request_has_no_sign_out_scopes() {
+        let ctx = warpgate_common_http::auth::UnauthenticatedRequestContext::new(
+            crate::test_db::services(crate::test_db::memory_db().await).await,
+        )
+        .await;
+        let mut options = make_options("http://upstream.example/");
+        options.sign_out_return = Some("/signed-out".into());
+        let session = Session::default();
+        session.set_auth(user_auth("alice"));
+        let mut req = Request::default();
+        req.extensions_mut().insert(session);
+        for (auth, expected) in [
+            (
+                RequestAuthorization::Session(user_auth("alice")),
+                Some("gateway"),
+            ),
+            (
+                RequestAuthorization::UserToken {
+                    user_id: UserId(uuid::Uuid::from_u128(0xA11CE)),
+                    username: "alice".into(),
+                },
+                None,
+            ),
+            (RequestAuthorization::AdminToken, None),
+        ] {
+            let builder = inject_sign_out_scopes(
+                &req,
+                &ctx.to_authenticated(auth),
+                STATEMENT_TARGET,
+                &options,
+                http::Request::builder(),
+            )
+            .await
+            .unwrap();
+            let sent = builder
+                .headers_ref()
+                .unwrap()
+                .get(&X_WARPGATE_SIGN_OUT)
+                .map(|value| value.to_str().unwrap());
+            assert_eq!(sent, expected);
+        }
+    }
+
     /// `session_statement`, the function the proxy calls, on a target bound
     /// to a host inside the base host and a session that holds only the
     /// bound authorization (the cross-host handoff): a statement naming the

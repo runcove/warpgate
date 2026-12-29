@@ -3,17 +3,19 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use poem::http::uri::Scheme;
 use poem::http::{Method, StatusCode};
 use poem::session::ServerSession;
 use poem::test::{TestClient, TestResponse};
 use poem::web::Query;
 use poem::{Endpoint, EndpointExt, Route, get, handler};
 use poem_openapi::OpenApiService;
-use sea_orm::DatabaseConnection;
+use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 use uuid::Uuid;
 use warpgate_common::{
-    Protocol, TargetId, UserId, UserSessionId, WarpgateConfig, WarpgateConfigStore,
+    NodeId, Protocol, TargetId, UserId, UserSessionId, WarpgateConfig, WarpgateConfigStore,
 };
+use warpgate_common_http::PlainHttpListener;
 use warpgate_core::{SessionHandle, State, UserSessionStateInit, WarpgateServerHandle};
 use warpgate_sso::{SsoProviderConfig, WarpgateIdToken};
 
@@ -29,6 +31,8 @@ use crate::test_db::{
     browser_session_stored, file_db, hold_write_lock, insert_http_target, insert_open_user_session,
     insert_user, memory_db, services, user_session_open,
 };
+
+mod header;
 
 const MAIN: &str = "warp.example.com";
 /// A target with the option set.
@@ -63,6 +67,8 @@ struct Seed {
     /// The SSO provider the login came through.
     provider: Option<String>,
     ticket: Option<bool>,
+    /// The provider a handoff recorded in the target-host session.
+    bound_provider: Option<String>,
 }
 
 #[handler]
@@ -86,6 +92,12 @@ fn seed(session: &Session, Query(seed): Query<Seed>) {
         session.set_auth(SessionAuthorization::User {
             user_id: ALICE,
             username: "alice".into(),
+        });
+    }
+    if let Some(name) = seed.bound_provider {
+        session.set_bound_login_provider(LoginProvider {
+            name,
+            supports_single_logout: true,
         });
     }
     if let Some(provider) = seed.provider {
@@ -216,8 +228,6 @@ impl<E: Endpoint> World<E> {
             .await
     }
 
-    /// A request built as the server builds it (poem's `TestClient` leaves
-    /// `original_uri` at `/`, and the scope middleware reads that).
     async fn send(
         &self,
         method: Method,
@@ -227,27 +237,7 @@ impl<E: Endpoint> World<E> {
         cookie: Option<&str>,
         form: &str,
     ) -> TestResponse {
-        let mut builder = poem::http::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", host)
-            .header("content-type", "application/x-www-form-urlencoded");
-        if let Some(origin) = origin {
-            builder = builder.header("origin", origin);
-        }
-        if let Some(cookie) = cookie {
-            builder = builder.header("cookie", cookie);
-        }
-        let (parts, ()) = builder.body(()).unwrap().into_parts();
-        let request = Request::from_parts(
-            poem::RequestParts::from((
-                parts,
-                poem::web::LocalAddr::default(),
-                poem::web::RemoteAddr::default(),
-                poem::http::uri::Scheme::HTTPS,
-            )),
-            poem::Body::from(form.to_owned()),
-        );
+        let request = served_request(method, path, Scheme::HTTPS, host, origin, cookie, form);
         TestResponse(self.app.get_response(request).await)
     }
 
@@ -299,6 +289,40 @@ impl<E: Endpoint> World<E> {
         .await;
         (handle, closes)
     }
+}
+
+/// A request built as the server builds it (poem's `TestClient` leaves
+/// `original_uri` at `/`, and the scope middleware reads that).
+fn served_request(
+    method: Method,
+    path: &str,
+    scheme: Scheme,
+    host: &str,
+    origin: Option<&str>,
+    cookie: Option<&str>,
+    form: &str,
+) -> Request {
+    let mut builder = poem::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", host)
+        .header("content-type", "application/x-www-form-urlencoded");
+    if let Some(origin) = origin {
+        builder = builder.header("origin", origin);
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header("cookie", cookie);
+    }
+    let (parts, ()) = builder.body(()).unwrap().into_parts();
+    Request::from_parts(
+        poem::RequestParts::from((
+            parts,
+            poem::web::LocalAddr::default(),
+            poem::web::RemoteAddr::default(),
+            scheme,
+        )),
+        poem::Body::from(form.to_owned()),
+    )
 }
 
 fn provider(issuer: &str, extra: serde_json::Value) -> SsoProviderConfig {
@@ -404,6 +428,97 @@ async fn only_a_page_on_the_same_origin_may_sign_out() {
             }
             assert!(!world.has_ended(&login).await, "{host} {origin:?}");
         }
+    }
+}
+
+/// A plain-HTTP loopback listener has one origin, the one it is reached at:
+/// not the configured address, nor the same name with TLS or another port.
+#[tokio::test]
+async fn on_a_loopback_listener_only_its_own_origin_may_sign_out() {
+    const HOST: &str = "localhost:8888";
+    let world = world().await;
+    // With port 443, `https://localhost` is an address of the control plane's
+    // on any other listener.
+    world.services.config.lock().await.store.external_host = Some("localhost".into());
+    let login = world.sign_in(None).await;
+    let post = async |origin: Option<&str>| {
+        let mut request = served_request(
+            Method::POST,
+            SIGN_OUT,
+            Scheme::HTTP,
+            HOST,
+            origin,
+            Some(&login.control_plane),
+            "",
+        );
+        request.extensions_mut().insert(PlainHttpListener(true));
+        TestResponse(world.app.get_response(request).await)
+    };
+    for origin in [
+        None,
+        Some("null"),
+        Some("https://localhost"),
+        Some("https://localhost:8888"),
+        Some("http://localhost"),
+        Some("http://localhost:9999"),
+        Some("http://127.0.0.1:8888"),
+        Some("https://elsewhere.example"),
+    ] {
+        post(origin).await.assert_status(StatusCode::FORBIDDEN);
+        assert!(!world.has_ended(&login).await, "{origin:?}");
+    }
+    let resp = post(Some("http://localhost:8888")).await;
+    assert_eq!(location(&resp), "http://localhost:8888/");
+    assert!(world.has_ended(&login).await);
+}
+
+/// Another node is asked to close the login's connections too. One that
+/// breaks off does not keep the browser from the provider.
+#[tokio::test]
+async fn a_node_that_fails_does_not_hold_up_the_sign_out() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let world = world().await;
+    world
+        .configure(provider(
+            "https://idp.invalid",
+            serde_json::json!({"sign_out_url": FIXED}),
+        ))
+        .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    warpgate_db_entities::Node::ActiveModel {
+        id: Set(NodeId(Uuid::new_v4())),
+        address: Set(listener.local_addr().unwrap().to_string()),
+        hostname: Set("other".into()),
+        last_seen: Set(time::OffsetDateTime::now_utc()),
+        tls_spki_sha256: Set(Some(
+            world.services.cluster.tls_identity.spki_sha256_hex.clone(),
+        )),
+        encryption_key_fingerprint: Set(None),
+    }
+    .insert(&world.db)
+    .await
+    .unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    tokio::spawn({
+        let asked = asked.clone();
+        async move {
+            while listener.accept().await.is_ok() {
+                asked.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    for host in [MAIN, TRUSTED] {
+        let login = world.sign_in(Some("idp")).await;
+        let cookie = if host == MAIN {
+            &login.control_plane
+        } else {
+            &login.on_target
+        };
+        asked.store(0, Ordering::SeqCst);
+        let resp = world.sign_out(host, cookie, "").await;
+        assert_eq!(location(&resp), FIXED, "{host}");
+        assert!(world.has_ended(&login).await, "{host}");
+        assert!(asked.load(Ordering::SeqCst) > 0, "{host}: not asked");
     }
 }
 
@@ -752,10 +867,13 @@ async fn the_gateway_scope_keeps_the_provider_or_is_refused() {
             )
         };
         let resp = world.sign_out(host, cookie, "scope=gateway").await;
-        if disabled {
+        if !disabled {
+            assert_eq!(location(&resp), page);
+        } else if host == MAIN {
             resp.assert_status(StatusCode::FORBIDDEN);
         } else {
-            assert_eq!(location(&resp), page);
+            // The target's page, which sees that the user is still signed in.
+            assert_eq!(location(&resp), "https://app.example.com:3000/signed-out");
         }
         assert_eq!(world.has_ended(&login).await, !disabled, "{host}");
     }

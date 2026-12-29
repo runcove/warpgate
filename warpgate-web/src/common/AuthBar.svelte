@@ -23,6 +23,18 @@
             return
         }
         signOutScope.value = scope
+        // A provider may redirect on to an address this page's policy does not
+        // name, and some browsers then stop there. The sign-in here has ended
+        // by then, so the page must not go on looking signed in.
+        document.addEventListener(
+            'securitypolicyviolation',
+            event => {
+                if (event.effectiveDirective === 'form-action') {
+                    location.href = '/@warpgate'
+                }
+            },
+            { once: true },
+        )
         signOutForm.submit()
     }
 
