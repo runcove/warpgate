@@ -30,7 +30,7 @@ use tracing::{info, warn};
 use warpgate_common::encryption::env_keyring;
 use warpgate_common::{StoredSecret, WarpgateError};
 use warpgate_db_entities::StatementKey::{self, StatementKeySlot};
-use warpgate_db_entities::begin_write;
+use warpgate_db_entities::{begin_secret_write, begin_write};
 
 /// The only algorithm.
 pub const STATEMENT_KEY_ALG: &str = "Ed25519";
@@ -176,7 +176,7 @@ async fn in_slot(
 }
 
 /// At startup: generate the active key if there is none and an encryption
-/// key is configured. Returns the active key's id, if there is one. Two
+/// key is configured that matches the stored secrets. Returns the active key's id, if there is one. Two
 /// nodes racing here are kept to one active key by the slot's unique index;
 /// the loser's insert fails and it reads the winner's.
 pub async fn ensure_statement_key(
@@ -198,7 +198,21 @@ pub(crate) async fn ensure_statement_key_with(
     {
         return Ok(Some(active.kid));
     }
-    match insert(db, StatementKeySlot::Active).await {
+    let Some(txn) = begin_secret_write(db).await? else {
+        return Ok(None);
+    };
+    let inserted = match insert(&txn, StatementKeySlot::Active).await {
+        Ok(kid) => txn
+            .commit()
+            .await
+            .map(|()| kid)
+            .map_err(StatementKeyError::from),
+        Err(error) => {
+            txn.rollback().await?;
+            Err(error)
+        }
+    };
+    match inserted {
         Ok(kid) => {
             ACTIVE_KEY_CACHE.clear();
             info!(%kid, "Generated the session statement key");
@@ -446,6 +460,40 @@ mod tests {
         keys.iter()
             .map(|k| (k.kid.as_str(), k.slot.name()))
             .collect()
+    }
+
+    /// It reads its tables and columns by name, so one that does not exist fails here.
+    #[tokio::test]
+    async fn the_check_before_a_new_secret_reads_a_fully_migrated_database() {
+        let db = memory_db().await;
+        assert!(
+            warpgate_db_entities::may_store_new_secrets(&db)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn no_key_is_made_beside_a_stored_secret_that_does_not_open() {
+        let db = memory_db().await;
+        StatementKey::ActiveModel {
+            kid: Set("locked".into()),
+            public_key: Set("pub".into()),
+            secret_key: Set(StoredSecret::from(
+                "wgenc:v1:abcdef12:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            )),
+            slot: Set(StatementKeySlot::Next),
+            created_at: Set(OffsetDateTime::now_utc()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        assert_eq!(ensure_statement_key_with(&db, true).await.unwrap(), None);
+        assert_eq!(
+            StatementKey::Entity::find().all(&db).await.unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

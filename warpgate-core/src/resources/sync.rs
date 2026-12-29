@@ -603,6 +603,20 @@ impl Services {
                 let Some(request) = request else {
                     continue;
                 };
+                // A sync stores the secrets in the files under the configured key
+                match warpgate_db_entities::may_store_new_secrets(&services.db).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        warn!(
+                            "GitOps sync skipped: the encryption key does not match the stored secrets"
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!("GitOps sync: {error}");
+                        continue;
+                    }
+                }
                 if let Err(error) = services.sync_gitops(request, None).await {
                     warn!("GitOps sync: {error}");
                 }

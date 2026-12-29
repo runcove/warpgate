@@ -346,6 +346,29 @@ after `promote`: an early `retire` deletes the key while a node may still sign
 with it, and those statements fail closed at a verifier that has dropped the
 key.
 
+### When the encryption key does not match
+
+A start creates, imports and re-encrypts nothing if one of these holds:
+
+- a stored secret is encrypted and `WARPGATE_ENCRYPTION_KEY` is not set;
+- one of the gateway's own keys (an SSH host or client key, a statement key)
+  cannot be read with `WARPGATE_ENCRYPTION_KEY` or
+  `WARPGATE_ENCRYPTION_KEY_OLD`;
+- there are encrypted secrets and none of them can be read with those keys.
+
+Then there is no new SSH host or client key, no statement key, no encryption of
+plain values and no scheduled GitOps sync. The web listener and sign-in still
+start. SSH stays down while a stored host key cannot be read. One error in the
+log names the unreadable secrets. To get out of it, restart with the key the
+secrets were stored with; what is missing is then created. If they were stored
+with several keys, set the current one and list the others, separated by commas,
+in `WARPGATE_ENCRYPTION_KEY_OLD`.
+
+Any other secret that cannot be read, such as one target's password, stops
+nothing but its own use as long as another secret can be read: it is named in
+the log and in the admin warnings. A database with no encrypted value is not
+affected.
+
 ### Shared test vector
 
 Seed: the 32 bytes 0, 1, ..., 31. Session id
