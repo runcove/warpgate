@@ -3008,7 +3008,7 @@ async fn a_target_refused_in_the_menu_is_audited() {
         ));
         h.session.target = TargetSelection::Menu;
         h.session
-            .handle_event(Event::Menu(MenuEvent::Selected(target_id)))
+            .handle_menu_event(MenuEvent::Selected(target_id))
             .await
             .unwrap();
         assert!(h.closed(), "the connection is closed");

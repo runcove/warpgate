@@ -780,7 +780,8 @@
                                         over {richEntry.protocol}
                                         {#if Number(richEntry.attempts) > 1}
                                             <span class="text-muted"
-                                                >({richEntry.attempts} attempts)</span
+                                                >({richEntry.attempts}
+                                                attempts)</span
                                             >
                                         {/if}
                                         {#if richEntry.client_ip}
