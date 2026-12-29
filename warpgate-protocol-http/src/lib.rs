@@ -28,6 +28,7 @@ mod test_db;
 mod test_same_answers;
 mod unauthenticated_page;
 mod unix_socket;
+mod unknown_host;
 mod viewer;
 
 use std::fmt::Debug;
@@ -82,6 +83,9 @@ use crate::middleware::{
 };
 use crate::session::SessionStore;
 use crate::session_storage::SharedSessionStorage;
+
+/// The `Strict-Transport-Security` of a listener that serves TLS.
+const HSTS: &str = "max-age=31536000";
 
 /// Where the admin API sits under `/@warpgate`
 const ADMIN_API_MOUNT: &str = "/admin/api";
@@ -413,8 +417,7 @@ impl ProtocolServer for HTTPProtocolServer {
             // No HSTS from a listener that serves no TLS.
             .with_if(
                 !plain_http,
-                SetHeader::new()
-                    .overriding(http::header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
+                SetHeader::new().overriding(http::header::STRICT_TRANSPORT_SECURITY, HSTS),
             )
             .with(TicketMiddleware::new())
             .with(ServerSession::new(
@@ -433,6 +436,9 @@ impl ProtocolServer for HTTPProtocolServer {
             // Outside every reader of the session cookie: the only place the
             // browser's Warpgate cookies are read and written.
             .with(CookieGateMiddleware::new(plain_http, base_cookie_domain))
+            // Outside every reader of a session or a ticket, and of the
+            // routes, so none of them changes its answer.
+            .around(unknown_host::redirect_unknown_host)
             .with(cluster_peer_extension())
             .with(tls_connection_info_extension())
             .data(PlainHttpListener(plain_http))

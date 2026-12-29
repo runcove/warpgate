@@ -1085,6 +1085,41 @@ come back to the cove web UI. Bind that host to the target or set
 "Under" means `external_host` itself or a subdomain of it, on whole DNS
 labels (`session_cookie_base_host`); nothing is derived from a parent domain.
 
+### A page of your own for unknown hosts
+
+`http.unknown_host_url` names a page a browser goes to instead when it opens
+an unbound host as above: one that is under `external_host`, is not one of
+Warpgate's own hosts, and has no target bound to it. It is not set by
+default, and then every answer is as described above. With
+`http.unknown_host_url: https://www.example.com/unknown-address`:
+
+- **A page navigation (GET)**, whatever its path, gets a 303 with
+  `Cache-Control: no-store` to
+  `https://www.example.com/unknown-address?host=<the host asked for>`. The
+  host is percent-encoded, with its port if the request named one. Nothing
+  else of the request is passed on: not the path, the query or a user name.
+- **The routes under `/@warpgate` and `/_warpgate`** are redirected in the
+  same way, `/api/health` included, but only for a page navigation: a probe
+  that does not accept HTML gets its answer as before.
+- **A session cookie or a ticket changes nothing.** The redirect comes before
+  either is read: no session is started and no use of a ticket is spent.
+- **Everything else is answered as before:** other methods, a fetch or XHR, a
+  websocket, a Host that is not a DNS name with an optional port, a host
+  outside `external_host`, and a cluster peer's forwarded request.
+- **Never redirected:** `external_host`, `http.external_host` and the host of
+  `http.unknown_host_url` itself (in any letter case, at any port), a host
+  bound to a target, whether or not the visitor may use it, and an app's name
+  under `http.app_domain`.
+- **With `http.serve_unbound_http_targets: true`,** a target with no hostname
+  can no longer be opened by a page navigation on such a host, only on
+  Warpgate's own host.
+
+The value must be an absolute `http` or `https` URL with a host and without a
+user name, password, query or fragment. Any other value stops Warpgate from
+starting and fails `warpgate check`; a changed config file with one is
+refused, and the running config stays. Without `external_host` the setting has
+no effect. A release that does not know it ignores it and logs a warning.
+
 ## App names that do not show whether an app exists
 
 `http.app_domain` names the domain web apps get their hostnames under, one

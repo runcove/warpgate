@@ -44,6 +44,7 @@ pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig
 
     store.http.check_access_role_name_prefixes()?;
     store.http.check_app_domain()?;
+    store.http.unknown_host_url()?;
     store.http.check_listen_ports()?;
     store.http.check_plain_http_on_loopback()?;
     for provider in &store.sso_providers {
@@ -344,6 +345,39 @@ mod tests {
         ] {
             let got = load(line).ok().map(|config| config.store.http.app_domain);
             assert_eq!(got.as_deref(), loaded, "{line}");
+        }
+    }
+
+    /// A wrong `http.unknown_host_url` stops the start and `warpgate check`,
+    /// which load the config the same way. Null is "not set".
+    #[test]
+    fn a_wrong_unknown_host_url_stops_the_start() {
+        let _loading = LOADING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warpgate.yaml");
+        let load = |http: &str| {
+            std::fs::write(&path, format!("http:\n  {http}\n")).unwrap();
+            load_config(&GlobalParams::new(path.clone(), false).unwrap(), false)
+        };
+        for good in [
+            "sni_certificates: []",
+            "unknown_host_url:",
+            "unknown_host_url: https://www.example.com/unknown",
+        ] {
+            assert!(load(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "unknown_host_url: \"\"",
+            "unknown_host_url: www.example.com/unknown",
+            "unknown_host_url: ftp://www.example.com/",
+            "unknown_host_url: https://user:pass@www.example.com/",
+            "unknown_host_url: https://www.example.com/?a=1",
+            "unknown_host_url: \"https://www.example.com/#a\"",
+        ] {
+            let error = load(bad).expect_err(bad).to_string();
+            assert!(error.contains("http.unknown_host_url"), "{bad}: {error}");
         }
     }
 
