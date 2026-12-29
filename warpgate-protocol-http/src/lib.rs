@@ -59,7 +59,8 @@ use warpgate_common_http::logging::{
 };
 use warpgate_common_http::{
     HTTP2_MAX_CONCURRENT_STREAMS_PER_CONN, PlainHttpListener, WARPGATE_PLAYGROUND_CSP,
-    cluster_peer_extension, tls_connection_info_extension, warpgate_csp_with_connect_src,
+    cluster_peer_extension, csp_with_form_action, tls_connection_info_extension,
+    warpgate_csp_with_connect_src,
 };
 use warpgate_core::{ProtocolServer, Services};
 use warpgate_db_entities::Parameters::RecordingsStorageConfig;
@@ -115,6 +116,23 @@ async fn recordings_storage_browser_origin(ctx: &UnauthenticatedRequestContext) 
         RecordingsStorageConfig::Azure(azure) => azure.browser_origin(),
         RecordingsStorageConfig::Disk(_) => None,
     }
+}
+
+/// Serves one of Warpgate's own pages with the policy `csp`, extended so that
+/// its sign-out form may be redirected to this session's SSO provider.
+async fn page_with_sign_out<E: Endpoint>(
+    ep: Arc<E>,
+    req: poem::Request,
+    csp: &str,
+) -> poem::Result<poem::Response> {
+    let provider = api::common::sign_out_form_origin(&req).await;
+    let mut resp = ep.call(req).await?.into_response();
+    let csp = csp_with_form_action(csp, provider.as_deref());
+    if let Ok(value) = HeaderValue::from_str(&csp) {
+        resp.headers_mut()
+            .insert(http::header::CONTENT_SECURITY_POLICY, value);
+    }
+    Ok(resp)
 }
 
 /// The acceptor of a plain-HTTP loopback listener on `address`, for a
@@ -305,13 +323,7 @@ impl ProtocolServer for HTTPProtocolServer {
                                 Ok(ctx) => recordings_storage_browser_origin(ctx.0).await,
                                 Err(_) => None,
                             };
-                            let mut resp = ep.call(req).await?.into_response();
-                            let csp = warpgate_csp_with_connect_src(origin.as_deref());
-                            if let Ok(value) = HeaderValue::from_str(&csp) {
-                                resp.headers_mut()
-                                    .insert(http::header::CONTENT_SECURITY_POLICY, value);
-                            }
-                            Ok(resp)
+                            page_with_sign_out(ep, req, &warpgate_csp_with_connect_src(origin.as_deref())).await
                         }),
                 )
                 .at("/api/logo", poem::get(api::logo::api_get_logo))
@@ -339,10 +351,10 @@ impl ProtocolServer for HTTPProtocolServer {
                         .with(cache_bust())
                         // #/authorize-terminal hands its token to a client
                         // listening on the loopback address.
-                        .with(SetHeader::new().overriding(
-                            http::header::CONTENT_SECURITY_POLICY,
-                            warpgate_csp_with_connect_src(Some("http://127.0.0.1:*")),
-                        )),
+                        .around(|ep, req| async move {
+                            let csp = warpgate_csp_with_connect_src(Some("http://127.0.0.1:*"));
+                            page_with_sign_out(ep, req, &csp).await
+                        }),
                 )
                 .around(app_names::private_app_routes)
                 .with(OriginCheckMiddleware)
@@ -583,11 +595,11 @@ mod tests {
         (accepted.is_ok_and(|accepted| accepted.is_ok()), received)
     }
 
-    /// SSO logout ends the login, so it must not be reachable by a GET (a
-    /// link or an image could fire it): the user API, nested under both
+    /// SSO logout and the sign-out end the login, so neither may be reachable
+    /// by a GET (a link or an image could fire it): the user API, nested under both
     /// prefixes as `bind` nests it, answers GET with 405 and routes POST.
     #[tokio::test]
-    async fn sso_logout_is_not_a_get_route_under_either_prefix() {
+    async fn signing_out_is_not_a_get_route_under_either_prefix() {
         let api = || {
             Route::new().nest(
                 "/api",
@@ -603,18 +615,20 @@ mod tests {
             ));
         let cli = poem::test::TestClient::new(app);
         for prefix in ["/@warpgate", "/_warpgate"] {
-            let path = format!("{prefix}/api/sso/logout");
-            cli.get(&path)
-                .send()
-                .await
-                .assert_status(http::StatusCode::METHOD_NOT_ALLOWED);
-            // POST is routed: not a missing route or a refused method.
-            let status = cli.post(&path).send().await.0.status();
-            assert!(
-                status != http::StatusCode::METHOD_NOT_ALLOWED
-                    && status != http::StatusCode::NOT_FOUND,
-                "POST {path}: {status}"
-            );
+            for route in ["/api/sso/logout", "/api/auth/sign-out"] {
+                let path = format!("{prefix}{route}");
+                cli.get(&path)
+                    .send()
+                    .await
+                    .assert_status(http::StatusCode::METHOD_NOT_ALLOWED);
+                // POST is routed: not a missing route or a refused method.
+                let status = cli.post(&path).send().await.0.status();
+                assert!(
+                    status != http::StatusCode::METHOD_NOT_ALLOWED
+                        && status != http::StatusCode::NOT_FOUND,
+                    "POST {path}: {status}"
+                );
+            }
         }
     }
 

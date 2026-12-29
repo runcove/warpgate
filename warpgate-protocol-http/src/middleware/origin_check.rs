@@ -256,6 +256,42 @@ fn target_own_origin(req: &Request) -> Option<Origin> {
         .filter(Origin::is_tuple)
 }
 
+/// The origin this request was sent to, when its `Origin` header is present
+/// and is exactly that: scheme, host and port. `None` for a missing, opaque
+/// (`null`) or other origin, a sibling host's included. Stricter than
+/// [`OriginCheckMiddleware`], which lets a request without browser headers
+/// through. `on_bound_host` says whether the request's host is bound to a
+/// target; the control plane may also be reached through a proxy that
+/// rewrites the port ([`accepted_origins`]).
+pub(crate) async fn stated_own_origin(
+    ctx: &UnauthenticatedRequestContext,
+    req: &Request,
+    on_bound_host: bool,
+) -> Option<Origin> {
+    let stated = Url::parse(req.header(header::ORIGIN)?).ok()?;
+    let origin = stated.origin();
+    // Nothing but an origin: no path, credentials or `blob:` wrapper.
+    if !origin.is_tuple()
+        || stated.as_str().strip_suffix('/') != Some(origin.ascii_serialization().as_str())
+    {
+        return None;
+    }
+    if is_plain_http_loopback(req) {
+        return loopback_own_origin(req).filter(|own| *own == origin);
+    }
+    if on_bound_host {
+        return target_own_origin(req).filter(|own| *own == origin);
+    }
+    let request_host = ctx.trusted_hostname(req)?;
+    if !stated.host_str()?.eq_ignore_ascii_case(&request_host) {
+        return None;
+    }
+    accepted_origins(req, &*ctx.services().config.lock().await)
+        .await
+        .into_iter()
+        .find(|own| *own == origin)
+}
+
 #[cfg(test)]
 mod tests {
     use poem::endpoint::make_sync;
@@ -338,6 +374,8 @@ mod tests {
             "/_warpgate/api/auth/login",
             "/@warpgate/api/sso/logout",
             "/_warpgate/api/sso/logout",
+            "/@warpgate/api/auth/sign-out",
+            "/_warpgate/api/auth/sign-out",
         ] {
             assert!(!allows(&post_from(path, FOREIGN), MAIN), "{path}");
             // A target's page under the main host is another origin too ...

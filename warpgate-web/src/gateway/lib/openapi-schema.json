@@ -84,6 +84,53 @@
         "operationId": "logout"
       }
     },
+    "/auth/sign-out": {
+      "post": {
+        "summary": "Signs the browser out of Warpgate as a whole, by default at the SSO\nprovider too. Takes an ordinary form post from a page on the same\norigin.",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/SignOutForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "Signed out, or not signed in to begin with. Leads to the SSO provider's\nsign-out or to the return page",
+            "headers": {
+              "LOCATION": {
+                "required": true,
+                "deprecated": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "CACHE-CONTROL": {
+                "required": true,
+                "deprecated": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "REFERRER-POLICY": {
+                "required": true,
+                "deprecated": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request does not come from a page on this very address, or is\nauthorized by a ticket or a token, or signing out of Warpgate alone is\noff for the login's provider. Nothing has ended"
+          }
+        },
+        "operationId": "sign_out"
+      }
+    },
     "/auth/state": {
       "get": {
         "responses": {
@@ -465,6 +512,9 @@
                 }
               }
             }
+          },
+          "204": {
+            "description": "The Warpgate session has ended. The provider has no sign-out address,\nso its own sign-in goes on."
           },
           "400": {
             "description": ""
@@ -2692,6 +2742,34 @@
             "type": "boolean"
           }
         }
+      },
+      "SignOutForm": {
+        "type": "object",
+        "title": "SignOutForm",
+        "properties": {
+          "scope": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SignOutScope"
+              },
+              {
+                "description": "`all` when absent"
+              }
+            ]
+          },
+          "target": {
+            "type": "string",
+            "description": "The target whose return page to go to. Read on the control plane only"
+          }
+        }
+      },
+      "SignOutScope": {
+        "type": "string",
+        "description": "What to sign out of.",
+        "enum": [
+          "all",
+          "gateway"
+        ]
       },
       "SsoKubernetesConfigDescription": {
         "type": "object",

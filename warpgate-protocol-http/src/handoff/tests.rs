@@ -1155,7 +1155,9 @@ mod endpoint {
             let ctx =
                 Data::<&UnauthenticatedRequestContext>::from_request_without_body(req).await?;
             let store = Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(req).await?;
-            crate::api::common::logout(session, store.0, &ctx.services().db).await;
+            crate::api::common::logout(session, store.0, ctx.services())
+                .await
+                .map_err(poem::error::InternalServerError)?;
             Ok(())
         }
 
