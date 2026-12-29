@@ -528,6 +528,13 @@
           "description": "When `true`, the target is served on its own host (`external_host`)\nwithout a Warpgate login. An anonymous visitor is proxied with no\nidentity headers, on a session that is never stored; an API or admin\ntoken is refused with 401. A target that requires admin approval is not\nserved this way, and neither is one with no host of its own. Turning\nthis off ends the requests it let through. Default `false`.",
           "type": "boolean"
         },
+        "sign_out_return": {
+          "description": "Lets this target sign its user out of Warpgate as a whole, and names\nthe page the browser comes back to: switch and return page in one.\nWhen set, a form on the target's own host (`external_host`) may post to\n`/@warpgate/api/auth/sign-out`, which ends the sign-in the session\nthere came from, on every host, and by default the one at the SSO\nprovider too. Only for a target that is a trusted application of the\ngateway's operator, never for one that shows people's own content: any\npage on its host can then sign the user out. A path that starts with a\nsingle `/` and holds no `\\`, `?`, `#`, `%`, whitespace or control\ncharacter. Default unset: off.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "signed_statement": {
           "default": false,
           "description": "When `true`, every request Warpgate proxies to this target on a signed-in\nsession carries a short-lived signed statement of who the session is and\nwhen it last did single sign-on (header `x-warpgate-session-freshness`).\nTwo cases get none: a target bound to a host (`external_host` set)\noutside Warpgate's own host and its subdomains (where the session\ncookie is sent), and a ticket session (a ticket is a credential for one\ntarget, not a sign-in).\nThe keys that verify it are published at `/@warpgate/api/statement-keys`.\nDefault `false`.",

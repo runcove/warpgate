@@ -3391,6 +3391,7 @@ mod tests {
             path_allowlist: None,
             websocket_paths: None,
             signed_statement: false,
+            sign_out_return: None,
             public: false,
             unix_socket: None,
         }
@@ -3840,6 +3841,7 @@ mod session_lifetime_tests {
             public: false,
             unix_socket: None,
             signed_statement: false,
+            sign_out_return: None,
             single_websocket: false,
             path_allowlist: None,
             websocket_paths: None,

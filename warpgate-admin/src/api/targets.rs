@@ -198,6 +198,12 @@ impl ListApi {
             Err(ResourceError::InvalidPathEntry(refusal)) => Ok(CreateTargetResponse::BadRequest(
                 invalid_field(refusal.option, &refusal.to_string()),
             )),
+            Err(err @ ResourceError::InvalidSignOutReturn(_)) => {
+                Ok(CreateTargetResponse::BadRequest(invalid_field(
+                    "sign_out_return",
+                    &err.to_string(),
+                )))
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -335,6 +341,12 @@ impl DetailApi {
                 return Ok(UpdateTargetResponse::BadRequest(invalid_field(
                     refusal.option,
                     &refusal.to_string(),
+                )));
+            }
+            Err(err @ ResourceError::InvalidSignOutReturn(_)) => {
+                return Ok(UpdateTargetResponse::BadRequest(invalid_field(
+                    "sign_out_return",
+                    &err.to_string(),
                 )));
             }
             Err(err @ ResourceError::ProtocolChange) => {
@@ -988,6 +1000,39 @@ mod target_owner_tests {
                 Ok(UpdateTargetResponse::BadRequest(Json(field))) if field == option
             ));
         }
+    }
+
+    /// Create and update both answer 400 naming `sign_out_return` when it is
+    /// not a plain path.
+    #[tokio::test]
+    async fn a_bad_sign_out_return_is_a_bad_request_on_create_and_update() {
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let admin = || admin_as(&services, user_token_for("root", UserId(Uuid::new_v4())));
+        let target = created_id(
+            &ListApi
+                .api_create_target(admin().await, request("app"))
+                .await
+                .unwrap(),
+        );
+        let bad = || {
+            let mut body = request("other");
+            body.0.options = serde_json::from_value(serde_json::json!({
+                "http": {"url": "http://h", "sign_out_return": "//elsewhere.example.com"}
+            }))
+            .unwrap();
+            body
+        };
+        assert!(matches!(
+            ListApi.api_create_target(admin().await, bad()).await,
+            Ok(CreateTargetResponse::BadRequest(Json(field))) if field == "sign_out_return"
+        ));
+        assert!(matches!(
+            DetailApi
+                .api_update_target(admin().await, bad(), Path(target))
+                .await,
+            Ok(UpdateTargetResponse::BadRequest(Json(field))) if field == "sign_out_return"
+        ));
     }
 
     /// Create and update both answer 400 naming `headers` when a target sets a

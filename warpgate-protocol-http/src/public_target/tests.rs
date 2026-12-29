@@ -51,6 +51,7 @@ fn target(public: bool, require_approval: bool) -> Target {
             path_allowlist: None,
             websocket_paths: None,
             signed_statement: false,
+            sign_out_return: None,
             public,
             unix_socket: None,
         }),
