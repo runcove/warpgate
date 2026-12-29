@@ -357,7 +357,7 @@ A start creates, imports and re-encrypts nothing if one of these holds:
 - there are encrypted secrets and none of them can be read with those keys.
 
 Then there is no new SSH host or client key, no statement key, no encryption of
-plain values and no scheduled GitOps sync. The web listener and sign-in still
+plain values and no GitOps sync, except one an administrator starts. The web listener and sign-in still
 start. SSH stays down while a stored host key cannot be read. One error in the
 log names the unreadable secrets. To get out of it, restart with the key the
 secrets were stored with; what is missing is then created. If they were stored
