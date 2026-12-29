@@ -370,7 +370,27 @@ pub struct TargetHTTPOptions {
     /// that account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unix_socket: Option<String>,
+
+    /// Lets this target sign its user out of Warpgate as a whole, and names
+    /// the page the browser comes back to: switch and return page in one.
+    /// When set, a form on the target's own host (`external_host`) may post to
+    /// `/@warpgate/api/auth/sign-out`, which ends the sign-in the session
+    /// there came from, on every host, and by default the one at the SSO
+    /// provider too. Only for a target that is a trusted application of the
+    /// gateway's operator, never for one that shows people's own content: any
+    /// page on its host can then sign the user out. A path that starts with a
+    /// single `/` and holds no `\`, `?`, `#`, `%`, whitespace or control
+    /// character. Default unset: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_out_return: Option<String>,
 }
+
+/// A `sign_out_return` that is not a plain path on the target's own host.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "`sign_out_return` must start with a single `/` and hold no `\\`, `?`, `#`, `%`, whitespace or control character"
+)]
+pub struct InvalidSignOutReturn;
 
 impl TargetHTTPOptions {
     /// Whether a request may be forwarded. An upgrade must be on a
@@ -403,6 +423,23 @@ impl TargetHTTPOptions {
         Ok(())
     }
 
+    /// Refuses a `sign_out_return` that could lead off the host or carry more
+    /// than a path.
+    pub fn check_sign_out_return(&self) -> Result<(), InvalidSignOutReturn> {
+        match &self.sign_out_return {
+            Some(path) if !is_plain_return_path(path) => Err(InvalidSignOutReturn),
+            _ => Ok(()),
+        }
+    }
+
+    /// The page to return to after a sign-out, when the target has that option
+    /// on. A stored value that would be refused on save counts as unset.
+    pub fn sign_out_return_path(&self) -> Option<&str> {
+        self.sign_out_return
+            .as_deref()
+            .filter(|path| is_plain_return_path(path))
+    }
+
     /// Whether a configured header is in the `x-warpgate-` family, which is
     /// Warpgate's own (identity headers, the session statement), in any letter
     /// case.
@@ -433,6 +470,14 @@ impl TargetHTTPOptions {
         }
         Ok(())
     }
+}
+
+fn is_plain_return_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains(|c: char| {
+            matches!(c, '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control()
+        })
 }
 
 /// The longest Unix socket path the platform can connect to, in bytes:
@@ -1948,6 +1993,67 @@ mod signed_statement_tests {
         assert_eq!(json["signed_statement"], true);
         let back: TargetHTTPOptions = serde_json::from_value(json).unwrap();
         assert_eq!(back, on);
+    }
+}
+
+#[cfg(test)]
+mod sign_out_return_tests {
+    use super::*;
+
+    fn options(path: Option<&str>) -> TargetHTTPOptions {
+        serde_json::from_value(serde_json::json!({
+            "url": "http://app.local",
+            "sign_out_return": path,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sign_out_return_is_off_by_default_and_round_trips() {
+        let plain: TargetHTTPOptions =
+            serde_json::from_value(serde_json::json!({"url": "http://app.local"})).unwrap();
+        assert_eq!(plain.sign_out_return, None);
+        assert_eq!(plain.sign_out_return_path(), None);
+        assert!(plain.check_sign_out_return().is_ok());
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("sign_out_return").is_none());
+
+        let json = serde_json::to_value(options(Some("/signed-out"))).unwrap();
+        assert_eq!(json["sign_out_return"], "/signed-out");
+    }
+
+    #[test]
+    fn sign_out_return_must_be_a_plain_path() {
+        for good in ["/", "/signed-out", "/a/b.html", "/a//b"] {
+            let options = options(Some(good));
+            assert!(options.check_sign_out_return().is_ok(), "{good}");
+            assert_eq!(options.sign_out_return_path(), Some(good));
+        }
+        for bad in [
+            "",
+            "signed-out",
+            "//elsewhere.example.com",
+            "https://elsewhere.example.com/",
+            "/\\elsewhere.example.com",
+            "/a?b=c",
+            "/a#b",
+            "/%2e%2e",
+            "/a b",
+            " /a",
+            "/a\t",
+            "/a\r\nx: y",
+            "/a\u{0}",
+            "/a\u{a0}b",
+        ] {
+            let options = options(Some(bad));
+            assert_eq!(
+                options.check_sign_out_return(),
+                Err(InvalidSignOutReturn),
+                "{bad:?}"
+            );
+            // Already stored, it counts as unset.
+            assert_eq!(options.sign_out_return_path(), None, "{bad:?}");
+        }
     }
 }
 

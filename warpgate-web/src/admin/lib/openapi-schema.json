@@ -9611,6 +9611,10 @@
           "unix_socket": {
             "type": "string",
             "description": "Absolute path of a Unix socket to reach the target through, in place\nof a TCP connection to the host in `url`, which still gives the `Host`\nheader and the scheme. Only served when `http.plain_http_on_loopback`\nis on. At each connection the socket and its directory must be owned\nby the account Warpgate runs as, the directory must not be accessible\nto group or others (mode 0700), and neither may be a symlink. Every\ndirectory above it must be a real directory (the path may not go\nthrough a symlink) owned by root or that account, and writable by\ngroup or others only when root-owned and sticky, as `/tmp` is. For\nWebSocket requests the process serving the socket must also run as\nthat account."
+          },
+          "sign_out_return": {
+            "type": "string",
+            "description": "Lets this target sign its user out of Warpgate as a whole, and names\nthe page the browser comes back to: switch and return page in one.\nWhen set, a form on the target's own host (`external_host`) may post to\n`/@warpgate/api/auth/sign-out`, which ends the sign-in the session\nthere came from, on every host, and by default the one at the SSO\nprovider too. Only for a target that is a trusted application of the\ngateway's operator, never for one that shows people's own content: any\npage on its host can then sign the user out. A path that starts with a\nsingle `/` and holds no `\\`, `?`, `#`, `%`, whitespace or control\ncharacter. Default unset: off."
           }
         }
       },

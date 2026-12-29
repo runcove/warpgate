@@ -47,6 +47,7 @@ const GATEWAY_EXEMPT: &[&str] = &[
     "POST /auth/login",
     "POST /auth/otp",
     "POST /auth/logout",
+    "POST /auth/sign-out",
     "GET /auth/state",
     "DELETE /auth/state",
     "GET /sso/providers",

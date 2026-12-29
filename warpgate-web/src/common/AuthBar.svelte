@@ -20,8 +20,14 @@
     }
 
     async function singleLogout() {
-        const response = await api.initiateSsoLogout()
-        navigateToExternalUrl(response.url)
+        // The Warpgate login ends in any case. Without an address, or with a
+        // provider that cannot be asked, there is nowhere further to go.
+        const response = await api.initiateSsoLogout().catch(() => undefined)
+        if (response?.url) {
+            navigateToExternalUrl(response.url)
+        } else {
+            location.href = '/@warpgate'
+        }
     }
 </script>
 

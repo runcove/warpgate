@@ -931,6 +931,14 @@
         "return_url_prefix": {
           "$ref": "#/$defs/SsoProviderReturnUrlPrefix",
           "default": "@"
+        },
+        "sign_out_url": {
+          "description": "Address that ends the browser's sign-in at the provider, for a provider\nwhose metadata names none. The browser is sent to exactly this address,\nwith nothing added; it wins over the address in the metadata. Must be\n`https`, or `http` on a loopback address, without credentials.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "required": [

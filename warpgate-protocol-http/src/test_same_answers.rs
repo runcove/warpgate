@@ -223,6 +223,7 @@ async fn insert_other_private_apps(db: &DatabaseConnection, port: u16) {
         "path_allowlist": ["/client.js"],
         "websocket_paths": ["/ws"],
         "single_websocket": true,
+        "sign_out_return": "/signed-out",
     });
     insert_target(db, "limited", options, false).await;
 }
@@ -645,7 +646,12 @@ impl Gateway {
                 add("browser", "GET", &path, &[nav]);
                 add("client", "GET", &path, &[client]);
             }
-            for path in ["/api/auth/login", "/api/auth/otp", "/api/sso/logout"] {
+            for path in [
+                "/api/auth/login",
+                "/api/auth/otp",
+                "/api/auth/sign-out",
+                "/api/sso/logout",
+            ] {
                 add("client", "POST", &format!("{prefix}{path}"), &[client]);
             }
             for path in [
@@ -658,6 +664,7 @@ impl Gateway {
                 "/api/health",
                 "/api/auth/state",
                 "/api/auth/logout",
+                "/api/auth/sign-out",
                 "/admin/api/users",
                 "/handoff",
                 "/handoff?token=x",

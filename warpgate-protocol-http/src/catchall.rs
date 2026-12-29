@@ -782,6 +782,7 @@ mod target_selection_tests {
                 path_allowlist: None,
                 websocket_paths: None,
                 signed_statement: false,
+                sign_out_return: None,
                 public: false,
                 unix_socket: None,
             }),

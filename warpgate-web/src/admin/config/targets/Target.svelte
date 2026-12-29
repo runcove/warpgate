@@ -87,6 +87,8 @@
             if (target.options.kind === 'Http') {
                 target.options.externalHost =
                     target.options.externalHost || undefined
+                target.options.signOutReturn =
+                    target.options.signOutReturn || undefined
             }
             if (target.options.kind === 'Ssh') {
                 // Deprecated but still required; a server that predates
@@ -357,6 +359,26 @@
                                     requests to Warpgate's own API on the same
                                     HTTP origin.
                                 </InfoBox>
+
+                                <FormGroup
+                                    floating
+                                    label="Return page after signing out"
+                                >
+                                    <Input
+                                        type="text"
+                                        placeholder="/signed-out"
+                                        bind:value={target.options
+                                            .signOutReturn}
+                                    />
+                                </FormGroup>
+                                <HelpText>
+                                    When set, a form on this target's own domain
+                                    may sign the user out of Warpgate and the
+                                    SSO provider, and the browser returns to
+                                    this path. Leave it empty unless this target
+                                    is your own trusted application: any page on
+                                    its domain can then sign the user out.
+                                </HelpText>
                             </Section>
 
                             <Section

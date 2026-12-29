@@ -31,11 +31,14 @@ def _b64_int(value: int) -> str:
 
 class OidcProvider:
     """`signed_in_at` is the unix time of the user's sign-in at the provider.
-    A request with `prompt=login` signs them in again, now."""
+    A request with `prompt=login` signs them in again, now. With `sign_out`
+    the metadata names a sign-out address (`end_session_endpoint`); nothing
+    answers there, for a test that reads the redirect to it."""
 
-    def __init__(self, email: str, signed_in_at: float):
+    def __init__(self, email: str, signed_in_at: float, sign_out: bool = False):
         self.email = email
         self.signed_in_at = signed_in_at
+        self.sign_out = sign_out
         self.port = alloc_port()
         self.issuer = f"http://localhost:{self.port}"
         self._key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -102,8 +105,12 @@ class OidcProvider:
             },
         }
 
+    @property
+    def sign_out_url(self) -> str:
+        return f"{self.issuer}/logout"
+
     def _discovery(self):
-        return {
+        metadata = {
             "issuer": self.issuer,
             "authorization_endpoint": f"{self.issuer}/authorize",
             "token_endpoint": f"{self.issuer}/token",
@@ -112,6 +119,9 @@ class OidcProvider:
             "subject_types_supported": ["public"],
             "id_token_signing_alg_values_supported": ["RS256"],
         }
+        if self.sign_out:
+            metadata["end_session_endpoint"] = self.sign_out_url
+        return metadata
 
     def _jwks(self):
         public = self._key.public_key().public_numbers()

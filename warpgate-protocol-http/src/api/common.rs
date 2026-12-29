@@ -1,23 +1,30 @@
+use std::time::Duration;
+
 use poem::session::Session;
+use poem::web::Data;
 use poem::web::websocket::WebSocket;
 use poem::{Endpoint, EndpointExt, FromRequest, IntoResponse, Request, Response};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+use url::Url;
 use uuid::Uuid;
 use warpgate_admin::api::cluster_proxy::{Owner, forward_websocket};
 use warpgate_common::{
-    Protocol, TargetId, TargetOptions, UserId, UserSessionId, WarpgateConfig, WarpgateError,
+    PostQuantumService, Protocol, TargetId, TargetOptions, UserId, UserSessionId, WarpgateConfig,
+    WarpgateError,
 };
 use warpgate_common_http::auth::{
-    AuthenticatedRequestContext, FullUserAuthorization, web_reauth_required,
+    AuthenticatedRequestContext, FullUserAuthorization, UnauthenticatedRequestContext,
+    web_reauth_required,
 };
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
 use warpgate_core::target_refusals::RequestOrigin;
-use warpgate_core::{ConfigProvider, TargetAuthorization};
+use warpgate_core::{ConfigProvider, Services, SessionsFilter, TargetAuthorization};
 use warpgate_db_entities as entities;
+use warpgate_sso::{SsoClient, SsoError, SsoProviderConfig};
 
-use crate::common::SessionExt;
+use crate::common::{LoginProvider, SessionExt, SsoLoginState};
 use crate::session::SessionStore;
 
 pub fn emit_unknown_authentication_failed_event(
@@ -57,20 +64,109 @@ pub fn audit_own_credential(
     .emit();
 }
 
-pub fn local_logout_disabled(session: &Session, config: &WarpgateConfig) -> bool {
-    session.get_sso_login_state().is_some_and(|state| {
-        state.supports_single_logout
-            && config
-                .store
-                .sso_providers
-                .iter()
-                .any(|p| p.name == state.provider && p.disable_local_logout)
-    })
+/// Whether the provider a login came through can end the sign-in there: as it
+/// said at the login, or by a `sign_out_url` in the settings now.
+pub fn provider_sign_out_supported(login: &LoginProvider, config: &WarpgateConfig) -> bool {
+    login.supports_single_logout
+        || provider_of(&login.name, config).is_some_and(|provider| provider.sign_out_url.is_some())
 }
 
-/// Logs the browser session out: ends its login, then purges it, so the
-/// session middleware deletes the stored browser session and clears the
-/// cookie.
+/// Whether signing out of Warpgate alone is off for a login
+/// (`disable_local_logout`): only where the provider's sign-in can be ended
+/// instead.
+pub fn local_logout_disabled(login: &LoginProvider, config: &WarpgateConfig) -> bool {
+    provider_sign_out_supported(login, config)
+        && provider_of(&login.name, config).is_some_and(|provider| provider.disable_local_logout)
+}
+
+fn provider_of<'c>(name: &str, config: &'c WarpgateConfig) -> Option<&'c SsoProviderConfig> {
+    config
+        .store
+        .sso_providers
+        .iter()
+        .find(|provider| provider.name == name)
+}
+
+/// The `scope`s the sign-out ([`crate::api::sign_out`]) takes from a session
+/// whose login came through `provider`, or through none: `all` when the
+/// provider's sign-in can be ended too, `gateway` unless the provider's
+/// `disable_local_logout` applies. Reads the settings only.
+pub fn sign_out_scopes(provider: Option<&LoginProvider>, config: &WarpgateConfig) -> &'static str {
+    let configured = provider.and_then(|provider| {
+        config
+            .store
+            .sso_providers
+            .iter()
+            .find(|configured| configured.name == provider.name)
+            .filter(|configured| {
+                provider.supports_single_logout || configured.sign_out_url.is_some()
+            })
+    });
+    match configured {
+        Some(provider) if provider.disable_local_logout => "all",
+        Some(_) => "all, gateway",
+        None => "gateway",
+    }
+}
+
+/// Where the browser goes to end its sign-in at the SSO provider.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProviderSignOut {
+    Address(String),
+    /// The provider names no address, and neither do the settings.
+    NoAddress,
+    /// The provider is no longer configured.
+    UnknownProvider,
+}
+
+/// Works out where `login`'s sign-in at the provider is ended. An address in
+/// the settings (`sign_out_url`) wins and is given exactly as written, with
+/// nothing about the user or the login added. One from the provider's metadata
+/// carries the login's ID token and `return_url`, as OpenID Connect
+/// RP-Initiated Logout has it, so it goes nowhere but to the browser.
+///
+/// Asks the provider over the network when its metadata is not cached. End the
+/// Warpgate login first: a provider that cannot be reached must not keep it.
+pub async fn provider_sign_out(
+    services: &Services,
+    login: SsoLoginState,
+    return_url: Url,
+) -> Result<ProviderSignOut, WarpgateError> {
+    // The configuration lock is not held across the provider's network calls.
+    let provider = {
+        let config = services.config.lock().await;
+        let Some(provider) = provider_of(&login.provider, &config) else {
+            return Ok(ProviderSignOut::UnknownProvider);
+        };
+        if let Some(address) = &provider.sign_out_url {
+            return Ok(ProviderSignOut::Address(address.clone()));
+        }
+        provider.provider.clone()
+    };
+    let client = SsoClient::new(
+        provider,
+        services
+            .service_crypto_level(PostQuantumService::Sso)
+            .await?,
+    )?;
+    match client.logout(login.token, return_url).await {
+        Ok(address) => Ok(ProviderSignOut::Address(address.into())),
+        Err(SsoError::LogoutNotSupported) => Ok(ProviderSignOut::NoAddress),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The sign-out address the settings give the provider `name`.
+pub async fn configured_sign_out_url(services: &Services, name: &str) -> Option<String> {
+    provider_of(name, &*services.config.lock().await)?
+        .sign_out_url
+        .clone()
+}
+
+/// Logs the browser session out: ends its login on every node
+/// ([`end_login_everywhere`]), then purges it, so the session middleware
+/// deletes the stored browser session and clears the cookie. Only this one
+/// login ends, not the user's others.
 ///
 /// This fails closed unless every database write fails. If ending the login
 /// fails, deleting the stored browser session ends it too when that was its
@@ -79,11 +175,35 @@ pub fn local_logout_disabled(session: &Session, config: &WarpgateConfig) -> bool
 pub async fn logout(
     session: &Session,
     session_middleware: &Mutex<SessionStore>,
-    db: &DatabaseConnection,
+    services: &Services,
 ) {
-    end_login(session, None, session_middleware, db).await;
+    // An error is logged there.
+    let _ = end_login_everywhere(session, session_middleware, services).await;
     session.purge();
     info!("Logout requested");
+}
+
+/// Ends the browser session's login and closes what is still open under it on
+/// every node, as an administrator's close does. If ending the login fails,
+/// closing it tries once more.
+///
+/// The result says whether the login has ended in the database. A node that
+/// cannot be reached is only logged (`Cluster::for_each_peer`).
+pub async fn end_login_everywhere(
+    session: &Session,
+    session_middleware: &Mutex<SessionStore>,
+    services: &Services,
+) -> Result<(), WarpgateError> {
+    let id = session.get_session_id();
+    let ended = end_login(session, None, session_middleware, &services.db).await;
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let closed = services
+        .close_sessions(SessionsFilter::Sessions { ids: vec![id] })
+        .await
+        .inspect_err(|error| error!(%error, %id, "Could not close the user session at logout"));
+    if ended { Ok(()) } else { closed }
 }
 
 /// Ends the browser session's login and detaches it from this node, leaving
@@ -98,18 +218,23 @@ pub async fn logout(
 /// write the authorization back (`SharedSessionStorage::update_session`).
 /// The store is locked only to detach the session, not while waiting for the
 /// database.
+///
+/// The result says whether the login has ended in the database.
 pub async fn end_login(
     session: &Session,
     keep: Option<&str>,
     session_middleware: &Mutex<SessionStore>,
     db: &DatabaseConnection,
-) {
-    if let Some(id) = session.get_session_id()
-        && let Err(error) = warpgate_core::user_sessions::revoke_keeping(db, id, keep).await
-    {
-        error!(%error, %id, "Could not end the user session at logout");
-    }
+) -> bool {
+    let ended = match session.get_session_id() {
+        Some(id) => warpgate_core::user_sessions::revoke_keeping(db, id, keep)
+            .await
+            .inspect_err(|error| error!(%error, %id, "Could not end the user session at logout"))
+            .is_ok(),
+        None => true,
+    };
     session_middleware.lock().await.remove_session(session);
+    ended
 }
 
 /// Outcome of the checks that guard the in-browser clients. Each endpoint maps
@@ -250,25 +375,21 @@ mod logout_tests {
     //! single logout cannot run, and at the SSO step-up's forced logout.
     use std::str::FromStr;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use poem::session::{ServerSession, SessionStorage};
     use poem::test::{TestClient, TestResponse};
-    use poem::web::Data;
-    use poem::{Endpoint, EndpointExt, Request, Route, get, handler};
+    use poem::{Route, get, handler};
     use poem_openapi::OpenApiService;
     use sea_orm::ActiveValue::Set;
     use time::OffsetDateTime;
     use warpgate_common::StepUpIntervalConfig;
     use warpgate_common::auth::AuthStateUserInfo;
-    use warpgate_common_http::auth::UnauthenticatedRequestContext;
     use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
-    use warpgate_core::Services;
     use warpgate_db_entities::{HttpSession, UserSession};
     use warpgate_sso::WarpgateIdToken;
 
     use super::*;
-    use crate::common::{SESSION_COOKIE_NAME, SsoLoginState, session_cookie_config};
+    use crate::common::{SESSION_COOKIE_NAME, session_cookie_config};
     use crate::session_storage::SharedSessionStorage;
     use crate::test_db::{file_db, hold_write_lock, memory_db, services};
 

@@ -18,8 +18,8 @@ use warpgate_db_entities::ProviderSync::SyncStatus;
 use warpgate_db_entities::{LdapServer, Parameters};
 use warpgate_version::warpgate_version;
 
-use crate::api::common::local_logout_disabled;
-use crate::common::{SessionExt, session_cookie_base_host};
+use crate::api::common::{local_logout_disabled, provider_sign_out_supported};
+use crate::common::{LoginProvider, SessionExt, session_cookie_base_host};
 
 pub struct Api;
 
@@ -348,6 +348,8 @@ impl Api {
                 && instance_older_than_a_week
         };
 
+        let sso_login = session.get_sso_login_state().map(LoginProvider::from);
+
         Ok(InstanceInfoResponse::Ok(Json(Info {
             version: auth_ctx.is_some().then(|| warpgate_version().to_string()),
             username: auth_ctx
@@ -362,10 +364,12 @@ impl Api {
                 session.get_auth(),
                 Some(SessionAuthorization::Ticket { .. })
             ),
-            authorized_via_sso_with_single_logout: session
-                .get_sso_login_state()
-                .is_some_and(|state| state.supports_single_logout),
-            local_logout_disabled: local_logout_disabled(session, &config),
+            authorized_via_sso_with_single_logout: sso_login
+                .as_ref()
+                .is_some_and(|login| provider_sign_out_supported(login, &config)),
+            local_logout_disabled: sso_login
+                .as_ref()
+                .is_some_and(|login| local_logout_disabled(login, &config)),
             external_hosts: protocol_external_hosts,
             ports: if auth_ctx.is_some() {
                 PortsInfo {

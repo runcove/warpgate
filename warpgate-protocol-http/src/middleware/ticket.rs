@@ -1670,5 +1670,43 @@ mod tests {
                 assert!(browser_session_stored(&db, &control_plane).await);
             }
         }
+
+        /// The control plane's session cookie arriving on a target's host is
+        /// not that host's to sign out: the answer is the same, and nothing
+        /// ends. Neither does another target's session.
+        #[tokio::test]
+        async fn signing_out_on_a_bound_host_ignores_other_sessions() {
+            let db = memory_db().await;
+            let alice = UserId(Uuid::new_v4());
+            insert_user(&db, alice, "alice").await;
+            insert_bound_target(&db, HOST).await;
+            let other = insert_bound_target(&db, "other.example.com:3000").await;
+            let user_session = insert_open_user_session(&db, alice).await;
+            let cli = client(&db).await;
+            let control_plane = seed_control_plane(&cli, alice, user_session).await;
+            let elsewhere = seed_bound(&cli, alice, user_session, other, None).await;
+
+            for cookie in [&control_plane, &elsewhere] {
+                let resp = cli
+                    .post("/api/auth/logout")
+                    .header("host", HOST)
+                    .header("cookie", cookie)
+                    .send()
+                    .await;
+                assert_eq!(resp.0.status(), poem::http::StatusCode::CREATED);
+                assert!(resp.0.headers().get("set-cookie").is_none());
+                assert!(browser_session_stored(&db, cookie).await);
+            }
+            assert!(user_session_open(&db, user_session).await);
+
+            // On the control plane the same cookie does sign out.
+            cli.post("/api/auth/logout")
+                .header("host", "warp.example.com")
+                .header("cookie", &control_plane)
+                .send()
+                .await
+                .assert_status(poem::http::StatusCode::CREATED);
+            assert!(!user_session_open(&db, user_session).await);
+        }
     }
 }

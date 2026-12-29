@@ -123,15 +123,22 @@ pub async fn insert_user(db: &DatabaseConnection, id: UserId, username: &str) {
 
 /// An HTTP target served on `external_host` only.
 pub async fn insert_bound_target(db: &DatabaseConnection, external_host: &str) -> TargetId {
+    insert_http_target(db, serde_json::json!({"external_host": external_host})).await
+}
+
+/// An HTTP target with the given options beside its URL.
+pub async fn insert_http_target(
+    db: &DatabaseConnection,
+    mut options: serde_json::Value,
+) -> TargetId {
+    options["url"] = "http://h".into();
     let id = TargetId(Uuid::new_v4());
     warpgate_db_entities::Target::ActiveModel {
         id: Set(id),
         name: Set(format!("target-{id}")),
         description: Set(String::new()),
         kind: Set(warpgate_db_entities::Target::TargetKind::Http),
-        options: Set(serde_json::json!({
-            "http": {"url": "http://h", "external_host": external_host}
-        })),
+        options: Set(serde_json::json!({ "http": options })),
         rate_limit_bytes_per_second: Set(None),
         group_id: Set(None),
         ticket_max_duration_seconds: Set(None),

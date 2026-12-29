@@ -69,7 +69,7 @@ pub fn is_session_bootstrap_path(method: &Method, path: &str) -> bool {
     static ALLOW_POST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^(?x)
-                /api/auth/(login|otp|logout)
+                /api/auth/(login|otp|logout|sign-out)
             $",
         )
         .unwrap()
@@ -217,6 +217,8 @@ mod tests {
             (Method::GET, "/@warpgate/api/info", true),
             (Method::POST, "/_warpgate/api/auth/logout", true),
             (Method::POST, "/@warpgate/api/sso/logout", true),
+            (Method::POST, "/@warpgate/api/auth/sign-out", true),
+            (Method::GET, "/@warpgate/api/auth/sign-out", false),
             (Method::GET, "/@warpgate/api/auth/state", true),
             (Method::DELETE, "/@warpgate/api/auth/state", true),
             (Method::POST, "/@warpgate/api/auth/login", true),

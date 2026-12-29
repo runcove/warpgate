@@ -26,8 +26,8 @@ use warpgate_common::{TargetHTTPOptions, TargetId, WarpgateError};
 use warpgate_common_http::logging::{get_client_ip, log_request_result, upstream_uri_for_log};
 use warpgate_common_http::ticket_query::without_ticket_query_param;
 use warpgate_common_http::{
-    AuthenticatedRequestContext, SessionAuthorization, SessionKeepaliveGuard, UpstreamBody,
-    WARPGATE_AUTH_SCHEME, buffer_response, passthrough_accept_encoding,
+    AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization, SessionKeepaliveGuard,
+    UpstreamBody, WARPGATE_AUTH_SCHEME, buffer_response, passthrough_accept_encoding,
 };
 use warpgate_core::AdmittedTarget;
 use warpgate_core::session_statement::{
@@ -38,6 +38,7 @@ use warpgate_core::statement_keys::{ActiveStatementKey, active_statement_key};
 use warpgate_tls::{TlsMode, configure_tls_connector};
 use warpgate_web::lookup_built_file;
 
+use crate::api::common::sign_out_scopes;
 use crate::client_cache::{HttpClientCache, build_client, execute};
 use crate::common::{SessionExt, is_warpgate_cookie_name, session_cookie_base_host};
 use crate::handoff::is_key_cookie_name;
@@ -51,6 +52,7 @@ use crate::viewer::ViewerLease;
 const MAX_EMBED_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 static X_WARPGATE_USERNAME: HeaderName = HeaderName::from_static("x-warpgate-username");
+static X_WARPGATE_SIGN_OUT: HeaderName = HeaderName::from_static("x-warpgate-sign-out");
 static X_WARPGATE_AUTHENTICATION_TYPE: HeaderName =
     HeaderName::from_static("x-warpgate-authentication-type");
 
@@ -258,6 +260,15 @@ fn rewrite_request<B: SomeRequestBuilder>(mut req: B, options: &TargetHTTPOption
         // but an older configuration may hold it) is dropped like a caller's,
         // so with no statement made nothing under that name reaches upstream.
         if options.signed_statement && name.as_str() == STATEMENT_HEADER {
+            continue;
+        }
+        // Only Warpgate says which sign-out scopes a session has, in any
+        // spelling the target may read as the same.
+        if name
+            .as_str()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+            == X_WARPGATE_SIGN_OUT.as_str()
+        {
             continue;
         }
         // From bytes: the configured value may be UTF-8.
@@ -498,6 +509,41 @@ fn apply_session_statement<B: SomeRequestBuilder>(req: B, statement: Option<Head
         Some(value) => req.set_header(HeaderName::from_static(STATEMENT_HEADER), value),
         None => req,
     }
+}
+
+/// Tells a target with `sign_out_return` set which `scope`s its page's
+/// sign-out form may use for this session ([`sign_out_scopes`]). Not sent for
+/// a ticket, a token or an anonymous visitor, whom that call refuses. The
+/// caller's own copy is dropped with every `x-warpgate-*` header
+/// (`copy_server_request`).
+async fn inject_sign_out_scopes<B: SomeRequestBuilder>(
+    req: &Request,
+    ctx: &AuthenticatedRequestContext,
+    target_id: TargetId,
+    options: &TargetHTTPOptions,
+    target: B,
+) -> Result<B> {
+    if options.sign_out_return_path().is_none()
+        || !matches!(ctx.auth, RequestAuthorization::Session(_))
+    {
+        return Ok(target);
+    }
+    let session = <&Session>::from_request_without_body(req).await?;
+    let on_own_host = !embeds_session_ui(options);
+    let provider = match (session.get_auth(), session.get_bound_auth()) {
+        (Some(SessionAuthorization::User { .. }), _) if !on_own_host => {
+            session.get_sso_login_state().map(Into::into)
+        }
+        (None, Some(bound)) if on_own_host && bound.target_id == target_id => {
+            session.get_bound_login_provider()
+        }
+        _ => return Ok(target),
+    };
+    let scopes = sign_out_scopes(provider.as_ref(), &*ctx.services().config.lock().await);
+    Ok(target.set_header(
+        X_WARPGATE_SIGN_OUT.clone(),
+        HeaderValue::from_static(scopes),
+    ))
 }
 
 fn rewrite_response(
@@ -888,6 +934,8 @@ pub async fn proxy_normal_request(
     client_request = inject_own_headers(req, &options, client_request).await?;
     client_request = rewrite_request(client_request, &options)?;
     client_request = apply_url_credentials(client_request, authorization_header);
+    client_request =
+        inject_sign_out_scopes(req, ctx, admitted.target().id, &options, client_request).await?;
     client_request = apply_session_statement(
         client_request,
         session_statement(req, ctx, admitted.target().id, &options, &uri, true).await?,
@@ -1186,6 +1234,7 @@ async fn proxy_ws_inner(
     client_request = inject_own_headers(req, &options, client_request).await?;
     client_request = rewrite_request(client_request, &options)?;
     client_request = apply_url_credentials(client_request, authorization_header);
+    client_request = inject_sign_out_scopes(req, ctx, target_id, &options, client_request).await?;
     client_request = apply_session_statement(
         client_request,
         session_statement(req, ctx, target_id, &options, &uri, false).await?,
@@ -1822,6 +1871,52 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    /// A request let in by a token is told nothing of the sign-out, which
+    /// refuses it, whatever session it carries.
+    #[tokio::test]
+    async fn a_token_request_has_no_sign_out_scopes() {
+        let ctx = warpgate_common_http::auth::UnauthenticatedRequestContext::new(
+            crate::test_db::services(crate::test_db::memory_db().await).await,
+        )
+        .await;
+        let mut options = make_options("http://upstream.example/");
+        options.sign_out_return = Some("/signed-out".into());
+        let session = Session::default();
+        session.set_auth(user_auth("alice"));
+        let mut req = Request::default();
+        req.extensions_mut().insert(session);
+        for (auth, expected) in [
+            (
+                RequestAuthorization::Session(user_auth("alice")),
+                Some("gateway"),
+            ),
+            (
+                RequestAuthorization::UserToken {
+                    user_id: UserId(uuid::Uuid::from_u128(0xA11CE)),
+                    username: "alice".into(),
+                },
+                None,
+            ),
+            (RequestAuthorization::AdminToken, None),
+        ] {
+            let builder = inject_sign_out_scopes(
+                &req,
+                &ctx.to_authenticated(auth),
+                STATEMENT_TARGET,
+                &options,
+                http::Request::builder(),
+            )
+            .await
+            .unwrap();
+            let sent = builder
+                .headers_ref()
+                .unwrap()
+                .get(&X_WARPGATE_SIGN_OUT)
+                .map(|value| value.to_str().unwrap());
+            assert_eq!(sent, expected);
+        }
     }
 
     /// `session_statement`, the function the proxy calls, on a target bound
@@ -3391,6 +3486,7 @@ mod tests {
             path_allowlist: None,
             websocket_paths: None,
             signed_statement: false,
+            sign_out_return: None,
             public: false,
             unix_socket: None,
         }
@@ -3840,6 +3936,7 @@ mod session_lifetime_tests {
             public: false,
             unix_socket: None,
             signed_statement: false,
+            sign_out_return: None,
             single_websocket: false,
             path_allowlist: None,
             websocket_paths: None,

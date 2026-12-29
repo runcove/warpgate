@@ -3,15 +3,25 @@ use poem::http::{Method, StatusCode};
 use poem::web::Data;
 use poem::{Endpoint, FromRequest, IntoResponse, Middleware, Request, Response};
 use tracing::warn;
-use warpgate_common::{Target, WarpgateError};
+use warpgate_common::{Target, TargetOptions, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::{PlainHttpListener, is_cluster_peer_request};
 
 use super::mfa_enforcement::warpgate_surface_path;
-use crate::app_names::request_app_name;
+use crate::app_names::{request_app_name, shows_itself_to};
 use crate::catchall::{bound_to_host, get_target_by_request_host};
 use crate::common::session_cookie_base_host;
 use crate::proxy::host_is_within;
+
+/// The sign-out that ends the whole sign-in (`crate::api::sign_out`), under
+/// `/@warpgate`.
+pub const SIGN_OUT_PATH: &str = "/api/auth/sign-out";
+
+/// Whether this is the sign-out at [`SIGN_OUT_PATH`]. POST only: any page can
+/// cause a GET.
+pub fn is_sign_out_route(method: &Method, path: &str) -> bool {
+    method == Method::POST && warpgate_surface_path(path) == Some(SIGN_OUT_PATH)
+}
 
 /// Whether `method` and `path` are part of signing in or out: the gateway
 /// shell and its assets (the login page is a route inside the shell), the
@@ -52,9 +62,8 @@ fn is_login_flow_route(method: &Method, path: &str) -> bool {
         "/api/info" | "/api/logo" | "/api/sso/providers" | "/api/sso/auto-start" => {
             method == Method::GET
         }
-        "/api/auth/login" | "/api/auth/otp" | "/api/auth/logout" | "/api/sso/logout" => {
-            method == Method::POST
-        }
+        "/api/auth/login" | "/api/auth/otp" | "/api/auth/logout" | "/api/sso/logout"
+        | SIGN_OUT_PATH => method == Method::POST,
         // The browser's own login only; `/api/auth/state/:id` and its
         // approve and reject routes act on someone else's.
         "/api/auth/state" => method == Method::GET || method == Method::DELETE,
@@ -86,6 +95,9 @@ pub fn is_origin_checked_route(method: &Method, path: &str) -> bool {
 ///
 /// The handoff's begin and redeem routes (`crate::handoff`, GET) are served
 /// too: they are how a browser gets a session on this host.
+///
+/// The sign-out of the whole sign-in ([`is_sign_out_route`]) is not in this
+/// list, because it depends on the target: [`serves_sign_out`].
 pub fn is_served_on_bound_host(method: &Method, path: &str) -> bool {
     if method == Method::GET
         && matches!(
@@ -98,6 +110,26 @@ pub fn is_served_on_bound_host(method: &Method, path: &str) -> bool {
     is_login_flow_route(method, path)
         && warpgate_surface_path(path)
             .is_some_and(|path| path.starts_with("/assets/") || path == "/api/auth/logout")
+}
+
+/// The page a browser returns to after signing out on `target`'s own host,
+/// when the target may sign its user out as a whole (`sign_out_return`).
+pub fn sign_out_return_of(target: &Target) -> Option<&str> {
+    match &target.options {
+        TargetOptions::Http(options) => options.sign_out_return_path(),
+        _ => None,
+    }
+}
+
+/// Whether the host bound to `target` serves [`is_sign_out_route`] to this
+/// request: the target has the option on, and the answer gives away no app
+/// name the visitor may not know ([`shows_itself_to`]).
+async fn serves_sign_out(
+    ctx: &UnauthenticatedRequestContext,
+    req: &Request,
+    target: &Target,
+) -> bool {
+    sign_out_return_of(target).is_some() && shows_itself_to(ctx, req, target).await
 }
 
 /// The HTTP target bound to the request's host, if any, resolved as the
@@ -284,8 +316,8 @@ fn is_ip_literal(host: &str) -> bool {
 
 /// Whether a route of Warpgate's own on this request's host is out of scope:
 /// the host is bound to an HTTP target and the route is not one it serves
-/// ([`is_served_on_bound_host`]). An app's name nothing is bound to
-/// ([`crate::app_names`]) counts as bound here. A cluster peer's forwarded
+/// ([`is_served_on_bound_host`], [`serves_sign_out`]). An app's name nothing
+/// is bound to ([`crate::app_names`]) counts as bound here. A cluster peer's forwarded
 /// request was scoped on the node the client reached.
 async fn out_of_scope(
     ctx: &UnauthenticatedRequestContext,
@@ -298,8 +330,12 @@ async fn out_of_scope(
     {
         return Ok(false);
     }
-    Ok(target_bound_to_request_host(ctx, req).await?.is_some()
-        || request_app_name(ctx, req).await.is_some())
+    match target_bound_to_request_host(ctx, req).await? {
+        Some(target) => Ok(
+            !(is_sign_out_route(req.method(), path) && serves_sign_out(ctx, req, &target).await)
+        ),
+        None => Ok(request_app_name(ctx, req).await.is_some()),
+    }
 }
 
 /// Whether the session or token a request to Warpgate's own routes carries
@@ -415,6 +451,9 @@ mod tests {
                 (Method::POST, "/api/auth/login", true),
                 (Method::POST, "/api/auth/otp", true),
                 (Method::POST, "/api/auth/logout", true),
+                (Method::POST, "/api/auth/sign-out", true),
+                (Method::GET, "/api/auth/sign-out", false),
+                (Method::POST, "/api/auth/sign-out/", false),
                 (Method::GET, "/api/auth/state", true),
                 (Method::DELETE, "/api/auth/state", true),
                 (Method::GET, "/api/sso/providers", true),
@@ -508,6 +547,10 @@ mod tests {
                 // Host-local sign-out, POST only
                 (Method::POST, "/api/auth/logout", true),
                 (Method::GET, "/api/auth/logout", false),
+                // Only with the target's option: see
+                // `the_whole_sign_out_is_served_on_a_bound_host_with_the_option`
+                (Method::POST, "/api/auth/sign-out", false),
+                (Method::GET, "/api/auth/sign-out", false),
                 (Method::GET, "/assets/index-abc123.js", true),
                 (Method::GET, "/assets/embed/index.css", true),
                 // No sign-in starts here, so no SSO return comes back here
@@ -550,12 +593,12 @@ mod tests {
         assert!(!is_served_on_bound_host(&Method::GET, "/handoff/begin"));
     }
 
-    /// Both sign-out routes are origin-checked, only as POST (a GET can be
-    /// triggered by any page). A bound host serves only its own sign-out.
+    /// Every sign-out route is origin-checked, only as POST (a GET can be
+    /// triggered by any page). Every bound host serves only its own sign-out.
     #[test]
     fn sign_out_is_post_only_and_origin_checked() {
         for prefix in ["/@warpgate", "/_warpgate"] {
-            for route in ["/api/auth/logout", "/api/sso/logout"] {
+            for route in ["/api/auth/logout", "/api/sso/logout", SIGN_OUT_PATH] {
                 let path = format!("{prefix}{route}");
                 assert!(is_origin_checked_route(&Method::POST, &path), "{path}");
                 assert_eq!(
@@ -583,6 +626,14 @@ mod tests {
     }
 
     async fn bind_target(db: &DatabaseConnection, external_host: &str) {
+        bind_target_with(db, external_host, None).await;
+    }
+
+    async fn bind_target_with(
+        db: &DatabaseConnection,
+        external_host: &str,
+        sign_out_return: Option<&str>,
+    ) {
         let id = TargetId(Uuid::new_v4());
         Target::Entity::insert(Target::ActiveModel {
             id: Set(id),
@@ -590,7 +641,11 @@ mod tests {
             description: Set(String::new()),
             kind: Set(Target::TargetKind::Http),
             options: Set(serde_json::json!({
-                "http": { "url": "http://127.0.0.1:1", "external_host": external_host }
+                "http": {
+                    "url": "http://127.0.0.1:1",
+                    "external_host": external_host,
+                    "sign_out_return": sign_out_return,
+                }
             })),
             rate_limit_bytes_per_second: Set(None),
             group_id: Set(None),
@@ -652,7 +707,7 @@ mod tests {
 
     /// The rest of the login flow: served on every other host, on none bound
     /// to a target.
-    const SIGN_IN: [(Method, &str); 13] = [
+    const SIGN_IN: [(Method, &str); 14] = [
         (Method::GET, "/@warpgate/handoff/start"),
         (Method::GET, "/@warpgate"),
         (Method::GET, "/@warpgate/api/info"),
@@ -666,6 +721,8 @@ mod tests {
         (Method::GET, "/@warpgate/api/sso/providers/corp-idp/start"),
         (Method::GET, "/@warpgate/api/sso/auto-start"),
         (Method::POST, "/@warpgate/api/sso/logout"),
+        // This target does not have the option that serves it.
+        (Method::POST, "/@warpgate/api/auth/sign-out"),
     ];
 
     /// Builds a request as the server does (poem's `TestClient` leaves
@@ -1439,6 +1496,20 @@ mod tests {
             (&own, &get, "/app", TARGET_HOST, true),
             (&own, &post, "/app/form", TARGET_HOST, true),
             (&own, &post, "/@warpgate/api/auth/logout", TARGET_HOST, true),
+            (
+                &own,
+                &post,
+                "/@warpgate/api/auth/sign-out",
+                MAIN_HOST,
+                false,
+            ),
+            (
+                &own,
+                &get,
+                "/@warpgate/api/auth/sign-out",
+                TARGET_HOST,
+                false,
+            ),
             // Signing out takes a POST; any page can cause a GET.
             (&own, &get, "/@warpgate/api/auth/logout", TARGET_HOST, false),
             (&own, &get, "/@warpgate/api/info", TARGET_HOST, false),
@@ -1494,6 +1565,34 @@ mod tests {
         db.execute_unprepared("DROP TABLE targets").await.unwrap();
         assert!(!counts(&ctx, &own, &get, "/app", TARGET_HOST).await);
         assert!(!counts(&ctx, &signed_in, &get, "/app", MAIN_HOST).await);
+    }
+
+    /// The sign-out of the whole sign-in is served on the host of a target
+    /// that has the option, as POST only, and on no other bound host.
+    #[tokio::test]
+    async fn the_whole_sign_out_is_served_on_a_bound_host_with_the_option() {
+        const TRUSTED_HOST: &str = "trusted.example.test:8443";
+        const BROKEN_HOST: &str = "broken.example.test:8443";
+        let (ctx, db) = context(false).await;
+        bind_target_with(&db, TRUSTED_HOST, Some("/signed-out")).await;
+        // A stored value that would be refused on save counts as unset.
+        bind_target_with(&db, BROKEN_HOST, Some("//elsewhere.example")).await;
+        for prefix in ["/@warpgate", "/_warpgate"] {
+            let path = format!("{prefix}{SIGN_OUT_PATH}");
+            for (method, host, expected) in [
+                (Method::POST, TRUSTED_HOST, false),
+                (Method::GET, TRUSTED_HOST, true),
+                (Method::POST, TARGET_HOST, true),
+                (Method::POST, BROKEN_HOST, true),
+                (Method::POST, MAIN_HOST, false),
+            ] {
+                assert_eq!(
+                    refused(&ctx, &method, &path, &[("host", host)]).await,
+                    expected,
+                    "{method} {path} on {host}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
