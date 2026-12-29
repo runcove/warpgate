@@ -19,9 +19,10 @@ use warpgate_common_http::{
     AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization,
 };
 use warpgate_core::live_streams::{LiveStreamKind, host_binding};
+use warpgate_core::target_refusals::RequestOrigin;
 use warpgate_core::{
     AdmittedTarget, ConfigProvider, Services, TargetAuthorization, TargetSessionStart,
-    authorize_for_target, ticket_session_still_grants,
+    ticket_session_still_grants,
 };
 use warpgate_db_entities::Ticket::{self, TicketOrigin};
 
@@ -674,10 +675,16 @@ async fn get_target_for_request(
             return Ok(None);
         };
         let identity = full.identity(crate::common::PROTOCOL_NAME);
+        let origin = RequestOrigin {
+            session_id: session.get_session_id(),
+            client_ip: ctx.trusted_client_ip(req),
+        };
 
         if let Some(target) = target
-            && let Some(authorization) =
-                authorize_for_target(config_provider, &identity, target).await?
+            && let Some(authorization) = ctx
+                .services()
+                .authorize_target(&identity, target, origin)
+                .await?
             && let Some(authorization) = is_http_authorization(authorization)
         {
             return Ok(Some(RequestTarget {
@@ -1241,15 +1248,16 @@ mod request_target_tests {
     use sea_orm::{ActiveModelTrait, DatabaseConnection};
     use time::OffsetDateTime;
     use uuid::Uuid;
-    use warpgate_common::{RoleId, TargetId, UserId};
+    use warpgate_common::{RoleId, TargetId, UserId, UserSessionId};
     use warpgate_common_http::auth::UnauthenticatedRequestContext;
     use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_core::recordings::test_support::log_events;
     use warpgate_db_entities::Target::TargetKind;
     use warpgate_db_entities::{Role, Target, TargetRoleAssignment, UserRoleAssignment};
 
     use super::get_target_for_request;
     use crate::common::SessionExt;
-    use crate::test_db::{insert_user, memory_db, services};
+    use crate::test_db::{insert_user, memory_db, services, target_refusals};
 
     const CONTROL_PLANE: &str = "warp.example";
     const BOUND_HOST: &str = "vm1.warp.example";
@@ -1392,6 +1400,94 @@ mod request_target_tests {
                 "switch {switch}, {host}{path}, session {session:?}"
             );
         }
+    }
+
+    /// The many requests of a page write one audit entry for a user and a
+    /// refused target, whatever their session; an allowed target and an unknown name write none, and
+    /// the answer is the same for a refused target and an unknown name.
+    #[tokio::test]
+    async fn a_refused_target_is_audited_once_for_a_user() {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        let db = memory_db().await;
+        let user_id = setup(&db, None).await;
+        let others = RoleId(Uuid::new_v4());
+        Role::ActiveModel {
+            id: Set(others),
+            name: Set("others".into()),
+            description: Set(String::new()),
+            is_default: Set(false),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        target(&db, others, "hidden", None).await;
+        let id_of = async |name: &str| {
+            Target::Entity::find()
+                .filter(Target::Column::Name.eq(name))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        let (hidden, open) = (id_of("hidden").await, id_of("open").await);
+        let services = services(db.clone()).await;
+        {
+            let mut config = services.config.lock().await;
+            config.store.external_host = Some(CONTROL_PLANE.into());
+            config.store.http.serve_unbound_http_targets = true;
+            config.store.http.client_ip_header = Some("x-real-ip".into());
+        }
+        let ctx = UnauthenticatedRequestContext::new(services)
+            .await
+            .to_authenticated(RequestAuthorization::Session(SessionAuthorization::User {
+                user_id,
+                username: "user".into(),
+            }));
+        let ask = async |name: &str, session_id: UserSessionId| {
+            let mut req = Request::builder()
+                .uri(format!("/?warpgate-target={name}").parse().unwrap())
+                .header("host", CONTROL_PLANE)
+                .header("x-real-ip", "203.0.113.5")
+                .finish();
+            let session = Session::default();
+            session.set(crate::session::SESSION_ID_SESSION_KEY, session_id);
+            req.extensions_mut().insert(session);
+            get_target_for_request(&req, &ctx).await.unwrap().is_some()
+        };
+
+        let first = UserSessionId(Uuid::new_v4());
+        let unknown = format!("unknown-{}", Uuid::new_v4());
+        assert!(ask("open", first).await);
+        assert!(!ask(&unknown, first).await);
+        for _ in 0..3 {
+            assert!(!ask("hidden", first).await);
+        }
+        assert!(target_refusals(open).is_empty());
+        let refused = target_refusals(hidden);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        for (field, value) in [
+            ("session_id", first.to_string()),
+            ("client_ip", "203.0.113.5".to_owned()),
+            ("user_id", user_id.to_string()),
+            ("username", "user".to_owned()),
+            ("target_name", "hidden".to_owned()),
+            ("protocol", "HTTP".to_owned()),
+        ] {
+            assert_eq!(refused[0].get(field), Some(&value), "{field}");
+        }
+        assert!(
+            !log_events()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|values| values.get("target_name") == Some(&unknown))
+        );
+
+        assert!(!ask("hidden", UserSessionId(Uuid::new_v4())).await);
+        assert_eq!(target_refusals(hidden).len(), 1);
     }
 
     /// As shipped (`http.serve_unbound_http_targets` never set), a target

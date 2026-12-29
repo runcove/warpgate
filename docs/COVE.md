@@ -631,6 +631,56 @@ the session's recording:
 - **A command that is not recorded is nowhere in full:** with recording off, or
   for `scp` with `record_scp` off.
 
+## Audit entries: refused targets, and who made a change
+
+Entries with `target` set to `audit`, as `POST /@warpgate/admin/api/logs`
+returns them. The fields below are in an entry's `values`, except
+`related_users`, which is a field of the entry itself.
+
+**`TargetAccessRefused1`** is written when a signed-in user asks for an
+existing target that none of their roles gives them:
+
+| Field | Value |
+|---|---|
+| `session_id` | the user session; absent for an HTTP request made with an API token, and for a Kubernetes request, whose session ends with the refusal (unless it joins one opened on another node) |
+| `client_ip` | the client's address; absent when it is not known |
+| `user_id`, `username` | who asked |
+| `target_id`, `target_name` | the target |
+| `protocol` | `HTTP`, `SSH`, `MySQL`, `PostgreSQL`, `Kubernetes`, `VNC` or `RDP` |
+| `reason` | always `not authorized` |
+| `attempts` | how many refusals the entry stands for |
+
+- One page load is many requests, so each node counts them by user, target and
+  protocol. The first refusal is written at once with `attempts` 1. Further ones
+  within 10 minutes of it are only counted. If there were any, one more entry is
+  written when the 10 minutes are over, with the number counted since the first
+  as `attempts`, and the session and client address of the latest. The sum of
+  `attempts` is the number of refusals; parallel requests of one `kubectl`
+  command that wait for the same check count as one. The counts are in memory,
+  so a restart may lose one that is not yet written. A node counts at most
+  10,000 at a time; past that each refusal is written at once with `attempts` 1.
+- A name or id that matches no target writes no entry, and neither does a
+  visitor who is not signed in. What the client is told is the same as before
+  this entry existed.
+- A ticket is for one target, so a ticket session writes none. Nor does asking
+  for a ticket to a target the user may not use, or a target asked for over
+  HTTP on a host that does not serve it, such as an SSH target.
+
+**`actor_user_id`** is the id of the user who made a change, in every entry
+about a change to users, credentials, roles, admin roles, tickets, a user's
+LDAP link, a target's roles or any other resource, and in those about
+releasing a resource from its provider, exporting resources and provider
+syncs. An entry from a sync has it only if an admin requested that sync.
+`related_users` still holds the same id beside the others.
+
+**`actor_username`** is that user's name, beside `actor_user_id` in the entries
+about users, credentials, roles, admin roles, tickets, LDAP links, a target's
+roles and other resources. It is absent from a sync's entries and from those
+about releasing a resource, exporting resources and provider syncs.
+
+A change made with the admin token has neither field, as the token is no
+account. `related_users` holds the all-zero id for it.
+
 ## Sessions whose recording fails: `--recordings-refuse-unrecorded-sessions`
 
 A recording fails when it cannot start (for example, with

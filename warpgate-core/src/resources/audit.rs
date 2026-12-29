@@ -2,6 +2,7 @@
 //! the same entry
 
 use std::future::Future;
+use std::sync::Arc;
 
 use sea_orm::ConnectionTrait;
 use serde::Serialize;
@@ -19,9 +20,10 @@ use warpgate_resources::ResourceKind;
 use super::OwnedEntity;
 use crate::logging::AuditEvent;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum ChangedBy {
-    Admin(UserId),
+    /// The admin's id and name. The admin token has no name
+    Admin(UserId, Option<Arc<str>>),
     Sync {
         id: Uuid,
         provider: ProviderId,
@@ -31,15 +33,15 @@ pub enum ChangedBy {
 }
 
 impl ChangedBy {
-    /// Sync ID with the provider's label, and the acting admin
-    pub(crate) fn origin(self) -> (Option<(Uuid, String)>, Option<UserId>) {
+    /// Sync ID with the provider's label, the acting admin and their name
+    pub(crate) fn origin(&self) -> (Option<(Uuid, String)>, Option<UserId>, Option<&str>) {
         match self {
-            Self::Admin(user) => (None, Some(user)),
+            Self::Admin(user, name) => (None, Some(*user), name.as_deref()),
             Self::Sync {
                 id,
                 provider,
                 admin,
-            } => (Some((id, provider.label())), admin),
+            } => (Some((*id, provider.label())), *admin, None),
         }
     }
 }

@@ -77,6 +77,7 @@ pub async fn services(db: &DatabaseConnection, prefixes: &[(&str, &str)]) -> Ser
         pending_closes: Default::default(),
         live_streams: Default::default(),
         viewer_slots: Default::default(),
+        target_refusals: Default::default(),
     }
 }
 

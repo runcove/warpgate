@@ -34,9 +34,10 @@ use warpgate_core::auth::{submit_credential, unless_refused};
 use warpgate_core::recordings::{
     DesktopRecorder, DesktopRecordingMetadata, RecordingOwner, SessionRecordings,
 };
+use warpgate_core::target_refusals::RequestOrigin;
 use warpgate_core::{
     AdmittedTarget, AuthorizedIdentity, Services, TargetAuthorization, WarpgateServerHandle,
-    authorize_and_spend_ticket, authorize_for_target_by_name,
+    authorize_and_spend_ticket,
 };
 use warpgate_desktop_ui::AuthPrompt;
 
@@ -145,9 +146,14 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                     else {
                         return Ok(DesktopAuthOutcome::Failed);
                     };
-                    let authorization =
-                        finalize_user_auth::<O>(services, &session_id, &identity, &target_name)
-                            .await?;
+                    let authorization = finalize_user_auth::<O>(
+                        services,
+                        &session_id,
+                        &identity,
+                        &target_name,
+                        remote_ip,
+                    )
+                    .await?;
                     Ok(DesktopAuthOutcome::Authorized { authorization })
                 }
                 // Go interactive only when *every* still-needed factor is one the holding
@@ -205,10 +211,18 @@ pub async fn finalize_user_auth<O: TargetOptionsVariant>(
     session_id: &UserSessionId,
     identity: &AuthorizedIdentity,
     target_name: &str,
+    remote_ip: IpAddr,
 ) -> Result<TargetAuthorization<O>> {
-    let Some(authorization) =
-        authorize_for_target_by_name(services.config_provider.as_ref(), identity, target_name)
-            .await?
+    let Some(authorization) = services
+        .authorize_target_by_name(
+            identity,
+            target_name,
+            RequestOrigin {
+                session_id: Some(*session_id),
+                client_ip: Some(remote_ip.to_string()),
+            },
+        )
+        .await?
     else {
         bail!(
             "Target {target_name} not authorized for {}",

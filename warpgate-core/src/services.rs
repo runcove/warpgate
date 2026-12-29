@@ -31,6 +31,7 @@ use crate::login_protection::LoginProtectionService;
 use crate::rate_limiting::RateLimiterRegistry;
 use crate::recordings::SessionRecordings;
 use crate::resources::AdmittedSessions;
+use crate::target_refusals::TargetRefusals;
 use crate::viewer_slots::ViewerSlots;
 use crate::{
     AuthStateStore, CachedParameter, ConfigProvider, ConfigProviderEnum, DatabaseConfigProvider,
@@ -68,6 +69,8 @@ pub struct Services {
     /// Who holds the one viewer slot of each `single_websocket` target on this
     /// node.
     pub viewer_slots: ViewerSlots,
+    /// Which target refusals this node has logged lately.
+    pub target_refusals: TargetRefusals,
 }
 
 /// How often a node picks up self approvals decided elsewhere. One query per
@@ -345,6 +348,7 @@ impl Services {
             pending_closes: PendingCloses::default(),
             live_streams: LiveStreams::default(),
             viewer_slots: ViewerSlots::default(),
+            target_refusals: TargetRefusals::default(),
         };
 
         {

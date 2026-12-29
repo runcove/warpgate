@@ -66,6 +66,7 @@ pub enum DeleteWebClientSessionResponse {
 
 /// `start` registers the session and returns its id
 pub async fn create_web_client_session<F, Fut>(
+    req: &Request,
     ctx: &AuthedSession,
     session: &Session,
     target_id: TargetId,
@@ -75,7 +76,7 @@ where
     F: FnOnce(TargetAuthorization) -> Fut,
     Fut: Future<Output = Result<UserSessionId, WarpgateError>>,
 {
-    let authorization = match authorize_web_client_target(ctx, session, target_id).await? {
+    let authorization = match authorize_web_client_target(req, ctx, session, target_id).await? {
         WebClientTargetAccess::Authorized(authorization) => authorization,
         WebClientTargetAccess::ReauthRequired => {
             return Ok(CreateWebClientSessionResponse::ReauthRequired);

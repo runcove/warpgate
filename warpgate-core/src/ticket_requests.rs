@@ -237,12 +237,15 @@ pub async fn create_ticket_request(
 /// A self-service ticket is a working credential, so it is audited like an admin-issued one;
 /// the user it was issued to is the actor. Emitted only after the minting transaction commits.
 fn audit_self_service_ticket(ticket_id: Uuid, user_id: UserId, username: String, target: String) {
+    // The name is empty if the user's row was not found
+    let actor_username = (!username.is_empty()).then(|| username.clone());
     AuditEvent::TicketCreated {
         ticket_id,
         user_id,
         username,
         target,
         actor_user_id: user_id,
+        actor_username,
     }
     .emit();
 }

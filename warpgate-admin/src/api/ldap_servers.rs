@@ -138,7 +138,14 @@ async fn import_ldap_user(
         ..Default::default()
     };
     let created = LoginProtectionService::insert_new_user(db, values).await?;
-    super::users::on_user_created(db, &created, admin.auth.user_id(), role_prefix).await?;
+    super::users::on_user_created(
+        db,
+        &created,
+        admin.auth.user_id(),
+        admin.auth.username().map(String::as_str),
+        role_prefix,
+    )
+    .await?;
     Ok(true)
 }
 

@@ -295,6 +295,19 @@
         client_ip?: string
     }
 
+    interface TargetAccessRefused1 {
+        _type: 'TargetAccessRefused1'
+        session_id?: string
+        client_ip?: string
+        user_id: string
+        username: string
+        target_id: string
+        target_name: string
+        protocol: string
+        reason: string
+        attempts?: string
+    }
+
     interface CredentialChanged1 {
         _type: keyof typeof credentialChangeWording
         credential_type: string
@@ -433,6 +446,7 @@
         | UserDeleted1
         | UserAuthenticated1
         | UserAuthenticationFailed1
+        | TargetAccessRefused1
         | TargetSessionStarted1
         | TargetSessionEnded1
         | CredentialChanged1
@@ -462,6 +476,7 @@
         'UserDeleted1',
         'UserAuthenticated1',
         'UserAuthenticationFailed1',
+        'TargetAccessRefused1',
         'TargetSessionStarted1',
         'TargetSessionEnded1',
         'CredentialCreated1',
@@ -740,6 +755,33 @@
                                             <span
                                                 class="badge auth-failed-reason"
                                                 >{richEntry.reason}</span
+                                            >
+                                        {/if}
+                                        {#if richEntry.client_ip}
+                                            <span class="text-muted"
+                                                >from
+                                                {richEntry.client_ip}</span
+                                            >
+                                        {/if}
+                                    </div>
+                                {:else if richEntry?._type ===
+                                    'TargetAccessRefused1'}
+                                    <div class="rich-entry">
+                                        Target access refused for
+                                        <UserBadge
+                                            id={richEntry.user_id}
+                                            name={richEntry.username}
+                                        />
+                                        to target
+                                        <TargetBadge
+                                            id={richEntry.target_id}
+                                            name={richEntry.target_name}
+                                        />
+                                        over {richEntry.protocol}
+                                        {#if Number(richEntry.attempts) > 1}
+                                            <span class="text-muted"
+                                                >({richEntry.attempts}
+                                                attempts)</span
                                             >
                                         {/if}
                                         {#if richEntry.client_ip}

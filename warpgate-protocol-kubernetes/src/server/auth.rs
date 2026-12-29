@@ -19,9 +19,10 @@ use warpgate_common::{
 use warpgate_common_http::authorization_token;
 use warpgate_common_http::logging::{get_client_ip_addr, upstream_uri_for_log};
 use warpgate_core::logging::AuditEvent;
+use warpgate_core::target_refusals::RequestOrigin;
 use warpgate_core::{
     AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, ValidatedTicket,
-    authorize_for_target, validate_ticket, vet_credential_bearer, wait_for_auth_completion,
+    validate_ticket, vet_credential_bearer, wait_for_auth_completion,
 };
 use warpgate_db_entities::{CertificateCredential, CertificateRevocation, Parameters};
 use warpgate_tls::{TlsCryptoLevel, configure_http_tls_connector, set_client_certificate};
@@ -209,7 +210,13 @@ pub async fn authorize_kubernetes_target(
     // factor on top of the transport identity; otherwise use the identity directly.
     let identity =
         authorize_kubernetes_identity(services, user, client_ip, &target.name, session_id).await?;
-    authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
+    let origin = RequestOrigin {
+        // Not named: the session is only provisional here, and mostly deleted
+        // again once the target is refused.
+        session_id: None,
+        client_ip: client_ip.map(|ip| ip.to_string()),
+    };
+    authorize_k8s_target(services, target, &identity, origin).await
 }
 
 /// For joining a session another node admitted. Re-checks roles but skips the
@@ -217,10 +224,16 @@ pub async fn authorize_kubernetes_target(
 pub async fn authorize_kubernetes_join(
     user: &User,
     target: Target,
+    session_id: UserSessionId,
+    client_ip: Option<String>,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
     let identity = AuthorizedIdentity::for_authenticated_session(user.into(), crate::PROTOCOL_NAME);
-    authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
+    let origin = RequestOrigin {
+        session_id: Some(session_id),
+        client_ip,
+    };
+    authorize_k8s_target(services, target, &identity, origin).await
 }
 
 fn target_not_found(target_name: &str) -> poem::Error {
@@ -455,13 +468,15 @@ async fn authenticate(
 }
 
 /// Checks the identity's roles against a resolved Kubernetes target.
-async fn authorize_k8s_target<C: ConfigProvider + Send>(
-    config_provider: &C,
+async fn authorize_k8s_target(
+    services: &Services,
     target: Target,
     identity: &AuthorizedIdentity,
+    origin: RequestOrigin,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
     let target_name = target.name.clone();
-    authorize_for_target(config_provider, identity, target)
+    services
+        .authorize_target(identity, target, origin)
         .await?
         .ok_or_else(|| {
             poem::Error::from_string(

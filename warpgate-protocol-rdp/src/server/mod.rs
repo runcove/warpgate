@@ -305,6 +305,7 @@ async fn control_loop(
                                     &interactive.state_id,
                                     &identity,
                                     &interactive.target_name,
+                                    interactive.remote_ip,
                                 )
                                 .await
                                 {

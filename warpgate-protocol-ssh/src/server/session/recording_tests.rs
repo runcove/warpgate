@@ -89,6 +89,7 @@ pub(super) async fn services(db: &DatabaseConnection, params: GlobalParams) -> S
         pending_closes: Default::default(),
         live_streams: Default::default(),
         viewer_slots: Default::default(),
+        target_refusals: Default::default(),
     }
 }
 
@@ -2851,5 +2852,170 @@ async fn an_offered_key_is_checked_for_the_one_account_of_that_name() {
             ._auth_publickey_offer(Secret::new(name.into()), key.clone())
             .await;
         assert!(!matches!(auth, russh::server::Auth::Accept), "{name}");
+    }
+}
+
+/// Stores an SSH target, with a role of the session's user if `allowed`.
+async fn store_target(h: &Harness, name: &str, allowed: bool) -> TargetId {
+    use warpgate_db_entities::{Role, Target, TargetRoleAssignment, UserRoleAssignment};
+
+    let db = &h.session.services.db;
+    let id = TargetId(Uuid::new_v4());
+    Target::ActiveModel {
+        id: Set(id),
+        name: Set(name.into()),
+        description: Set(String::new()),
+        kind: Set(Target::TargetKind::Ssh),
+        options: Set(serde_json::json!({"ssh": {
+            "host": "target.invalid",
+            "port": 22,
+            "username": "u",
+            "auth": {"kind": "publickey"},
+        }})),
+        rate_limit_bytes_per_second: Set(None),
+        group_id: Set(None),
+        ticket_max_duration_seconds: Set(None),
+        ticket_requests_disabled: Set(false),
+        ticket_require_approval: Set(false),
+        ticket_max_uses: Set(None),
+        require_approval: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    if allowed {
+        let role_id = warpgate_common::RoleId(Uuid::new_v4());
+        Role::ActiveModel {
+            id: Set(role_id),
+            name: Set(format!("role-{role_id}")),
+            description: Set(String::new()),
+            is_default: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(id),
+            role_id: Set(role_id),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        UserRoleAssignment::ActiveModel {
+            user_id: Set(h.session.user_info.as_ref().unwrap().id),
+            role_id: Set(role_id),
+            granted_at: Set(Some(OffsetDateTime::now_utc())),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+    id
+}
+
+/// The audit entries of targets refused to this session.
+fn audited_refusals(h: &Harness) -> Vec<HashMap<&'static str, String>> {
+    let session = h.session.id.to_string();
+    log_events()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|values| {
+            values.get("_type").map(String::as_str) == Some("TargetAccessRefused1")
+                && values.get("session_id") == Some(&session)
+        })
+        .cloned()
+        .collect()
+}
+
+fn assert_audited(h: &Harness, target_id: TargetId, target_name: &str) {
+    let refused = audited_refusals(h);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let user = h.session.user_info.as_ref().unwrap();
+    for (field, value) in [
+        ("client_ip", "10.1.2.3".to_owned()),
+        ("user_id", user.id.to_string()),
+        ("username", user.username.clone()),
+        ("target_id", target_id.to_string()),
+        ("target_name", target_name.to_owned()),
+        ("protocol", "SSH".to_owned()),
+    ] {
+        assert_eq!(refused[0].get(field), Some(&value), "{field}");
+    }
+}
+
+/// A sign-in that names a target the user may not use is audited, once for
+/// the connection's tries. An unknown name and an allowed target are not.
+#[tokio::test]
+async fn a_target_refused_at_sign_in_is_audited() {
+    let mut h = harness(false, false, Root::Usable).await;
+    let user = h.session.user_info.clone().unwrap();
+    warpgate_db_entities::PasswordCredential::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        user_id: Set(user.id),
+        argon_hash: Set(warpgate_common::helpers::hash::hash_password("pass")),
+    }
+    .insert(&h.session.services.db)
+    .await
+    .unwrap();
+    let hidden = store_target(&h, "hidden", false).await;
+    store_target(&h, "open", true).await;
+    let sign_in = async |h: &mut Harness, target: &str| {
+        let selector = AuthSelector::User {
+            username: user.username.clone(),
+            target_name: target.into(),
+        };
+        let password = AuthCredential::Password(Secret::new("pass".into()));
+        h.session
+            .try_auth_eager(&selector, Some(password))
+            .await
+            .unwrap()
+    };
+
+    let result = sign_in(&mut h, "no-such-target").await;
+    assert!(matches!(result, AuthResult::Rejected));
+    assert!(audited_refusals(&h).is_empty());
+
+    for _ in 0..2 {
+        let result = sign_in(&mut h, "hidden").await;
+        assert!(matches!(result, AuthResult::Rejected));
+    }
+    assert_audited(&h, hidden, "hidden");
+
+    let result = sign_in(&mut h, "open").await;
+    assert!(matches!(result, AuthResult::Accepted { .. }));
+    assert_eq!(audited_refusals(&h).len(), 1);
+}
+
+/// A target chosen in the menu that the user may no longer use is audited; one
+/// that no longer exists is not.
+#[tokio::test]
+async fn a_target_refused_in_the_menu_is_audited() {
+    for exists in [true, false] {
+        let mut h = harness(false, false, Root::Usable).await;
+        let target_id = if exists {
+            store_target(&h, "hidden", false).await
+        } else {
+            TargetId(Uuid::new_v4())
+        };
+        h.session.authorized_identity = Some(AuthorizedIdentity::for_authenticated_session(
+            h.session.user_info.clone().unwrap(),
+            Protocol::Ssh,
+        ));
+        h.session.target = TargetSelection::Menu;
+        h.session
+            .handle_menu_event(MenuEvent::Selected(target_id))
+            .await
+            .unwrap();
+        assert!(h.closed(), "the connection is closed");
+        if exists {
+            assert_audited(&h, target_id, "hidden");
+        } else {
+            assert!(audited_refusals(&h).is_empty());
+        }
     }
 }

@@ -315,10 +315,10 @@ fn audit_changes(sync_id: Uuid, admin: Option<UserId>, applied: &Applied) {
         admin,
     };
     for entry in &applied.entries {
-        entry.log(by);
+        entry.log(by.clone());
     }
     for change in &applied.role_assignments {
-        change.audit(by);
+        change.audit(by.clone());
     }
 }
 

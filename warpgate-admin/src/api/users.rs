@@ -143,7 +143,14 @@ impl ListApi {
 
         let user = LoginProtectionService::insert_new_user(db, values).await?;
         let role_prefix = caller_prefix(&admin).await;
-        on_user_created(db, &user, admin.auth.user_id(), role_prefix.as_deref()).await?;
+        on_user_created(
+            db,
+            &user,
+            admin.auth.user_id(),
+            admin.auth.username().map(String::as_str),
+            role_prefix.as_deref(),
+        )
+        .await?;
 
         Ok(CreateUserResponse::Created(Json(user.try_into()?)))
     }
@@ -153,6 +160,7 @@ pub(crate) async fn on_user_created(
     db: &sea_orm::DatabaseConnection,
     user: &User::Model,
     actor_user_id: UserId,
+    actor_username: Option<&str>,
     role_prefix: Option<&str>,
 ) -> Result<(), WarpgateError> {
     // A caller limited to a role-name prefix gives the new user only the
@@ -169,6 +177,7 @@ pub(crate) async fn on_user_created(
         user_id: user.id,
         username: user.username.clone(),
         actor_user_id,
+        actor_username: actor_username.map(str::to_owned),
     }
     .emit();
 
@@ -180,6 +189,7 @@ pub(crate) async fn on_user_created(
             role_name: role.name,
             expires_at: None,
             actor_user_id,
+            actor_username: actor_username.map(str::to_owned),
             related_access_roles: format_related_ids(&[role.id]),
         }
         .emit();
@@ -371,6 +381,7 @@ async fn delete_user_and_close<F, Fut>(
     services: &warpgate_core::Services,
     user: User::Model,
     actor_user_id: UserId,
+    actor_username: Option<String>,
     close: F,
 ) -> Result<(), WarpgateError>
 where
@@ -385,6 +396,7 @@ where
         user_id,
         username,
         actor_user_id,
+        actor_username,
     }
     .emit();
     // Both closes run even if one fails; neither failure loses the close.
@@ -652,9 +664,13 @@ impl DetailApi {
 
         let services = admin.services();
         let user_id = user.id;
-        delete_user_and_close(services, user, admin.auth.user_id(), |_| {
-            services.close_sessions(SessionsFilter::User { user_id })
-        })
+        delete_user_and_close(
+            services,
+            user,
+            admin.auth.user_id(),
+            admin.auth.username().cloned(),
+            |_| services.close_sessions(SessionsFilter::User { user_id }),
+        )
         .await?;
 
         Ok(DeleteUserResponse::Deleted)
@@ -775,6 +791,7 @@ fn audit_ldap_link(admin: &AdminContext, user: &User::Model) {
         username: user.username.clone(),
         ldap_server_id: user.ldap_server_id,
         actor_user_id: admin.auth.user_id(),
+        actor_username: admin.auth.username().cloned(),
     }
     .emit();
 }
@@ -1007,6 +1024,7 @@ impl RolesApi {
             // The stored expiry. A re-grant of an active assignment keeps the old one
             expires_at: assignment.expires_at,
             actor_user_id: admin.auth.user_id(),
+            actor_username: admin.auth.username().cloned(),
             related_access_roles: format_related_ids(&[role.id]),
         }
         .emit();
@@ -1063,6 +1081,7 @@ impl RolesApi {
             role_id: role.id,
             role_name: role.name.clone(),
             actor_user_id: admin.auth.user_id(),
+            actor_username: admin.auth.username().cloned(),
             related_access_roles: format_related_ids(&[role.id]),
         }
         .emit();
@@ -1126,6 +1145,7 @@ impl RolesApi {
             expires_at: updated.expires_at,
             revocation_cleared,
             actor_user_id: admin.auth.user_id(),
+            actor_username: admin.auth.username().cloned(),
         }
         .emit();
 
@@ -1218,6 +1238,7 @@ impl RolesApi {
             admin_role_id: role.id,
             admin_role_name: role.name.clone(),
             actor_user_id: admin.auth.user_id(),
+            actor_username: admin.auth.username().cloned(),
             related_admin_roles: format_related_ids(&[role.id]),
         }
         .emit();
@@ -1270,6 +1291,7 @@ impl RolesApi {
             admin_role_id: role.id,
             admin_role_name: role.name.clone(),
             actor_user_id: admin.auth.user_id(),
+            actor_username: admin.auth.username().cloned(),
             related_admin_roles: format_related_ids(&[role.id]),
         }
         .emit();
@@ -1839,7 +1861,7 @@ mod update_tests {
     use super::*;
     use crate::api::test_support::{services, setup_db};
 
-    const ADMIN: audit::ChangedBy = audit::ChangedBy::Admin(UserId(Uuid::nil()));
+    const ADMIN: audit::ChangedBy = audit::ChangedBy::Admin(UserId(Uuid::nil()), None);
 
     fn edit(username: &str, ranges: Option<&[&str]>) -> UserDataRequest {
         UserDataRequest {
@@ -2284,9 +2306,11 @@ mod update_tests {
         // failed one was not audited, not that nothing is being recorded.
         let bob = insert_user(&db, "bob").await;
         let bob_id = bob.id;
-        delete_user_and_close(&services, bob, UserId(Uuid::new_v4()), |_| async { Ok(()) })
-            .await
-            .unwrap();
+        delete_user_and_close(&services, bob, UserId(Uuid::new_v4()), None, |_| async {
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert_eq!(user_deleted_events(bob_id), 1);
         db.execute_unprepared("DROP TABLE pending_user_closes")
             .await
@@ -2296,6 +2320,7 @@ mod update_tests {
             &services,
             alice.clone(),
             UserId(Uuid::new_v4()),
+            None,
             |_| async { Ok(()) },
         )
         .await;
@@ -2743,7 +2768,7 @@ mod delete_tests {
         let unrelated = open_session(&db, None).await;
 
         let user_id = alice.id;
-        delete_user_and_close(&services, alice, UserId(Uuid::new_v4()), |_| {
+        delete_user_and_close(&services, alice, UserId(Uuid::new_v4()), None, |_| {
             services.close_sessions(SessionsFilter::User { user_id })
         })
         .await
@@ -2797,7 +2822,7 @@ mod delete_tests {
         let user_id = alice.id;
 
         let closing = tokio::sync::Notify::new();
-        let delete = delete_user_and_close(&before, alice, UserId(Uuid::new_v4()), |stage| {
+        let delete = delete_user_and_close(&before, alice, UserId(Uuid::new_v4()), None, |stage| {
             let closing = &closing;
             async move {
                 if matches!(stage, CloseStage::AfterWrite) {
@@ -2850,7 +2875,7 @@ mod delete_tests {
 
         let user_id = alice.id;
         let alice_row = alice.clone();
-        delete_user_and_close(&before, alice, UserId(Uuid::new_v4()), |stage| {
+        delete_user_and_close(&before, alice, UserId(Uuid::new_v4()), None, |stage| {
             let (before, db, late, alice) = (&before, &db, late.clone(), &alice_row);
             async move {
                 match stage {
