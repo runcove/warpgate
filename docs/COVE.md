@@ -604,6 +604,45 @@ the session's recording:
 - **A command that is not recorded is nowhere in full:** with recording off, or
   for `scp` with `record_scp` off.
 
+## Audit entries: refused targets, and who made a change
+
+Entries with `target` set to `audit`, as `POST /@warpgate/admin/api/logs`
+returns them. The fields below are in an entry's `values`, except
+`related_users`, which is a field of the entry itself.
+
+**`TargetAccessRefused1`** is written when a signed-in user asks for an
+existing target that none of their roles gives them:
+
+| Field | Value |
+|---|---|
+| `session_id` | the user session; absent for a request made with an API token |
+| `client_ip` | the client's address; absent when it is not known |
+| `user_id`, `username` | who asked |
+| `target_id`, `target_name` | the target |
+| `protocol` | `HTTP`, `SSH`, `MySQL`, `PostgreSQL`, `Kubernetes`, `VNC` or `RDP` |
+| `reason` | always `not authorized` |
+
+- Each node writes at most one entry for a user session and a target in 10
+  minutes, because one page load is many requests. For Kubernetes, and for a
+  request without a session, it is one for a user and a target. A node
+  remembers the latest 10,000 refusals; past that, or after a restart, a
+  repeat can be written sooner.
+- A name or id that matches no target writes no entry, and neither does a
+  visitor who is not signed in. What the client is told is the same as before
+  this entry existed.
+- A ticket is for one target, so a ticket session writes none. Nor does asking
+  for a ticket to a target the user may not use, or a web target asked for on
+  a host that does not serve it.
+
+**`actor_user_id`** is the id of the user who made a change, in every entry
+about a change to users, credentials, roles, admin roles, tickets, a user's
+LDAP link, a target's roles or any other resource, and in those about
+releasing a resource from its provider, exporting resources and provider
+syncs. An entry from a sync has it only if an admin requested that sync. A
+change made with the admin token has the all-zero id, as in `related_users`. There
+is no field with the actor's name. `related_users` still holds the same id
+beside the others.
+
 ## Sessions whose recording fails: `--recordings-refuse-unrecorded-sessions`
 
 A recording fails when it cannot start (for example, with

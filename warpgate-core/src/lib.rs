@@ -28,6 +28,7 @@ mod services;
 pub mod session_statement;
 mod state;
 pub mod statement_keys;
+pub mod target_refusals;
 pub mod ticket_requests;
 pub mod user_sessions;
 pub mod viewer_slots;

@@ -1,6 +1,6 @@
 use poem::session::Session;
 use poem::web::websocket::WebSocket;
-use poem::{Endpoint, EndpointExt, FromRequest, IntoResponse, Response};
+use poem::{Endpoint, EndpointExt, FromRequest, IntoResponse, Request, Response};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::Mutex;
 use tracing::{error, info};
@@ -13,7 +13,8 @@ use warpgate_common_http::auth::{
     AuthenticatedRequestContext, FullUserAuthorization, web_reauth_required,
 };
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
-use warpgate_core::{ConfigProvider, TargetAuthorization, authorize_for_target};
+use warpgate_core::target_refusals::RequestOrigin;
+use warpgate_core::{ConfigProvider, TargetAuthorization};
 use warpgate_db_entities as entities;
 
 use crate::common::SessionExt;
@@ -123,6 +124,7 @@ pub enum WebClientTargetAccess {
 /// Gate for the in-browser SSH and desktop clients: a recent enough web login,
 /// the global switch, and the user's authorization for the requested target.
 pub async fn authorize_web_client_target(
+    req: &Request,
     ctx: &AuthenticatedRequestContext,
     session: &Session,
     target_id: TargetId,
@@ -153,7 +155,14 @@ pub async fn authorize_web_client_target(
 
     let identity = full.identity(protocol);
 
-    Ok(authorize_for_target(config_provider, &identity, target)
+    let origin = RequestOrigin {
+        session_id: session.get_session_id(),
+        client_ip: ctx.trusted_client_ip(req),
+    };
+
+    Ok(ctx
+        .services()
+        .authorize_target(&identity, target, origin)
         .await?
         .map_or(
             WebClientTargetAccess::Forbidden,
@@ -695,5 +704,112 @@ mod logout_tests {
             .send()
             .await;
         resp.assert_text("alice").await;
+    }
+}
+
+#[cfg(test)]
+mod web_client_target_tests {
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{ActiveModelTrait, EntityTrait};
+    use time::OffsetDateTime;
+    use warpgate_common::RoleId;
+    use warpgate_common_http::auth::UnauthenticatedRequestContext;
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_db_entities::{Role, Target, TargetRoleAssignment, UserRoleAssignment};
+
+    use super::*;
+    use crate::session::SESSION_ID_SESSION_KEY;
+    use crate::test_db::{insert_bound_target, insert_user, memory_db, services, target_refusals};
+
+    /// The in-browser clients write the audit entry of a refused target, and
+    /// none for an allowed one or an id that is no target.
+    #[tokio::test]
+    async fn a_refused_target_is_audited() {
+        let db = memory_db().await;
+        let user_id = UserId(Uuid::new_v4());
+        insert_user(&db, user_id, "alice").await;
+        let target_id = insert_bound_target(&db, "vm1.warp.example").await;
+        Target::ActiveModel {
+            id: Set(target_id),
+            kind: Set(Target::TargetKind::Ssh),
+            options: Set(serde_json::json!({"ssh": {
+                "host": "h",
+                "port": 22,
+                "username": "u",
+                "auth": {"kind": "publickey"},
+            }})),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+        let ctx = UnauthenticatedRequestContext::new(services(db.clone()).await)
+            .await
+            .to_authenticated(RequestAuthorization::Session(SessionAuthorization::User {
+                user_id,
+                username: "alice".into(),
+            }));
+        let session_id = UserSessionId(Uuid::new_v4());
+        let session = Session::default();
+        session.set(SESSION_ID_SESSION_KEY, session_id);
+        let req = Request::builder().finish();
+        let ask = async |target_id| {
+            authorize_web_client_target(&req, &ctx, &session, target_id)
+                .await
+                .unwrap()
+        };
+
+        let unknown = TargetId(Uuid::new_v4());
+        assert!(matches!(
+            ask(unknown).await,
+            WebClientTargetAccess::NotFound
+        ));
+        assert!(target_refusals(unknown).is_empty());
+
+        for _ in 0..2 {
+            assert!(matches!(
+                ask(target_id).await,
+                WebClientTargetAccess::Forbidden
+            ));
+        }
+        let refused = target_refusals(target_id);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].get("session_id"), Some(&session_id.to_string()));
+        assert_eq!(refused[0].get("protocol").map(String::as_str), Some("SSH"));
+
+        let role_id = RoleId(Uuid::new_v4());
+        Role::Entity::insert(Role::ActiveModel {
+            id: Set(role_id),
+            name: Set("role".into()),
+            description: Set(String::new()),
+            is_default: Set(false),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        TargetRoleAssignment::Entity::insert(TargetRoleAssignment::ActiveModel {
+            target_id: Set(target_id),
+            role_id: Set(role_id),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        UserRoleAssignment::Entity::insert(UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            granted_at: Set(Some(OffsetDateTime::now_utc())),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        session.set(SESSION_ID_SESSION_KEY, UserSessionId(Uuid::new_v4()));
+        assert!(matches!(
+            ask(target_id).await,
+            WebClientTargetAccess::Authorized(_)
+        ));
+        assert_eq!(target_refusals(target_id).len(), 1);
     }
 }

@@ -67,7 +67,7 @@ tokio = { workspace = true, features = ["test-util"] }
 warpgate-common-http = { path = "../warpgate-common-http", default-features = false, features = [
     "test-util",
 ] }
-warpgate-core = { path = "../warpgate-core", features = ["test-support"] }
+warpgate-core = { path = "../warpgate-core", features = ["test-support", "test-util"] }
 warpgate-db-migrations = { path = "../warpgate-db-migrations", features = [
     "sqlite",
 ] }

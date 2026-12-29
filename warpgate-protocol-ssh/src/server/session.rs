@@ -42,10 +42,10 @@ use warpgate_core::recordings::{
     self, ConnectionRecorder, RecordingOwner, SessionRecordings, TerminalRecorder,
     TrafficConnectionParams, TrafficRecorder,
 };
+use warpgate_core::target_refusals::RequestOrigin;
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services, TIMEOUT,
-    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_for_target,
-    authorize_for_target_by_name, validate_ticket,
+    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, validate_ticket,
 };
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
@@ -1465,7 +1465,9 @@ impl ServerSession {
                 // existence may have changed since, so authorize the current row.
                 let config_provider = self.services.config_provider.as_ref();
                 let authorization = match config_provider.get_target_by_id(target_id).await? {
-                    Some(target) => authorize_for_target(config_provider, &identity, target)
+                    Some(target) => self
+                        .services
+                        .authorize_target(&identity, target, self.request_origin())
                         .await?
                         .and_then(|a| a.narrow::<TargetSSHOptions>().ok()),
                     None => None,
@@ -3809,6 +3811,14 @@ impl ServerSession {
         default
     }
 
+    /// Where a request for a target on this connection comes from.
+    fn request_origin(&self) -> RequestOrigin {
+        RequestOrigin {
+            session_id: Some(self.id),
+            client_ip: Some(self.remote_address.ip().to_string()),
+        }
+    }
+
     async fn try_auth_eager(
         &mut self,
         selector: &AuthSelector,
@@ -4019,12 +4029,14 @@ impl ServerSession {
                         let authorization = if resolved_target_name.is_empty() {
                             None
                         } else {
-                            let Some(authorization) = authorize_for_target_by_name(
-                                self.services.config_provider.as_ref(),
-                                &identity,
-                                &resolved_target_name,
-                            )
-                            .await?
+                            let Some(authorization) = self
+                                .services
+                                .authorize_target_by_name(
+                                    &identity,
+                                    &resolved_target_name,
+                                    self.request_origin(),
+                                )
+                                .await?
                             else {
                                 warn!(
                                     "Target {} not authorized for user {}",

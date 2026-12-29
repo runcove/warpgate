@@ -2868,6 +2868,15 @@ mod endpoint {
                 .unwrap();
             let nonce = format!("{nonce}; {key}");
             assert_refused_and_nothing_stored(&cli, &db, &redeem, &nonce).await;
+
+            // Both refusals, at start and at redeem, are in the audit log.
+            let refused = crate::test_db::target_refusals(target);
+            let users: Vec<_> = refused
+                .iter()
+                .map(|entry| entry["user_id"].clone())
+                .collect();
+            assert_eq!(users, [outsider.to_string(), user.to_string()]);
+            assert!(refused.iter().all(|entry| entry.contains_key("session_id")));
         }
 
         /// The address of a redeem is not enough for whoever reads it, a page

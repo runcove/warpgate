@@ -1,5 +1,6 @@
 //! Databases and services for this crate's tests.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use warpgate_core::cluster::Cluster;
 use warpgate_core::login_protection::LoginProtectionService;
 use warpgate_core::rate_limiting::RateLimiterRegistry;
 use warpgate_core::recordings::SessionRecordings;
+use warpgate_core::recordings::test_support::log_events;
 use warpgate_core::{
     ApprovalRequestSink, AuthStateStore, CachedParameter, DatabaseConfigProvider,
     SecretBackendRegistry, Services, State,
@@ -185,8 +187,25 @@ pub async fn browser_session_stored(db: &DatabaseConnection, cookie: &str) -> bo
         .is_some()
 }
 
+/// The audit entries of refusals of `target_id`, oldest first.
+pub fn target_refusals(target_id: TargetId) -> Vec<HashMap<&'static str, String>> {
+    log_events()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|values| {
+            values.get("_type").map(String::as_str) == Some("TargetAccessRefused1")
+                && values.get("target_id") == Some(&target_id.to_string())
+        })
+        .cloned()
+        .collect()
+}
+
 /// The services a node runs with, over `db`.
 pub async fn services(db: DatabaseConnection) -> Services {
+    // Before anything is logged: a callsite first reached with no subscriber
+    // is never seen by one installed later.
+    log_events();
     let params = GlobalParams::new(PathBuf::from("/warpgate.yaml"), false).unwrap();
     let rate_limiter_registry = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
     let cluster = Arc::new(Cluster::new(db.clone(), 0).await.unwrap());
@@ -223,5 +242,6 @@ pub async fn services(db: DatabaseConnection) -> Services {
         pending_closes: Default::default(),
         live_streams: Default::default(),
         viewer_slots: Default::default(),
+        target_refusals: Default::default(),
     }
 }

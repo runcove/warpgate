@@ -235,6 +235,7 @@ async fn negotiate_and_authorize(
                 &interactive.state_id,
                 &identity,
                 &interactive.target_name,
+                interactive.remote_ip,
             )
             .await?;
             // Interactive (TOTP / web-approval) auth fully succeeded: clear any failed

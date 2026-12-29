@@ -57,6 +57,7 @@ use poem::{FromRequest, Request, Response};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
+use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::helpers::hash::{generate_ticket_secret, hash_secret};
 use warpgate_common::{TargetId, UserId, UserSessionId, WarpgateError, same_binding_hostname};
 use warpgate_common_http::PlainHttpListener;
@@ -67,8 +68,9 @@ use warpgate_common_http::auth::{
 use warpgate_common_http::ext::is_navigation_request;
 use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_common_http::ticket_query::without_ticket_query_param;
+use warpgate_core::ConfigProvider;
 use warpgate_core::live_streams::host_binding;
-use warpgate_core::{ConfigProvider, authorize_for_target};
+use warpgate_core::target_refusals::RequestOrigin;
 use warpgate_db_entities::HttpHandoff;
 
 use crate::access_page::cannot_open_page;
@@ -753,7 +755,12 @@ async fn start(req: &Request, session: &Session) -> poem::Result<Response> {
         return Ok(cannot_open_page(username));
     };
     let identity = full.identity(crate::common::PROTOCOL_NAME);
-    if authorize_for_target(&*services.config_provider, &identity, target)
+    let origin = RequestOrigin {
+        session_id: Some(user_session_id),
+        client_ip: ctx.trusted_client_ip(req),
+    };
+    if services
+        .authorize_target(&identity, target, origin)
         .await?
         .is_none()
     {
@@ -1003,6 +1010,19 @@ async fn complete_redeem(
         .await
         .map_err(|error| error.to_string())?
     {
+        services.audit_target_refused(
+            &AuthStateUserInfo {
+                id: user.id,
+                username: user.username,
+            },
+            crate::common::PROTOCOL_NAME,
+            target.id,
+            &target.name,
+            RequestOrigin {
+                session_id: Some(redeemed.user_session_id),
+                client_ip: ctx.trusted_client_ip(req),
+            },
+        );
         return Err("TargetAccess".to_owned());
     }
     let outcome = bind_session(req, ctx, session, target, binding, redeemed, user).await;
