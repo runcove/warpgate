@@ -19,7 +19,7 @@ use warpgate_db_entities::{LdapServer, Parameters};
 use warpgate_version::warpgate_version;
 
 use crate::api::common::{local_logout_disabled, provider_sign_out_supported};
-use crate::common::{SessionExt, session_cookie_base_host};
+use crate::common::{LoginProvider, SessionExt, session_cookie_base_host};
 
 pub struct Api;
 
@@ -348,7 +348,7 @@ impl Api {
                 && instance_older_than_a_week
         };
 
-        let sso_login = session.get_sso_login_state();
+        let sso_login = session.get_sso_login_state().map(LoginProvider::from);
 
         Ok(InstanceInfoResponse::Ok(Json(Info {
             version: auth_ctx.is_some().then(|| warpgate_version().to_string()),

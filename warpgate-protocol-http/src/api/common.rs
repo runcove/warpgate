@@ -64,30 +64,27 @@ pub fn audit_own_credential(
     .emit();
 }
 
-/// Whether the provider `login` came through can end the sign-in there: as it
+/// Whether the provider a login came through can end the sign-in there: as it
 /// said at the login, or by a `sign_out_url` in the settings now.
-pub fn provider_sign_out_supported(login: &SsoLoginState, config: &WarpgateConfig) -> bool {
+pub fn provider_sign_out_supported(login: &LoginProvider, config: &WarpgateConfig) -> bool {
     login.supports_single_logout
-        || provider_of(login, config).is_some_and(|provider| provider.sign_out_url.is_some())
+        || provider_of(&login.name, config).is_some_and(|provider| provider.sign_out_url.is_some())
 }
 
-/// Whether signing out of Warpgate alone is off for `login`
+/// Whether signing out of Warpgate alone is off for a login
 /// (`disable_local_logout`): only where the provider's sign-in can be ended
 /// instead.
-pub fn local_logout_disabled(login: &SsoLoginState, config: &WarpgateConfig) -> bool {
+pub fn local_logout_disabled(login: &LoginProvider, config: &WarpgateConfig) -> bool {
     provider_sign_out_supported(login, config)
-        && provider_of(login, config).is_some_and(|provider| provider.disable_local_logout)
+        && provider_of(&login.name, config).is_some_and(|provider| provider.disable_local_logout)
 }
 
-fn provider_of<'c>(
-    login: &SsoLoginState,
-    config: &'c WarpgateConfig,
-) -> Option<&'c SsoProviderConfig> {
+fn provider_of<'c>(name: &str, config: &'c WarpgateConfig) -> Option<&'c SsoProviderConfig> {
     config
         .store
         .sso_providers
         .iter()
-        .find(|provider| provider.name == login.provider)
+        .find(|provider| provider.name == name)
 }
 
 /// The `scope`s the sign-out ([`crate::api::sign_out`]) takes from a session
@@ -138,7 +135,7 @@ pub async fn provider_sign_out(
     // The configuration lock is not held across the provider's network calls.
     let provider = {
         let config = services.config.lock().await;
-        let Some(provider) = provider_of(&login, &config) else {
+        let Some(provider) = provider_of(&login.provider, &config) else {
             return Ok(ProviderSignOut::UnknownProvider);
         };
         if let Some(address) = &provider.sign_out_url {
@@ -159,55 +156,11 @@ pub async fn provider_sign_out(
     }
 }
 
-/// How long a page waits for a provider's metadata to name its sign-out
-/// address in the page's policy ([`sign_out_form_origin`]).
-const PAGE_METADATA_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// The origin of the sign-out address of the provider this browser session
-/// signed in with, for the `form-action` of Warpgate's own pages: their
-/// sign-out form is answered with a redirect there, and browsers hold a form's
-/// redirects to that policy as well. `None` for a session without such a
-/// provider, and when the address cannot be found out in time.
-pub async fn sign_out_form_origin(req: &Request) -> Option<String> {
-    let login = <&Session>::from_request_without_body(req)
-        .await
-        .ok()?
-        .get_sso_login_state()?;
-    let ctx = Data::<&UnauthenticatedRequestContext>::from_request_without_body(req)
-        .await
-        .ok()?;
-    let services = ctx.services();
-    let provider = {
-        let config = services.config.lock().await;
-        let provider = provider_of(&login, &config)?;
-        if let Some(address) = &provider.sign_out_url {
-            return Some(Url::parse(address).ok()?.origin().ascii_serialization());
-        }
-        provider.provider.clone()
-    };
-    if !login.supports_single_logout {
-        return None;
-    }
-    let address = async {
-        let client = SsoClient::new(
-            provider,
-            services
-                .service_crypto_level(PostQuantumService::Sso)
-                .await?,
-        )?;
-        Ok::<_, WarpgateError>(client.end_session_url().await?)
-    };
-    match tokio::time::timeout(PAGE_METADATA_TIMEOUT, address).await {
-        Ok(Ok(address)) => Some(address?.origin().ascii_serialization()),
-        Ok(Err(error)) => {
-            warn!(provider = %login.provider, %error, "Could not find out the SSO provider's sign-out address for a page's policy");
-            None
-        }
-        Err(_) => {
-            warn!(provider = %login.provider, "The SSO provider did not answer in time to name its sign-out address in a page's policy");
-            None
-        }
-    }
+/// The sign-out address the settings give the provider `name`.
+pub async fn configured_sign_out_url(services: &Services, name: &str) -> Option<String> {
+    provider_of(name, &*services.config.lock().await)?
+        .sign_out_url
+        .clone()
 }
 
 /// Logs the browser session out: ends its login on every node
@@ -242,14 +195,15 @@ pub async fn end_login_everywhere(
     services: &Services,
 ) -> Result<(), WarpgateError> {
     let id = session.get_session_id();
-    end_login(session, None, session_middleware, &services.db).await;
-    match id {
-        Some(id) => services
-            .close_sessions(SessionsFilter::Sessions { ids: vec![id] })
-            .await
-            .inspect_err(|error| error!(%error, %id, "Could not close the user session at logout")),
-        None => Ok(()),
-    }
+    let ended = end_login(session, None, session_middleware, &services.db).await;
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let closed = services
+        .close_sessions(SessionsFilter::Sessions { ids: vec![id] })
+        .await
+        .inspect_err(|error| error!(%error, %id, "Could not close the user session at logout"));
+    if ended { Ok(()) } else { closed }
 }
 
 /// Ends the browser session's login and detaches it from this node, leaving
@@ -264,18 +218,23 @@ pub async fn end_login_everywhere(
 /// write the authorization back (`SharedSessionStorage::update_session`).
 /// The store is locked only to detach the session, not while waiting for the
 /// database.
+///
+/// The result says whether the login has ended in the database.
 pub async fn end_login(
     session: &Session,
     keep: Option<&str>,
     session_middleware: &Mutex<SessionStore>,
     db: &DatabaseConnection,
-) {
-    if let Some(id) = session.get_session_id()
-        && let Err(error) = warpgate_core::user_sessions::revoke_keeping(db, id, keep).await
-    {
-        error!(%error, %id, "Could not end the user session at logout");
-    }
+) -> bool {
+    let ended = match session.get_session_id() {
+        Some(id) => warpgate_core::user_sessions::revoke_keeping(db, id, keep)
+            .await
+            .inspect_err(|error| error!(%error, %id, "Could not end the user session at logout"))
+            .is_ok(),
+        None => true,
+    };
     session_middleware.lock().await.remove_session(session);
+    ended
 }
 
 /// Outcome of the checks that guard the in-browser clients. Each endpoint maps

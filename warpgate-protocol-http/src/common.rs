@@ -305,6 +305,13 @@ pub struct SsoLoginState {
 }
 
 impl SsoLoginState {
+    pub fn login_provider(&self) -> LoginProvider {
+        LoginProvider {
+            name: self.provider.clone(),
+            supports_single_logout: self.supports_single_logout,
+        }
+    }
+
     fn parse(json: &str) -> Option<Self> {
         serde_json::from_str(json).ok()
     }

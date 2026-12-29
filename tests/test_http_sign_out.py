@@ -281,7 +281,9 @@ class TestHTTPSignOut:
         response = setup.sign_out(browser, setup.app_url, origin)
 
         assert response.status_code == 303, response.text
-        assert response.headers["location"] == f"{setup.app_url}{RETURN_PATH}"
+        assert (
+            response.headers["location"] == f"{setup.app_url}{RETURN_PATH}?ended=none"
+        )
         setup.assert_signed_in(browser, setup.app_url)
         _assert_open(ws)
         ws.close()

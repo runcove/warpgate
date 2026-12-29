@@ -36,7 +36,7 @@ use super::common::{emit_unknown_authentication_failed_event, local_logout_disab
 use crate::api::auth_scheme::{AuthedSession, WebSessionUser};
 use crate::app_names::is_session_for;
 use crate::common::{
-    SessionExt, authorize_session, get_auth_state_for_request,
+    LoginProvider, SessionExt, authorize_session, get_auth_state_for_request,
     get_or_create_auth_state_for_request, session_id_for_login,
 };
 use crate::middleware::target_bound_to_request_host;
@@ -271,7 +271,7 @@ impl Api {
             session.purge();
             return Ok(LogoutResponse::Success);
         }
-        if let Some(login) = session.get_sso_login_state()
+        if let Some(login) = session.get_sso_login_state().map(LoginProvider::from)
             && local_logout_disabled(&login, &*ctx.services().config.lock().await)
         {
             return Ok(LogoutResponse::LocalLogoutDisabled);

@@ -8,58 +8,31 @@
         DropdownToggle,
     } from '@sveltestrap/sveltestrap'
 
+    import { navigateToExternalUrl } from 'common/helpers'
     import { api } from 'gateway/lib/api'
     import { reloadServerInfo, serverInfo } from 'gateway/lib/store'
     import Fa from 'svelte-fa'
 
-    const signOutUrl = '/@warpgate/api/auth/sign-out'
-    let signOutForm: HTMLFormElement | undefined
-    let signOutScope: HTMLInputElement | undefined
-
-    // An ordinary form post: the answer sends the browser on, to the SSO
-    // provider if need be, so no script here sees that address.
-    function signOut(scope: 'all' | 'gateway') {
-        if (!signOutForm || !signOutScope) {
-            return
-        }
-        signOutScope.value = scope
-        // A provider may redirect on to an address this page's policy does not
-        // name, and some browsers then stop there. The sign-in here has ended
-        // by then, so the page must not go on looking signed in.
-        document.addEventListener(
-            'securitypolicyviolation',
-            event => {
-                if (event.effectiveDirective === 'form-action') {
-                    location.href = '/@warpgate'
-                }
-            },
-            { once: true },
-        )
-        signOutForm.submit()
-    }
-
     async function logout() {
-        if ($serverInfo?.authorizedViaTicket) {
-            // The sign-out form is for a sign-in, which a ticket is not.
-            await api.logout()
-            await reloadServerInfo()
-            location.href = '/@warpgate'
-            return
-        }
-        signOut('gateway')
+        await api.logout()
+        await reloadServerInfo()
+        location.href = '/@warpgate'
     }
 
-    function singleLogout() {
-        signOut('all')
+    async function singleLogout() {
+        // The Warpgate login ends in any case. Without an address, or with a
+        // provider that cannot be asked, there is nowhere further to go.
+        const response = await api.initiateSsoLogout().catch(() => undefined)
+        if (response?.url) {
+            navigateToExternalUrl(response.url)
+        } else {
+            location.href = '/@warpgate'
+        }
     }
 </script>
 
 {#if $serverInfo?.username}
     <div class="d-flex align-items-center">
-        <form bind:this={signOutForm} method="post" action={signOutUrl} hidden>
-            <input bind:this={signOutScope} type="hidden" name="scope">
-        </form>
-
         <a href="/@warpgate/#/profile">
             {$serverInfo.username}
         </a>

@@ -1317,14 +1317,21 @@ It answers `303` with a `Location`, never with the address in a body:
 - otherwise to the return page. `?provider=kept` is added when the login came
   through SSO and the provider's sign-in was not ended, also when the provider
   could not be asked. The Warpgate sign-in has ended all the same;
-- to the return page without a marker when the browser was not signed in.
+- to the return page with `?ended=none` when this call ended nothing: the
+  browser was not signed in on this host. A sign-in may still be open on the
+  gateway's own host, such as a newer one that this host has not taken over.
 
 It answers `403` and ends nothing when the `Origin` header is missing, `null` or
 any origin but the address's own, when the request is authorized by a ticket or
 a token, and for `scope=gateway` when the provider's `disable_local_logout`
 applies. On a target's own host a wrong `Origin`, a refused `scope=gateway` and a
-login that could not be ended lead to the return page instead (`303`, no marker):
-the page sees for itself whether the user is still signed in. An unknown `scope` is a `400`. A `GET` signs nobody out.
+login that could not be ended lead to the return page with `?ended=none` instead
+(`303`). An unknown `scope` is a `400`. A `GET` signs nobody out.
+
+When the stored session on the gateway's own host has expired before the one on
+the target's (`cookie_max_age` shorter than `session_lifetime`), its ID token is
+gone. A `sign_out_url` still works then; an address from the metadata does not,
+and the answer is `?provider=kept`.
 
 ### On a target's own host: `sign_out_return`
 

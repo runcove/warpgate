@@ -106,9 +106,11 @@ impl ForwardFilter {
 }
 
 pub fn may_forward_header(header_name: &HeaderName) -> bool {
-    // CGI-style backends map both `-` and `_` to the same variable
-    if header_name.as_str().contains('_') {
-        return HeaderName::from_bytes(header_name.as_str().replace('_', "-").as_bytes())
+    // CGI-style backends map `-`, `_` and, some of them, every other character
+    // that is no letter or digit to the same variable
+    let is_other = |c: char| c != '-' && !c.is_ascii_alphanumeric();
+    if header_name.as_str().contains(is_other) {
+        return HeaderName::from_bytes(header_name.as_str().replace(is_other, "-").as_bytes())
             .is_ok_and(|normalized| may_forward_header(&normalized));
     }
     !DONT_FORWARD_HEADERS.contains(header_name)
@@ -121,11 +123,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn underscore_spellings_of_unforwarded_headers_are_not_forwarded() {
+    fn other_spellings_of_unforwarded_headers_are_not_forwarded() {
         for name in [
             "proxy_authorization",
             "x_forwarded_for",
             "x_warpgate_ticket",
+            "x.warpgate.ticket",
+            "x-warpgate.sign!out",
         ] {
             assert!(
                 !may_forward_header(&HeaderName::from_static(name)),
@@ -134,6 +138,9 @@ mod tests {
         }
         assert!(may_forward_header(&HeaderName::from_static(
             "x_custom_thing"
+        )));
+        assert!(may_forward_header(&HeaderName::from_static(
+            "x.custom.thing"
         )));
     }
 

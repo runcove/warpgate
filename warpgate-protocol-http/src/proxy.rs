@@ -262,8 +262,13 @@ fn rewrite_request<B: SomeRequestBuilder>(mut req: B, options: &TargetHTTPOption
         if options.signed_statement && name.as_str() == STATEMENT_HEADER {
             continue;
         }
-        // Only Warpgate says which sign-out scopes a session has.
-        if name == X_WARPGATE_SIGN_OUT {
+        // Only Warpgate says which sign-out scopes a session has, in any
+        // spelling the target may read as the same.
+        if name
+            .as_str()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+            == X_WARPGATE_SIGN_OUT.as_str()
+        {
             continue;
         }
         // From bytes: the configured value may be UTF-8.

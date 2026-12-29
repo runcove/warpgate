@@ -305,17 +305,11 @@ impl SsoClient {
     }
 
     pub async fn supports_single_logout(&self) -> Result<bool, SsoError> {
-        Ok(self.end_session_url().await?.is_some())
-    }
-
-    /// The address in the provider's metadata that ends a sign-in there, bare.
-    pub async fn end_session_url(&self) -> Result<Option<Url>, SsoError> {
         let metadata = discover_metadata(&self.config, &self.http_client).await?;
         Ok(metadata
             .additional_metadata()
             .end_session_endpoint
-            .as_ref()
-            .map(|endpoint| endpoint.url().clone()))
+            .is_some())
     }
 
     pub async fn start_login(

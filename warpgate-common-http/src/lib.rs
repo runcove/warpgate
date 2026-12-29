@@ -158,33 +158,6 @@ pub fn warpgate_csp_with_connect_src(extra_origin: Option<&str>) -> String {
     }
 }
 
-/// `csp` with one more origin allow-listed in `form-action`, for a page of
-/// Warpgate's own whose sign-out form is answered with a redirect to the SSO
-/// provider: browsers hold a form's redirects to this directive too. An origin
-/// that is not plain `scheme://host[:port]` text is left out, since it could
-/// add directives of its own.
-pub fn csp_with_form_action(csp: &str, extra_origin: Option<&str>) -> String {
-    match extra_origin.filter(|origin| is_plain_origin(origin)) {
-        Some(origin) => csp.replace(
-            "form-action 'self';",
-            &format!("form-action 'self' {origin};"),
-        ),
-        None => csp.to_owned(),
-    }
-}
-
-fn is_plain_origin(origin: &str) -> bool {
-    origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-        .is_some_and(|authority| {
-            !authority.is_empty()
-                && authority
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
-        })
-}
-
 /// [`WARPGATE_CSP`] with a single-use nonce added to `script-src`, for a page
 /// that must run one inline script under the strict policy (the SSO POST
 /// redirect interstitial). The same nonce must appear on the `<script>` tag.
@@ -297,28 +270,6 @@ mod tests {
         };
         let chunks: Vec<Bytes> = body.take(3).try_collect().await.unwrap();
         assert_eq!(chunks.concat(), b"abcdef");
-    }
-
-    #[test]
-    fn form_action_extension() {
-        assert_eq!(csp_with_form_action(WARPGATE_CSP, None), WARPGATE_CSP);
-
-        let base = warpgate_csp_with_connect_src(Some("http://127.0.0.1:*"));
-        let csp = csp_with_form_action(&base, Some("https://idp.example.com:8443"));
-        assert!(csp.contains("form-action 'self' https://idp.example.com:8443;"));
-        assert!(csp.contains("connect-src 'self' http://127.0.0.1:*;"));
-
-        for bad in [
-            "https://idp.example.com;script-src *",
-            "https://idp.example.com *",
-            "https://*",
-            "https://",
-            "javascript:x",
-            "null",
-            "",
-        ] {
-            assert_eq!(csp_with_form_action(WARPGATE_CSP, Some(bad)), WARPGATE_CSP);
-        }
     }
 
     #[test]

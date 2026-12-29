@@ -31,7 +31,8 @@ use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
 use warpgate_core::{ConfigProvider, Services};
 
 use super::common::{
-    ProviderSignOut, end_login_everywhere, local_logout_disabled, provider_sign_out,
+    ProviderSignOut, configured_sign_out_url, end_login_everywhere, local_logout_disabled,
+    provider_sign_out,
 };
 use crate::app_names::is_session_for;
 use crate::common::{SessionExt, SsoLoginState, is_ticket_session};
@@ -54,6 +55,11 @@ const FRONT_PAGE: &str = "/";
 /// Added to the return page when the login came through an SSO provider whose
 /// own sign-in was not ended.
 const PROVIDER_KEPT: (&str, &str) = ("provider", "kept");
+
+/// Added to the return page when this call ended nothing: the browser was not
+/// signed in on this host, or the form was refused or failed. A login may still
+/// be open, here or on the control plane.
+const NOTHING_ENDED: (&str, &str) = ("ended", "none");
 
 /// What to sign out of.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Enum)]
@@ -136,7 +142,7 @@ impl Api {
             // sees for itself that the user is still signed in.
             return Ok(match (&bound, bound_host_origin(req)) {
                 (Some((_, path)), Some(own)) => {
-                    SignOutResponse::see_other(return_page(&own, path)?.into())
+                    SignOutResponse::see_other(marked(return_page(&own, path)?, NOTHING_ENDED))
                 }
                 _ => SignOutResponse::Refused,
             });
@@ -148,7 +154,10 @@ impl Api {
         };
         if !signed_in {
             let path = return_path(services, bound.map(|(_, path)| path), &form).await;
-            return Ok(SignOutResponse::see_other(return_page(&own, &path)?.into()));
+            return Ok(SignOutResponse::see_other(marked(
+                return_page(&own, &path)?,
+                NOTHING_ENDED,
+            )));
         }
 
         // Read before the login ends: its stored sessions go with it.
@@ -156,14 +165,24 @@ impl Api {
             Some(_) => sso_login_shared_by(services, session).await,
             None => session.get_sso_login_state(),
         };
-        let came_through_sso = login.is_some() || session.get_last_sso_at().is_some();
+        // The control plane's stored session may have expired before the one
+        // here, which knows the provider's name but holds no ID token.
+        let provider = match (&login, &bound) {
+            (Some(login), _) => Some(login.login_provider()),
+            (None, Some(_)) => session.get_bound_login_provider(),
+            (None, None) => None,
+        };
+        let came_through_sso = provider.is_some() || session.get_last_sso_at().is_some();
         let scope = form.scope.unwrap_or_default();
         if scope == SignOutScope::Gateway
-            && let Some(login) = &login
-            && local_logout_disabled(login, &*services.config.lock().await)
+            && let Some(provider) = &provider
+            && local_logout_disabled(provider, &*services.config.lock().await)
         {
             return match &bound {
-                Some((_, path)) => Ok(SignOutResponse::see_other(return_page(&own, path)?.into())),
+                Some((_, path)) => Ok(SignOutResponse::see_other(marked(
+                    return_page(&own, path)?,
+                    NOTHING_ENDED,
+                ))),
                 None => Ok(SignOutResponse::Refused),
             };
         }
@@ -172,25 +191,32 @@ impl Api {
         // logged there.
         if let Err(error) = end_login_everywhere(session, session_middleware.0, services).await {
             return match &bound {
-                Some((_, path)) => Ok(SignOutResponse::see_other(return_page(&own, path)?.into())),
+                Some((_, path)) => Ok(SignOutResponse::see_other(marked(
+                    return_page(&own, path)?,
+                    NOTHING_ENDED,
+                ))),
                 None => Err(error.into()),
             };
         }
         session.purge();
 
         let path = return_path(services, bound.map(|(_, path)| path), &form).await;
-        let mut page = return_page(&own, &path)?;
-        if scope == SignOutScope::All
-            && let Some(login) = login
-            && let Some(address) = provider_address(services, login, page.clone()).await
-        {
-            return Ok(SignOutResponse::see_other(address));
+        let page = return_page(&own, &path)?;
+        if scope == SignOutScope::All {
+            let address = match (login, provider) {
+                (Some(login), _) => provider_address(services, login, page.clone()).await,
+                (None, Some(provider)) => configured_sign_out_url(services, &provider.name).await,
+                (None, None) => None,
+            };
+            if let Some(address) = address {
+                return Ok(SignOutResponse::see_other(address));
+            }
         }
-        if came_through_sso {
-            page.query_pairs_mut()
-                .append_pair(PROVIDER_KEPT.0, PROVIDER_KEPT.1);
-        }
-        Ok(SignOutResponse::see_other(page.into()))
+        Ok(SignOutResponse::see_other(if came_through_sso {
+            marked(page, PROVIDER_KEPT)
+        } else {
+            page.into()
+        }))
     }
 }
 
@@ -245,6 +271,11 @@ async fn return_path(services: &Services, bound: Option<String>, form: &SignOutF
 fn return_page(own: &Origin, path: &str) -> poem::Result<Url> {
     Url::parse(&format!("{}{path}", own.ascii_serialization()))
         .map_err(poem::error::InternalServerError)
+}
+
+fn marked(mut page: Url, (name, value): (&str, &str)) -> String {
+    page.query_pairs_mut().append_pair(name, value);
+    page.into()
 }
 
 /// The SSO provider's sign-out address, or `None` when it has none or cannot

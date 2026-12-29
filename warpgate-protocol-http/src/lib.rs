@@ -59,8 +59,7 @@ use warpgate_common_http::logging::{
 };
 use warpgate_common_http::{
     HTTP2_MAX_CONCURRENT_STREAMS_PER_CONN, PlainHttpListener, WARPGATE_PLAYGROUND_CSP,
-    cluster_peer_extension, csp_with_form_action, tls_connection_info_extension,
-    warpgate_csp_with_connect_src,
+    cluster_peer_extension, tls_connection_info_extension, warpgate_csp_with_connect_src,
 };
 use warpgate_core::{ProtocolServer, Services};
 use warpgate_db_entities::Parameters::RecordingsStorageConfig;
@@ -116,23 +115,6 @@ async fn recordings_storage_browser_origin(ctx: &UnauthenticatedRequestContext) 
         RecordingsStorageConfig::Azure(azure) => azure.browser_origin(),
         RecordingsStorageConfig::Disk(_) => None,
     }
-}
-
-/// Serves one of Warpgate's own pages with the policy `csp`, extended so that
-/// its sign-out form may be redirected to this session's SSO provider.
-async fn page_with_sign_out<E: Endpoint>(
-    ep: Arc<E>,
-    req: poem::Request,
-    csp: &str,
-) -> poem::Result<poem::Response> {
-    let provider = api::common::sign_out_form_origin(&req).await;
-    let mut resp = ep.call(req).await?.into_response();
-    let csp = csp_with_form_action(csp, provider.as_deref());
-    if let Ok(value) = HeaderValue::from_str(&csp) {
-        resp.headers_mut()
-            .insert(http::header::CONTENT_SECURITY_POLICY, value);
-    }
-    Ok(resp)
 }
 
 /// The acceptor of a plain-HTTP loopback listener on `address`, for a
@@ -323,7 +305,13 @@ impl ProtocolServer for HTTPProtocolServer {
                                 Ok(ctx) => recordings_storage_browser_origin(ctx.0).await,
                                 Err(_) => None,
                             };
-                            page_with_sign_out(ep, req, &warpgate_csp_with_connect_src(origin.as_deref())).await
+                            let mut resp = ep.call(req).await?.into_response();
+                            let csp = warpgate_csp_with_connect_src(origin.as_deref());
+                            if let Ok(value) = HeaderValue::from_str(&csp) {
+                                resp.headers_mut()
+                                    .insert(http::header::CONTENT_SECURITY_POLICY, value);
+                            }
+                            Ok(resp)
                         }),
                 )
                 .at("/api/logo", poem::get(api::logo::api_get_logo))
@@ -351,10 +339,10 @@ impl ProtocolServer for HTTPProtocolServer {
                         .with(cache_bust())
                         // #/authorize-terminal hands its token to a client
                         // listening on the loopback address.
-                        .around(|ep, req| async move {
-                            let csp = warpgate_csp_with_connect_src(Some("http://127.0.0.1:*"));
-                            page_with_sign_out(ep, req, &csp).await
-                        }),
+                        .with(SetHeader::new().overriding(
+                            http::header::CONTENT_SECURITY_POLICY,
+                            warpgate_csp_with_connect_src(Some("http://127.0.0.1:*")),
+                        )),
                 )
                 .around(app_names::private_app_routes)
                 .with(OriginCheckMiddleware)

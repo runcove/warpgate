@@ -10,13 +10,14 @@ use poem::test::{TestClient, TestResponse};
 use poem::web::Query;
 use poem::{Endpoint, EndpointExt, Route, get, handler};
 use poem_openapi::OpenApiService;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use uuid::Uuid;
 use warpgate_common::{
     NodeId, Protocol, TargetId, UserId, UserSessionId, WarpgateConfig, WarpgateConfigStore,
 };
 use warpgate_common_http::PlainHttpListener;
 use warpgate_core::{SessionHandle, State, UserSessionStateInit, WarpgateServerHandle};
+use warpgate_db_entities::HttpSession;
 use warpgate_sso::{SsoProviderConfig, WarpgateIdToken};
 
 use super::*;
@@ -424,7 +425,10 @@ async fn only_a_page_on_the_same_origin_may_sign_out() {
             if host == MAIN {
                 resp.assert_status(StatusCode::FORBIDDEN);
             } else {
-                assert_eq!(location(&resp), "https://app.example.com:3000/signed-out");
+                assert_eq!(
+                    location(&resp),
+                    "https://app.example.com:3000/signed-out?ended=none"
+                );
             }
             assert!(!world.has_ended(&login).await, "{host} {origin:?}");
         }
@@ -665,14 +669,18 @@ async fn a_session_of_another_host_ends_nothing() {
         (
             TRUSTED,
             &login.control_plane,
-            "https://app.example.com:3000/signed-out",
+            "https://app.example.com:3000/signed-out?ended=none",
         ),
         (
             TRUSTED,
             &elsewhere,
-            "https://app.example.com:3000/signed-out",
+            "https://app.example.com:3000/signed-out?ended=none",
         ),
-        (MAIN, &login.on_target, "https://warp.example.com/"),
+        (
+            MAIN,
+            &login.on_target,
+            "https://warp.example.com/?ended=none",
+        ),
     ] {
         let resp = world.sign_out(host, cookie, "").await;
         assert_eq!(location(&resp), page);
@@ -681,11 +689,14 @@ async fn a_session_of_another_host_ends_nothing() {
 }
 
 #[tokio::test]
-async fn already_signed_out_leads_to_the_return_page_without_a_marker() {
+async fn already_signed_out_leads_to_the_return_page_with_a_marker() {
     let world = world().await;
     for (host, page) in [
-        (MAIN, "https://warp.example.com/"),
-        (TRUSTED, "https://app.example.com:3000/signed-out"),
+        (MAIN, "https://warp.example.com/?ended=none"),
+        (
+            TRUSTED,
+            "https://app.example.com:3000/signed-out?ended=none",
+        ),
     ] {
         let origin = format!("https://{host}");
         for form in ["", "scope=all", "scope=gateway"] {
@@ -873,7 +884,10 @@ async fn the_gateway_scope_keeps_the_provider_or_is_refused() {
             resp.assert_status(StatusCode::FORBIDDEN);
         } else {
             // The target's page, which sees that the user is still signed in.
-            assert_eq!(location(&resp), "https://app.example.com:3000/signed-out");
+            assert_eq!(
+                location(&resp),
+                "https://app.example.com:3000/signed-out?ended=none"
+            );
         }
         assert_eq!(world.has_ended(&login).await, !disabled, "{host}");
     }
@@ -881,7 +895,7 @@ async fn the_gateway_scope_keeps_the_provider_or_is_refused() {
 
 /// A login that could not be ended is not reported as signed out, and the
 /// browser is not sent on to the provider: an error on the control plane, the
-/// return page without a marker on a target's own host.
+/// return page with the marker for it on a target's own host.
 #[tokio::test]
 async fn a_login_that_could_not_be_ended_does_not_lead_to_the_provider() {
     let (db, _temp) = file_db(Duration::from_millis(100)).await;
@@ -906,7 +920,10 @@ async fn a_login_that_could_not_be_ended_does_not_lead_to_the_provider() {
             assert_eq!(resp.0.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert!(resp.0.headers().get("location").is_none());
         } else {
-            assert_eq!(location(&resp), "https://app.example.com:3000/signed-out");
+            assert_eq!(
+                location(&resp),
+                "https://app.example.com:3000/signed-out?ended=none"
+            );
         }
         assert!(!world.has_ended(&login).await, "{host}");
     }
@@ -979,45 +996,45 @@ async fn the_older_calls_close_the_logins_connections() {
     }
 }
 
-/// Warpgate's own pages may post a form that is redirected to the provider of
-/// this session's login, and to no other.
+/// The control plane's stored session can expire before the one on the target's
+/// host. The provider's settings still apply then, by its name; without the ID
+/// token there is no address from the metadata.
 #[tokio::test]
-async fn a_page_names_the_origin_its_sign_out_leads_to() {
+async fn the_settings_apply_when_the_control_planes_session_is_gone() {
+    const KEPT: &str = "https://app.example.com:3000/signed-out?provider=kept";
+    const NOTHING: &str = "https://app.example.com:3000/signed-out?ended=none";
     let world = world().await;
-    let ctx = UnauthenticatedRequestContext::new(world.services.clone()).await;
-    let origin = async |provider: Option<&str>, supported: bool| {
-        let session = Session::default();
-        if let Some(provider) = provider {
-            session.set_sso_login_state(SsoLoginState {
-                token: WarpgateIdToken::from_str(&id_token()).unwrap(),
-                provider: provider.into(),
-                supports_single_logout: supported,
-                subject: None,
-                sid: None,
-            });
-        }
-        let mut request = Request::default();
-        request.set_data(session);
-        request.set_data(ctx.clone());
-        crate::api::common::sign_out_form_origin(&request).await
-    };
-
     let issuer = stand_in_idp(true).await;
-    world
-        .configure(provider(&issuer, serde_json::json!({})))
-        .await;
-    assert_eq!(origin(Some("idp"), true).await, Some(issuer.clone()));
-    assert_eq!(origin(Some("removed"), true).await, None);
-    assert_eq!(origin(None, true).await, None);
-
-    world
-        .configure(provider(
-            &issuer,
-            serde_json::json!({"sign_out_url": FIXED}),
-        ))
-        .await;
-    assert_eq!(
-        origin(Some("idp"), false).await.as_deref(),
-        Some("https://idp.example.com")
-    );
+    for (extra, form, expected, ends) in [
+        (serde_json::json!({"sign_out_url": FIXED}), "", FIXED, true),
+        (
+            serde_json::json!({"sign_out_url": FIXED, "disable_local_logout": true}),
+            "scope=gateway",
+            NOTHING,
+            false,
+        ),
+        (serde_json::json!({}), "", KEPT, true),
+    ] {
+        world.configure(provider(&issuer, extra)).await;
+        let login = world.sign_in(Some("idp")).await;
+        let gone = HttpSession::Entity::delete_many()
+            .filter(HttpSession::Column::UserSessionId.eq(login.id))
+            .filter(HttpSession::Column::Data.contains("auth_sso_login_state"))
+            .exec(&world.db)
+            .await
+            .unwrap();
+        assert_eq!(gone.rows_affected, 1);
+        let cookie = world
+            .seed(format!(
+                "user_session={}&target={}&hostname={TRUSTED}&bound_provider=idp",
+                login.id, world.trusted
+            ))
+            .await;
+        let resp = world.sign_out(TRUSTED, &cookie, form).await;
+        assert_eq!(location(&resp), expected, "{form}");
+        // The control plane's session went before, so only these two are left to end.
+        let open = user_session_open(&world.db, login.id).await;
+        let on_target = browser_session_stored(&world.db, &login.on_target).await;
+        assert_eq!((open, on_target), (!ends, !ends), "{form}");
+    }
 }
