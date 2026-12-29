@@ -43,6 +43,7 @@ pub fn audit_credential(
         user_id: user.id,
         username: user.username.clone(),
         actor_user_id: admin.auth.user_id(),
+        actor_username: admin.auth.username().cloned(),
     }
     .emit();
 }

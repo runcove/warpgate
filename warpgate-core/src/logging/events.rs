@@ -67,16 +67,19 @@ pub enum AuditEvent {
         user_id: UserId,
         username: String,
         actor_user_id: UserId,
+        actor_username: Option<String>,
     },
     UserCreated {
         user_id: UserId,
         username: String,
         actor_user_id: UserId,
+        actor_username: Option<String>,
     },
     UserDeleted {
         user_id: UserId,
         username: String,
         actor_user_id: UserId,
+        actor_username: Option<String>,
     },
     UserLdapLinkChanged {
         user_id: UserId,
@@ -84,6 +87,7 @@ pub enum AuditEvent {
         /// `None` once unlinked
         ldap_server_id: Option<Uuid>,
         actor_user_id: UserId,
+        actor_username: Option<String>,
     },
     TargetSessionStarted {
         session_id: Uuid,
@@ -107,6 +111,7 @@ pub enum AuditEvent {
         /// `None` for a permanent grant
         expires_at: Option<OffsetDateTime>,
         actor_user_id: UserId,
+        actor_username: Option<String>,
         related_access_roles: String,
     },
     AccessRoleRevoked {
@@ -115,6 +120,7 @@ pub enum AuditEvent {
         role_id: RoleId,
         role_name: String,
         actor_user_id: UserId,
+        actor_username: Option<String>,
         related_access_roles: String,
     },
     AdminRoleGranted {
@@ -123,6 +129,7 @@ pub enum AuditEvent {
         admin_role_id: Uuid,
         admin_role_name: String,
         actor_user_id: UserId,
+        actor_username: Option<String>,
         related_admin_roles: String,
     },
     AdminRoleRevoked {
@@ -131,6 +138,7 @@ pub enum AuditEvent {
         admin_role_id: Uuid,
         admin_role_name: String,
         actor_user_id: UserId,
+        actor_username: Option<String>,
         related_admin_roles: String,
     },
     /// A renewal also clears a revocation
@@ -142,6 +150,7 @@ pub enum AuditEvent {
         expires_at: Option<OffsetDateTime>,
         revocation_cleared: bool,
         actor_user_id: UserId,
+        actor_username: Option<String>,
     },
     /// An admin or a provider sync assigned a role to a target or removed it
     TargetRoleChanged {
@@ -169,6 +178,7 @@ pub enum AuditEvent {
         username: String,
         target: String,
         actor_user_id: UserId,
+        actor_username: Option<String>,
     },
     TicketDeleted {
         ticket_id: Uuid,
@@ -176,6 +186,7 @@ pub enum AuditEvent {
         username: String,
         target: String,
         actor_user_id: UserId,
+        actor_username: Option<String>,
     },
     SecretResolved {
         backend: String,
@@ -410,6 +421,12 @@ fn rfc3339(time: OffsetDateTime) -> String {
     time.format(&Rfc3339).unwrap_or_else(|_| time.to_string())
 }
 
+/// The `actor_user_id` of an entry. Left out for the admin token, whose
+/// all-zero id is no account's
+fn actor_field(id: UserId) -> Option<tracing::field::DisplayValue<UserId>> {
+    (!id.0.is_nil()).then(|| tracing::field::display(id))
+}
+
 impl AuditEvent {
     pub fn emit(&self) {
         match self {
@@ -421,6 +438,7 @@ impl AuditEvent {
                 user_id,
                 username,
                 actor_user_id,
+                actor_username,
             } => {
                 let (event, message) = match change {
                     CredentialChange::Created => ("CredentialCreated1", "Created credential"),
@@ -436,7 +454,8 @@ impl AuditEvent {
                     user_id = %user_id,
                     username = %username,
                     related_users = %format_related_ids(&[*user_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     "{message}"
                 );
             }
@@ -444,6 +463,7 @@ impl AuditEvent {
                 user_id,
                 username,
                 actor_user_id,
+                actor_username,
             } => {
                 info!(
                     target: "audit",
@@ -451,7 +471,8 @@ impl AuditEvent {
                     user_id = %user_id,
                     username = %username,
                         related_users = %format_related_ids(&[*user_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     "Created user"
                 );
             }
@@ -459,6 +480,7 @@ impl AuditEvent {
                 user_id,
                 username,
                 actor_user_id,
+                actor_username,
             } => {
                 info!(
                     target: "audit",
@@ -466,7 +488,8 @@ impl AuditEvent {
                     user_id = %user_id,
                     username = %username,
                         related_users = %format_related_ids(&[*user_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     "Deleted user"
                 );
             }
@@ -475,6 +498,7 @@ impl AuditEvent {
                 username,
                 ldap_server_id,
                 actor_user_id,
+                actor_username,
             } => {
                 info!(
                     target: "audit",
@@ -483,7 +507,8 @@ impl AuditEvent {
                     username = %username,
                     ldap_server_id = ldap_server_id.map(|id| id.to_string()),
                     related_users = %format_related_ids(&[*user_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     "Changed user LDAP link"
                 );
             }
@@ -494,6 +519,7 @@ impl AuditEvent {
                 role_name,
                 expires_at,
                 actor_user_id,
+                actor_username,
                 related_access_roles,
             } => {
                 info!(
@@ -505,7 +531,8 @@ impl AuditEvent {
                     role_name = %role_name,
                     expires_at = expires_at.map(rfc3339),
                         related_users = %format_related_ids(&[*grantee_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     ?related_access_roles,
                     "Granted access role"
                 );
@@ -516,6 +543,7 @@ impl AuditEvent {
                 role_id,
                 role_name,
                 actor_user_id,
+                actor_username,
                 related_access_roles,
             } => {
                 info!(
@@ -526,7 +554,8 @@ impl AuditEvent {
                     role_id = %role_id,
                     role_name = %role_name,
                         related_users = %format_related_ids(&[*grantee_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     ?related_access_roles,
                     "Revoked access role"
                 );
@@ -537,6 +566,7 @@ impl AuditEvent {
                 admin_role_id,
                 admin_role_name,
                 actor_user_id,
+                actor_username,
                 related_admin_roles,
             } => {
                 info!(
@@ -547,7 +577,8 @@ impl AuditEvent {
                     admin_role_id = %admin_role_id,
                     admin_role_name = %admin_role_name,
                         related_users = %format_related_ids(&[*grantee_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     ?related_admin_roles,
                     "Granted admin role"
                 );
@@ -558,6 +589,7 @@ impl AuditEvent {
                 admin_role_id,
                 admin_role_name,
                 actor_user_id,
+                actor_username,
                 related_admin_roles,
             } => {
                 info!(
@@ -568,7 +600,8 @@ impl AuditEvent {
                     admin_role_id = %admin_role_id,
                     admin_role_name = %admin_role_name,
                     related_users = %format_related_ids(&[*grantee_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     ?related_admin_roles,
                     "Revoked admin role"
                 );
@@ -581,6 +614,7 @@ impl AuditEvent {
                 expires_at,
                 revocation_cleared,
                 actor_user_id,
+                actor_username,
             } => {
                 info!(
                     target: "audit",
@@ -592,7 +626,8 @@ impl AuditEvent {
                     expires_at = expires_at.map(rfc3339),
                     revocation_cleared,
                     related_users = %format_related_ids(&[*grantee_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     related_access_roles = %format_related_ids(&[*role_id]),
                     "Changed access role expiry"
                 );
@@ -605,7 +640,7 @@ impl AuditEvent {
                 role_name,
                 by,
             } => {
-                let (sync, actor_user_id) = by.origin();
+                let (sync, actor_user_id, actor_username) = by.origin();
                 let (event, message) = if *added {
                     ("TargetRoleAdded1", "Added access role to target")
                 } else {
@@ -622,7 +657,8 @@ impl AuditEvent {
                     sync_id = sync.as_ref().map(|(id, _)| id.to_string()),
                     provider = sync.as_ref().map(|(_, provider)| provider.as_str()),
                     related_users = related_users.as_deref(),
-                    actor_user_id = actor_user_id.map(tracing::field::display),
+                    actor_user_id = actor_user_id.and_then(actor_field),
+                    actor_username,
                     related_access_roles = %format_related_ids(&[*role_id]),
                     "{message}"
                 );
@@ -694,6 +730,7 @@ impl AuditEvent {
                 username,
                 target,
                 actor_user_id,
+                actor_username,
             } => {
                 info!(
                     target: "audit",
@@ -702,7 +739,8 @@ impl AuditEvent {
                     username = %username,
                     target = %target,
                     related_users = %format_related_ids(&[*user_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     "Created ticket"
                 );
             }
@@ -712,6 +750,7 @@ impl AuditEvent {
                 username,
                 target,
                 actor_user_id,
+                actor_username,
             } => {
                 info!(
                     target: "audit",
@@ -720,7 +759,8 @@ impl AuditEvent {
                     username = %username,
                     target = %target,
                     related_users = %format_related_ids(&[*user_id, *actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
+                    actor_username = actor_username.as_deref(),
                     "Deleted ticket"
                 );
             }
@@ -983,12 +1023,12 @@ impl AuditEvent {
                     source = %source,
                     revision = revision.as_deref(),
                     related_users = related_users.as_deref(),
-                    actor_user_id = actor_user_id.map(tracing::field::display),
+                    actor_user_id = actor_user_id.and_then(actor_field),
                     "Provider synced"
                 );
             }
             Self::ResourceChanged { change, by } => {
-                let (sync, actor) = by.origin();
+                let (sync, actor, actor_username) = by.origin();
                 let (Subject::Resource(_, id) | Subject::Row(_, id)) = change.subject;
                 let user = matches!(change.subject, Subject::Row(RowKind::User, _))
                     .then(|| UserId::from_uuid(id));
@@ -1016,7 +1056,8 @@ impl AuditEvent {
                     sync_id = sync.as_ref().map(|(id, _)| id.to_string()),
                     provider = sync.as_ref().map(|(_, provider)| provider.as_str()),
                     related_users = related_users.as_deref(),
-                    actor_user_id = actor.map(tracing::field::display),
+                    actor_user_id = actor.and_then(actor_field),
+                    actor_username,
                     related_access_roles = related_access_roles.as_deref(),
                     related_admin_roles = related_admin_roles.as_deref(),
                     "Resource changed"
@@ -1150,7 +1191,7 @@ impl AuditEvent {
                     kind = %kind,
                     id = %id,
                     related_users = %format_related_ids(&[*actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
                     "Managed resource manually released from its provider"
                 );
             }
@@ -1159,7 +1200,7 @@ impl AuditEvent {
                     target: "audit",
                     _type = "UnmanagedResourcesExported1",
                     related_users = %format_related_ids(&[*actor_user_id]),
-                    actor_user_id = %actor_user_id,
+                    actor_user_id = actor_field(*actor_user_id),
                     "Unmanaged resources exported with their credentials"
                 );
             }
@@ -1347,22 +1388,26 @@ mod tests {
                 user_id,
                 username,
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
             },
             |actor_user_id, user_id, username, _| AuditEvent::UserCreated {
                 user_id,
                 username,
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
             },
             |actor_user_id, user_id, username, _| AuditEvent::UserDeleted {
                 user_id,
                 username,
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
             },
             |actor_user_id, user_id, username, _| AuditEvent::UserLdapLinkChanged {
                 user_id,
                 username,
                 ldap_server_id: None,
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
             },
             |actor_user_id, grantee_id, grantee_username, role_id| AuditEvent::AccessRoleGranted {
                 grantee_id,
@@ -1371,6 +1416,7 @@ mod tests {
                 role_name: "role".into(),
                 expires_at: None,
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
                 related_access_roles: String::new(),
             },
             |actor_user_id, grantee_id, grantee_username, role_id| AuditEvent::AccessRoleRevoked {
@@ -1379,6 +1425,7 @@ mod tests {
                 role_id,
                 role_name: "role".into(),
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
                 related_access_roles: String::new(),
             },
             |actor_user_id, grantee_id, grantee_username, role_id| AuditEvent::AdminRoleGranted {
@@ -1387,6 +1434,7 @@ mod tests {
                 admin_role_id: role_id.0,
                 admin_role_name: "role".into(),
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
                 related_admin_roles: String::new(),
             },
             |actor_user_id, grantee_id, grantee_username, role_id| AuditEvent::AdminRoleRevoked {
@@ -1395,6 +1443,7 @@ mod tests {
                 admin_role_id: role_id.0,
                 admin_role_name: "role".into(),
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
                 related_admin_roles: String::new(),
             },
             |actor_user_id, grantee_id, grantee_username, role_id| {
@@ -1406,6 +1455,7 @@ mod tests {
                     expires_at: None,
                     revocation_cleared: false,
                     actor_user_id,
+                    actor_username: Some(format!("name-{actor_user_id}")),
                 }
             },
             |actor_user_id, _, _, role_id| AuditEvent::TargetRoleChanged {
@@ -1414,7 +1464,7 @@ mod tests {
                 target_name: "box".into(),
                 role_id,
                 role_name: "role".into(),
-                by: ChangedBy::Admin(actor_user_id),
+                by: ChangedBy::Admin(actor_user_id, Some(format!("name-{actor_user_id}").into())),
             },
             |actor_user_id, user_id, username, _| AuditEvent::TicketCreated {
                 ticket_id: Uuid::from_u128(3),
@@ -1422,6 +1472,7 @@ mod tests {
                 username,
                 target: "box".into(),
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
             },
             |actor_user_id, user_id, username, _| AuditEvent::TicketDeleted {
                 ticket_id: Uuid::from_u128(3),
@@ -1429,6 +1480,7 @@ mod tests {
                 username,
                 target: "box".into(),
                 actor_user_id,
+                actor_username: Some(format!("name-{actor_user_id}")),
             },
             |actor_user_id, _, _, _| AuditEvent::ProviderResourceReleased {
                 provider: "provider".into(),
@@ -1445,6 +1497,17 @@ mod tests {
                 "actor_user_id",
                 &actor.to_string(),
             );
+            // Releasing and exporting name the actor by id only.
+            let named = !matches!(
+                event(actor, user_id, username(), role_id),
+                AuditEvent::ProviderResourceReleased { .. }
+                    | AuditEvent::UnmanagedResourcesExported { .. }
+            );
+            assert_eq!(
+                logged.get("actor_username"),
+                named.then(|| format!("name-{actor}")).as_ref(),
+                "{logged:?}"
+            );
             // The field it was read from until now is still there.
             assert!(
                 logged
@@ -1453,6 +1516,30 @@ mod tests {
                 "{logged:?}"
             );
         }
+    }
+
+    /// The admin token has no account: neither field names it, and
+    /// `related_users` keeps its all-zero id.
+    #[test]
+    fn a_change_by_the_admin_token_names_no_actor() {
+        let user_id = UserId(Uuid::new_v4());
+        let nil = UserId(Uuid::nil());
+        let event = emitted(
+            &AuditEvent::UserCreated {
+                user_id,
+                username: "alice".into(),
+                actor_user_id: nil,
+                actor_username: None,
+            },
+            "user_id",
+            &user_id.to_string(),
+        );
+        assert!(!event.contains_key("actor_user_id"), "{event:?}");
+        assert!(!event.contains_key("actor_username"), "{event:?}");
+        assert_eq!(
+            event.get("related_users"),
+            Some(&format_related_ids(&[user_id, nil]))
+        );
     }
 
     /// A sync names the admin who asked for it, and no one when none did.
@@ -1487,10 +1574,16 @@ mod tests {
             provider: ProviderId::GITOPS,
             admin,
         };
-        for (by, actor) in [
-            (ChangedBy::Admin(admin), Some(admin)),
-            (sync(Some(admin)), Some(admin)),
-            (sync(None), None),
+        let token = ChangedBy::Admin(UserId(Uuid::nil()), None);
+        for (by, actor, name) in [
+            (
+                ChangedBy::Admin(admin, Some("root".into())),
+                Some(admin),
+                Some("root"),
+            ),
+            (token, None, None),
+            (sync(Some(admin)), Some(admin), None),
+            (sync(None), None, None),
         ] {
             let id = Uuid::new_v4();
             let change = ResourceChange {
@@ -1508,6 +1601,7 @@ mod tests {
                 event.get("actor_user_id"),
                 actor.map(|id| id.to_string()).as_ref()
             );
+            assert_eq!(event.get("actor_username").map(String::as_str), name);
         }
     }
 }

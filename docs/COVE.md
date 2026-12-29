@@ -642,10 +642,16 @@ existing target that none of their roles gives them:
 about a change to users, credentials, roles, admin roles, tickets, a user's
 LDAP link, a target's roles or any other resource, and in those about
 releasing a resource from its provider, exporting resources and provider
-syncs. An entry from a sync has it only if an admin requested that sync. A
-change made with the admin token has the all-zero id, as in `related_users`. There
-is no field with the actor's name. `related_users` still holds the same id
-beside the others.
+syncs. An entry from a sync has it only if an admin requested that sync.
+`related_users` still holds the same id beside the others.
+
+**`actor_username`** is that user's name, beside `actor_user_id` in the entries
+about users, credentials, roles, admin roles, tickets, LDAP links, a target's
+roles and other resources. It is absent from a sync's entries and from those
+about releasing a resource, exporting resources and provider syncs.
+
+A change made with the admin token has neither field, as the token is no
+account. `related_users` holds the all-zero id for it.
 
 ## Sessions whose recording fails: `--recordings-refuse-unrecorded-sessions`
 

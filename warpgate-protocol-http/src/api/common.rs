@@ -52,6 +52,7 @@ pub fn audit_own_credential(
         user_id,
         username: username.to_owned(),
         actor_user_id: user_id,
+        actor_username: Some(username.to_owned()),
     }
     .emit();
 }

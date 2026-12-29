@@ -196,6 +196,7 @@ impl Api {
             username: user.username.clone(),
             target: target.name.clone(),
             actor_user_id: admin.auth.user_id(),
+            actor_username: admin.auth.username().cloned(),
         }
         .emit();
 
