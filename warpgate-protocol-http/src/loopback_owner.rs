@@ -925,12 +925,16 @@ mod macos {
 
     /// Whether a failed per-process call, by its errno, only means the
     /// process or descriptor is out of reach: it has exited (`ESRCH`), closed
-    /// the descriptor (`EBADF`), or belongs to an account this one may not
-    /// inspect (`EPERM`). `0` is a call that returned nothing without an
-    /// error. Anything else refuses the connection.
+    /// the descriptor (`EBADF`), closed it and opened something other than a
+    /// socket under the same number (`ENOTSOCK`), or belongs to an account
+    /// this one may not inspect (`EPERM`). `0` is a call that returned nothing
+    /// without an error. Anything else refuses the connection.
     #[cfg(unix)]
     pub(super) fn is_out_of_reach(errno: Option<i32>) -> bool {
-        matches!(errno, Some(0 | libc::ESRCH | libc::EBADF | libc::EPERM))
+        matches!(
+            errno,
+            Some(0 | libc::ESRCH | libc::EBADF | libc::ENOTSOCK | libc::EPERM)
+        )
     }
 
     fn read_i32(record: &[u8], offset: usize) -> Option<i32> {
@@ -1920,7 +1924,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_gone_and_uninspectable_processes_are_passed_over() {
-        for errno in [0, libc::ESRCH, libc::EBADF, libc::EPERM] {
+        for errno in [0, libc::ESRCH, libc::EBADF, libc::ENOTSOCK, libc::EPERM] {
             assert!(macos::is_out_of_reach(Some(errno)), "{errno}");
         }
         for errno in [libc::EACCES, libc::EINVAL, libc::ENOMEM] {
