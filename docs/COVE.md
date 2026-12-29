@@ -1322,7 +1322,9 @@ It answers `303` with a `Location`, never with the address in a body:
 It answers `403` and ends nothing when the `Origin` header is missing, `null` or
 any origin but the address's own, when the request is authorized by a ticket or
 a token, and for `scope=gateway` when the provider's `disable_local_logout`
-applies. An unknown `scope` is a `400`. A `GET` signs nobody out.
+applies. On a target's own host a wrong `Origin`, and a login that could not be
+ended, lead to the return page instead (`303`, no marker): the page sees for
+itself whether the user is still signed in. An unknown `scope` is a `400`. A `GET` signs nobody out.
 
 ### On a target's own host: `sign_out_return`
 
@@ -1340,10 +1342,24 @@ user out.
 The application's pages need two things of their own headers:
 
 - A `Referrer-Policy` other than `no-referrer`, with which browsers send
-  `Origin: null`. `same-origin` works.
+  `Origin: null`, and nobody is signed out. `same-origin` works.
 - If they set a `form-action` in their `Content-Security-Policy`, it must allow
   `'self'` and the origin of the provider's sign-out: some browsers hold the
   redirect after a form to it as well.
+
+Each request the gateway passes to such a target for a signed-in user carries
+`x-warpgate-sign-out`, the scopes that work for this session:
+
+| Value | |
+|---|---|
+| `all, gateway` | both |
+| `gateway` | the login did not come through SSO, or its provider has no sign-out address |
+| `all` | the provider's `disable_local_logout` rules `gateway` out |
+
+There is no such header without `sign_out_return`, for a ticket or a token, and
+for an anonymous visitor of a public target. A copy sent by the browser is
+dropped. It is not part of the signed session statement. A session handed off
+before the gateway knew the header says `gateway` until the next sign-in there.
 
 The return page is served through the gateway like any other, so to a browser
 that has just signed out it starts a new sign-in, unless the target serves it

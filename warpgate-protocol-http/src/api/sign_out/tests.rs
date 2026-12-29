@@ -11,13 +11,18 @@ use poem::{Endpoint, EndpointExt, Route, get, handler};
 use poem_openapi::OpenApiService;
 use sea_orm::DatabaseConnection;
 use uuid::Uuid;
-use warpgate_common::{Protocol, TargetId, UserId, UserSessionId};
+use warpgate_common::{
+    Protocol, TargetId, UserId, UserSessionId, WarpgateConfig, WarpgateConfigStore,
+};
 use warpgate_core::{SessionHandle, State, UserSessionStateInit, WarpgateServerHandle};
 use warpgate_sso::{SsoProviderConfig, WarpgateIdToken};
 
 use super::*;
-use crate::common::{BoundSessionAuthorization, SESSION_COOKIE_NAME, session_cookie_config};
-use crate::middleware::ManagementScopeMiddleware;
+use crate::api::common::sign_out_scopes;
+use crate::common::{
+    BoundSessionAuthorization, LoginProvider, SESSION_COOKIE_NAME, session_cookie_config,
+};
+use crate::middleware::{ManagementScopeMiddleware, OriginCheckMiddleware};
 use crate::session::SESSION_ID_SESSION_KEY;
 use crate::session_storage::SharedSessionStorage;
 use crate::test_db::{
@@ -150,6 +155,7 @@ async fn world_over(db: DatabaseConnection) -> World<impl Endpoint> {
                         "0",
                     ),
                 )
+                .with(OriginCheckMiddleware)
                 .with(ManagementScopeMiddleware),
         )
         .data(SessionStore::new())
@@ -391,7 +397,11 @@ async fn only_a_page_on_the_same_origin_may_sign_out() {
             Some("blob:https://warp.example.com/x"),
         ] {
             let resp = world.post(host, origin, Some(cookie), "").await;
-            resp.assert_status(StatusCode::FORBIDDEN);
+            if host == MAIN {
+                resp.assert_status(StatusCode::FORBIDDEN);
+            } else {
+                assert_eq!(location(&resp), "https://app.example.com:3000/signed-out");
+            }
             assert!(!world.has_ended(&login).await, "{host} {origin:?}");
         }
     }
@@ -752,9 +762,10 @@ async fn the_gateway_scope_keeps_the_provider_or_is_refused() {
 }
 
 /// A login that could not be ended is not reported as signed out, and the
-/// browser is not sent on to the provider.
+/// browser is not sent on to the provider: an error on the control plane, the
+/// return page without a marker on a target's own host.
 #[tokio::test]
-async fn a_login_that_could_not_be_ended_is_an_error() {
+async fn a_login_that_could_not_be_ended_does_not_lead_to_the_provider() {
     let (db, _temp) = file_db(Duration::from_millis(100)).await;
     let world = world_over(db).await;
     world
@@ -763,12 +774,56 @@ async fn a_login_that_could_not_be_ended_is_an_error() {
             serde_json::json!({"sign_out_url": FIXED}),
         ))
         .await;
-    let login = world.sign_in(Some("idp")).await;
-    let writer = hold_write_lock(&world.db, Duration::from_secs(3)).await;
-    let resp = world.sign_out(MAIN, &login.control_plane, "").await;
-    writer.await.unwrap();
-    assert_eq!(resp.0.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(resp.0.headers().get("location").is_none());
+    for host in [MAIN, TRUSTED] {
+        let login = world.sign_in(Some("idp")).await;
+        let writer = hold_write_lock(&world.db, Duration::from_secs(3)).await;
+        let cookie = if host == MAIN {
+            &login.control_plane
+        } else {
+            &login.on_target
+        };
+        let resp = world.sign_out(host, cookie, "").await;
+        writer.await.unwrap();
+        if host == MAIN {
+            assert_eq!(resp.0.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(resp.0.headers().get("location").is_none());
+        } else {
+            assert_eq!(location(&resp), "https://app.example.com:3000/signed-out");
+        }
+        assert!(!world.has_ended(&login).await, "{host}");
+    }
+}
+
+/// What a target is told of the scopes a session may use.
+#[test]
+fn the_scopes_follow_the_login_and_the_settings() {
+    let scopes = |supported: Option<bool>, settings: Option<serde_json::Value>| {
+        let login = supported.map(|supports_single_logout| LoginProvider {
+            name: "idp".into(),
+            supports_single_logout,
+        });
+        let mut config = WarpgateConfig {
+            store: WarpgateConfigStore::default(),
+        };
+        config.store.sso_providers = settings
+            .map(|extra| provider("https://idp.invalid", extra))
+            .into_iter()
+            .collect();
+        sign_out_scopes(login.as_ref(), &config)
+    };
+    let plain = || Some(serde_json::json!({}));
+    let fixed = || Some(serde_json::json!({"sign_out_url": FIXED}));
+    let disabled = || Some(serde_json::json!({"disable_local_logout": true}));
+
+    assert_eq!(scopes(None, fixed()), "gateway");
+    assert_eq!(scopes(Some(false), plain()), "gateway");
+    assert_eq!(scopes(Some(true), plain()), "all, gateway");
+    assert_eq!(scopes(Some(false), fixed()), "all, gateway");
+    assert_eq!(scopes(Some(true), disabled()), "all");
+    // The flag only applies where the provider's sign-in can be ended.
+    assert_eq!(scopes(Some(false), disabled()), "gateway");
+    // The provider is no longer configured.
+    assert_eq!(scopes(Some(true), None), "gateway");
 }
 
 /// The two older calls on the control plane close the login's connections too.

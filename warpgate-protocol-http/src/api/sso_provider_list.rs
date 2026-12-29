@@ -838,9 +838,8 @@ impl Api {
         // Log out of Warpgate first. The IdP's single logout below is
         // best-effort on top of it: a provider no longer configured, an IdP
         // that cannot be reached or one without single logout must not leave
-        // the Warpgate login live. An error is logged there, and the purged
-        // session is still deleted after this.
-        let _ = logout(session, session_middleware.0, ctx.services()).await;
+        // the Warpgate login live.
+        logout(session, session_middleware.0, ctx.services()).await;
 
         let return_url =
             construct_external_url(Some(req), &*ctx.services().config.lock().await, None).await?;

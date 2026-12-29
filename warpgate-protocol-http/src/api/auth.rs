@@ -276,10 +276,7 @@ impl Api {
         {
             return Ok(LogoutResponse::LocalLogoutDisabled);
         }
-        // An error is logged there. The purged session is still deleted after
-        // this, which ends a login it was the last backing of, and a failure
-        // of that is the response.
-        let _ = logout(session, session_middleware.0, ctx.services()).await;
+        logout(session, session_middleware.0, ctx.services()).await;
         Ok(LogoutResponse::Success)
     }
 

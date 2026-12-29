@@ -1047,6 +1047,16 @@ async fn bind_session(
         target_id: target.id,
         hostname: binding.to_owned(),
     });
+    // Only for what the target is told; the sign-out looks the login up.
+    match crate::session_storage::stored_sso_login(&ctx.services().db, redeemed.user_session_id)
+        .await
+    {
+        Ok(Some(login)) => session.set_bound_login_provider(login.into()),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "Could not look up the SSO provider of a handed-off sign-in");
+        }
+    }
     // The user session must still be open, an HTTP one, and this user's.
     let store = Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(req)
         .await

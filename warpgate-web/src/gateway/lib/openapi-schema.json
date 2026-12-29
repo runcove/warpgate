@@ -99,7 +99,7 @@
         },
         "responses": {
           "303": {
-            "description": "Signed out, or not signed in to begin with. Leads to the SSO provider's\nsign-out or to the return page",
+            "description": "Signed out, or not signed in to begin with. Leads to the SSO provider's\nsign-out or to the return page. On a target's own host also the answer\nto a form that was refused for its origin or could not end the login",
             "headers": {
               "LOCATION": {
                 "required": true,

@@ -8,7 +8,7 @@ use warpgate_common_http::logging::redacted_path;
 use warpgate_common_http::{PlainHttpListener, is_cluster_peer_request};
 
 use super::loopback_host::request_host;
-use super::management_scope::is_origin_checked_route;
+use super::management_scope::{is_origin_checked_route, is_sign_out_route};
 use super::mfa_enforcement::warpgate_surface_path;
 use crate::common::{accepted_origins, is_cross_origin_request, is_warpgate_cookie_name};
 
@@ -142,6 +142,10 @@ fn origin_check_request(req: &Request, cluster_peer: bool) -> OriginCheckRequest
 /// On a plain-HTTP loopback listener the stricter
 /// [`OriginCheckRequest::is_same_origin_on_loopback`] rule applies instead,
 /// to every route, for requests that carry a Warpgate session cookie.
+///
+/// The sign-out of the whole sign-in ([`is_sign_out_route`]) is left to its
+/// handler, which asks for more ([`stated_own_origin`]) and on a target's own
+/// host answers a refused form with the target's return page.
 #[derive(Clone)]
 pub struct OriginCheckMiddleware;
 
@@ -162,7 +166,7 @@ impl<E: Endpoint> Endpoint for OriginCheckEndpoint<E> {
 
     async fn call(&self, req: Request) -> poem::Result<Self::Output> {
         let check = origin_check_request(&req, is_cluster_peer_request(&req));
-        if check.is_checked() {
+        if check.is_checked() && !is_sign_out_route(&check.method, check.path) {
             let loopback = is_plain_http_loopback(&req);
             let allowed = if loopback {
                 loopback_request_allowed(&req, &check)
@@ -256,6 +260,16 @@ fn target_own_origin(req: &Request) -> Option<Origin> {
         .filter(Origin::is_tuple)
 }
 
+/// The origin of the bound host this request was sent to, whatever its
+/// `Origin` header says.
+pub(crate) fn bound_host_origin(req: &Request) -> Option<Origin> {
+    if is_plain_http_loopback(req) {
+        loopback_own_origin(req)
+    } else {
+        target_own_origin(req)
+    }
+}
+
 /// The origin this request was sent to, when its `Origin` header is present
 /// and is exactly that: scheme, host and port. `None` for a missing, opaque
 /// (`null`) or other origin, a sibling host's included. Stricter than
@@ -276,11 +290,8 @@ pub(crate) async fn stated_own_origin(
     {
         return None;
     }
-    if is_plain_http_loopback(req) {
-        return loopback_own_origin(req).filter(|own| *own == origin);
-    }
-    if on_bound_host {
-        return target_own_origin(req).filter(|own| *own == origin);
+    if on_bound_host || is_plain_http_loopback(req) {
+        return bound_host_origin(req).filter(|own| *own == origin);
     }
     let request_host = ctx.trusted_hostname(req)?;
     if !stated.host_str()?.eq_ignore_ascii_case(&request_host) {

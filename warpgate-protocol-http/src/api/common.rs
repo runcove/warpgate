@@ -25,7 +25,7 @@ use warpgate_core::{
 use warpgate_db_entities as entities;
 use warpgate_sso::{SsoClient, SsoError, SsoProviderConfig};
 
-use crate::common::{SessionExt, SsoLoginState};
+use crate::common::{LoginProvider, SessionExt, SsoLoginState};
 use crate::session::SessionStore;
 
 pub fn emit_unknown_authentication_failed_event(
@@ -88,6 +88,28 @@ fn provider_of<'c>(
         .sso_providers
         .iter()
         .find(|provider| provider.name == login.provider)
+}
+
+/// The `scope`s the sign-out ([`crate::api::sign_out`]) takes from a session
+/// whose login came through `provider`, or through none: `all` when the
+/// provider's sign-in can be ended too, `gateway` unless the provider's
+/// `disable_local_logout` applies. Reads the settings only.
+pub fn sign_out_scopes(provider: Option<&LoginProvider>, config: &WarpgateConfig) -> &'static str {
+    let configured = provider.and_then(|provider| {
+        config
+            .store
+            .sso_providers
+            .iter()
+            .find(|configured| configured.name == provider.name)
+            .filter(|configured| {
+                provider.supports_single_logout || configured.sign_out_url.is_some()
+            })
+    });
+    match configured {
+        Some(provider) if provider.disable_local_logout => "all",
+        Some(_) => "all, gateway",
+        None => "gateway",
+    }
 }
 
 /// Where the browser goes to end its sign-in at the SSO provider.
@@ -188,36 +210,46 @@ pub async fn sign_out_form_origin(req: &Request) -> Option<String> {
     }
 }
 
-/// Logs the browser session out: ends its login, closes what is still open
-/// under it on every node, as an administrator's close does, then purges it,
-/// so the session middleware deletes the stored browser session and clears
-/// the cookie. Only this one login ends, not the user's others.
+/// Logs the browser session out: ends its login on every node
+/// ([`end_login_everywhere`]), then purges it, so the session middleware
+/// deletes the stored browser session and clears the cookie. Only this one
+/// login ends, not the user's others.
 ///
 /// This fails closed unless every database write fails. If ending the login
-/// fails, closing it everywhere tries once more, and deleting the stored
-/// browser session ends it too when that was its last backing. If the deletion
-/// fails, the response is an error and the browser keeps its cookie, but the
-/// login is already ended.
+/// fails, deleting the stored browser session ends it too when that was its
+/// last backing. If the deletion fails, the response is an error and the
+/// browser keeps its cookie, but the login is already ended.
+pub async fn logout(
+    session: &Session,
+    session_middleware: &Mutex<SessionStore>,
+    services: &Services,
+) {
+    // An error is logged there.
+    let _ = end_login_everywhere(session, session_middleware, services).await;
+    session.purge();
+    info!("Logout requested");
+}
+
+/// Ends the browser session's login and closes what is still open under it on
+/// every node, as an administrator's close does. If ending the login fails,
+/// closing it tries once more.
 ///
 /// The result says whether the login has ended in the database. A node that
 /// cannot be reached is only logged (`Cluster::for_each_peer`).
-pub async fn logout(
+pub async fn end_login_everywhere(
     session: &Session,
     session_middleware: &Mutex<SessionStore>,
     services: &Services,
 ) -> Result<(), WarpgateError> {
     let id = session.get_session_id();
     end_login(session, None, session_middleware, &services.db).await;
-    let ended = match id {
+    match id {
         Some(id) => services
             .close_sessions(SessionsFilter::Sessions { ids: vec![id] })
             .await
             .inspect_err(|error| error!(%error, %id, "Could not close the user session at logout")),
         None => Ok(()),
-    };
-    session.purge();
-    info!("Logout requested");
-    ended
+    }
 }
 
 /// Ends the browser session's login and detaches it from this node, leaving

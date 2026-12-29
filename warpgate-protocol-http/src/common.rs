@@ -55,6 +55,7 @@ pub const PROTOCOL_NAME: Protocol = Protocol::Http;
 static TARGET_SESSION_KEY: &str = "target_name";
 pub static AUTH_SESSION_KEY: &str = "auth";
 pub(crate) static BOUND_AUTH_SESSION_KEY: &str = "cove_bound_auth";
+static BOUND_LOGIN_PROVIDER_SESSION_KEY: &str = "cove_bound_login_provider";
 static AUTH_SSO_LOGIN_STATE: &str = "auth_sso_login_state";
 pub static SESSION_COOKIE_NAME: &str = "warpgate-http-session";
 /// The session cookie's name in the browser on a plain-HTTP loopback listener
@@ -314,6 +315,25 @@ impl SsoLoginState {
     }
 }
 
+/// Which SSO provider a login came through, and whether it named a sign-out
+/// address at that login. A target-host session keeps this of the
+/// control-plane sign-in it came from, never the ID token, so a request to the
+/// target needs no lookup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginProvider {
+    pub name: String,
+    pub supports_single_logout: bool,
+}
+
+impl From<SsoLoginState> for LoginProvider {
+    fn from(login: SsoLoginState) -> Self {
+        Self {
+            name: login.provider,
+            supports_single_logout: login.supports_single_logout,
+        }
+    }
+}
+
 /// A browser session on a host bound to an HTTP target, given by a handoff
 /// from the control plane (`crate::handoff`). It counts only for requests to
 /// that target on that host ([`BoundSessionAuthorization::counts_on`]), and it
@@ -372,6 +392,10 @@ pub trait SessionExt {
     /// The target-host session's authorization, if this is one.
     fn get_bound_auth(&self) -> Option<BoundSessionAuthorization>;
     fn set_bound_auth(&self, auth: BoundSessionAuthorization);
+    /// The provider of the sign-in a target-host session came from, if that
+    /// was an SSO login. Absent from a session older than this entry.
+    fn get_bound_login_provider(&self) -> Option<LoginProvider>;
+    fn set_bound_login_provider(&self, provider: LoginProvider);
     fn get_target_name(&self) -> Option<String>;
     fn set_target_name(&self, target_name: String);
     fn get_auth(&self) -> Option<SessionAuthorization>;
@@ -393,6 +417,14 @@ impl SessionExt for Session {
     fn set_bound_auth(&self, auth: BoundSessionAuthorization) {
         self.set(BOUND_AUTH_SESSION_KEY, auth);
         crate::session_storage::stamp_signed_in(self);
+    }
+
+    fn get_bound_login_provider(&self) -> Option<LoginProvider> {
+        self.get(BOUND_LOGIN_PROVIDER_SESSION_KEY)
+    }
+
+    fn set_bound_login_provider(&self, provider: LoginProvider) {
+        self.set(BOUND_LOGIN_PROVIDER_SESSION_KEY, provider);
     }
 
     fn get_target_name(&self) -> Option<String> {

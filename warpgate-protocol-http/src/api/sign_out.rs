@@ -30,10 +30,14 @@ use warpgate_common_http::auth::{AuthenticatedRequestContext, UnauthenticatedReq
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
 use warpgate_core::{ConfigProvider, Services};
 
-use super::common::{ProviderSignOut, local_logout_disabled, logout, provider_sign_out};
+use super::common::{
+    ProviderSignOut, end_login_everywhere, local_logout_disabled, provider_sign_out,
+};
 use crate::app_names::is_session_for;
 use crate::common::{SessionExt, SsoLoginState, is_ticket_session};
-use crate::middleware::{sign_out_return_of, stated_own_origin, target_bound_to_request_host};
+use crate::middleware::{
+    bound_host_origin, sign_out_return_of, stated_own_origin, target_bound_to_request_host,
+};
 use crate::session::SessionStore;
 use crate::session_storage::stored_sso_login;
 use crate::step_up::StepUpSessionExt;
@@ -74,7 +78,8 @@ struct SignOutForm {
 #[derive(Debug, ApiResponse)]
 enum SignOutResponse {
     /// Signed out, or not signed in to begin with. Leads to the SSO provider's
-    /// sign-out or to the return page
+    /// sign-out or to the return page. On a target's own host also the answer
+    /// to a form that was refused for its origin or could not end the login
     #[oai(status = 303)]
     SeeOther(
         #[oai(header = "Location")] String,
@@ -121,14 +126,21 @@ impl Api {
             None => None,
         };
 
-        let Some(own) = stated_own_origin(&ctx, req, bound.is_some()).await else {
-            warn!("Refused a sign-out that does not state this address as its origin");
-            return Ok(SignOutResponse::Refused);
-        };
         if !is_browser_sign_in(req, session) {
             warn!("Refused a sign-out authorized by a ticket or a token");
             return Ok(SignOutResponse::Refused);
         }
+        let Some(own) = stated_own_origin(&ctx, req, bound.is_some()).await else {
+            warn!("Refused a sign-out that does not state this address as its origin");
+            // On a target's own host the browser gets the target's page, which
+            // sees for itself that the user is still signed in.
+            return Ok(match (&bound, bound_host_origin(req)) {
+                (Some((_, path)), Some(own)) => {
+                    SignOutResponse::see_other(return_page(&own, path)?.into())
+                }
+                _ => SignOutResponse::Refused,
+            });
+        };
 
         let signed_in = match &bound {
             Some((target, _)) => is_session_for(session, target),
@@ -153,8 +165,15 @@ impl Api {
             return Ok(SignOutResponse::Refused);
         }
 
-        // An error leaves the browser its cookie, so it can try again.
-        logout(session, session_middleware.0, services).await?;
+        // An error leaves the browser its session, so it can try again. It is
+        // logged there.
+        if let Err(error) = end_login_everywhere(session, session_middleware.0, services).await {
+            return match &bound {
+                Some((_, path)) => Ok(SignOutResponse::see_other(return_page(&own, path)?.into())),
+                None => Err(error.into()),
+            };
+        }
+        session.purge();
 
         let path = return_path(services, bound.map(|(_, path)| path), &form).await;
         let mut page = return_page(&own, &path)?;
