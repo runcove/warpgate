@@ -1869,8 +1869,11 @@ What happens when that cannot be checked:
 ## A browser session ends a fixed time after sign-in
 
 `http.session_lifetime` (default `1day`) is how long a browser session lasts
-after its sign-in, however it is used. Using it does not extend it, unlike
-`http.cookie_max_age`, which each use renews.
+after its sign-in, however it is used. Using it does not extend it. The browser
+also drops the session cookie `http.cookie_max_age` (default `1day`) after the
+sign-in, and using the session does not renew the cookie, so the shorter of the
+two counts. The server enforces `http.session_lifetime`, whatever a client does
+with its cookie: to shorten sessions, set both.
 
 - Only a new sign-in starts the time again. Signing in again as the same user
   on the same session (a step-up for a sensitive action) and the change of
@@ -1972,8 +1975,8 @@ database keeps every browser session. Dropped are:
   again to every role that has `config_edit`;
 - Kubernetes session records, and the node of each recording;
 - the limits before sign-in;
-- when each browser session signed in: the older release ends a session only
-  when nobody uses it (`http.cookie_max_age`);
+- when each browser session signed in: the older release has no
+  `http.session_lifetime`, only the end of the cookie (`http.cookie_max_age`);
 - the post-quantum settings and the post-quantum SSH host key.
 
 Some changes stay, because their revert does not undo them:

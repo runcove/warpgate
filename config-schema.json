@@ -196,6 +196,7 @@
           "default": null
         },
         "cookie_max_age": {
+          "description": "How long a browser keeps the session cookie after sign-in. Using the\nsession does not renew the cookie, so in a browser the session ends\nafter this time or `session_lifetime`, whichever is shorter. The server\nenforces `session_lifetime`, whatever a client does with its cookie: to\nshorten sessions, set both.",
           "type": "string",
           "default": "1day"
         },
@@ -241,7 +242,7 @@
           "default": false
         },
         "session_lifetime": {
-          "description": "How long a browser session lasts after its sign-in, however it is used\nmeanwhile. Using the session does not extend it (unlike\n`cookie_max_age`, which each use renews); only a new sign-in starts the\ntime again. Re-authenticating as the same user within the session (a\nstep-up for a sensitive action) and a change of the session's id do\nnot. Applies to the sessions on target hosts opened from it and to\nticket sessions alike, from when the ticket was used.\n\nAt the limit the session is signed out: the next page load goes to the\nsign-in page, and API calls get 401. Connections opened from the\nsession end at the same time: a web terminal or remote desktop is\nended, with its connection to the target (the terminal's last screen\nstays on the page, read-only, and the page shows it disconnected), and\nWebSockets and streamed responses proxied to HTTP targets, and the web\nUI's live views and notification streams, are closed.",
+          "description": "How long a browser session lasts after its sign-in, however it is used\nmeanwhile. Using the session does not extend it; only a new sign-in\nstarts the time again. Re-authenticating as the same user within the session (a\nstep-up for a sensitive action) and a change of the session's id do\nnot. Applies to the sessions on target hosts opened from it and to\nticket sessions alike, from when the ticket was used.\n\nAt the limit the session is signed out: the next page load goes to the\nsign-in page, and API calls get 401. Connections opened from the\nsession end at the same time: a web terminal or remote desktop is\nended, with its connection to the target (the terminal's last screen\nstays on the page, read-only, and the page shows it disconnected), and\nWebSockets and streamed responses proxied to HTTP targets, and the web\nUI's live views and notification streams, are closed.",
           "type": "string",
           "default": "1day"
         },

@@ -822,14 +822,18 @@ pub struct HttpConfig {
     #[schemars(with = "String")]
     pub session_max_age: Duration,
 
+    /// How long a browser keeps the session cookie after sign-in. Using the
+    /// session does not renew the cookie, so in a browser the session ends
+    /// after this time or `session_lifetime`, whichever is shorter. The server
+    /// enforces `session_lifetime`, whatever a client does with its cookie: to
+    /// shorten sessions, set both.
     #[serde(default = "_default_cookie_max_age", with = "humantime_serde")]
     #[schemars(with = "String")]
     pub cookie_max_age: Duration,
 
     /// How long a browser session lasts after its sign-in, however it is used
-    /// meanwhile. Using the session does not extend it (unlike
-    /// `cookie_max_age`, which each use renews); only a new sign-in starts the
-    /// time again. Re-authenticating as the same user within the session (a
+    /// meanwhile. Using the session does not extend it; only a new sign-in
+    /// starts the time again. Re-authenticating as the same user within the session (a
     /// step-up for a sensitive action) and a change of the session's id do
     /// not. Applies to the sessions on target hosts opened from it and to
     /// ticket sessions alike, from when the ticket was used.
