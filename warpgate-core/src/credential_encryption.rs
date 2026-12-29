@@ -265,7 +265,7 @@ fn mismatch_message(undecryptable: &[String], ring: &Keyring) -> String {
         format!(" Unreadable: {}.", undecryptable.join(", "))
     };
     format!(
-        "{problem}. No new secret is created or encrypted, and SSH stays down while an SSH host key cannot be read.{list} To fix this, restart Warpgate with the key the secrets were stored with. If they were stored with several keys, set the current one and list the others in `WARPGATE_ENCRYPTION_KEY_OLD`."
+        "{problem}. No new secret is created or encrypted, and SSH stays down while an SSH host key cannot be read.{list} To fix this, restart Warpgate with the key the secrets were stored with. If they were stored with several keys, set the current one and list the others in `WARPGATE_ENCRYPTION_KEY_OLD`. If the encryption key of an SSH client key is lost for good, delete or replace that client key."
     )
 }
 

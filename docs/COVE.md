@@ -357,12 +357,16 @@ A start creates, imports and re-encrypts nothing if one of these holds:
 - there are encrypted secrets and none of them can be read with those keys.
 
 Then there is no new SSH host or client key, no statement key, no encryption of
-plain values and no GitOps sync, except one an administrator starts. The web listener and sign-in still
-start. SSH stays down while a stored host key cannot be read. One error in the
-log names the unreadable secrets. To get out of it, restart with the key the
-secrets were stored with; what is missing is then created. If they were stored
-with several keys, set the current one and list the others, separated by commas,
-in `WARPGATE_ENCRYPTION_KEY_OLD`.
+plain values and no GitOps sync, except one an administrator starts. The web
+listener and sign-in still start. SSH stays down while a stored host key cannot
+be read. One error in the log names the unreadable secrets. To get out of it,
+restart with the key the secrets were stored with; what is missing is then
+created. If they were stored with several keys, set the current one and list the
+others, separated by commas, in `WARPGATE_ENCRYPTION_KEY_OLD`.
+
+If the encryption key of an SSH client key is lost for good, an administrator
+deletes or replaces that client key. Those an administrator has added count as
+the gateway's own keys too.
 
 Any other secret that cannot be read, such as one target's password, stops
 nothing but its own use as long as another secret can be read: it is named in
