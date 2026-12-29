@@ -46,6 +46,9 @@ pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig
     store.http.check_app_domain()?;
     store.http.check_listen_ports()?;
     store.http.check_plain_http_on_loopback()?;
+    for provider in &store.sso_providers {
+        provider.check_sign_out_url()?;
+    }
 
     let mut config = WarpgateConfig { store };
 
@@ -342,6 +345,46 @@ mod tests {
             let got = load(line).ok().map(|config| config.store.http.app_domain);
             assert_eq!(got.as_deref(), loaded, "{line}");
         }
+    }
+
+    /// A wrong `sign_out_url` stops the start, and names the provider.
+    #[test]
+    fn a_wrong_sign_out_url_stops_the_start() {
+        let _loading = LOADING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warpgate.yaml");
+        let load = |address: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "
+sso_providers:
+  - name: corp-idp
+    sign_out_url: {address}
+    provider:
+      type: custom
+      client_id: warpgate
+      client_secret: unused
+      issuer_url: https://idp.example.com
+      scopes: [openid]
+"
+                ),
+            )
+            .unwrap();
+            load_config(&GlobalParams::new(path.clone(), false).unwrap(), false)
+        };
+        let good = "https://idp.example.com/logout";
+        let config = load(good).unwrap();
+        assert_eq!(
+            config.store.sso_providers[0].sign_out_url.as_deref(),
+            Some(good)
+        );
+        let error = load("http://idp.example.com/logout").unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("sign_out_url"), "{error}");
+        assert!(error.contains("corp-idp"), "{error}");
     }
 
     #[test]

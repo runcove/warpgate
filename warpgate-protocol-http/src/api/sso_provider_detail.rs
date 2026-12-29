@@ -178,6 +178,7 @@ pub(crate) async fn start_sso_and_get_auth_url(
         .ascii_serialization();
 
     let provider = provider_config.provider.clone();
+    let has_sign_out_url = provider_config.sign_out_url.is_some();
     // Read under the lock, which is dropped below.
     let reauth = if force {
         Reauth::Force
@@ -214,7 +215,7 @@ pub(crate) async fn start_sso_and_get_auth_url(
         provider: provider_name.to_owned(),
         request: sso_req,
         next_url: next,
-        supports_single_logout: client.supports_single_logout().await?,
+        supports_single_logout: has_sign_out_url || client.supports_single_logout().await?,
         return_origin,
     };
 

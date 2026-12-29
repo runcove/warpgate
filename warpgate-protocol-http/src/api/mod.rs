@@ -8,6 +8,7 @@ mod credentials;
 pub mod gitops_webhook;
 pub mod info;
 pub mod logo;
+pub mod sign_out;
 pub mod sso_backchannel_logout;
 pub mod sso_provider_detail;
 pub mod sso_provider_list;
@@ -22,6 +23,7 @@ mod web_ssh;
 pub fn get() -> impl OpenApi {
     (
         auth::Api,
+        sign_out::Api,
         info::Api,
         targets_list::Api,
         sso_provider_list::Api,

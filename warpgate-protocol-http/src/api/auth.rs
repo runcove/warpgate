@@ -34,10 +34,12 @@ use warpgate_db_entities::{Parameters, SessionApprovalRequest as SAR, UserSessio
 
 use super::common::{emit_unknown_authentication_failed_event, local_logout_disabled, logout};
 use crate::api::auth_scheme::{AuthedSession, WebSessionUser};
+use crate::app_names::is_session_for;
 use crate::common::{
-    SessionExt, authorize_session, get_auth_state_for_request,
+    LoginProvider, SessionExt, authorize_session, get_auth_state_for_request,
     get_or_create_auth_state_for_request, session_id_for_login,
 };
+use crate::middleware::target_bound_to_request_host;
 use crate::session::SessionStore;
 use crate::session_storage::{LoginSnapshot, SharedSessionStorage};
 use crate::step_up::{StepUpSessionExt, needs_fresh_sign_in};
@@ -249,10 +251,19 @@ impl Api {
     #[oai(path = "/auth/logout", method = "post", operation_id = "logout")]
     async fn api_auth_logout(
         &self,
+        req: &Request,
         session: &Session,
         ctx: Data<&UnauthenticatedRequestContext>,
         session_middleware: Data<&Arc<Mutex<SessionStore>>>,
     ) -> poem::Result<LogoutResponse> {
+        // On a target's own host only a session given for that host is signed
+        // out. Any other cookie value arriving there, the control plane's
+        // included, is not this host's to end.
+        if let Some(target) = target_bound_to_request_host(&ctx, req).await?
+            && !is_session_for(session, &target)
+        {
+            return Ok(LogoutResponse::Success);
+        }
         // A target-host session ends only itself: the user session it shares
         // with the control-plane sign-in stays (see `crate::handoff`), even
         // when the session also carries an authorization.
@@ -260,10 +271,12 @@ impl Api {
             session.purge();
             return Ok(LogoutResponse::Success);
         }
-        if local_logout_disabled(session, &*ctx.services().config.lock().await) {
+        if let Some(login) = session.get_sso_login_state().map(LoginProvider::from)
+            && local_logout_disabled(&login, &*ctx.services().config.lock().await)
+        {
             return Ok(LogoutResponse::LocalLogoutDisabled);
         }
-        logout(session, session_middleware.0, &ctx.services().db).await;
+        logout(session, session_middleware.0, ctx.services()).await;
         Ok(LogoutResponse::Success)
     }
 

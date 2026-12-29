@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use data_encoding::BASE64;
+use openidconnect::url::{Host, Url};
 use openidconnect::{AuthType, ClientId, ClientSecret, IssuerUrl};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,12 @@ pub struct SsoProviderConfig {
     /// Disables "log out from Warpgate" functionality when the provider supports single logout
     #[serde(default)]
     pub disable_local_logout: bool,
+    /// Address that ends the browser's sign-in at the provider, for a provider
+    /// whose metadata names none. The browser is sent to exactly this address,
+    /// with nothing added; it wins over the address in the metadata. Must be
+    /// `https`, or `http` on a loopback address, without credentials.
+    #[serde(default)]
+    pub sign_out_url: Option<String>,
 }
 
 impl SsoProviderConfig {
@@ -127,6 +134,44 @@ impl SsoProviderConfig {
             .as_deref()
             .unwrap_or_else(|| self.provider.label())
     }
+
+    /// Refuses a `sign_out_url` that is not a plain `https` address (or `http`
+    /// on loopback) without credentials. It goes into a `Location` header as
+    /// written, so it may hold printable ASCII only. The error does not repeat
+    /// the address, which may hold a password.
+    pub fn check_sign_out_url(&self) -> Result<(), SsoError> {
+        let Some(address) = &self.sign_out_url else {
+            return Ok(());
+        };
+        if is_valid_sign_out_url(address) {
+            return Ok(());
+        }
+        Err(SsoError::ConfigError(format!(
+            "`sign_out_url` of SSO provider `{}` must be an https:// address (http:// only on a loopback address), without a user name or password, spaces or non-ASCII characters",
+            self.name
+        )))
+    }
+}
+
+fn is_valid_sign_out_url(address: &str) -> bool {
+    if !address.bytes().all(|byte| byte.is_ascii_graphic()) || address.contains('\\') {
+        return false;
+    }
+    let Ok(url) = Url::parse(address) else {
+        return false;
+    };
+    let scheme_allowed = if address.starts_with("https://") {
+        true
+    } else {
+        address.starts_with("http://")
+            && match url.host() {
+                Some(Host::Domain(name)) => name == "localhost",
+                Some(Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            }
+    };
+    scheme_allowed && url.username().is_empty() && url.password().is_none()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -443,5 +488,79 @@ impl SsoInternalProviderConfig {
             } => *trust_unknown_audiences,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(sign_out_url: Option<&str>) -> SsoProviderConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "idp",
+            "provider": {
+                "type": "custom",
+                "client_id": "client",
+                "client_secret": "unused",
+                "issuer_url": "https://idp.example.com",
+                "scopes": [],
+            },
+            "sign_out_url": sign_out_url,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sign_out_url_is_https_or_loopback_http_without_credentials() {
+        for good in [
+            None,
+            Some("https://idp.example.com/logout"),
+            Some("https://idp.example.com:8443/logout?a=b&c=%20d"),
+            Some("http://localhost:9091/logout"),
+            Some("http://127.0.0.1/logout"),
+            Some("http://[::1]:9091/logout"),
+        ] {
+            assert!(provider(good).check_sign_out_url().is_ok(), "{good:?}");
+        }
+        for bad in [
+            "",
+            "/logout",
+            "idp.example.com/logout",
+            "//idp.example.com/logout",
+            "https:idp.example.com/logout",
+            "http://idp.example.com/logout",
+            "http://localhost.example.com/logout",
+            "javascript:alert(1)",
+            "ftp://idp.example.com/",
+            "https://user@idp.example.com/logout",
+            "https://user:hunter2@idp.example.com/logout",
+            "https://:hunter2@idp.example.com/logout",
+            "https://idp.example.com/log out",
+            " https://idp.example.com/logout",
+            "https://idp.example.com/logout\r\nx: y",
+            "https://idp.example.com\\logout",
+            "https://idp.example.com/d\u{e9}connexion",
+        ] {
+            let error = provider(Some(bad))
+                .check_sign_out_url()
+                .expect_err(bad)
+                .to_string();
+            assert!(error.contains("sign_out_url"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
+
+    #[test]
+    fn sign_out_url_is_off_by_default() {
+        let config: SsoProviderConfig = serde_json::from_value(serde_json::json!({
+            "name": "idp",
+            "provider": {
+                "type": "google",
+                "client_id": "client",
+                "client_secret": "unused",
+            },
+        }))
+        .unwrap();
+        assert_eq!(config.sign_out_url, None);
     }
 }

@@ -119,7 +119,7 @@ async fn app_host(
 
 /// Whether the browser session is one for `target`: from a handoff to it, or
 /// from a ticket for it.
-fn is_session_for(session: &Session, target: &Target) -> bool {
+pub(crate) fn is_session_for(session: &Session, target: &Target) -> bool {
     if let Some(SessionAuthorization::Ticket { target_id, .. }) = session.get_auth() {
         return target_id == target.id;
     }
@@ -129,6 +129,21 @@ fn is_session_for(session: &Session, target: &Target) -> bool {
         .is_some_and(|(bound, binding)| {
             bound.target_id == target.id && same_binding_hostname(&bound.hostname, &binding)
         })
+}
+
+/// Whether an answer that differs from the one on an unknown name may show
+/// this request that `target` is bound to its host: always, except on a
+/// private app's name to a browser without a session there.
+pub(crate) async fn shows_itself_to(
+    ctx: &UnauthenticatedRequestContext,
+    req: &Request,
+    target: &Target,
+) -> bool {
+    request_app_name(ctx, req).await.is_none()
+        || target_shared_publicly(target)
+        || <&Session>::from_request_without_body(req)
+            .await
+            .is_ok_and(|session| is_session_for(session, target))
 }
 
 /// Answers Warpgate's own routes on a private app's host, for a request

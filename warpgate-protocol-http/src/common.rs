@@ -41,8 +41,9 @@ use crate::app_names::{count_opening, request_app_name};
 use crate::catchall::ticket_session_bound_host;
 use crate::handoff::OpenedFor;
 use crate::middleware::{
-    assert_mfa_setup_gate, credentials_refused_on_bound_host, is_session_bootstrap_path,
-    target_bound_to_request_host, warpgate_surface_path,
+    SIGN_OUT_PATH, assert_mfa_setup_gate, credentials_refused_on_bound_host,
+    is_session_bootstrap_path, is_sign_out_route, target_bound_to_request_host,
+    warpgate_surface_path,
 };
 use crate::path_matcher::endpoint_pattern_matches;
 use crate::session::SessionStore;
@@ -54,6 +55,7 @@ pub const PROTOCOL_NAME: Protocol = Protocol::Http;
 static TARGET_SESSION_KEY: &str = "target_name";
 pub static AUTH_SESSION_KEY: &str = "auth";
 pub(crate) static BOUND_AUTH_SESSION_KEY: &str = "cove_bound_auth";
+static BOUND_LOGIN_PROVIDER_SESSION_KEY: &str = "cove_bound_login_provider";
 static AUTH_SSO_LOGIN_STATE: &str = "auth_sso_login_state";
 pub static SESSION_COOKIE_NAME: &str = "warpgate-http-session";
 /// The session cookie's name in the browser on a plain-HTTP loopback listener
@@ -303,6 +305,13 @@ pub struct SsoLoginState {
 }
 
 impl SsoLoginState {
+    pub fn login_provider(&self) -> LoginProvider {
+        LoginProvider {
+            name: self.provider.clone(),
+            supports_single_logout: self.supports_single_logout,
+        }
+    }
+
     fn parse(json: &str) -> Option<Self> {
         serde_json::from_str(json).ok()
     }
@@ -310,6 +319,25 @@ impl SsoLoginState {
     // HACK: for getting the session state out of an already serialized session
     pub fn from_session_entries(entries: &BTreeMap<String, serde_json::Value>) -> Option<Self> {
         Self::parse(entries.get(AUTH_SSO_LOGIN_STATE)?.as_str()?)
+    }
+}
+
+/// Which SSO provider a login came through, and whether it named a sign-out
+/// address at that login. A target-host session keeps this of the
+/// control-plane sign-in it came from, never the ID token, so a request to the
+/// target needs no lookup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginProvider {
+    pub name: String,
+    pub supports_single_logout: bool,
+}
+
+impl From<SsoLoginState> for LoginProvider {
+    fn from(login: SsoLoginState) -> Self {
+        Self {
+            name: login.provider,
+            supports_single_logout: login.supports_single_logout,
+        }
     }
 }
 
@@ -329,9 +357,11 @@ pub struct BoundSessionAuthorization {
 impl BoundSessionAuthorization {
     /// Whether this session counts for a request whose host is bound to
     /// `bound` (`(target id, binding)`, `None` for a host that is not bound),
-    /// on `path`: a request proxied to its own target on its own host, or the
-    /// host-local sign-out. Never on Warpgate's other routes, and never on
-    /// another host.
+    /// on `path`: a request proxied to its own target on its own host, the
+    /// host-local sign-out, or the sign-out of the whole sign-in (which the
+    /// host serves only when its target has that option, see
+    /// `ManagementScopeMiddleware`). Never on Warpgate's other routes, and
+    /// never on another host.
     pub fn counts_on(&self, bound: Option<(TargetId, &str)>, method: &Method, path: &str) -> bool {
         let Some((target_id, binding)) = bound else {
             return false;
@@ -343,7 +373,9 @@ impl BoundSessionAuthorization {
         }
         match warpgate_surface_path(path) {
             None => true,
-            Some(path) => path == "/api/auth/logout" && method == Method::POST,
+            Some(path) => {
+                method == Method::POST && (path == "/api/auth/logout" || path == SIGN_OUT_PATH)
+            }
         }
     }
 
@@ -367,6 +399,10 @@ pub trait SessionExt {
     /// The target-host session's authorization, if this is one.
     fn get_bound_auth(&self) -> Option<BoundSessionAuthorization>;
     fn set_bound_auth(&self, auth: BoundSessionAuthorization);
+    /// The provider of the sign-in a target-host session came from, if that
+    /// was an SSO login. Absent from a session older than this entry.
+    fn get_bound_login_provider(&self) -> Option<LoginProvider>;
+    fn set_bound_login_provider(&self, provider: LoginProvider);
     fn get_target_name(&self) -> Option<String>;
     fn set_target_name(&self, target_name: String);
     fn get_auth(&self) -> Option<SessionAuthorization>;
@@ -388,6 +424,14 @@ impl SessionExt for Session {
     fn set_bound_auth(&self, auth: BoundSessionAuthorization) {
         self.set(BOUND_AUTH_SESSION_KEY, auth);
         crate::session_storage::stamp_signed_in(self);
+    }
+
+    fn get_bound_login_provider(&self) -> Option<LoginProvider> {
+        self.get(BOUND_LOGIN_PROVIDER_SESSION_KEY)
+    }
+
+    fn set_bound_login_provider(&self, provider: LoginProvider) {
+        self.set(BOUND_LOGIN_PROVIDER_SESSION_KEY, provider);
     }
 
     fn get_target_name(&self) -> Option<String> {
@@ -1408,8 +1452,14 @@ pub async fn inject_request_authorization<E: Endpoint + 'static>(
                 // ends every target-host session carrying an earlier one, on
                 // its next request: it is purged, so it never counts again,
                 // and the browser starts a new handoff, which carries the
-                // later sign-in.
-                match crate::step_up::is_superseded(session, &ctx.services().db).await {
+                // later sign-in. A sign-out of the whole sign-in is let
+                // through: it only ends what the session still shares.
+                let superseded = if is_sign_out_route(req.method(), req.uri().path()) {
+                    Ok(false)
+                } else {
+                    crate::step_up::is_superseded(session, &ctx.services().db).await
+                };
+                match superseded {
                     Ok(false) => {
                         session_auth = Some(bound.as_session_authorization());
                         bound_session_counts = true;

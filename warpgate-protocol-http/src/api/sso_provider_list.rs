@@ -25,13 +25,13 @@ use warpgate_common_http::{
 use warpgate_core::ConfigProvider;
 use warpgate_core::auth::step_up::{is_recent_enough, sso_stamp};
 use warpgate_core::auth::submit_credential;
-use warpgate_sso::{
-    SsoClient, SsoInternalProviderConfig, SsoLoginResponse, SsoMatchBy, SsoProviderConfig,
-};
+use warpgate_sso::{SsoInternalProviderConfig, SsoLoginResponse, SsoMatchBy, SsoProviderConfig};
 
 use crate::SsoLoginState;
 use crate::api::auth_scheme::AuthedSession;
-use crate::api::common::{emit_unknown_authentication_failed_event, logout};
+use crate::api::common::{
+    ProviderSignOut, emit_unknown_authentication_failed_event, logout, provider_sign_out,
+};
 use crate::common::{
     SessionExt, authorize_session, gateway_pages_origin, get_or_create_auth_state_for_request,
     is_ticket_session, session_cookie_base_host, session_id_for_login,
@@ -95,6 +95,10 @@ struct StartSloResponseParams {
 enum StartSloResponse {
     #[oai(status = 200)]
     Ok(Json<StartSloResponseParams>),
+    /// The Warpgate session has ended. The provider has no sign-out address,
+    /// so its own sign-in goes on.
+    #[oai(status = 204)]
+    NoSignOutAddress,
     #[oai(status = 400)]
     NotInSsoSession,
     #[oai(status = 404)]
@@ -826,7 +830,7 @@ impl Api {
         ctx: Data<&UnauthenticatedRequestContext>,
         session_middleware: Data<&Arc<Mutex<SessionStore>>>,
     ) -> Result<StartSloResponse, WarpgateError> {
-        let Some(state) = session.get_sso_login_state() else {
+        let Some(login) = session.get_sso_login_state() else {
             warn!("SSO logout requested for a session that did not log in via SSO");
             return Ok(StartSloResponse::NotInSsoSession);
         };
@@ -835,36 +839,25 @@ impl Api {
         // best-effort on top of it: a provider no longer configured, an IdP
         // that cannot be reached or one without single logout must not leave
         // the Warpgate login live.
-        logout(session, session_middleware.0, &ctx.services().db).await;
+        logout(session, session_middleware.0, ctx.services()).await;
 
-        // The configuration lock is not held across the IdP's network calls.
-        let (provider, return_url) = {
-            let config = ctx.services().config.lock().await;
-            let return_url = construct_external_url(Some(req), &config, None).await?;
-            let Some(provider_config) = config
-                .store
-                .sso_providers
-                .iter()
-                .find(|p| p.name == state.provider)
-            else {
-                warn!(provider = %state.provider, "SSO logout requested for a provider that is no longer configured");
-                return Ok(StartSloResponse::NotFound);
-            };
-            (provider_config.provider.clone(), return_url)
-        };
+        let return_url =
+            construct_external_url(Some(req), &*ctx.services().config.lock().await, None).await?;
         debug!("Return URL: {}", &return_url);
 
-        let client = SsoClient::new(
-            provider,
-            ctx.services()
-                .service_crypto_level(PostQuantumService::Sso)
-                .await?,
-        )?;
-        let logout_url = client.logout(state.token, return_url).await?;
-
-        Ok(StartSloResponse::Ok(Json(StartSloResponseParams {
-            url: logout_url.to_string(),
-        })))
+        let provider = login.provider.clone();
+        Ok(
+            match provider_sign_out(ctx.services(), login, return_url).await? {
+                ProviderSignOut::Address(url) => {
+                    StartSloResponse::Ok(Json(StartSloResponseParams { url }))
+                }
+                ProviderSignOut::NoAddress => StartSloResponse::NoSignOutAddress,
+                ProviderSignOut::UnknownProvider => {
+                    warn!(%provider, "SSO logout requested for a provider that is no longer configured");
+                    StartSloResponse::NotFound
+                }
+            },
+        )
     }
 
     /// Deprecated: use `POST /sso/logout`. Logs nobody out and reads or

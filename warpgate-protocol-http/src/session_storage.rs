@@ -9,7 +9,7 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, DbBackend, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, RuntimeErr,
+    QueryFilter, QueryOrder, RuntimeErr,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -72,6 +72,24 @@ fn signed_in_at_of(entries: &BTreeMap<String, Value>) -> Option<OffsetDateTime> 
         .get(HttpSession::SIGNED_IN_AT_DATA_KEY)
         .and_then(Value::as_i64)
         .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+}
+
+/// The SSO login of the user session `id`, from the stored browser session that
+/// signed in with it: the control plane's. A target-host session of the same
+/// login holds none.
+pub async fn stored_sso_login(
+    db: &DatabaseConnection,
+    id: UserSessionId,
+) -> Result<Option<SsoLoginState>, WarpgateError> {
+    let rows = HttpSession::Entity::find()
+        .filter(HttpSession::Column::UserSessionId.eq(id))
+        .order_by_desc(HttpSession::Column::Updated)
+        .all(db)
+        .await?;
+    Ok(rows.iter().find_map(|row| {
+        let entries: BTreeMap<String, Value> = serde_json::from_str(&row.data).ok()?;
+        SsoLoginState::from_session_entries(&entries)
+    }))
 }
 
 /// Whether the stored entries are signed in: they carry a user or ticket

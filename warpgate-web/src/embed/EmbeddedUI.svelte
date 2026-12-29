@@ -80,7 +80,13 @@
 
     async function logout() {
         if (localLogoutDisabled) {
-            navigateToExternalUrl((await api.initiateSsoLogout()).url)
+            // No address: signed out here, and the provider has no sign-out.
+            const response = await api.initiateSsoLogout()
+            if (response?.url) {
+                navigateToExternalUrl(response.url)
+            } else {
+                location.reload()
+            }
             return
         }
         await api.logout()

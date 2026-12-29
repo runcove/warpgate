@@ -62,6 +62,7 @@ fn set_data(
 fn check_options(options: &TargetOptions) -> Result<(), ResourceError> {
     if let TargetOptions::Http(options) = options {
         options.check_path_allowlist()?;
+        options.check_sign_out_return()?;
         if options.sets_reserved_header() {
             return Err(ResourceError::ReservedHeader);
         }

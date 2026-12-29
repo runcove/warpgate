@@ -14,7 +14,9 @@ use sea_orm::prelude::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, TryGetable,
 };
-use warpgate_common::{InvalidPathEntry, ProviderId, RowId, UserSessionId, WarpgateError};
+use warpgate_common::{
+    InvalidPathEntry, InvalidSignOutReturn, ProviderId, RowId, UserSessionId, WarpgateError,
+};
 use warpgate_resources::ResourceKind;
 
 use crate::db::is_unique_violation;
@@ -35,6 +37,8 @@ pub enum ResourceError {
     PublicSingleWebsocket,
     #[error("{0}")]
     InvalidPathEntry(#[from] InvalidPathEntry),
+    #[error("{0}")]
+    InvalidSignOutReturn(#[from] InvalidSignOutReturn),
     #[error("the role is already assigned")]
     RoleAlreadyAssigned,
     #[error("managed by {}", .0.label())]
@@ -498,6 +502,32 @@ pub(crate) mod tests {
                     .map(|_| ())
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_bad_sign_out_return_is_refused_on_create_and_update() {
+        let db = db().await;
+        let http = |path: &str| {
+            target(
+                "app",
+                json!({"http": {"url": "http://app", "sign_out_return": path}}),
+            )
+        };
+        let created = targets::create(&db, Actor::Admin, &http("/signed-out"))
+            .await
+            .unwrap()
+            .skip_audit();
+        let bad = http("//elsewhere.example.com");
+        assert!(matches!(
+            targets::create(&db, Actor::Admin, &bad).await.map(|_| ()),
+            Err(ResourceError::InvalidSignOutReturn(_))
+        ));
+        assert!(matches!(
+            targets::update(&db, Actor::Admin, created.id, &bad)
+                .await
+                .map(|_| ()),
+            Err(ResourceError::InvalidSignOutReturn(_))
+        ));
     }
 
     /// Any visitor could take the one websocket of a public target, and an

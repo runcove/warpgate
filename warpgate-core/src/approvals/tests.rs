@@ -2011,6 +2011,7 @@ mod polled_gate {
                 path_allowlist: None,
                 websocket_paths: None,
                 signed_statement: false,
+                sign_out_return: None,
                 public: false,
                 unix_socket: None,
             }),
@@ -2470,6 +2471,7 @@ mod ticket_deletion {
             path_allowlist: None,
             websocket_paths: None,
             signed_statement: false,
+            sign_out_return: None,
             public: false,
             unix_socket: None,
         })
