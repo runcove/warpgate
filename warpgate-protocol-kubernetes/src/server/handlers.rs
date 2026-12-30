@@ -20,7 +20,8 @@ use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::helpers::websocket::pump_websocket;
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common::{
-    KubernetesImpersonation, TargetKubernetesOptions, TargetSessionId, WarpgateError,
+    KubernetesImpersonation, Target, TargetKubernetesOptions, TargetOptions, TargetSessionId,
+    WarpgateError,
 };
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::{
@@ -34,7 +35,7 @@ use warpgate_core::logging::KubernetesAuditSubject;
 use warpgate_core::recordings::{
     RecordingOwner, SessionRecordings, TerminalRecorder, TerminalRecordingStreamId,
 };
-use warpgate_core::{Services, WarpgateServerHandle};
+use warpgate_core::{ConfigProvider, Services, WarpgateServerHandle};
 
 use crate::audit::{
     PendingRun, StreamOperation, classify_node_run, classify_pod_write, classify_stream,
@@ -98,6 +99,44 @@ fn upstream_impersonation_headers(
         }
     }
     Ok(headers)
+}
+
+/// A target that is sent the user's name ([`KubernetesImpersonation::WarpgateUsername`])
+/// acts for that user, so a ticket opens it only while the user it stands for may
+/// use the target by a role of their own. Asked on every request; refused before
+/// the ticket's use is spent or a session is opened.
+async fn check_ticket_may_use_name(
+    identity: &KubernetesIdentity,
+    target: &Target,
+    services: &Services,
+) -> poem::Result<()> {
+    let KubernetesIdentity::Ticket(ticket) = identity else {
+        return Ok(());
+    };
+    let TargetOptions::Kubernetes(options) = &target.options else {
+        return Ok(());
+    };
+    if options.impersonation != KubernetesImpersonation::WarpgateUsername {
+        return Ok(());
+    }
+    let user = ticket.user_info();
+    if services
+        .config_provider
+        .authorize_target_by_id(user.id, target.id)
+        .await?
+    {
+        return Ok(());
+    }
+    warn!(
+        ticket_id = %ticket.id(),
+        username = %user.username,
+        target = %target.name,
+        "Refusing a Kubernetes request with a ticket: the target is sent the user's name, and the ticket's user has no role on it"
+    );
+    Err(poem::Error::from_string(
+        "Forbidden: this target acts under the user's name, and this ticket's user has no role that allows the target",
+        http::StatusCode::FORBIDDEN,
+    ))
 }
 
 /// One entry per header name, repeated values comma-joined: the form headers
@@ -268,6 +307,8 @@ pub async fn handle_api_request(
         .map_err(poem::error::BadRequest)?
         .path()
         .to_owned();
+
+    check_ticket_may_use_name(&identity, &target, ctx.services()).await?;
 
     let (handle, admitted, closed) =
         correlated_authorization(correlator.0, req, identity, &target, ctx.services()).await?;
@@ -2455,6 +2496,243 @@ mod tests {
         let recorded: BTreeMap<String, String> = combined_header_values(&redact_headers(&headers));
         assert!(!recorded.contains_key("authorization"));
         assert_eq!(recorded["x-custom"], "a, b");
+    }
+
+    /// Requests with a ticket, through the whole handler.
+    mod ticket_impersonation {
+        use poem::{Endpoint, EndpointExt, Route};
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use uuid::Uuid;
+        use warpgate_common::helpers::hash::hash_secret;
+        use warpgate_common::{
+            GlobalParams, RoleId, Secret, Tls, UserId, WarpgateConfig, WarpgateConfigStore,
+        };
+        use warpgate_db_entities as e;
+
+        use super::super::*;
+        use crate::server::UPSTREAM_CLIENT_MAX_AGE;
+
+        /// A cluster that answers with the head of the request it was sent.
+        async fn echoing_cluster() -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match socket.read_u8().await {
+                            Ok(byte) => head.push(byte),
+                            Err(_) => break,
+                        }
+                    }
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        head.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.write_all(&head).await;
+                }
+            });
+            url
+        }
+
+        struct Fixture {
+            services: Services,
+            app: poem::endpoint::BoxEndpoint<'static, Response>,
+            user_id: UserId,
+            target_id: warpgate_common::TargetId,
+            ticket_id: Uuid,
+            _dir: tempfile::TempDir,
+        }
+
+        /// A user without roles who has a ticket, with two uses, for a target with
+        /// `impersonation`.
+        async fn fixture(impersonation: KubernetesImpersonation) -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let services = Services::new(
+                WarpgateConfig {
+                    store: WarpgateConfigStore {
+                        database_url: Secret::new(format!(
+                            "sqlite:{}",
+                            dir.path().join("db").display()
+                        )),
+                        ..Default::default()
+                    },
+                },
+                None,
+                GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap(),
+            )
+            .await
+            .unwrap();
+            let user_id = UserId(Uuid::new_v4());
+            e::User::ActiveModel {
+                id: Set(user_id),
+                username: Set("alice".into()),
+                description: Set(String::new()),
+                credential_policy: Set(serde_json::json!({})),
+                allowed_ip_ranges: Set(serde_json::Value::Null),
+                ..Default::default()
+            }
+            .insert(&services.db)
+            .await
+            .unwrap();
+            let target_id = warpgate_common::TargetId(Uuid::new_v4());
+            let options = TargetOptions::Kubernetes(TargetKubernetesOptions {
+                cluster_url: echoing_cluster().await,
+                tls: Tls {
+                    mode: warpgate_tls::TlsMode::Disabled,
+                    ..Default::default()
+                },
+                auth: serde_json::from_value(
+                    serde_json::json!({"kind": "token", "token": "upstream"}),
+                )
+                .unwrap(),
+                impersonation,
+            });
+            e::Target::ActiveModel {
+                id: Set(target_id),
+                name: Set("cluster".into()),
+                description: Set(String::new()),
+                kind: Set(e::Target::TargetKind::Kubernetes),
+                options: Set(serde_json::to_value(&options).unwrap()),
+                ticket_requests_disabled: Set(false),
+                ticket_require_approval: Set(false),
+                require_approval: Set(false),
+                ..Default::default()
+            }
+            .insert(&services.db)
+            .await
+            .unwrap();
+            let ticket_id = Uuid::new_v4();
+            e::Ticket::ActiveModel {
+                id: Set(ticket_id),
+                secret_hash: Set(hash_secret("t1cket")),
+                user_id: Set(user_id),
+                description: Set(String::new()),
+                target_id: Set(target_id),
+                uses_left: Set(Some(2)),
+                origin: Set(e::Ticket::TicketOrigin::AdminIssued),
+                expiry: Set(None),
+                created: Set(time::OffsetDateTime::now_utc()),
+            }
+            .insert(&services.db)
+            .await
+            .unwrap();
+            let app = Route::new()
+                .at("/*path", handle_api_request)
+                .data(UnauthenticatedRequestContext::new(services.clone()).await)
+                .data(RequestCorrelator::new(&services))
+                .data(UpstreamClientCache::new(UPSTREAM_CLIENT_MAX_AGE))
+                .boxed();
+            Fixture {
+                services,
+                app,
+                user_id,
+                target_id,
+                ticket_id,
+                _dir: dir,
+            }
+        }
+
+        impl Fixture {
+            /// Gives the user a role on the target; returns the assignment to it.
+            async fn give_role(&self) -> e::UserRoleAssignment::Model {
+                let role_id = RoleId(Uuid::new_v4());
+                e::Role::ActiveModel {
+                    id: Set(role_id),
+                    name: Set("developers".into()),
+                    description: Set(String::new()),
+                    ..Default::default()
+                }
+                .insert(&self.services.db)
+                .await
+                .unwrap();
+                e::TargetRoleAssignment::ActiveModel {
+                    target_id: Set(self.target_id),
+                    role_id: Set(role_id),
+                    ..Default::default()
+                }
+                .insert(&self.services.db)
+                .await
+                .unwrap();
+                e::UserRoleAssignment::ActiveModel {
+                    user_id: Set(self.user_id),
+                    role_id: Set(role_id),
+                    ..Default::default()
+                }
+                .insert(&self.services.db)
+                .await
+                .unwrap()
+            }
+
+            /// The status and body a request with the ticket is answered with.
+            async fn request(&self) -> (http::StatusCode, String) {
+                let request = Request::builder()
+                    .uri_str("/api")
+                    .header("authorization", "Bearer ticket-t1cket")
+                    .header("impersonate-user", "root")
+                    .finish();
+                let response = self.app.get_response(request).await;
+                (
+                    response.status(),
+                    response.into_body().into_string().await.unwrap(),
+                )
+            }
+
+            async fn uses_left(&self) -> Option<i16> {
+                use sea_orm::EntityTrait;
+                e::Ticket::Entity::find_by_id(self.ticket_id)
+                    .one(&self.services.db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .uses_left
+            }
+        }
+
+        /// A ticket opens a target that is sent the user's name only while its
+        /// user has a role on it, asked on each request of one session.
+        #[tokio::test]
+        async fn a_ticket_needs_its_users_role_where_the_name_is_passed_on() {
+            use sea_orm::ModelTrait;
+
+            let f = fixture(KubernetesImpersonation::WarpgateUsername).await;
+            let refused = (http::StatusCode::FORBIDDEN, true);
+            let answer = async || {
+                let (status, body) = f.request().await;
+                (status, body.contains("this ticket's user has no role"))
+            };
+            assert_eq!(answer().await, refused, "no role");
+            assert_eq!(f.uses_left().await, Some(2), "the use is not spent");
+
+            let role = f.give_role().await;
+            let (status, sent) = f.request().await;
+            assert_eq!(status, http::StatusCode::OK, "{sent}");
+            assert!(sent.contains("impersonate-user: alice\r\n"), "{sent}");
+            assert!(!sent.contains("root"), "{sent}");
+            assert_eq!(f.uses_left().await, Some(1));
+
+            // The session is open, and is not used without the role.
+            role.delete(&f.services.db).await.unwrap();
+            assert_eq!(answer().await, refused, "the role was withdrawn");
+        }
+
+        /// A target that is not sent the user's name needs no role: the ticket
+        /// alone opens it.
+        #[tokio::test]
+        async fn a_ticket_needs_no_role_where_no_name_is_passed_on() {
+            for (mode, named) in [
+                (KubernetesImpersonation::Off, false),
+                (KubernetesImpersonation::AllowAll, true),
+            ] {
+                let (status, sent) = fixture(mode).await.request().await;
+                assert_eq!(status, http::StatusCode::OK, "{sent}");
+                assert_eq!(sent.contains("impersonate-user: root"), named, "{sent}");
+                assert!(!sent.contains("alice"), "{sent}");
+            }
+        }
     }
 
     /// An exec / attach stream's recording, started before the stream opens.

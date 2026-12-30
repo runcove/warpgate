@@ -1887,6 +1887,24 @@ order:
 - The values of `env` can be secrets: session records and the GitOps plan and
   audit keep the names and blank the values.
 
+## A ticket on a Kubernetes target that is sent the user's name
+
+A Kubernetes target whose `impersonation` is `warpgate_username` is sent the
+Warpgate user's name in `Impersonate-User`, so the cluster lets the request do
+what that user may do there. Whoever holds a ticket need not be the user it was
+issued for. So on such a target a ticket works only while the user it was issued
+for may use the target by a role of their own.
+
+- Without such a role a request is answered with HTTP 403 and a message that
+  says why. It is never sent on without the name. Warpgate logs one warning for
+  it, with the ticket's id, the user's name and the target.
+- The role is checked on every request, so one that is withdrawn or expires
+  counts from the next request on, in a session that is open already too. A
+  stream that is open by then (`exec`, `attach`, a watch) goes on until it ends
+  or the ticket does.
+- A refused request spends no use of the ticket and opens no session.
+- With `impersonation` off or `allow_all` a ticket needs no role, as before.
+
 ## Limited accounts: whose sessions they see and close
 
 An account listed in `http.access_role_name_prefixes` shares the gateway with
