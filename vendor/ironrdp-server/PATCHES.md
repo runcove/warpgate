@@ -44,6 +44,14 @@ acceptance; the vendored `ironrdp-acceptor` release has no setter for it.
 Upstream added the same builder methods in #2430 (`5baa5e1d0`), past the snapshot; there an
 oversized dynamic channel message closes only its channel, here it ends the session.
 
+## Limit on what a client sends while its connection is finalized
+
+`ironrdp-acceptor` keeps every frame that arrives before the client's font list, both in the
+first handshake and in each deactivation-reactivation. `accept_finalize` limits what it reads
+in one pass to `FINALIZE_MAX_BYTES` (24 MiB) with `Framed::limit_reads` of the
+`ironrdp-async` fork; a client that sends more is disconnected. The limit leaves room for a
+clipboard text of the largest size that is under way during a resize. Not upstream.
+
 ## TLS config picked per client
 
 `RdpServerSecurity::TlsPerClient` (`RdpServerBuilder::with_tls_config_per_client`) takes a
