@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, broadcast};
+use tokio::time::{Instant, timeout_at};
 use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
@@ -21,11 +23,19 @@ use warpgate_common::{
 };
 use warpgate_db_entities::{SessionApprovalRequest, TargetSession, UserSession};
 
+use crate::cluster::NOTIFICATION_TIMEOUT;
 use crate::rate_limiting::{RateLimiterRegistry, RateLimiterStackHandle};
 use crate::{CachedParameter, SessionHandle, WarpgateServerHandle};
 
 /// Session ids per query in [`State::close_local_sessions_ended_in_db`].
 const RECONCILE_CHUNK: usize = 1000;
+
+/// How long a close waits for live sessions that are busy (their state is
+/// locked). The same time another node is given to close its own.
+pub const SESSION_CLOSE_LIMIT: Duration = NOTIFICATION_TIMEOUT;
+
+/// Example ids named when sessions were too busy to close.
+const BUSY_EXAMPLES: usize = 3;
 
 pub struct State {
     pub user_sessions: HashMap<UserSessionId, Arc<Mutex<UserSessionState>>>,
@@ -207,19 +217,80 @@ impl State {
         )))
     }
 
-    // close matching live sessions
-    pub async fn close_local_sessions(this: &Arc<Mutex<Self>>, scope: &SessionsFilter) {
-        // Side by side: one that is busy must not hold up the others.
-        let closes = join_all(this.lock().await.user_sessions.iter().map(|(id, state)| {
-            let (id, state) = (*id, state.clone());
-            async move {
-                let state = state.lock().await;
-                if scope.includes(id, state.user_info.as_ref().map(|user| user.id)) {
-                    state.handle.close();
-                }
+    /// Closes this node's live sessions in `scope`. Those that are free are
+    /// closed at once; the busy ones are waited for side by side, for at most
+    /// [`SESSION_CLOSE_LIMIT`] together.
+    ///
+    /// Returns the sessions still busy by then, which are not closed: the
+    /// caller must not count them as done. For a [`SessionsFilter::User`] they
+    /// include one whose user is not known yet, as it may be this user's.
+    /// Closing a session again is harmless.
+    pub async fn close_local_sessions(
+        this: &Arc<Mutex<Self>>,
+        scope: &SessionsFilter,
+    ) -> Vec<UserSessionId> {
+        let close = |id, state: &UserSessionState| {
+            if scope.includes(id, state.user_info.as_ref().map(|user| user.id)) {
+                state.handle.close();
             }
-        }));
-        closes.await;
+        };
+        let (db, mut waiting) = {
+            let this = this.lock().await;
+            let sessions: Vec<_> = this
+                .user_sessions
+                .iter()
+                .filter(|(id, _)| scope.may_include(**id))
+                .map(|(id, state)| (*id, state.clone()))
+                .collect();
+            (this.db.clone(), sessions)
+        };
+        let deadline = Instant::now() + SESSION_CLOSE_LIMIT;
+        waiting.retain(|(id, state)| {
+            state.try_lock().map_or(true, |state| {
+                close(*id, &state);
+                false
+            })
+        });
+        if waiting.is_empty() {
+            return vec![];
+        }
+
+        // Another user's busy session is no reason to wait. If the database
+        // does not say whose they are, all of them are waited for.
+        if let SessionsFilter::User { user_id } = scope {
+            let ids = waiting.iter().map(|(id, _)| *id).collect();
+            if let Ok(Ok(others)) = timeout_at(deadline, of_other_users(&db, ids, *user_id)).await {
+                waiting.retain(|(id, _)| !others.contains(id));
+            }
+        }
+
+        let busy: Vec<UserSessionId> = join_all(waiting.iter().map(|(id, state)| async move {
+            match timeout_at(deadline, state.lock()).await {
+                Ok(state) => {
+                    close(*id, &state);
+                    None
+                }
+                Err(_) => Some(*id),
+            }
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+        if !busy.is_empty() {
+            let examples: Vec<String> = busy
+                .iter()
+                .take(BUSY_EXAMPLES)
+                .map(ToString::to_string)
+                .collect();
+            warn!(
+                sessions = busy.len(),
+                ?examples,
+                limit = ?SESSION_CLOSE_LIMIT,
+                "Some live sessions were too busy to close in time; they are left for a later sweep"
+            );
+        }
+        busy
     }
 
     /// Closes every live session of this node whose database row is ended.
@@ -236,7 +307,8 @@ impl State {
     /// was revoked.
     ///
     /// Closes through [`Self::close_local_sessions`], the path a remote close
-    /// takes. Returns the ids closed.
+    /// takes. Returns the ids closed: one that is too busy is not among them,
+    /// and the next call tries it again.
     pub async fn close_local_sessions_ended_in_db(
         this: &Arc<Mutex<Self>>,
     ) -> Result<Vec<UserSessionId>, WarpgateError> {
@@ -265,7 +337,10 @@ impl State {
         for id in &ended {
             warn!(session_id = %id, "Closing a live session whose database row is ended");
         }
-        Self::close_local_sessions(this, &SessionsFilter::Sessions { ids: ended.clone() }).await;
+        let busy =
+            Self::close_local_sessions(this, &SessionsFilter::Sessions { ids: ended.clone() })
+                .await;
+        ended.retain(|id| !busy.contains(id));
         Ok(ended)
     }
 
@@ -346,6 +421,23 @@ impl State {
     }
 }
 
+/// Those of `ids` that the database attributes to a user other than `user_id`.
+/// An attribution never changes, so none of them can become `user_id`'s.
+async fn of_other_users(
+    db: &DatabaseConnection,
+    ids: Vec<UserSessionId>,
+    user_id: UserId,
+) -> Result<Vec<UserSessionId>, WarpgateError> {
+    Ok(UserSession::Entity::find()
+        .select_only()
+        .column(UserSession::Column::Id)
+        .filter(UserSession::Column::Id.is_in(ids))
+        .filter(UserSession::Column::UserId.ne(user_id))
+        .into_tuple()
+        .all(db)
+        .await?)
+}
+
 async fn abandon_session_approvals(db: &DatabaseConnection, id: UserSessionId) {
     if let Err(error) = SessionApprovalRequest::abandon_requests_for_session(db, id).await {
         error!(%error, %id, "Could not close the session's approval requests");
@@ -402,6 +494,14 @@ impl SessionsFilter {
             Self::Sessions { ids } => ids.contains(&id),
             Self::User { user_id: target } => user_id == Some(*target),
             Self::All => true,
+        }
+    }
+
+    /// Whether the session can be in scope, going by its id alone.
+    fn may_include(&self, id: UserSessionId) -> bool {
+        match self {
+            Self::Sessions { ids } => ids.contains(&id),
+            Self::User { .. } | Self::All => true,
         }
     }
 

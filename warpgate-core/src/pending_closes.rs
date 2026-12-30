@@ -13,21 +13,21 @@ use std::fmt::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::StreamExt;
+use rand::seq::SliceRandom;
 use time::OffsetDateTime;
 use tracing::{info, warn};
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
 use warpgate_db_entities::{PendingSessionClose, PendingUserClose};
 
-use crate::services::TICKET_EXPIRY_SWEEP_INTERVAL;
+use crate::services::{TICKET_EXPIRY_SWEEP_INTERVAL, sessions_busy};
 use crate::{Services, SessionsFilter};
 
 /// Queue size past which a warning is logged. Nothing is ever dropped: the
 /// queue is a set of session ids, so it cannot outgrow the real sessions.
 const PENDING_CLOSES_WARN_AT: usize = 10_000;
 
-/// Users whose sessions are closed side by side in a retry. Each may hold a database
-/// connection.
-const USER_CLOSES_AT_ONCE: usize = 8;
+/// Closes run side by side in a retry. Each may hold a database connection.
+const CLOSES_AT_ONCE: usize = 8;
 
 /// Sessions closed per attempt in a retry.
 const CLOSE_RETRY_CHUNK: usize = 100;
@@ -155,10 +155,12 @@ impl Services {
         self.retry_pending_user_closes().await;
     }
 
-    /// Retries queued session closes in chunks. A chunk that fails is retried
-    /// id by id, so one bad id does not hold back the rest; only the ids that
-    /// still fail are queued again. A session already ended is a no-op for the
-    /// close (it only touches open sessions) and is not queued again.
+    /// Retries queued session closes in chunks, side by side. The ids of a
+    /// chunk that fails are retried one by one, side by side too, so one bad id
+    /// does not hold back the rest; only the ids that still fail, or whose
+    /// session is too busy to close, are queued again. A session already ended
+    /// is a no-op for the close (it only touches open sessions) and is not
+    /// queued again.
     ///
     /// One summary line is logged per sweep that had anything to retry, however
     /// many ids failed. Nothing is ever dropped from the queue.
@@ -180,31 +182,30 @@ impl Services {
             retried: ids.len(),
             ..Default::default()
         };
-        for chunk in ids.chunks(CLOSE_RETRY_CHUNK) {
-            if self
-                .close_sessions(SessionsFilter::Sessions {
-                    ids: chunk.to_vec(),
-                })
-                .await
-                .is_ok()
-            {
-                for id in chunk {
-                    untried.ids.remove(id);
-                }
-                self.forget_persisted_closes(chunk).await;
-                continue;
+        let owned_chunks: Vec<_> = ids.chunks(CLOSE_RETRY_CHUNK).map(<[_]>::to_vec).collect();
+        let mut one_by_one: Vec<UserSessionId> = vec![];
+        let mut chunks = futures::stream::iter(owned_chunks)
+            .map(|chunk| async move {
+                let closed = self.retry_session_closes(&chunk).await;
+                (chunk, closed)
+            })
+            .buffer_unordered(CLOSES_AT_ONCE);
+        while let Some((chunk, closed)) = chunks.next().await {
+            match closed {
+                Ok(busy) => self.settle_retried(&chunk, &busy, &mut untried, &mut outcome),
+                Err(_) => one_by_one.extend(chunk),
             }
-            for id in chunk {
-                let closed = self
-                    .close_sessions(SessionsFilter::Sessions { ids: vec![*id] })
-                    .await;
-                untried.ids.remove(id);
-                match closed {
-                    Ok(()) => self.forget_persisted_closes(&[*id]).await,
-                    Err(error) => {
-                        outcome.record_failure(*id, &error);
-                        self.pending_closes.push([*id]);
-                    }
+        }
+        let mut singles = futures::stream::iter(one_by_one)
+            .map(|id| async move { (id, self.retry_session_closes(&[id]).await) })
+            .buffer_unordered(CLOSES_AT_ONCE);
+        while let Some((id, closed)) = singles.next().await {
+            match closed {
+                Ok(busy) => self.settle_retried(&[id], &busy, &mut untried, &mut outcome),
+                Err(error) => {
+                    outcome.record_failure(id, &error);
+                    self.pending_closes.push([id]);
+                    untried.ids.remove(&id);
                 }
             }
         }
@@ -219,6 +220,42 @@ impl Services {
         outcome
     }
 
+    /// Closes these sessions and forgets the record of those closed. Returns
+    /// the ones that were too busy, whose record stays.
+    async fn retry_session_closes(
+        &self,
+        ids: &[UserSessionId],
+    ) -> Result<Vec<UserSessionId>, WarpgateError> {
+        let busy = self
+            .close_sessions_not_busy(&SessionsFilter::Sessions { ids: ids.to_vec() })
+            .await?;
+        let closed: Vec<UserSessionId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !busy.contains(id))
+            .collect();
+        self.forget_persisted_closes(&closed).await;
+        Ok(busy)
+    }
+
+    /// Notes the retried `ids` as done, except the `busy` ones, which are
+    /// queued again.
+    fn settle_retried(
+        &self,
+        ids: &[UserSessionId],
+        busy: &[UserSessionId],
+        untried: &mut Untried<'_>,
+        outcome: &mut CloseRetryOutcome,
+    ) {
+        for id in busy {
+            outcome.record_failure(*id, &sessions_busy(1));
+        }
+        self.pending_closes.push(busy.iter().copied());
+        for id in ids {
+            untried.ids.remove(id);
+        }
+    }
+
     /// Closes every open session of each user recorded in the database. A user
     /// whose close fails keeps the row, so the next sweep retries it. The users are
     /// taken side by side, so that a slow one does not hold up the others.
@@ -229,16 +266,19 @@ impl Services {
     /// yet set) could have escaped, which the next sweep closes again.
     pub(crate) async fn retry_pending_user_closes(&self) {
         let read_at = OffsetDateTime::now_utc();
-        let users = match PendingUserClose::pending(&self.db).await {
+        let mut users = match PendingUserClose::pending(&self.db).await {
             Ok(users) => users,
             Err(error) => {
                 warn!(%error, "Could not read the users waiting to have their sessions closed; retrying on the next sweep");
                 return;
             }
         };
+        // In a new order each time, so that a sweep cut off by its time limit
+        // does not leave the same users to the end every time.
+        users.shuffle(&mut rand::rng());
         let clear_up_to = read_at - TICKET_EXPIRY_SWEEP_INTERVAL;
         futures::stream::iter(users)
-            .for_each_concurrent(USER_CLOSES_AT_ONCE, |user_id| async move {
+            .for_each_concurrent(CLOSES_AT_ONCE, |user_id| async move {
                 match self.close_sessions(SessionsFilter::User { user_id }).await {
                     Ok(()) => {
                         if let Err(error) =
