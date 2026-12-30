@@ -16,6 +16,8 @@ use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, warn};
 use url::Url;
+use uuid::Uuid;
+use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::helpers::websocket::pump_websocket;
 use warpgate_common::http_headers::ForwardFilter;
@@ -103,14 +105,16 @@ fn upstream_impersonation_headers(
 
 /// A target that is sent the user's name ([`KubernetesImpersonation::WarpgateUsername`])
 /// acts for that user, so a ticket opens it only while the user it stands for may
-/// use the target by a role of their own. Asked on every request; refused before
-/// the ticket's use is spent or a session is opened.
+/// use the target by a role of their own. Asked on every request, twice: before
+/// the ticket's use is spent or a session is opened, and again once the session is
+/// admitted, which can take as long as an administrator takes to approve it.
+/// `ticket` is `None` for a request made without one.
 async fn check_ticket_may_use_name(
-    identity: &KubernetesIdentity,
+    ticket: Option<(Uuid, &AuthStateUserInfo)>,
     target: &Target,
     services: &Services,
 ) -> poem::Result<()> {
-    let KubernetesIdentity::Ticket(ticket) = identity else {
+    let Some((ticket_id, user)) = ticket else {
         return Ok(());
     };
     let TargetOptions::Kubernetes(options) = &target.options else {
@@ -119,7 +123,6 @@ async fn check_ticket_may_use_name(
     if options.impersonation != KubernetesImpersonation::WarpgateUsername {
         return Ok(());
     }
-    let user = ticket.user_info();
     if services
         .config_provider
         .authorize_target_by_id(user.id, target.id)
@@ -128,7 +131,7 @@ async fn check_ticket_may_use_name(
         return Ok(());
     }
     warn!(
-        ticket_id = %ticket.id(),
+        %ticket_id,
         username = %user.username,
         target = %target.name,
         "Refusing a Kubernetes request with a ticket: the target is sent the user's name, and the ticket's user has no role on it"
@@ -308,7 +311,11 @@ pub async fn handle_api_request(
         .path()
         .to_owned();
 
-    check_ticket_may_use_name(&identity, &target, ctx.services()).await?;
+    let ticket = match &identity {
+        KubernetesIdentity::Ticket(ticket) => Some((ticket.id(), ticket.user_info())),
+        KubernetesIdentity::User { .. } => None,
+    };
+    check_ticket_may_use_name(ticket, &target, ctx.services()).await?;
 
     let (handle, admitted, closed) =
         correlated_authorization(correlator.0, req, identity, &target, ctx.services()).await?;
@@ -328,6 +335,10 @@ pub async fn handle_api_request(
 
     async {
         let response = async {
+            // The role may have been withdrawn while the session waited for its
+            // approval.
+            let ticket = admitted.ticket_id().map(|id| (id, admitted.user_info()));
+            check_ticket_may_use_name(ticket, &target, ctx.services()).await?;
             let target = admitted.target_for_request(target)?;
 
             // Built once per request and handed to both branches, so every
@@ -2651,7 +2662,7 @@ mod tests {
                 let role_id = RoleId(Uuid::new_v4());
                 e::Role::ActiveModel {
                     id: Set(role_id),
-                    name: Set("developers".into()),
+                    name: Set(format!("role-{}", role_id.0)),
                     description: Set(String::new()),
                     ..Default::default()
                 }
@@ -2775,6 +2786,68 @@ mod tests {
             // The session is open, and is not used without the role.
             role.delete(&f.services.db).await.unwrap();
             assert_eq!(answer().await, refused, "the role was withdrawn");
+        }
+
+        /// The role is asked for again once the session is approved: requests that
+        /// waited for that, the one that asked and one that joined it, are not sent
+        /// on when it was withdrawn meanwhile. The ticket's use is spent by then.
+        #[tokio::test]
+        async fn a_role_withdrawn_during_the_approval_counts() {
+            use e::SessionApprovalRequest::ApprovalActor;
+            use sea_orm::{EntityTrait, IntoActiveModel, ModelTrait};
+            use warpgate_common::auth::{ApprovalKind, ApprovalScope};
+            use warpgate_core::approvals::{ApprovalDecision, record_decision};
+
+            let f = fixture(KubernetesImpersonation::WarpgateUsername).await;
+            let role = f.give_role().await;
+            let mut target = e::Target::Entity::find_by_id(f.target_id)
+                .one(&f.services.db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_active_model();
+            target.require_approval = Set(true);
+            target.update(&f.services.db).await.unwrap();
+
+            let withdraw_and_approve = async {
+                let question = loop {
+                    let asked = e::SessionApprovalRequest::Entity::find()
+                        .one(&f.services.db)
+                        .await
+                        .unwrap();
+                    if let Some(question) = asked {
+                        break question;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                };
+                role.delete(&f.services.db).await.unwrap();
+                let actor = ApprovalActor {
+                    username: Some("admin".into()),
+                    user_id: UserId(Uuid::nil()),
+                    sso_at: None,
+                };
+                let approved = record_decision(
+                    &f.services.db,
+                    question.session_id,
+                    ApprovalKind::Admin,
+                    "cluster",
+                    ApprovalDecision::Approved(ApprovalScope::Once),
+                    actor,
+                );
+                assert!(approved.await.unwrap());
+            };
+            let (first, second, ()) = tokio::join!(f.request(), f.request(), withdraw_and_approve);
+            for (status, body) in [first, second] {
+                assert_eq!(status, http::StatusCode::FORBIDDEN, "{body}");
+                assert!(body.contains("this ticket's user has no role"), "{body}");
+            }
+            assert_eq!(f.uses_left().await, Some(1), "one use, for the session");
+
+            // The session stays open: with a role again, it is used as it is.
+            f.give_role().await;
+            let (status, sent) = f.request().await;
+            assert_eq!(status, http::StatusCode::OK, "{sent}");
+            assert_eq!(f.uses_left().await, Some(1));
         }
 
         /// A target that is not sent the user's name needs no role: the ticket

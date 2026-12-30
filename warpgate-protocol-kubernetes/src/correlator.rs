@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use uuid::Uuid;
 use warpgate_common::auth::{AuthResult, AuthStateUserInfo, RememberApprovalBy};
 use warpgate_common::{
     SpecificTarget, Target, TargetId, TargetKubernetesOptions, TargetSessionId, UserId,
@@ -273,6 +274,11 @@ impl KubernetesTargetSession {
         self.admitted.user_info()
     }
 
+    /// The ticket that the session was opened with.
+    pub fn ticket_id(&self) -> Option<Uuid> {
+        self.admitted.ticket_id()
+    }
+
     /// `current` is the target as this request resolved it. Fails unless it
     /// is the target the session was admitted to
     pub fn target_for_request(&self, current: Target) -> Result<SessionTarget, WarpgateError> {
@@ -297,10 +303,7 @@ impl KubernetesTargetSession {
     pub fn screen_room(&self) -> Box<dyn ScreenRoom> {
         let user = self.admitted.user_info();
         NODE_MEMORY
-            .of(
-                MemoryHolder::new(user.id, self.admitted.ticket_id()),
-                &user.username,
-            )
+            .of(MemoryHolder::new(user.id, self.ticket_id()), &user.username)
             .screen_room()
     }
 
