@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use warpgate_common_http::RequestAuthorization;
 use warpgate_core::Services;
-use warpgate_db_entities::{Role, Target, TargetRoleAssignment, User, UserRoleAssignment};
+use warpgate_db_entities::{
+    AdminRole, Role, Target, TargetRoleAssignment, User, UserRoleAssignment,
+};
 
 use super::test_support::{
     api, grant, insert_role, insert_ssh_target, insert_user, insert_user_by, make_admin, services,
@@ -333,5 +335,35 @@ async fn a_users_roles_are_shown_when_in_sight() {
             "{caller}"
         );
         assert_eq!(list(&api, &admin_roles, "name").await, builtin, "{caller}");
+    }
+}
+
+#[tokio::test]
+async fn admin_roles_and_who_holds_them_are_not_shown() {
+    let gateway = Gateway::new().await;
+    let limited = gateway.limited().await;
+    let role = AdminRole::Entity::find()
+        .one(&gateway.services.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let one = format!("/admin-roles/{}", role.id);
+    let members = format!("{one}/users");
+    assert!(list(&limited, "/admin-roles", "name").await.is_empty());
+    for path in [&one, &members] {
+        assert_eq!(get(&limited, path).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    for (caller, api) in gateway.unlimited().await {
+        assert_eq!(
+            list(&api, "/admin-roles", "name").await,
+            [role.name.as_str()],
+            "{caller}"
+        );
+        assert_eq!(get(&api, &one).await.0, StatusCode::OK, "{caller}");
+        assert_eq!(
+            list(&api, &members, "username").await,
+            ["root", "svc"],
+            "{caller}"
+        );
     }
 }
