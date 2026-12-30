@@ -698,8 +698,8 @@ pub struct HttpConfig {
     ///   with the prefix, whatever other access roles the user holds. The user
     ///   must hold no admin role. So two listed users can share a user, and
     ///   each can take its own role back and give it again. An expiry that
-    ///   has passed is refused. Revoking also needs a user that holds an access role that is not revoked, or one
-    ///   it created.
+    ///   has passed is refused. Revoking also needs a user that holds an
+    ///   access role that is not revoked, or one it created.
     /// - Setting or replacing a password, adding a public key, OTP, single
     ///   sign-on or certificate credential, deleting or changing any other
     ///   credential, editing or renaming a user, and the LDAP link calls need
