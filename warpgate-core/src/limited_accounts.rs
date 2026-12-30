@@ -83,7 +83,7 @@ pub fn gateway_credential(
 
 /// `host` in one spelling: letter case, a final dot, brackets and the ways to
 /// write an IP address do not tell two hosts apart. No name is looked up.
-fn one_spelling(host: &str) -> String {
+pub(crate) fn one_spelling(host: &str) -> String {
     let host = host.trim();
     let host = host
         .strip_prefix('[')

@@ -1,5 +1,5 @@
 use russh::keys::{PublicKey, PublicKeyBase64};
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, DatabaseConnection};
 use uuid::Uuid;
 use warpgate_db_entities::KnownHost;
 
@@ -27,12 +27,7 @@ impl KnownHosts {
         port: u16,
         key: &PublicKey,
     ) -> Result<KnownHostValidationResult, sea_orm::DbErr> {
-        let db = &self.db;
-        let entries = KnownHost::Entity::find()
-            .filter(KnownHost::Column::Host.eq(host))
-            .filter(KnownHost::Column::Port.eq(port))
-            .all(db)
-            .await?;
+        let entries = KnownHost::Entity::at(&self.db, host, port).await?;
 
         let key_base64 = key.public_key_base64();
         if entries.iter().any(|x| x.key_base64 == key_base64) {
@@ -67,5 +62,46 @@ impl KnownHosts {
         values.insert(db).await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use russh::keys::{Algorithm, PrivateKey};
+    use sea_orm::{ConnectionTrait, Database};
+    use warpgate_common::helpers::rng::get_crypto_rng;
+    use warpgate_db_migrations::migrate_database;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_key_is_known_for_its_own_spelling_of_the_host_only() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        // Finds text in any letter case, as MySQL does by default.
+        for statement in [
+            "DROP TABLE known_hosts",
+            "CREATE TABLE known_hosts (id uuid_text PRIMARY KEY, \
+             host varchar NOT NULL COLLATE NOCASE, port integer NOT NULL, \
+             key_type varchar NOT NULL, key_base64 text NOT NULL)",
+        ] {
+            db.execute_unprepared(statement).await.unwrap();
+        }
+        let key = PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap();
+        let known_hosts = KnownHosts::new(&db);
+        known_hosts
+            .trust("vm-1", 22, key.public_key())
+            .await
+            .unwrap();
+
+        for (host, port, valid) in [("vm-1", 22, true), ("VM-1", 22, false), ("vm-1", 23, false)] {
+            let result = known_hosts.validate(host, port, key.public_key()).await;
+            let known = match result.unwrap() {
+                KnownHostValidationResult::Valid => true,
+                KnownHostValidationResult::Unknown => false,
+                KnownHostValidationResult::Invalid { .. } => panic!("another key for {host}"),
+            };
+            assert_eq!(known, valid, "{host}:{port}");
+        }
     }
 }

@@ -1,7 +1,7 @@
 use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, OpenApi};
-use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tracing::warn;
 use warpgate_common::{
     AdminPermission, Role as RoleConfig, RoleId, StoredSecrets, Target as TargetConfig,
@@ -443,14 +443,7 @@ impl DetailApi {
             return Ok(TargetKnownSshHostKeysResponse::InvalidType);
         };
 
-        let known_hosts = KnownHost::Entity::find()
-            .filter(
-                KnownHost::Column::Host
-                    .eq(&options.host)
-                    .and(KnownHost::Column::Port.eq(options.port)),
-            )
-            .all(db)
-            .await?;
+        let known_hosts = KnownHost::Entity::at(db, &options.host, options.port).await?;
 
         Ok(TargetKnownSshHostKeysResponse::Found(Json(known_hosts)))
     }

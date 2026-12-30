@@ -23,6 +23,7 @@ use super::{
     Actor, AdmittedSessions, OwnedEntity, ResourceError, check_name, name_taken, names_of,
 };
 use crate::db::is_unique_violation;
+use crate::limited_accounts::one_spelling;
 use crate::logging::AuditEvent;
 
 impl OwnedEntity for Target::Entity {
@@ -218,6 +219,8 @@ pub async fn update<C: ConnectionTrait>(
     Ok(Unaudited::updated(before, after))
 }
 
+/// Whether another SSH target connects to `host` and `port`, in any spelling of
+/// the host: its known key is kept rather than deleted from under that target.
 async fn another_ssh_target_uses<C: ConnectionTrait>(
     db: &C,
     except: TargetId,
@@ -232,7 +235,7 @@ async fn another_ssh_target_uses<C: ConnectionTrait>(
     Ok(others.into_iter().any(|other| {
         matches!(
             serde_json::from_value(other.options),
-            Ok(TargetOptions::Ssh(options)) if options.host == host && options.port == port
+            Ok(TargetOptions::Ssh(options)) if options.port == port && one_spelling(&options.host) == one_spelling(host)
         )
     }))
 }
@@ -287,11 +290,9 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
     if let TargetOptions::Ssh(ssh_options) = &options
         && !another_ssh_target_uses(&txn, target.id, &ssh_options.host, ssh_options.port).await?
     {
-        KnownHost::Entity::delete_many()
-            .filter(KnownHost::Column::Host.eq(&ssh_options.host))
-            .filter(KnownHost::Column::Port.eq(i32::from(ssh_options.port)))
-            .exec(&txn)
-            .await?;
+        for known in KnownHost::Entity::at(&txn, &ssh_options.host, ssh_options.port).await? {
+            known.delete(&txn).await?;
+        }
     }
 
     target.clone().delete(&txn).await?;
