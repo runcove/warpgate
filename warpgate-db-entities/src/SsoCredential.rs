@@ -70,16 +70,22 @@ impl From<UserSsoCredential> for ActiveModel {
 }
 
 impl Entity {
-    /// The credentials a verified login matches. `Model::as_fingerprintable_bytes`
-    /// must cover the same columns
-    pub fn matching(provider: &str, identity: &SsoIdentity) -> Condition {
+    /// The rows a verified login may match, for [`Model::holds_identity`] to
+    /// choose from: how a database compares text depends on its collation, so
+    /// this may find more than the login matches, never less.
+    /// `Model::as_fingerprintable_bytes` must cover the same columns
+    pub fn candidates(provider: &str, identity: &SsoIdentity) -> Condition {
         match identity {
-            // A credential without a provider matches the e-mail at any provider
-            SsoIdentity::Email { email, .. } => Condition::all().add(Column::Email.eq(email)).add(
-                Condition::any()
-                    .add(Column::Provider.eq(provider))
-                    .add(Column::Provider.is_null()),
-            ),
+            // A credential without a provider matches the e-mail at any provider.
+            // Every e-mail is a candidate: only some databases would find one
+            // written in another letter case
+            SsoIdentity::Email { .. } => {
+                Condition::all().add(Column::Email.is_not_null()).add(
+                    Condition::any()
+                        .add(Column::Provider.eq(provider))
+                        .add(Column::Provider.is_null()),
+                )
+            }
             // A `sub` is unique per issuer only, so a credential without a provider
             // never matches
             SsoIdentity::Subject { subject, .. } => Condition::all()
@@ -90,13 +96,19 @@ impl Entity {
 }
 
 impl Model {
-    /// Whether a row [`Entity::matching`] found holds exactly the login's
-    /// `sub`. The database may compare text without regard to case (MySQL does
-    /// by default), and a provider's subjects may differ only in case. An
-    /// e-mail match is left to the database's comparison
+    /// Whether a row [`Entity::candidates`] found matches the login. A `sub`
+    /// is compared exactly: a provider's subjects may differ only in case. An
+    /// e-mail is compared without regard to the case of ASCII letters, and
+    /// nothing else: an accented letter is another letter
     pub fn holds_identity(&self, provider: &str, identity: &SsoIdentity) -> bool {
         match identity {
-            SsoIdentity::Email { .. } => true,
+            SsoIdentity::Email { email, .. } => {
+                self.provider.as_deref().is_none_or(|own| own == provider)
+                    && self
+                        .email
+                        .as_deref()
+                        .is_some_and(|own| own.eq_ignore_ascii_case(email))
+            }
             SsoIdentity::Subject { subject, .. } => {
                 self.provider.as_deref() == Some(provider)
                     && self.subject.as_deref() == Some(subject.as_str())
@@ -159,6 +171,43 @@ mod tests {
                 subject: "sub-alice".into(),
             }
         ));
+    }
+
+    #[test]
+    fn an_e_mail_is_compared_without_ascii_case_only() {
+        let row = |provider: Option<&str>, email: &str| Model {
+            id: Uuid::nil(),
+            user_id: UserId(Uuid::nil()),
+            provider: provider.map(str::to_owned),
+            email: Some(email.into()),
+            subject: None,
+        };
+        let login = |email: &str| SsoIdentity::Email {
+            email: email.into(),
+            subject: "1".into(),
+        };
+        for (stored, sent, same) in [
+            ("alice@example.test", "alice@example.test", true),
+            ("Alice@Example.test", "aLICE@example.TEST", true),
+            ("alice@example.test", "alicé@example.test", false),
+            ("Émile@example.test", "émile@example.test", false),
+            ("strasse@example.test", "straße@example.test", false),
+            // Kelvin sign: its lower case is an ASCII `k`
+            ("kim@example.test", "\u{212a}im@example.test", false),
+            ("alice@example.test", "alice@example.test ", false),
+        ] {
+            for provider in [Some("idp"), None] {
+                assert_eq!(
+                    row(provider, stored).holds_identity("idp", &login(sent)),
+                    same,
+                    "{stored:?} and {sent:?}"
+                );
+            }
+        }
+        assert!(
+            !row(Some("other"), "alice@example.test")
+                .holds_identity("idp", &login("alice@example.test"))
+        );
     }
 
     #[test]

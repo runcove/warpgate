@@ -66,13 +66,25 @@ pub trait ConfigProvider {
         public_key_bytes: &[u8],
     ) -> Result<bool, WarpgateError>;
 
-    /// `None` also if the credential's account has a name that fits several.
+    /// `None` also if the credential's account has a name that fits several, or
+    /// if the login's e-mail fits several accounts. The sign-in is not accepted
+    /// by this: see [`Self::record_sso_subject`].
     async fn user_for_sso_credential(
         &self,
         client_credential: &AuthCredential,
         preferred_username: Option<String>,
         sso_config: SsoProviderConfig,
     ) -> Result<Option<AuthStateUserInfo>, WarpgateError>;
+
+    /// Stores the `sub` of an accepted e-mail-matched login of `user_id` in
+    /// the credential it matched, if that has none, so the provider can switch
+    /// to `match_by: subject` without entering every user's subject by hand.
+    /// To be called once nothing can refuse the sign-in any more.
+    async fn record_sso_subject(
+        &self,
+        user_id: UserId,
+        login: &AuthCredential,
+    ) -> Result<(), WarpgateError>;
 
     /// Returns whether a role was taken away.
     async fn apply_sso_role_mappings(

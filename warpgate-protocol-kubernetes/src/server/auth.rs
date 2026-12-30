@@ -11,7 +11,9 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 use warpgate_aws::EksClusterInfo;
 use warpgate_ca::{deserialize_certificate, serialize_certificate_serial};
-use warpgate_common::auth::{AuthResult, AuthState, AuthStateUserInfo, CredentialKind};
+use warpgate_common::auth::{
+    AuthCredential, AuthResult, AuthState, AuthStateUserInfo, CredentialKind,
+};
 use warpgate_common::{
     PostQuantumService, Protocol, Secret, Target, TargetKubernetesOptions, TargetOptions, User,
     UserSessionId, WarpgateError,
@@ -140,6 +142,7 @@ pub async fn authenticate_kubernetes_user(
     let credential_kind = presented_credential_kind(req);
 
     let ticket_secret = authorization_token(req, "Bearer").and_then(|v| v.strip_prefix("ticket-"));
+    let mut sso_login = None;
     let identity = if let Some(secret) = ticket_secret {
         validate_ticket(
             &services.db,
@@ -152,7 +155,10 @@ pub async fn authenticate_kubernetes_user(
         .await?
         .map(KubernetesIdentity::Ticket)
     } else {
-        authenticate(req, services).await?
+        authenticate(req, services).await?.map(|(identity, login)| {
+            sso_login = login;
+            identity
+        })
     };
 
     let Some(identity) = identity else {
@@ -169,10 +175,9 @@ pub async fn authenticate_kubernetes_user(
         return Err(unauthorized());
     };
 
-    // Account lockout and the user's IP allow-list, both fail-closed. A ticket's
-    // bearer is vetted the same way inside `validate_ticket`.
+    // A ticket's bearer is vetted the same way inside `validate_ticket`.
     if let KubernetesIdentity::User { user, .. } = &identity
-        && !vet_credential_bearer(&services.login_protection, user, client_ip).await?
+        && !admit_user(services, user, sso_login.as_ref(), client_ip).await?
     {
         return Err(unauthorized());
     }
@@ -186,6 +191,23 @@ pub async fn authenticate_kubernetes_user(
     }
 
     Ok(identity)
+}
+
+/// Account lockout and the user's IP allow-list, both fail-closed. Only an
+/// OIDC login that passes both is an accepted one, whose subject is kept.
+async fn admit_user(
+    services: &Services,
+    user: &User,
+    sso_login: Option<&AuthCredential>,
+    client_ip: Option<IpAddr>,
+) -> Result<bool, WarpgateError> {
+    if !vet_credential_bearer(&services.login_protection, user, client_ip).await? {
+        return Ok(false);
+    }
+    if let Some(login) = sso_login {
+        services.record_accepted_sso_login(user.id, login).await;
+    }
+    Ok(true)
 }
 
 /// Authorize an already-authenticated user for a Kubernetes target, applying the
@@ -356,20 +378,21 @@ async fn await_kubernetes_web_approval(
 /// token, OIDC bearer token, or client certificate). Each is verified here and
 /// establishes *who* the caller is; that transport auth is the identity, so the
 /// caller doesn't re-validate it against a credential policy (a policy only layers
-/// web approval on top). Returns `None` if no presented credential validated;
+/// web approval on top). An OIDC token's login comes with it. Returns `None` if no presented credential validated;
 /// genuine lookup/verification errors propagate rather than being treated as a
 /// failure.
 async fn authenticate(
     req: &Request,
     services: &Services,
-) -> poem::Result<Option<KubernetesIdentity>> {
+) -> poem::Result<Option<(KubernetesIdentity, Option<AuthCredential>)>> {
     // Bearer token authentication (API tokens, then OIDC ID tokens).
     if let Some(token) = authorization_token(req, "Bearer") {
         if let Ok(Some(token)) = services.config_provider.validate_api_token(token).await {
-            return Ok(Some(KubernetesIdentity::User {
+            let identity = KubernetesIdentity::User {
                 user: token.user,
                 credential: TransportCredential::ApiToken(token.id),
-            }));
+            };
+            return Ok(Some((identity, None)));
         }
 
         // API token did not match — try OIDC ID token validation against any SSO
@@ -414,7 +437,7 @@ async fn authenticate(
                 }
             };
 
-            let Some(user) = services
+            let Some((user, login)) = services
                 .resolve_and_map_sso_user(provider_config, &response)
                 .await
                 .map_err(|e| {
@@ -431,13 +454,14 @@ async fn authenticate(
             // the stored-SSO-linkage `validate_credential` arm, which would deny
             // legitimately-authenticated users resolved via preferred-username or
             // role mapping.
-            return Ok(Some(KubernetesIdentity::User {
+            let identity = KubernetesIdentity::User {
                 user: load_user(services, &user).await?,
                 credential: TransportCredential::OidcToken {
                     provider: provider_config.name.clone(),
                     subject: response.subject,
                 },
-            }));
+            };
+            return Ok(Some((identity, Some(login))));
         }
     }
 
@@ -447,7 +471,7 @@ async fn authenticate(
         debug!("Found client certificate from middleware, validating against database");
 
         match validate_client_certificate(&client_cert.der_bytes, services).await {
-            Ok(Some(identity)) => return Ok(Some(identity)),
+            Ok(Some(identity)) => return Ok(Some((identity, None))),
             Ok(None) => debug!("Client certificate provided but not found in database"),
             // A rejected certificate returns `Ok(None)`; an `Err` is a fault in the
             // certificate store (DB) or an unparseable cert, not a credential

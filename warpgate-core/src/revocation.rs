@@ -15,8 +15,8 @@ use sea_orm::{
     ColumnTrait, Condition, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
 };
 use time::OffsetDateTime;
-use tracing::{info, warn};
-use warpgate_common::auth::AuthStateUserInfo;
+use tracing::{error, info, warn};
+use warpgate_common::auth::{AuthCredential, AuthStateUserInfo};
 use warpgate_common::{
     Protocol, Target, TargetId, TargetOptions, UserId, UserSessionId, WarpgateError,
 };
@@ -285,19 +285,34 @@ impl Services {
 
     /// Resolve the Warpgate user for a verified SSO response (creating the
     /// user if `auto_create_users` is set), then apply role and admin-role
-    /// mappings ([`Self::map_sso_user`]). Returns `None` when no user matches
-    /// and auto-create is disabled.
+    /// mappings ([`Self::map_sso_user`]). Returns the user and the login, for
+    /// [`Self::record_accepted_sso_login`]; `None` when no user matches and
+    /// auto-create is disabled, or several do.
     pub async fn resolve_and_map_sso_user(
         &self,
         provider_config: &SsoProviderConfig,
         response: &SsoLoginResponse,
-    ) -> Result<Option<AuthStateUserInfo>, WarpgateError> {
+    ) -> Result<Option<(AuthStateUserInfo, AuthCredential)>, WarpgateError> {
         let cp = self.config_provider.as_ref();
-        let Some(user) = crate::resolve_sso_user(cp, provider_config, response).await? else {
+        let Some((user, login)) = crate::resolve_sso_user(cp, provider_config, response).await?
+        else {
             return Ok(None);
         };
         self.map_sso_user(provider_config, response, &user).await?;
-        Ok(Some(user))
+        Ok(Some((user, login)))
+    }
+
+    /// Keeps the provider's subject of `login`, by which `user_id` was signed
+    /// in ([`ConfigProvider::record_sso_subject`]). Called only once the
+    /// sign-in is accepted; a failure is logged and does not undo it.
+    pub async fn record_accepted_sso_login(&self, user_id: UserId, login: &AuthCredential) {
+        if let Err(error) = self
+            .config_provider
+            .record_sso_subject(user_id, login)
+            .await
+        {
+            error!(%error, %user_id, "Could not store the subject of an SSO sign-in");
+        }
     }
 
     /// Apply a verified SSO response's role mappings to `user`, the account it

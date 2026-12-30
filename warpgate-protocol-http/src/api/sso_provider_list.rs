@@ -1183,6 +1183,9 @@ async fn complete_sso_return(
                     None => session.clear_last_sso_at(),
                 }
                 state.emit_authenticated_event_once();
+                if let Some(login) = state.sso_login() {
+                    services.record_accepted_sso_login(user.id, login).await;
+                }
                 if let Some(ip) = client_ip {
                     let _ = services
                         .login_protection

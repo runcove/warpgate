@@ -278,6 +278,8 @@ pub struct AuthState {
     force_rejected: bool,
     policy: Box<dyn CredentialPolicy + Sync + Send>,
     valid_credentials: Vec<ValidCredential>,
+    /// The validated SSO login, if one is among `valid_credentials`
+    sso_login: Option<AuthCredential>,
     started: OffsetDateTime,
     identification_string: String,
     last_result: Option<AuthResult>,
@@ -347,6 +349,7 @@ impl AuthState {
             force_rejected: false,
             policy,
             valid_credentials: vec![],
+            sso_login: None,
             started: OffsetDateTime::now_utc(),
             identification_string: generate_identification_string(),
             last_result: None,
@@ -443,6 +446,13 @@ impl AuthState {
         self.pending_step_up
     }
 
+    /// The SSO login validated in this attempt, if any. The attempt may still
+    /// need other credentials: see [`Self::verify`].
+    #[must_use]
+    pub const fn sso_login(&self) -> Option<&AuthCredential> {
+        self.sso_login.as_ref()
+    }
+
     /// The row ids of the stored public keys validated so far in this
     /// attempt. The SSH step-up gate reads and stamps `last_sso_at` on the
     /// matched row; more than one id is unexpected and the gate treats it
@@ -473,6 +483,9 @@ impl AuthState {
         Fut: Future<Output = Result<Option<StoredCredential>, WarpgateError>>,
     {
         if let Some(stored) = validate(self.user_info.id, credential.clone()).await? {
+            if matches!(credential, AuthCredential::Sso { .. }) {
+                self.sso_login = Some(credential);
+            }
             Ok(SubmitOutcome::Valid(
                 self.add_valid_credential(ValidCredential::Stored(stored)),
             ))

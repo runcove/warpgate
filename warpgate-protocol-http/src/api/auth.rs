@@ -628,6 +628,7 @@ async fn submit_and_finalize(
 
     match outcome.into_accepted() {
         Ok(user_info) => {
+            let user_id = user_info.id;
             let username = user_info.username.clone();
             match authorize_session(req, ctx, user_info).await {
                 Ok(()) => {}
@@ -641,6 +642,10 @@ async fn submit_and_finalize(
                 Err(error) => return Err(error.into()),
             }
             state.emit_authenticated_event_once();
+            // SSO may have been an earlier factor of this sign-in
+            if let Some(login) = state.sso_login() {
+                services.record_accepted_sso_login(user_id, login).await;
+            }
             if let Some(ip) = client_ip {
                 let _ = services
                     .login_protection
