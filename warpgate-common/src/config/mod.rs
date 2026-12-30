@@ -742,8 +742,13 @@ pub struct HttpConfig {
     ///   another stored credential, a stored SSH key, certificates from a
     ///   secret backend, the cloud identity and a Unix socket are refused,
     ///   unless the target already has them and its connection stays the same.
-    /// - It cannot read the log, the login protection reports or the sync
-    ///   history.
+    /// - It finds only the users, access roles and stored SSH keys that have
+    ///   to do with it. Any other user is found by its whole name or its id,
+    ///   and shown with these two only. It finds no admin roles, except those
+    ///   a user holds. It reads the public keys of the users it finds, and
+    ///   other credentials only of users whose credentials it may change.
+    /// - It cannot read the log, the login protection reports, the sync
+    ///   history, the parameters or the list of secret backends.
     /// - It can check the SSH host key of, and name as a jump host, only a
     ///   target it created, and issue a ticket only for a target it created.
     ///   The ticket's user can be anybody. The secret backends' resolve test
@@ -764,12 +769,12 @@ pub struct HttpConfig {
     /// approval, ticket requests, or the recording views.
     ///
     /// Do not list an account yet: the addresses of a listed account's targets
-    /// are not limited, and reads such as users, credentials and roles are not
-    /// filtered.
+    /// are not limited, and an account that may create users lists every user
+    /// of an LDAP server.
     ///
-    /// The rules are checked when a listed user writes. Credentials it set on
-    /// a user it created stay with that user if an unlimited admin later grants
-    /// the user other roles, and roles that single sign-on mappings grant
+    /// The rules are checked on each request of a listed user. Credentials it
+    /// set on a user it created stay with that user if an unlimited admin later
+    /// grants the user other roles, and roles that single sign-on mappings grant
     /// follow the same rule, so the user can then sign in with them. A grant
     /// by any caller of a role outside the prefix to a user created by a
     /// listed account is not refused but is logged as a warning, naming the
