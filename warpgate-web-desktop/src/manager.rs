@@ -782,7 +782,9 @@ mod tests {
                 let ended = matches!(&result, Err(error) if is_recording_failure(error));
                 assert_eq!(ended, recorded && required, "{result:?}");
                 assert_eq!(h.failures() > 0, recorded);
-                let picture = match h.session.keyframe().await {
+                h.session.drain_buffer().await;
+                h.session.push_keyframe().await;
+                let picture = match h.session.drain_buffer().await.pop() {
                     Some(ServerMessage::Keyframe { data, .. }) => Some(data.to_vec()),
                     _ => None,
                 };

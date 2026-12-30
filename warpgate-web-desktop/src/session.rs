@@ -114,14 +114,19 @@ impl WebDesktopSession {
         }
     }
 
-    /// A full-canvas snapshot for a viewer that just attached. `None` until the backend has
-    /// painted something, so a viewer is never handed a black surface to reveal.
+    /// Send a full-canvas snapshot, for a viewer that just attached. Nothing is sent until
+    /// the backend has painted something, so a viewer is never handed a black surface to
+    /// reveal.
     ///
     /// Encodes under the lock: it runs once per attach, and copying the surface out to
-    /// offload it would cost more than the encode saves.
-    pub async fn keyframe(&self) -> Option<ServerMessage> {
-        let (width, height, data) = self.framebuffer.lock().await.0.snapshot_png()?;
-        Some(ServerMessage::Keyframe {
+    /// offload it would cost more than the encode saves. Queued under it too: an event the
+    /// snapshot lacks is composited, and so sent, only after it.
+    pub async fn push_keyframe(&self) {
+        let guard = self.framebuffer.lock().await;
+        let Some((width, height, data)) = guard.0.snapshot_png() else {
+            return;
+        };
+        self.push(ServerMessage::Keyframe {
             rect: WsRect {
                 x: 0,
                 y: 0,
@@ -130,6 +135,8 @@ impl WebDesktopSession {
             },
             data: data.into(),
         })
+        .await;
+        drop(guard);
     }
 
     /// The current pixels of a region, as a lossless PNG event. Used to refine a region
