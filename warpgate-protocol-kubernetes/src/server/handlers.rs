@@ -16,11 +16,14 @@ use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, warn};
 use url::Url;
+use uuid::Uuid;
+use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::helpers::websocket::pump_websocket;
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common::{
-    KubernetesImpersonation, TargetKubernetesOptions, TargetSessionId, WarpgateError,
+    KubernetesImpersonation, Target, TargetKubernetesOptions, TargetOptions, TargetSessionId,
+    WarpgateError,
 };
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::{
@@ -34,7 +37,7 @@ use warpgate_core::logging::KubernetesAuditSubject;
 use warpgate_core::recordings::{
     RecordingOwner, SessionRecordings, TerminalRecorder, TerminalRecordingStreamId,
 };
-use warpgate_core::{Services, WarpgateServerHandle};
+use warpgate_core::{ConfigProvider, ScreenRoom, Services, WarpgateServerHandle};
 
 use crate::audit::{
     PendingRun, StreamOperation, classify_node_run, classify_pod_write, classify_stream,
@@ -98,6 +101,45 @@ fn upstream_impersonation_headers(
         }
     }
     Ok(headers)
+}
+
+/// A target that is sent the user's name ([`KubernetesImpersonation::WarpgateUsername`])
+/// acts for that user, so a ticket opens it only while the user it stands for may
+/// use the target by a role of their own. Asked on every request, twice: before
+/// the ticket's use is spent or a session is opened, and again once the session is
+/// admitted, which can take as long as an administrator takes to approve it.
+/// `ticket` is `None` for a request made without one.
+async fn check_ticket_may_use_name(
+    ticket: Option<(Uuid, &AuthStateUserInfo)>,
+    target: &Target,
+    services: &Services,
+) -> poem::Result<()> {
+    let Some((ticket_id, user)) = ticket else {
+        return Ok(());
+    };
+    let TargetOptions::Kubernetes(options) = &target.options else {
+        return Ok(());
+    };
+    if options.impersonation != KubernetesImpersonation::WarpgateUsername {
+        return Ok(());
+    }
+    if services
+        .config_provider
+        .authorize_target_by_id(user.id, target.id)
+        .await?
+    {
+        return Ok(());
+    }
+    warn!(
+        %ticket_id,
+        username = %user.username,
+        target = %target.name,
+        "Refusing a Kubernetes request with a ticket: the target is sent the user's name, and the ticket's user has no role on it"
+    );
+    Err(poem::Error::from_string(
+        "Forbidden: this target acts under the user's name, and this ticket's user has no role that allows the target",
+        http::StatusCode::FORBIDDEN,
+    ))
 }
 
 /// One entry per header name, repeated values comma-joined: the form headers
@@ -269,6 +311,12 @@ pub async fn handle_api_request(
         .path()
         .to_owned();
 
+    let ticket = match &identity {
+        KubernetesIdentity::Ticket(ticket) => Some((ticket.id(), ticket.user_info())),
+        KubernetesIdentity::User { .. } => None,
+    };
+    check_ticket_may_use_name(ticket, &target, ctx.services()).await?;
+
     let (handle, admitted, closed) =
         correlated_authorization(correlator.0, req, identity, &target, ctx.services()).await?;
     // Close may have arrived after the correlator lookup.
@@ -287,6 +335,10 @@ pub async fn handle_api_request(
 
     async {
         let response = async {
+            // The role may have been withdrawn while the session waited for its
+            // approval.
+            let ticket = admitted.ticket_id().map(|id| (id, admitted.user_info()));
+            check_ticket_may_use_name(ticket, &target, ctx.services()).await?;
             let target = admitted.target_for_request(target)?;
 
             // Built once per request and handed to both branches, so every
@@ -863,12 +915,17 @@ impl FrameQueue {
 
 /// Records an exec / attach stream. On a failed write the recording is reported
 /// once and stops; when unrecorded sessions are refused, `recording_failed` is
-/// cancelled, which ends the stream.
+/// cancelled, which ends the stream. The screen that its snapshots are made of is
+/// counted in `room`; without room the recording goes on, and has no snapshots.
+/// A stream without a `terminal` has no screen.
 async fn run_websocket_recording(
     recorder: TerminalRecorder,
+    terminal: Option<(u32, u32)>,
+    room: Box<dyn ScreenRoom>,
     mut rx: mpsc::Receiver<QueuedFrame>,
     recording_failed: CancellationToken,
 ) {
+    recorder.count_screen(terminal, room).await;
     while let Some((data, _room)) = rx.recv().await {
         if data.is_empty() {
             continue;
@@ -1208,11 +1265,16 @@ async fn _handle_websocket_request_inner(
     let recording_failed = closed.child_token();
     let recorder_tx = recorder.map(|recorder| {
         let (recorder_tx, recorder_rx) = FrameQueue::new();
-        tokio::spawn(run_websocket_recording(
+        let terminal = operation.as_ref().and_then(StreamOperation::terminal_size);
+        // Under the request's span: the log is kept by session.
+        let recording = run_websocket_recording(
             recorder,
+            terminal,
+            session.screen_room(),
             recorder_rx,
             recording_failed.clone(),
-        ));
+        );
+        tokio::spawn(recording.in_current_span());
         recorder_tx
     });
 
@@ -2457,16 +2519,372 @@ mod tests {
         assert_eq!(recorded["x-custom"], "a, b");
     }
 
+    /// Requests with a ticket, through the whole handler.
+    mod ticket_impersonation {
+        use poem::{Endpoint, EndpointExt, Route};
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use uuid::Uuid;
+        use warpgate_common::helpers::hash::hash_secret;
+        use warpgate_common::{
+            GlobalParams, RoleId, Secret, Tls, UserId, WarpgateConfig, WarpgateConfigStore,
+        };
+        use warpgate_db_entities as e;
+
+        use super::super::*;
+        use crate::correlator::AdmittedSession;
+        use crate::server::UPSTREAM_CLIENT_MAX_AGE;
+        use crate::server::auth::TransportCredential;
+
+        /// A cluster that answers with the head of the request it was sent.
+        async fn echoing_cluster() -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match socket.read_u8().await {
+                            Ok(byte) => head.push(byte),
+                            Err(_) => break,
+                        }
+                    }
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        head.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.write_all(&head).await;
+                }
+            });
+            url
+        }
+
+        pub(super) struct Fixture {
+            services: Services,
+            app: poem::endpoint::BoxEndpoint<'static, Response>,
+            pub(super) user_id: UserId,
+            target_id: warpgate_common::TargetId,
+            ticket_id: Uuid,
+            _dir: tempfile::TempDir,
+        }
+
+        /// A user without roles who has a ticket, with two uses, for a target with
+        /// `impersonation`.
+        pub(super) async fn fixture(impersonation: KubernetesImpersonation) -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let services = Services::new(
+                WarpgateConfig {
+                    store: WarpgateConfigStore {
+                        database_url: Secret::new(format!(
+                            "sqlite:{}",
+                            dir.path().join("db").display()
+                        )),
+                        ..Default::default()
+                    },
+                },
+                None,
+                GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap(),
+            )
+            .await
+            .unwrap();
+            let user_id = UserId(Uuid::new_v4());
+            e::User::ActiveModel {
+                id: Set(user_id),
+                username: Set("alice".into()),
+                description: Set(String::new()),
+                credential_policy: Set(serde_json::json!({})),
+                allowed_ip_ranges: Set(serde_json::Value::Null),
+                ..Default::default()
+            }
+            .insert(&services.db)
+            .await
+            .unwrap();
+            let target_id = warpgate_common::TargetId(Uuid::new_v4());
+            let options = TargetOptions::Kubernetes(TargetKubernetesOptions {
+                cluster_url: echoing_cluster().await,
+                tls: Tls {
+                    mode: warpgate_tls::TlsMode::Disabled,
+                    ..Default::default()
+                },
+                auth: serde_json::from_value(
+                    serde_json::json!({"kind": "token", "token": "upstream"}),
+                )
+                .unwrap(),
+                impersonation,
+            });
+            e::Target::ActiveModel {
+                id: Set(target_id),
+                name: Set("cluster".into()),
+                description: Set(String::new()),
+                kind: Set(e::Target::TargetKind::Kubernetes),
+                options: Set(serde_json::to_value(&options).unwrap()),
+                ticket_requests_disabled: Set(false),
+                ticket_require_approval: Set(false),
+                require_approval: Set(false),
+                ..Default::default()
+            }
+            .insert(&services.db)
+            .await
+            .unwrap();
+            let ticket_id = Uuid::new_v4();
+            e::Ticket::ActiveModel {
+                id: Set(ticket_id),
+                secret_hash: Set(hash_secret("t1cket")),
+                user_id: Set(user_id),
+                description: Set(String::new()),
+                target_id: Set(target_id),
+                uses_left: Set(Some(2)),
+                origin: Set(e::Ticket::TicketOrigin::AdminIssued),
+                expiry: Set(None),
+                created: Set(time::OffsetDateTime::now_utc()),
+            }
+            .insert(&services.db)
+            .await
+            .unwrap();
+            let app = Route::new()
+                .at("/*path", handle_api_request)
+                .data(UnauthenticatedRequestContext::new(services.clone()).await)
+                .data(RequestCorrelator::new(&services))
+                .data(UpstreamClientCache::new(UPSTREAM_CLIENT_MAX_AGE))
+                .boxed();
+            Fixture {
+                services,
+                app,
+                user_id,
+                target_id,
+                ticket_id,
+                _dir: dir,
+            }
+        }
+
+        impl Fixture {
+            /// Gives the user a role on the target; returns the assignment to it.
+            pub(super) async fn give_role(&self) -> e::UserRoleAssignment::Model {
+                let role_id = RoleId(Uuid::new_v4());
+                e::Role::ActiveModel {
+                    id: Set(role_id),
+                    name: Set(format!("role-{}", role_id.0)),
+                    description: Set(String::new()),
+                    ..Default::default()
+                }
+                .insert(&self.services.db)
+                .await
+                .unwrap();
+                e::TargetRoleAssignment::ActiveModel {
+                    target_id: Set(self.target_id),
+                    role_id: Set(role_id),
+                    ..Default::default()
+                }
+                .insert(&self.services.db)
+                .await
+                .unwrap();
+                e::UserRoleAssignment::ActiveModel {
+                    user_id: Set(self.user_id),
+                    role_id: Set(role_id),
+                    ..Default::default()
+                }
+                .insert(&self.services.db)
+                .await
+                .unwrap()
+            }
+
+            /// A new session opened with the ticket.
+            pub(super) async fn session_of_ticket(&self) -> AdmittedSession {
+                let request = Request::builder()
+                    .uri_str("/api")
+                    .header("authorization", "Bearer ticket-t1cket")
+                    .finish();
+                let identity = authenticate_kubernetes_user(&request, &self.services)
+                    .await
+                    .unwrap();
+                self.session(&request, identity).await
+            }
+
+            /// A new session of the user, who has a role.
+            pub(super) async fn session_of_user(&self) -> AdmittedSession {
+                use sea_orm::EntityTrait;
+                let user = e::User::Entity::find_by_id(self.user_id)
+                    .one(&self.services.db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let identity = KubernetesIdentity::User {
+                    user: user.try_into().unwrap(),
+                    credential: TransportCredential::ApiToken(Uuid::new_v4()),
+                };
+                let request = Request::builder().uri_str("/api").finish();
+                self.session(&request, identity).await
+            }
+
+            async fn session(
+                &self,
+                request: &Request,
+                identity: KubernetesIdentity,
+            ) -> AdmittedSession {
+                let target = resolve_kubernetes_target(&self.services, "cluster")
+                    .await
+                    .unwrap();
+                let correlator = RequestCorrelator::new(&self.services);
+                let (_, session, _) = correlated_authorization(
+                    &correlator,
+                    request,
+                    identity,
+                    &target,
+                    &self.services,
+                )
+                .await
+                .unwrap();
+                session
+            }
+
+            /// The status and body a request with the ticket is answered with.
+            async fn request(&self) -> (http::StatusCode, String) {
+                let request = Request::builder()
+                    .uri_str("/api")
+                    .header("authorization", "Bearer ticket-t1cket")
+                    .header("impersonate-user", "root")
+                    .finish();
+                let response = self.app.get_response(request).await;
+                (
+                    response.status(),
+                    response.into_body().into_string().await.unwrap(),
+                )
+            }
+
+            async fn uses_left(&self) -> Option<i16> {
+                use sea_orm::EntityTrait;
+                e::Ticket::Entity::find_by_id(self.ticket_id)
+                    .one(&self.services.db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .uses_left
+            }
+        }
+
+        /// A ticket opens a target that is sent the user's name only while its
+        /// user has a role on it, asked on each request of one session.
+        #[tokio::test]
+        async fn a_ticket_needs_its_users_role_where_the_name_is_passed_on() {
+            use sea_orm::ModelTrait;
+
+            let f = fixture(KubernetesImpersonation::WarpgateUsername).await;
+            let refused = (http::StatusCode::FORBIDDEN, true);
+            let answer = async || {
+                let (status, body) = f.request().await;
+                (status, body.contains("this ticket's user has no role"))
+            };
+            assert_eq!(answer().await, refused, "no role");
+            assert_eq!(f.uses_left().await, Some(2), "the use is not spent");
+
+            let role = f.give_role().await;
+            let (status, sent) = f.request().await;
+            assert_eq!(status, http::StatusCode::OK, "{sent}");
+            assert!(sent.contains("impersonate-user: alice\r\n"), "{sent}");
+            assert!(!sent.contains("root"), "{sent}");
+            assert_eq!(f.uses_left().await, Some(1));
+
+            // The session is open, and is not used without the role.
+            role.delete(&f.services.db).await.unwrap();
+            assert_eq!(answer().await, refused, "the role was withdrawn");
+        }
+
+        /// The role is asked for again once the session is approved: requests that
+        /// waited for that, the one that asked and one that joined it, are not sent
+        /// on when it was withdrawn meanwhile. The ticket's use is spent by then.
+        #[tokio::test]
+        async fn a_role_withdrawn_during_the_approval_counts() {
+            use e::SessionApprovalRequest::ApprovalActor;
+            use sea_orm::{EntityTrait, IntoActiveModel, ModelTrait};
+            use warpgate_common::auth::{ApprovalKind, ApprovalScope};
+            use warpgate_core::approvals::{ApprovalDecision, record_decision};
+
+            let f = fixture(KubernetesImpersonation::WarpgateUsername).await;
+            let role = f.give_role().await;
+            let mut target = e::Target::Entity::find_by_id(f.target_id)
+                .one(&f.services.db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_active_model();
+            target.require_approval = Set(true);
+            target.update(&f.services.db).await.unwrap();
+
+            let withdraw_and_approve = async {
+                let question = loop {
+                    let asked = e::SessionApprovalRequest::Entity::find()
+                        .one(&f.services.db)
+                        .await
+                        .unwrap();
+                    if let Some(question) = asked {
+                        break question;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                };
+                role.delete(&f.services.db).await.unwrap();
+                let actor = ApprovalActor {
+                    username: Some("admin".into()),
+                    user_id: UserId(Uuid::nil()),
+                    sso_at: None,
+                };
+                let approved = record_decision(
+                    &f.services.db,
+                    question.session_id,
+                    ApprovalKind::Admin,
+                    "cluster",
+                    ApprovalDecision::Approved(ApprovalScope::Once),
+                    actor,
+                );
+                assert!(approved.await.unwrap());
+            };
+            let (first, second, ()) = tokio::join!(f.request(), f.request(), withdraw_and_approve);
+            for (status, body) in [first, second] {
+                assert_eq!(status, http::StatusCode::FORBIDDEN, "{body}");
+                assert!(body.contains("this ticket's user has no role"), "{body}");
+            }
+            assert_eq!(f.uses_left().await, Some(1), "one use, for the session");
+
+            // The session stays open: with a role again, it is used as it is.
+            f.give_role().await;
+            let (status, sent) = f.request().await;
+            assert_eq!(status, http::StatusCode::OK, "{sent}");
+            assert_eq!(f.uses_left().await, Some(1));
+        }
+
+        /// A target that is not sent the user's name needs no role: the ticket
+        /// alone opens it.
+        #[tokio::test]
+        async fn a_ticket_needs_no_role_where_no_name_is_passed_on() {
+            for (mode, named) in [
+                (KubernetesImpersonation::Off, false),
+                (KubernetesImpersonation::AllowAll, true),
+            ] {
+                let (status, sent) = fixture(mode).await.request().await;
+                assert_eq!(status, http::StatusCode::OK, "{sent}");
+                assert_eq!(sent.contains("impersonate-user: root"), named, "{sent}");
+                assert!(!sent.contains("alice"), "{sent}");
+            }
+        }
+    }
+
     /// An exec / attach stream's recording, started before the stream opens.
     mod stream_recording {
         use std::time::Duration;
 
         use tokio_util::sync::CancellationToken;
         use warpgate_common::WarpgateError;
+        use warpgate_core::ScreenRoom;
+        use warpgate_core::memory_budget::Budget;
 
         use super::super::{FrameQueue, run_websocket_recording, start_stream_recording};
         use crate::recording::SessionRecordingMetadata;
         use crate::recording::tests::{TestRecordings, owner, test_recordings};
+
+        fn unlimited() -> Box<dyn ScreenRoom> {
+            Box::new(Budget::new(usize::MAX).share())
+        }
 
         fn exec() -> SessionRecordingMetadata {
             SessionRecordingMetadata::Exec {
@@ -2513,6 +2931,8 @@ mod tests {
             let (tx, rx) = FrameQueue::new();
             let task = tokio::spawn(run_websocket_recording(
                 recorder,
+                Some((80, 24)),
+                unlimited(),
                 rx,
                 recording_failed.clone(),
             ));
@@ -2548,6 +2968,8 @@ mod tests {
                 let (tx, rx) = FrameQueue::new();
                 let task = tokio::spawn(run_websocket_recording(
                     recorder,
+                    Some((80, 24)),
+                    unlimited(),
                     rx,
                     recording_failed.clone(),
                 ));
@@ -2567,6 +2989,213 @@ mod tests {
                     "the stream ends only when recording is required"
                 );
                 r.assert_one_failure_line("write", required);
+            }
+        }
+
+        /// The screen kept of a stream counts for the user of its session.
+        mod screens {
+            use tokio::task::JoinHandle;
+            use tracing::{Instrument, info_span};
+            use warpgate_common::{KubernetesImpersonation, UserId};
+            use warpgate_core::recordings::test_support::log_events;
+            use warpgate_core::user_memory::{MemoryHolder, NODE_MEMORY, USER_BUDGET, UserMemory};
+
+            use super::super::ticket_impersonation::{Fixture, fixture};
+            use super::*;
+            use crate::correlator::AdmittedSession;
+
+            /// The screen of a terminal of the largest size, without what little
+            /// it takes besides its cells.
+            const LARGE: usize = 2 * 1024 * 256 * 32;
+
+            struct Stream {
+                queue: FrameQueue,
+                recording: JoinHandle<()>,
+            }
+
+            impl Stream {
+                async fn end(self) {
+                    drop(self.queue);
+                    self.recording.await.unwrap();
+                }
+            }
+
+            async fn fixture_with_role() -> Fixture {
+                let f = fixture(KubernetesImpersonation::Off).await;
+                f.give_role().await;
+                f
+            }
+
+            fn memory(user: UserId) -> std::sync::Arc<UserMemory> {
+                NODE_MEMORY.of(MemoryHolder::User(user), "alice")
+            }
+
+            /// A recorded stream of `session` in a terminal of the largest size,
+            /// which has shown something.
+            async fn large_stream(session: &AdmittedSession, r: &TestRecordings) -> Stream {
+                let recorder = start(r).await.unwrap().expect("recording started");
+                let (queue, frames) = FrameQueue::new();
+                let recording = run_websocket_recording(
+                    recorder,
+                    Some((80, 24)),
+                    session.screen_room(),
+                    frames,
+                    CancellationToken::new(),
+                );
+                let recording =
+                    tokio::spawn(recording.instrument(info_span!("test", stream=%r.id)));
+                let resize = br#"{"Width":1024,"Height":256}"#;
+                assert!(queue.push(resize.to_vec()).await);
+                assert!(queue.push(b"\x01shown".to_vec()).await);
+                Stream { queue, recording }
+            }
+
+            /// Waits until each of `streams` recordings holds the output, and
+            /// returns how many have a snapshot.
+            async fn snapshots(r: &TestRecordings, streams: usize) -> usize {
+                for _ in 0..1000 {
+                    let mut recorded = r.data();
+                    // "shown", in base64
+                    recorded.retain(|data| data.contains("c2hvd24="));
+                    if recorded.len() == streams {
+                        recorded.retain(|data| data.contains(r#""snapshot""#));
+                        return recorded.len();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("the output is not recorded: {:?}", r.data());
+            }
+
+            /// How often it was logged that a recording goes on without snapshots.
+            fn warnings(r: &TestRecordings) -> usize {
+                let stream = r.id.to_string();
+                let line = "The recording of this terminal goes on without snapshots";
+                log_events()
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|values| values.get("stream") == Some(&stream))
+                    .filter(|values| values["message"].starts_with(line))
+                    .count()
+            }
+
+            async fn within(memory: &UserMemory, most: usize) {
+                for _ in 0..1000 {
+                    if memory.used().0 <= most {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("{} bytes are counted, not {most}", memory.used().0);
+            }
+
+            /// However many large terminals a user has, their screens stay within
+            /// the user's limit. Past it a recording goes on without, and the log
+            /// says so once; another user's have theirs, and room comes back when
+            /// a stream ends.
+            #[tokio::test]
+            async fn many_large_streams_stay_within_their_users_limit() {
+                let (f, r) = (
+                    fixture_with_role().await,
+                    test_recordings(false, false).await,
+                );
+                let memory = memory(f.user_id);
+                let session = f.session_of_user().await;
+                let mut streams = Vec::new();
+                for count in 1..=18 {
+                    streams.push(large_stream(&session, &r).await);
+                    snapshots(&r, count).await;
+                    assert!(memory.used().0 <= USER_BUDGET);
+                }
+                assert!(memory.used().0 > 15 * LARGE);
+                for stream in &streams {
+                    assert!(stream.queue.push(b"\x01more".to_vec()).await);
+                }
+                assert_eq!(snapshots(&r, 18).await, 15);
+                assert_eq!(warnings(&r), 3);
+
+                let (other, others) = (
+                    fixture_with_role().await,
+                    test_recordings(false, false).await,
+                );
+                let _other = large_stream(&other.session_of_user().await, &others).await;
+                assert_eq!((snapshots(&others, 1).await, warnings(&others)), (1, 0));
+
+                let before = memory.used().0;
+                streams.swap_remove(0).end().await;
+                within(&memory, before - LARGE).await;
+                let late = test_recordings(false, false).await;
+                streams.push(large_stream(&session, &late).await);
+                assert_eq!((snapshots(&late, 1).await, warnings(&late)), (1, 0));
+
+                for stream in streams {
+                    stream.end().await;
+                }
+                within(&memory, 0).await;
+                // "more", in base64
+                let whole = r
+                    .data()
+                    .iter()
+                    .filter(|data| data.contains("bW9yZQ=="))
+                    .count();
+                assert_eq!(whole, 18, "every recording goes on");
+            }
+
+            /// A stream without a terminal has no screen, so there is nothing to
+            /// count for it, nor to warn of when its user is at the limit.
+            #[tokio::test]
+            async fn a_stream_without_a_terminal_counts_for_nobody() {
+                let (f, r) = (
+                    fixture_with_role().await,
+                    test_recordings(false, false).await,
+                );
+                let memory = memory(f.user_id);
+                let session = f.session_of_user().await;
+                for left in [USER_BUDGET, 0] {
+                    let _taken = memory.total().take(USER_BUDGET - left).unwrap();
+                    let recorder = start(&r).await.unwrap().expect("recording started");
+                    let (queue, frames) = FrameQueue::new();
+                    let recording = run_websocket_recording(
+                        recorder,
+                        None,
+                        session.screen_room(),
+                        frames,
+                        CancellationToken::new(),
+                    );
+                    let span = info_span!("test", stream=%r.id);
+                    let recording = tokio::spawn(recording.instrument(span));
+                    assert!(queue.push(b"\x01shown".to_vec()).await);
+                    let streams = if left == 0 { 2 } else { 1 };
+                    assert_eq!(snapshots(&r, streams).await, 0);
+                    assert_eq!(memory.used().0, USER_BUDGET - left);
+                    Stream { queue, recording }.end().await;
+                }
+                assert_eq!(warnings(&r), 0);
+            }
+
+            /// A stream that outlives its session, here one opened with a ticket,
+            /// still counts with those of the next session.
+            #[tokio::test]
+            async fn a_stream_that_outlives_its_session_still_counts() {
+                let f = fixture(KubernetesImpersonation::Off).await;
+                let r = test_recordings(false, false).await;
+                let session = f.session_of_ticket().await;
+                let mut streams = Vec::new();
+                for _ in 0..3 {
+                    streams.push(large_stream(&session, &r).await);
+                }
+                assert_eq!(snapshots(&r, 3).await, 3, "a ticket has a quarter");
+                drop(session);
+
+                let next = f.session_of_ticket().await;
+                streams.push(large_stream(&next, &r).await);
+                assert_eq!((snapshots(&r, 4).await, warnings(&r)), (3, 1));
+                let memory = memory(f.user_id);
+                assert!((3 * LARGE..=USER_BUDGET / 4).contains(&memory.used().0));
+                for stream in streams {
+                    stream.end().await;
+                }
+                within(&memory, 0).await;
             }
         }
     }

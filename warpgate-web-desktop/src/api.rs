@@ -43,9 +43,7 @@ pub async fn ws_handler(
         // a page reload, or a backend that painted before the socket arrived — would apply
         // deltas to a blank canvas and show a black screen until the target next repainted
         // the full surface, which it may never do.
-        if let Some(keyframe) = session.keyframe().await {
-            session.push(keyframe).await;
-        }
+        session.push_keyframe().await;
         session.replay_phase().await;
 
         let input_session = session.clone();
@@ -65,10 +63,8 @@ pub async fn ws_handler(
                         // Answer a refresh from our own surface as well as asking the
                         // backend. RDP has no repaint request wired through the helper,
                         // so forwarding alone would leave the viewer stuck on black.
-                        if matches!(client_msg, ClientMessage::Refresh)
-                            && let Some(keyframe) = session.keyframe().await
-                        {
-                            session.push(keyframe).await;
+                        if matches!(client_msg, ClientMessage::Refresh) {
+                            session.push_keyframe().await;
                         }
                         if let Some(input) = Option::<DesktopInput>::from(client_msg) {
                             session.send_input(input).await;

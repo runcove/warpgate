@@ -298,6 +298,7 @@ mod tests {
 
     use super::*;
     use crate::client::channel_direct_tcpip::DirectTCPIPChannel;
+    use crate::client::channel_pump::INPUT_PART;
     use crate::connection_memory::ConnectionMemory;
     use crate::input_budget::{Budget, RequestBudgets};
 
@@ -505,6 +506,82 @@ mod tests {
         ) -> Result<bool, Self::Error> {
             Ok(true)
         }
+    }
+
+    /// Accepts every channel, and passes on each packet of input as it came.
+    struct Packets(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+
+    impl russh::server::Handler for Packets {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<russh::server::Msg>,
+            reply: ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            _: russh::ChannelId,
+            data: &[u8],
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            let _ = self.0.send(data.to_vec());
+            Ok(())
+        }
+    }
+
+    /// A target that takes larger packets than the parts input is written in,
+    /// and has the window for all of it, gets the parts, whole and in order.
+    #[tokio::test]
+    async fn input_is_written_in_parts_whatever_the_target_takes() {
+        const INPUT: usize = 8 * INPUT_PART + 1;
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let (packets_tx, mut packets) = tokio::sync::mpsc::unbounded_channel();
+        let mut config = russh::server::Config::default();
+        config.window_size = 16 * 1024 * 1024;
+        config.maximum_packet_size = 65535;
+        config.keys = vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()];
+        tokio::spawn(async move {
+            let target = Packets(packets_tx);
+            let session = russh::server::run_stream(Arc::new(config), far, target).await?;
+            session.await
+        });
+        let mut session = russh::client::connect_stream(Arc::default(), near, Client)
+            .await
+            .unwrap();
+        assert!(session.authenticate_none("a").await.unwrap().success());
+        let (_read, write_half) = session.channel_open_session().await.unwrap().split();
+        assert!(write_half.writable_packet_size().await > INPUT_PART);
+        let session = Arc::new(session);
+        let writer = SessionWriter {
+            write_half,
+            session: Arc::downgrade(&session),
+        };
+
+        let input: Vec<u8> = (0..INPUT).map(|i| (i % 251) as u8).collect();
+        let operation = ChannelOperation::Data(input.clone().into());
+        let _ = writer.apply(operation, &Notify::new()).await.unwrap();
+        let (mut arrived, mut largest) = (Vec::new(), 0);
+        while arrived.len() < INPUT {
+            let packet = tokio::time::timeout(Duration::from_secs(10), packets.recv())
+                .await
+                .expect("all of the input arrives")
+                .unwrap();
+            largest = largest.max(packet.len());
+            arrived.extend(packet);
+        }
+        assert!(arrived == input, "what arrived differs from what was sent");
+        assert_eq!(largest, INPUT_PART);
+        drop((writer, session));
     }
 
     /// Requests count until russh writes them, not only until it has queued

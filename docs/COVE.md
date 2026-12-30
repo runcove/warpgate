@@ -1017,15 +1017,22 @@ takes less than one piece in 60 seconds is disconnected.
   Common SSH clients and servers take 16 KiB or more.
 - **Terminals:** the commands typed in a terminal are read from a copy of its
   screen, and a terminal that is recorded has a second copy, for its recording.
-  Each counts for the user at its size: about 0.12 MiB for 80 columns by 24 rows,
-  1.1 MiB for 250 by 70, 16 MiB for the largest, and up to twice that once a
-  program inserts characters into its lines. A copy has at most 1,024 columns and
-  256 rows, and a recording shows no more of a larger terminal.
+  This holds for SSH clients and for SSH in the browser. A recorded Kubernetes
+  exec or attach that asks for a terminal has the copy for its recording only;
+  one without a terminal has none. Each copy counts for the
+  user at its size. By calculation that is about 0.12 MiB for 80 columns by 24
+  rows, 1.1 MiB for 250 by 70, 16 MiB for the largest, and up to twice that once
+  a program inserts characters into its lines. A terminal that gets wider takes
+  at least twice the columns it had. One in Kubernetes starts at 80 columns, so
+  with 81 to 159 it counts as one of 160. A copy has at most 1,024 columns
+  and 256 rows, and a recording shows no more of a larger terminal.
 - **How a program ended:** one exit status or signal and one end of output are
   passed on per channel. A signal's name is cut to 64 bytes, its message to 256
   and its language tag to 32.
 - **Per user:** 256 MiB for all of a user's SSH connections together, input and
-  output. **The limit counts per gateway node**: a user connected to two nodes
+  output, and for the copies of the screens of the user's terminals in the
+  browser and in Kubernetes. Those terminals therefore use up room for the user's
+  SSH connections, and the other way round. **The limit counts per gateway node**: a user connected to two nodes
   has it on each. Connections made with a ticket count for the user the ticket
   was issued for, and those with one ticket may take at most a quarter of what
   that user may have.
@@ -1052,6 +1059,9 @@ What a user at the limit sees:
   recording goes on and holds everything, but without snapshots of the screen from
   then on, so jumping to a point in it takes longer. Warpgate logs one warning for
   that recording, `The recording of this terminal goes on without snapshots`.
+- A terminal in the browser or in Kubernetes is never refused for this limit. It
+  loses its copies of the screen as above, with the same warnings: one for the
+  commands, which Kubernetes does not have, and one for the recording.
 - The same two things happen, with the same warnings, to a terminal whose output
   takes too much work to follow, or on which the terminal emulator fails. That is
   not a matter of the user's limit. The session and its recording go on.
@@ -1066,6 +1076,11 @@ channel each on one node, and fewer with terminals or while large transfers run.
 A connection that sends a request of more than 32 KiB (a very long command, say)
 sets aside four times what it is longer, for as long as it lasts.
 
+With nothing else open, there is room for both copies of the screen of 7 recorded
+terminals of the largest size in the browser, or for the one copy of 15 in
+Kubernetes; with one ticket, of 1 or 3. These numbers, too, are calculated from
+the sizes above.
+
 Not counted:
 
 - A session recording that waits for a slow disk: up to 16 MiB for each recorded
@@ -1077,10 +1092,12 @@ Not counted:
   the last 1,024 pieces of it and 16 MiB, once for all who watch it. A single
   piece larger than that is kept alone. Who falls further behind is sent the rest
   from the recording's file.
-- SSH sessions in the browser. They have the limits per channel and connection
-  only, and each keeps its last 2,048 pieces of output for a page that
-  reconnects, up to about 64 MiB. A user can have 100 of them. The copies of a
-  terminal's screen are of the same sizes as above, up to 32 MiB each.
+- SSH sessions in the browser, except for the copies of their terminals' screens.
+  They have the limits per channel and connection only, and each keeps its last
+  2,048 pieces of output for a page that reconnects, up to about 64 MiB by
+  calculation. A user can have 100 of them.
+- Kubernetes requests and streams, except for the copies of the screens of
+  recorded terminals.
 
 ### Desktops (RDP and VNC)
 
@@ -1886,6 +1903,29 @@ order:
   target's `env`. One requested later on the same connection gets all three.
 - The values of `env` can be secrets: session records and the GitOps plan and
   audit keep the names and blank the values.
+
+## A ticket on a Kubernetes target that is sent the user's name
+
+A Kubernetes target whose `impersonation` is `warpgate_username` is sent the
+Warpgate user's name in `Impersonate-User`, so the cluster lets the request do
+what that user may do there. Whoever holds a ticket need not be the user it was
+issued for. So on such a target a ticket works only while the user it was issued
+for may use the target by a role of their own.
+
+- Without such a role a request is answered with HTTP 403 and a message that
+  says why. It is never sent on without the name. Warpgate logs one warning for
+  it, with the ticket's id, the user's name and the target.
+- The role is checked on every request, so one that is withdrawn or expires
+  counts from the next request on, in a session that is open already too. A
+  stream that is open by then (`exec`, `attach`, a watch) goes on until it ends
+  or the ticket does.
+- A request that waits for an administrator's approval, or for that of the session
+  it joins, is checked again once that is given. If the role was withdrawn
+  meanwhile, it is answered with HTTP 403 and not sent on. The session is open
+  then and the ticket's use for it is spent: later requests are refused as long as
+  the user has no role, and use that session if they have one again before it ends.
+- Any other refused request spends no use of the ticket and opens no session.
+- With `impersonation` off or `allow_all` a ticket needs no role, as before.
 
 ## Limited accounts: whose sessions they see and close
 
