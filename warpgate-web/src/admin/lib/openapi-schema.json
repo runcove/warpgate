@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.32.0-cove.2-58-gfcbd998e90-modified"
+    "version": "v0.32.0-cove.2-85-g959d8669e8-modified"
   },
   "servers": [
     {
@@ -1119,7 +1119,7 @@
             }
           },
           "403": {
-            "description": "Ticket requests are switched off, for the target or altogether",
+            "description": "Ticket requests are switched off, for the target or altogether, or the\nrequest is the administrator's own and they may not edit targets",
             "content": {
               "text/plain; charset=utf-8": {
                 "schema": {
