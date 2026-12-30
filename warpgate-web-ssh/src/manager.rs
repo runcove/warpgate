@@ -71,6 +71,7 @@ impl WebSshClientManager {
             session_id,
             user_id,
             username.clone(),
+            authorization.ticket_id(),
             target_name.clone(),
             target_kind,
             server_handle,

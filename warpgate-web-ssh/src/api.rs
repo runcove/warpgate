@@ -4,6 +4,7 @@ use poem::http::StatusCode;
 use poem::web::websocket::{Message, WebSocket};
 use poem::web::{Data, Path};
 use poem::{IntoResponse, handler};
+use tracing::{Instrument, info_span};
 use uuid::Uuid;
 use warpgate_common::UserSessionId;
 use warpgate_common_http::SessionKeepalive;
@@ -73,7 +74,13 @@ pub async fn ws_handler(
     }))
 }
 
-async fn handle_client_message(session: &WebSshSession, msg: ClientMessage) {
+/// Handles a message under the session's span: the log is kept by session.
+pub(crate) async fn handle_client_message(session: &WebSshSession, msg: ClientMessage) {
+    let span = info_span!("WebSSH", session=%session.id());
+    act_on_client_message(session, msg).instrument(span).await;
+}
+
+async fn act_on_client_message(session: &WebSshSession, msg: ClientMessage) {
     match msg {
         ClientMessage::OpenChannel { cols, rows } => {
             let cols = cols.unwrap_or(80);

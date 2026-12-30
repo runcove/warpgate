@@ -9,7 +9,8 @@ use tracing::warn;
 use uuid::Uuid;
 use warpgate_common::UserId;
 
-use crate::memory_budget::Budget;
+use crate::ScreenRoom;
+use crate::memory_budget::{Budget, Share};
 
 const MIB: usize = 1024 * 1024;
 
@@ -39,6 +40,13 @@ pub enum MemoryHolder {
     /// Whoever holds the ticket. It counts for the user the ticket stands for
     /// too.
     Ticket(Uuid, UserId),
+}
+
+impl MemoryHolder {
+    /// `ticket` is the one that `user` came with, if any.
+    pub fn new(user: UserId, ticket: Option<Uuid>) -> Self {
+        ticket.map_or(Self::User(user), |ticket| Self::Ticket(ticket, user))
+    }
 }
 
 type Holders = Mutex<HashMap<MemoryHolder, Weak<UserMemory>>>;
@@ -127,6 +135,16 @@ impl UserMemory {
         &self.windows
     }
 
+    /// Room for a screen kept of a terminal, to read its commands from or for
+    /// its recording. It holds on to this budget: a screen that outlives the
+    /// connection it was made for still counts with the user's next ones.
+    pub fn screen_room(self: &Arc<Self>) -> Box<dyn ScreenRoom> {
+        Box::new(UserScreenRoom {
+            share: self.total.share(),
+            _user: self.clone(),
+        })
+    }
+
     /// For the log.
     pub fn name(&self) -> &str {
         &self.name
@@ -191,6 +209,17 @@ impl UserMemory {
     }
 }
 
+struct UserScreenRoom {
+    share: Share,
+    _user: Arc<UserMemory>,
+}
+
+impl ScreenRoom for UserScreenRoom {
+    fn resize(&mut self, bytes: usize) -> bool {
+        self.share.resize(bytes)
+    }
+}
+
 impl Drop for UserMemory {
     fn drop(&mut self) {
         let Some(holders) = self.holders.upgrade() else {
@@ -203,6 +232,32 @@ impl Drop for UserMemory {
             .is_some_and(|memory| memory.strong_count() == 0)
         {
             holders.remove(&self.holder);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A screen counts with what its user makes later, whatever else is gone.
+    #[test]
+    fn a_screen_keeps_its_users_budget() {
+        let node = NodeMemory::default();
+        let (user, ticket) = (UserId(Uuid::new_v4()), Uuid::new_v4());
+        for (ticket, limit) in [
+            (None, USER_BUDGET),
+            (Some(ticket), USER_BUDGET / TICKET_PART),
+        ] {
+            let room = || node.of(MemoryHolder::new(user, ticket), "a").screen_room();
+            let mut first = room();
+            assert!(first.resize(limit));
+            let mut second = room();
+            assert!(!second.resize(1));
+            drop(first);
+            assert!(second.resize(limit) && !second.resize(limit + 1));
+            drop(second);
+            assert_eq!(node.holders(), 0);
         }
     }
 }

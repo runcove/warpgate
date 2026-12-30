@@ -12,13 +12,14 @@
 //!   there is room left for channels to open. A window that finds no room does
 //!   not grow, and the channel goes on with its first window, which is its own;
 //! - the screens that the commands of terminals are read from, and those that
-//!   their recordings make snapshots of ([`ConnectionMemory::screen_share`]).
+//!   their recordings make snapshots of ([`ConnectionMemory::screen_room`]).
 //!   Without room for one, the terminal goes on, and its commands are not
 //!   detected, or its recording has no snapshots.
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tracing::{error, warn};
+use warpgate_core::ScreenRoom;
 pub use warpgate_core::user_memory::{MemoryHolder, NODE_MEMORY, USER_MEMORY_LIMIT, UserMemory};
 use warpgate_core::user_memory::{USER_BUDGET, USER_WINDOW_POOL};
 
@@ -213,12 +214,12 @@ impl ConnectionMemory {
         self.user.get().map(|user| user.windows().clone())
     }
 
-    /// A share for a screen kept of a terminal, to read its commands from or for
+    /// Room for a screen kept of a terminal, to read its commands from or for
     /// its recording. Without a user there is no limit.
-    pub fn screen_share(&self) -> Share {
+    pub fn screen_room(&self) -> Box<dyn ScreenRoom> {
         self.user.get().map_or_else(
-            || Budget::new(usize::MAX).share(),
-            |user| user.total().share(),
+            || Box::new(Budget::new(usize::MAX).share()) as Box<dyn ScreenRoom>,
+            UserMemory::screen_room,
         )
     }
 
