@@ -21,7 +21,7 @@ use futures::{Sink, Stream, StreamExt, TryStreamExt};
 use poem::http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HOST, TRANSFER_ENCODING, UPGRADE};
 use poem::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use poem::session::Session;
-use poem::web::websocket::WebSocket;
+use poem::web::websocket::{WebSocket, WebSocketConfig as BrowserConfig};
 use poem::{Body, IntoResponse, Request, Response};
 use poem_openapi::types::ParseFromJSON;
 use serde::Serialize;
@@ -32,6 +32,7 @@ use tokio_tungstenite::{
 use warpgate_ca::CLUSTER_TLS_SNI_NAME;
 use warpgate_common::helpers::websocket::{
     TungsteniteCompatibleWebsocketMessage, pump_websockets, websocket_connect_failed,
+    websocket_write_buffer_limit,
 };
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common::{UserId, UserSessionId};
@@ -328,6 +329,7 @@ pub async fn forward_websocket(
         .and_then(warpgate_common_http::SessionKeepalive::ends_at);
 
     Ok(ws
+        .config(BrowserConfig::default().max_write_buffer_size(websocket_write_buffer_limit(None)))
         .on_upgrade(move |socket| async move {
             relay_until_closed(socket, peer, session_ends_at, closes, session_ids, user_id).await;
         })
@@ -383,7 +385,9 @@ async fn upgrade_to_peer<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let (peer, _) = client_async_tls_with_config(request, stream, None, Some(connector))
+    let config = tungstenite::protocol::WebSocketConfig::default()
+        .max_write_buffer_size(websocket_write_buffer_limit(None));
+    let (peer, _) = client_async_tls_with_config(request, stream, Some(config), Some(connector))
         .await
         .map_err(websocket_connect_failed)?;
     Ok(peer)

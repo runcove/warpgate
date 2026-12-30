@@ -106,6 +106,18 @@ pub fn websocket_connect_failed(error: tungstenite::Error) -> poem::Error {
     }
 }
 
+/// The largest message the WebSocket library takes by default.
+const DEFAULT_MESSAGE_LIMIT: usize = 64 << 20;
+
+/// What a proxied WebSocket may hold unsent in the library, its
+/// `max_write_buffer_size`, when messages have at most `message_limit` bytes, or
+/// the library's default. There is room for the largest message and for answers
+/// to pings beside it. Without a limit, what a peer does not take grows with
+/// every ping it sends.
+pub fn websocket_write_buffer_limit(message_limit: Option<usize>) -> usize {
+    message_limit.unwrap_or(DEFAULT_MESSAGE_LIMIT) + (1 << 20)
+}
+
 /// Upper bound on what waits in one direction of [`pump_websockets`], in
 /// messages.
 pub const PUMP_QUEUE_HIGH_WATER: usize = 4096;
@@ -1255,6 +1267,71 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A WebSocket with the limit holds no more than that of answers to pings that
+    /// the far side does not read, and still sends the largest message beside a
+    /// few of them.
+    #[tokio::test]
+    async fn a_websocket_with_the_write_limit_still_sends_the_largest_message() {
+        const LARGEST: usize = 1 << 20;
+        const PING_BYTES: usize = 125;
+        let limit = websocket_write_buffer_limit(Some(LARGEST));
+        with_time_limit(async {
+            for (pinged, fits) in [(limit / 4, true), (limit + (1 << 20), false)] {
+                let (far_io, near_io) = tokio::io::duplex(1024);
+                let config = tungstenite::protocol::WebSocketConfig::default()
+                    .max_message_size(Some(LARGEST))
+                    .max_write_buffer_size(limit);
+                let mut near =
+                    WebSocketStream::from_raw_socket(near_io, Role::Server, Some(config)).await;
+                let far = WebSocketStream::from_raw_socket(far_io, Role::Client, None).await;
+                let (mut to_near, mut from_near) = far.split();
+
+                let pings = async {
+                    for _ in 0..pinged / PING_BYTES {
+                        let ping = tungstenite::Message::Ping(vec![0; PING_BYTES].into());
+                        to_near.send(ping).await.unwrap();
+                    }
+                };
+                let reads = async {
+                    for _ in 0..pinged / PING_BYTES {
+                        near.next().await.unwrap().unwrap();
+                    }
+                };
+                tokio::join!(pings, reads);
+
+                let largest = tungstenite::Message::Binary(vec![1; LARGEST].into());
+                near.start_send_unpin(largest.clone())
+                    .map_or_else(|_| assert!(!fits), |()| assert!(fits));
+                if fits {
+                    let read = async {
+                        loop {
+                            let message = from_near.next().await.unwrap().unwrap();
+                            if !message.is_pong() {
+                                break message;
+                            }
+                        }
+                    };
+                    let (sent, read) = tokio::join!(near.flush(), read);
+                    sent.unwrap();
+                    assert!(read == largest);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn the_default_message_limit_is_the_librarys() {
+        assert_eq!(
+            tungstenite::protocol::WebSocketConfig::default().max_message_size,
+            Some(DEFAULT_MESSAGE_LIMIT)
+        );
+        assert_eq!(
+            poem::web::websocket::WebSocketConfig::default().max_message_size,
+            Some(DEFAULT_MESSAGE_LIMIT)
+        );
     }
 
     /// A side that sends pings and reads nothing is not read from on and on, also

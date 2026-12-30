@@ -9,7 +9,7 @@ use futures::{Sink, Stream, StreamExt, TryStreamExt};
 use poem::web::Data;
 use poem::web::websocket::{WebSocket, WebSocketStream};
 use poem::{Body, IntoResponse, Request, Response, handler};
-use reqwest_websocket::Upgrade;
+use reqwest_websocket::{Upgrade, Upgraded};
 use serde::Deserialize;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_tungstenite::tungstenite;
@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, warn};
 use url::Url;
 use warpgate_common::helpers::logging::variant_name;
-use warpgate_common::helpers::websocket::{TungsteniteCompatibleWebsocketMessage, pump_websockets};
+use warpgate_common::helpers::websocket::{
+    TungsteniteCompatibleWebsocketMessage, pump_websockets, websocket_write_buffer_limit,
+};
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common::{
     KubernetesImpersonation, TargetKubernetesOptions, TargetSessionId, WarpgateError,
@@ -1368,6 +1370,11 @@ async fn _handle_websocket_request_inner(
     // only events that fall under a session span.
     let span = tracing::Span::current();
 
+    let ws = ws.config(
+        poem::web::websocket::WebSocketConfig::default()
+            .max_write_buffer_size(websocket_write_buffer_limit(None)),
+    );
+
     // Echo the API server's selection, which the library checked was offered.
     let ws = match selected_protocol {
         Some(protocol) => ws.protocols(vec![protocol]),
@@ -1463,14 +1470,23 @@ fn forward_rejected_upstream_response(response: reqwest::Response) -> Response {
 
 /// Connect before replying downstream so both sides use the selected protocol.
 /// Audit a 101 before validation: the cluster has already started the stream.
+/// The default of a method's argument, whose type is of a version of the
+/// WebSocket library that `reqwest_websocket` does not hand on.
+fn default_argument<T, A: Default, R>(_method: fn(T, A) -> R) -> A {
+    A::default()
+}
+
 async fn connect_upstream_websocket(
     request: reqwest::RequestBuilder,
     protocols: &[String],
     on_switching_protocols: impl FnOnce(),
 ) -> anyhow::Result<UpstreamWebsocket> {
+    let config = default_argument(Upgraded::<KubernetesWebsocketRequest>::web_socket_config)
+        .max_write_buffer_size(websocket_write_buffer_limit(None));
     let response = KubernetesWebsocketRequest(request)
         .upgrade()
         .protocols(protocols.to_vec())
+        .web_socket_config(config)
         .send()
         .await
         .map_err(websocket_error_without_url)

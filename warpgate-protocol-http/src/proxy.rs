@@ -1427,10 +1427,8 @@ async fn proxy_ws_inner(
             .map_err(poem::error::InternalServerError)?;
     let connector = Connector::Rustls(Arc::new(tls_config));
 
-    let (ws, target_config) = match websocket_configs(&ctx.auth) {
-        Some((browser, target)) => (ws.config(browser), Some(target)),
-        None => (ws, None),
-    };
+    let (browser_config, target_config) = websocket_configs(&ctx.auth);
+    let ws = ws.config(browser_config);
     let connect = connect_target_websocket(
         req,
         &options,
@@ -1438,7 +1436,7 @@ async fn proxy_ws_inner(
             .body(())
             .map_err(poem::error::InternalServerError)?,
         connector,
-        target_config,
+        Some(target_config),
     );
     let (client, client_response) = tokio::select! {
         result = connect => result?,

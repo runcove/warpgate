@@ -11,7 +11,9 @@ use tokio::time::Sleep;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig as TargetConfig};
 use tokio_tungstenite::tungstenite::{self, Utf8Bytes};
-use warpgate_common::helpers::websocket::TungsteniteCompatibleWebsocketMessage;
+use warpgate_common::helpers::websocket::{
+    TungsteniteCompatibleWebsocketMessage, websocket_write_buffer_limit,
+};
 use warpgate_common_http::RequestAuthorization;
 
 use crate::public_target::is_public_session_authorization;
@@ -29,23 +31,20 @@ pub(crate) const ANONYMOUS_WEBSOCKET_LIMIT: usize = 8 << 20;
 const CLOSE_READ_TIME: Duration = Duration::from_secs(1);
 
 /// The settings of both connections of a proxied WebSocket for a request
-/// authorized as `auth`, the browser's first; `None` for the library's own.
-pub(crate) fn websocket_configs(
-    auth: &RequestAuthorization,
-) -> Option<(BrowserConfig, TargetConfig)> {
-    let RequestAuthorization::Session(auth) = auth else {
-        return None;
-    };
-    is_public_session_authorization(auth).then(|| {
-        (
-            BrowserConfig::default()
-                .max_message_size(Some(ANONYMOUS_WEBSOCKET_LIMIT))
-                .max_frame_size(Some(ANONYMOUS_WEBSOCKET_LIMIT)),
-            TargetConfig::default()
-                .max_message_size(Some(ANONYMOUS_WEBSOCKET_LIMIT))
-                .max_frame_size(Some(ANONYMOUS_WEBSOCKET_LIMIT)),
-        )
-    })
+/// authorized as `auth`, the browser's first.
+pub(crate) fn websocket_configs(auth: &RequestAuthorization) -> (BrowserConfig, TargetConfig) {
+    let anonymous = matches!(auth, RequestAuthorization::Session(auth) if is_public_session_authorization(auth));
+    let limit = anonymous.then_some(ANONYMOUS_WEBSOCKET_LIMIT);
+    let write_buffer = websocket_write_buffer_limit(limit);
+    let browser = BrowserConfig::default().max_write_buffer_size(write_buffer);
+    let target = TargetConfig::default().max_write_buffer_size(write_buffer);
+    if limit.is_none() {
+        return (browser, target);
+    }
+    (
+        browser.max_message_size(limit).max_frame_size(limit),
+        target.max_message_size(limit).max_frame_size(limit),
+    )
 }
 
 /// An error of a WebSocket's reading half that may be about a message's size.
@@ -181,6 +180,25 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::*;
+
+    /// What waits unsent has a limit on both sides, for everyone.
+    #[test]
+    fn both_sides_have_a_limit_on_what_waits_unsent() {
+        use crate::public_target::public_session_authorization;
+
+        let named = RequestAuthorization::UserToken {
+            user_id: warpgate_common::UserId(uuid::Uuid::nil()),
+            username: "alice".into(),
+        };
+        let anonymous = RequestAuthorization::Session(public_session_authorization(
+            warpgate_common::TargetId(uuid::Uuid::nil()),
+        ));
+        for (auth, mib) in [(named, 65), (anonymous, 9)] {
+            let (browser, target) = websocket_configs(&auth);
+            assert_eq!(browser.max_write_buffer_size, mib << 20);
+            assert_eq!(target.max_write_buffer_size, mib << 20);
+        }
+    }
 
     /// The sender gets the close frame at once and has [`CLOSE_READ_TIME`] to
     /// read it. What the other side still sends is dropped, without an error
