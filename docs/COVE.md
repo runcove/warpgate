@@ -1781,7 +1781,8 @@ see it twice; any other request is sent once and gets the `502`.
   address it just asked for, so it gets a `502` instead, body `This target
   cannot be opened as it is set up. The reason is in Warpgate's log.` One log
   line, at warning level, names the target and says that it needs an `https`
-  URL.
+  URL. A redirect that also sets a cookie reaches the browser, as the target may
+  answer the next request with the page; if it does not, the browser stops.
 
 ## One viewer per web target, and the paths it serves
 

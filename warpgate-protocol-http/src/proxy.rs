@@ -557,7 +557,8 @@ fn same_host_and_port(a: &Url, b: &Url) -> bool {
 /// Whether the target answered a request for `uri` with a redirect to the same
 /// address, over https in place of http. Rewritten to the browser's address it
 /// is the address the browser has just asked for, so it would go round. A
-/// status that turns another method into a GET does not repeat the request.
+/// status that turns another method into a GET does not repeat the request, and
+/// an answer that sets a cookie may get another answer the next time.
 fn only_redirects_to_https(method: &Method, uri: &Uri, response: &Response) -> bool {
     let repeats = match response.status() {
         StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => true,
@@ -566,7 +567,10 @@ fn only_redirects_to_https(method: &Method, uri: &Uri, response: &Response) -> b
         }
         _ => false,
     };
-    if !repeats || uri.scheme() != Some(&Scheme::HTTP) {
+    if !repeats
+        || uri.scheme() != Some(&Scheme::HTTP)
+        || response.headers().contains_key(http::header::SET_COOKIE)
+    {
         return false;
     }
     let Ok(asked) = Url::parse(&uri.to_string()) else {
@@ -4413,6 +4417,7 @@ mod session_lifetime_tests {
 mod redirect_tests {
     use std::sync::Mutex;
 
+    use poem::handler;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use warpgate_common_http::RequestAuthorization;
@@ -4464,8 +4469,19 @@ mod redirect_tests {
             .uri(Uri::from_static(path))
             .extension(Session::default())
             .finish();
+        proxied_request(&req, ctx, client, options, close_rx, keepalive_guard).await
+    }
+
+    async fn proxied_request(
+        req: &Request,
+        ctx: &AuthenticatedRequestContext,
+        client: &reqwest::Client,
+        options: &TargetHTTPOptions,
+        close_rx: broadcast::Receiver<()>,
+        keepalive_guard: Option<SessionKeepaliveGuard>,
+    ) -> poem::Result<Response> {
         proxy_normal_inner(
-            &req,
+            req,
             ctx,
             Body::empty(),
             client,
@@ -4529,6 +4545,57 @@ mod redirect_tests {
             let line = logs.text();
             assert_eq!(line.matches("https URL").count(), 1, "{line}");
             assert!(line.contains("wiki"), "{line}");
+        }
+    }
+
+    /// A target that sets a cookie with a redirect to the same address over
+    /// https, and serves the page once the cookie comes back: the browser gets
+    /// both, and its second request gets the page.
+    #[tokio::test]
+    async fn a_redirect_to_https_that_sets_a_cookie_reaches_the_browser() {
+        #[handler]
+        fn app(req: &Request) -> Response {
+            if req.header(http::header::COOKIE) == Some("seen=1") {
+                return "the page".into_response();
+            }
+            let host = req.header(http::header::HOST).unwrap();
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header(http::header::LOCATION, format!("https://{host}/x"))
+                .header(http::header::SET_COOKIE, "seen=1; Path=/")
+                .finish()
+        }
+        for with_option in [with_allowlist, with_statement] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let acceptor = poem::listener::TcpAcceptor::from_tokio(listener).unwrap();
+            tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(app));
+            let options = with_option(url);
+            let ctx = signed_in_context().await;
+            let client = client(&options);
+            // Open until the bodies are read: closing it is a revoke.
+            let (close_tx, _) = broadcast::channel(1);
+            let ask = async |cookie: Option<String>| {
+                let mut req = Request::builder().uri(Uri::from_static("/x"));
+                if let Some(cookie) = cookie {
+                    req = req.header(http::header::COOKIE, cookie);
+                }
+                let req = req.extension(Session::default()).finish();
+                proxied_request(&req, &ctx, &client, &options, close_tx.subscribe(), None)
+                    .await
+                    .unwrap()
+            };
+
+            let first = ask(None).await;
+            assert_eq!(first.status(), StatusCode::FOUND);
+            assert_eq!(first.header(http::header::LOCATION), Some("/x"));
+            let cookie = first.header(http::header::SET_COOKIE).unwrap();
+            assert!(cookie.starts_with("seen=1"), "{cookie}");
+
+            let cookie = cookie.split(';').next().unwrap().to_owned();
+            let second = ask(Some(cookie)).await;
+            assert_eq!(second.status(), StatusCode::OK);
+            assert_eq!(second.into_body().into_string().await.unwrap(), "the page");
         }
     }
 
