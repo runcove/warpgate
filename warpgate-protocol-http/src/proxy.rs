@@ -1020,7 +1020,11 @@ async fn proxy_normal_inner(
         result = execute(client, options, client_request) => {
             result.map_err(upstream_request_failed)?
         }
-        () = session_over(&mut close_rx, ends_at) => return Err(session_over_error()),
+        () = session_over(&mut close_rx, ends_at) => {
+            let error = session_over_error();
+            log_if_gone(req, ctx, &error).await;
+            return Err(error);
+        }
     };
     let status = client_response.status();
 
@@ -1053,14 +1057,18 @@ async fn proxy_normal_inner(
             .parameters()
             .await
             .map_or(true, |p| p.show_session_menu || p.banner_text().is_some());
-    copy_client_body(
+    if let Err(error) = copy_client_body(
         client_response,
         &mut response,
         embed_ui,
         close_rx,
         keepalive_guard,
     )
-    .await?;
+    .await
+    {
+        log_if_gone(req, ctx, &error).await;
+        return Err(error);
+    }
 
     log_request_result(
         req.method(),
@@ -1137,6 +1145,27 @@ async fn session_over(close_rx: &mut broadcast::Receiver<()>, ends_at: Option<Sy
 /// of the target's answer.
 fn session_over_error() -> poem::Error {
     poem::Error::from_status(StatusCode::GONE)
+}
+
+/// Logs a request that ended with [`session_over_error`], or gave its viewer
+/// slot up, as the 410 it is answered with: the target may have acted on it.
+/// False, with nothing logged, for any other error.
+async fn log_if_gone(
+    req: &Request,
+    ctx: &AuthenticatedRequestContext,
+    error: &poem::Error,
+) -> bool {
+    let status = error.status();
+    if status != StatusCode::GONE {
+        return false;
+    }
+    log_request_result(
+        req.method(),
+        req.original_uri(),
+        get_client_ip(req, ctx.services()).await.as_deref(),
+        status,
+    );
+    true
 }
 
 async fn copy_client_body(
@@ -1234,7 +1263,7 @@ pub async fn proxy_websocket_request(
     let target_id = admitted.target().id;
     let options = admitted.specific_target().options().clone();
     let uri = construct_uri(req, &options, true)?;
-    proxy_ws_inner(
+    let result = proxy_ws_inner(
         req,
         ws,
         uri.clone(),
@@ -1245,11 +1274,24 @@ pub async fn proxy_websocket_request(
         keepalive_guard,
         viewer,
     )
-    .await
-    .map_err(|error| {
-        tracing::error!(uri = %upstream_uri_for_log(&uri), ?error, "WebSocket proxy failed");
-        error
-    })
+    .await;
+    if let Err(error) = &result {
+        log_websocket_not_opened(req, ctx, &uri, error).await;
+    }
+    result
+}
+
+/// Logs a WebSocket that was not opened: as an error, or as an ordinary request
+/// when its session ended first.
+async fn log_websocket_not_opened(
+    req: &Request,
+    ctx: &AuthenticatedRequestContext,
+    uri: &Uri,
+    error: &poem::Error,
+) {
+    if !log_if_gone(req, ctx, error).await {
+        tracing::error!(uri = %upstream_uri_for_log(uri), ?error, "WebSocket proxy failed");
+    }
 }
 
 /// Logs the target accepting a WebSocket upgrade. The address goes through
@@ -4122,6 +4164,8 @@ mod session_lifetime_tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
     use warpgate_common_http::SessionKeepalive;
+    use warpgate_common_http::test_log::capture;
+    use warpgate_core::recordings::test_support::log_events;
 
     use super::redirect_tests::{client, proxied_on_session, signed_in_context};
     use super::*;
@@ -4317,6 +4361,9 @@ mod session_lifetime_tests {
         // The session starts only now: what is above can take a while.
         let opened = Instant::now();
         let (close_tx, ends_at) = ending_session(ending);
+        // `capture` needs a global subscriber that wants every event.
+        log_events();
+        let logs = capture();
         let keepalive = SessionKeepalive::new(Arc::new(()))
             .ending_at(Some(ends_at))
             .guard();
@@ -4337,6 +4384,8 @@ mod session_lifetime_tests {
         let answer = answer.unwrap_err().into_response();
         assert_eq!(answer.status(), StatusCode::GONE, "{ending:?}");
         assert_eq!(answer.into_body().into_string().await.unwrap(), "");
+        let logs = logs.text();
+        assert_eq!(logs.matches("410 Gone").count(), 1, "{ending:?}: {logs}");
         assert!(
             opened.elapsed() >= ENDS_AFTER.saturating_sub(Duration::from_millis(50)),
             "{ending:?}: answered before the session ended"
@@ -4354,6 +4403,30 @@ mod session_lifetime_tests {
     async fn a_request_the_target_never_answers_ends_with_the_session() {
         a_stalled_request_ends("", Ending::Time).await;
         a_stalled_request_ends("", Ending::Revoke).await;
+    }
+
+    /// A WebSocket whose session ended before the target accepted it is a
+    /// request with a 410 in the log; any other failure stays an error.
+    #[tokio::test]
+    async fn a_websocket_that_ends_with_its_session_is_not_logged_as_an_error() {
+        let ctx = signed_in_context().await;
+        let req = Request::builder().uri(Uri::from_static("/ws")).finish();
+        let uri = Uri::from_static("ws://app.local/ws");
+        for (error, line, other) in [
+            (session_over_error(), "410 Gone", "WebSocket proxy failed"),
+            (
+                poem::Error::from_status(StatusCode::BAD_GATEWAY),
+                "WebSocket proxy failed",
+                "410 Gone",
+            ),
+        ] {
+            log_events();
+            let logs = capture();
+            log_websocket_not_opened(&req, &ctx, &uri, &error).await;
+            let logs = logs.text();
+            assert_eq!(logs.matches(line).count(), 1, "{logs}");
+            assert!(!logs.contains(other), "{logs}");
+        }
     }
 
     /// The page is one that gets the session menu, so it is read whole before
