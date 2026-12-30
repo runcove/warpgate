@@ -65,7 +65,7 @@ The set is exactly these four. A new code is a new contract.
 |--------------------|-------------------------------------------------------------------------|
 | `ip_blocked`       | Login protection rejected the credential because the client IP is blocked. |
 | `sso_failed`       | Any other SSO validation failure: bad or missing state or code, unverified e-mail, a rejected credential. A locked account is reported as `sso_failed`, so an unproven caller learns nothing about lock status. |
-| `no_matching_user` | SSO succeeded but no Warpgate user matches the identity.                |
+| `no_matching_user` | SSO succeeded but no Warpgate user matches the identity, or its e-mail matches several (see "Which user an SSO sign-in is"). |
 | `access_denied`    | The user exists but is not allowed in (for example the user's allowed IP range excludes the client). |
 
 Warpgate logs the real underlying reason server-side.
@@ -2015,6 +2015,62 @@ An entry stays with the old name: it no longer applies to the renamed user, who
 is then not limited by `http.access_role_name_prefixes`, and it applies to a
 user who takes the old name later. Whoever renames a user listed in one of them
 must change the entry together with the rename.
+
+## Which user an SSO sign-in is: `match_by`
+
+Each entry of `sso_providers` in the config file has a `match_by`, which says
+which claim of the provider is compared with the users' SSO credentials:
+
+- `email` (the default) compares the `email` claim with the credential's
+  e-mail. It considers the credentials that name this provider and those that
+  name none. The claim must be there, and a provider that reports the e-mail as
+  unverified is refused.
+- `subject` compares the `sub` claim, exactly, with the credential's subject.
+  It considers only credentials that name this provider. The `email` claim is
+  not needed.
+
+The same holds in the browser and for a Kubernetes sign-in with an OIDC token.
+
+An e-mail is compared without regard to the case of the letters A to Z, and
+otherwise exactly: `Alice@example.com` is `alice@example.com`, but `é` is not
+`e`, and `É` is not `é`. The answer is the same on SQLite, PostgreSQL and MySQL.
+
+An e-mail that matches credentials of more than one user signs in none of them,
+not even the one whose credential is spelled exactly the same, and
+`auto_create_users` creates no account for it. The browser gets
+`no_matching_user`, and a warning in the log gives the provider, the e-mail and
+the ids of the users. Several matching credentials of one user are no problem.
+The way out is to remove the e-mail from all but one of the users, in the admin
+UI, or to match by subject.
+
+### Moving to `match_by: subject`
+
+`subject` is the better choice: a provider keeps a user's `sub` when the e-mail
+changes, and does not give it to somebody else. With `email`, Warpgate collects
+the subjects for the move:
+
+- Once a sign-in is accepted, its subject is stored in the credential it
+  matched. In the browser that is after every factor the user needs; for
+  Kubernetes it is after the lockout and address checks, and before a web
+  approval the target may ask for. A sign-in refused before that stores
+  nothing.
+- Only a credential that names the provider gets a subject. One that already
+  has another subject keeps it, and a subject that another credential at the
+  provider has is not stored again. Both are logged as a warning, and the
+  sign-in goes on.
+
+To move:
+
+1. Name the provider in every SSO credential that names none.
+2. Let the users sign in once. The admin UI shows the subject (`sub`) of each
+   credential that has one.
+3. Set `match_by: subject` for the provider.
+
+A user whose credential has no subject by then cannot sign in to their account
+through the provider until an administrator enters it. The admin UI has the
+field for it once the provider matches by subject. With `auto_create_users`, a
+sign-in whose `preferred_username` nobody has yet creates a new account
+instead.
 
 ## A role or ticket that expires ends the sessions it allowed
 
