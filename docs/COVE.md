@@ -2140,6 +2140,23 @@ setting for unknown host keys decides, as before, whether the connection is made
 all. For a target of a limited account with a stored credential, add its host key
 when you store the credential.
 
+## Limited accounts: whose credentials they read
+
+An account listed in `http.access_role_name_prefixes` reads a user's credentials
+(`GET /users/{id}/credentials/…`) as follows:
+
+| List | Whose |
+|---|---|
+| `passwords`, `otp`, `sso`, `certificates` | users whose credentials it may add: it created the user, who holds at least one access role, only roles inside its prefix, and no admin role |
+| `public-keys` | users it created, and users who hold an access role inside its prefix, or one that opens a target it created, that is not revoked. Their other roles do not matter |
+
+- Its own account is always included.
+- Anything else is refused with 403. A user without public keys is the
+  exception: `public-keys` then answers with an empty list for anybody, so an
+  account can still ask after it has taken away a user's last role.
+- Which credentials it adds and deletes has not changed. `GET /tickets` lists the
+  tickets for the targets it created.
+
 ## Limited accounts: what they cannot read
 
 These cover every instance on the gateway, so an account listed in

@@ -10,7 +10,7 @@ use warpgate_common::{AdminPermission, UserId, UserPublicKeyCredential, Warpgate
 use warpgate_core::logging::CredentialChange;
 use warpgate_db_entities::{PublicKeyCredential, User};
 
-use super::common::audit_credential;
+use super::common::{audit_credential, require_may_read_public_keys};
 use super::{AdminContext, guard_user_mutation, guard_user_removal};
 
 async fn check_user_ldap_linked(
@@ -133,6 +133,12 @@ impl ListApi {
             .filter(PublicKeyCredential::Column::UserId.eq(*user_id))
             .all(db)
             .await?;
+
+        // That there are none is no secret: it is what a limited caller asks
+        // about a user whose last role it has just taken away.
+        if !objects.is_empty() {
+            require_may_read_public_keys(&admin, *user_id).await?;
+        }
 
         Ok(GetPublicKeyCredentialsResponse::Ok(Json(
             objects.into_iter().map(Into::into).collect(),

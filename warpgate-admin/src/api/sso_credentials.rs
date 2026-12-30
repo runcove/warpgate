@@ -7,7 +7,7 @@ use warpgate_common::{AdminPermission, UserId, UserSsoCredential, WarpgateError}
 use warpgate_core::logging::CredentialChange;
 use warpgate_db_entities::{SsoCredential, User};
 
-use super::common::{audit_credential, is_unique_violation};
+use super::common::{audit_credential, is_unique_violation, require_may_read_credentials};
 use super::{AdminContext, guard_user_mutation};
 
 #[derive(Object)]
@@ -96,6 +96,7 @@ impl ListApi {
         user_id: Path<UserId>,
     ) -> Result<GetSsoCredentialsResponse, WarpgateError> {
         admin.require(AdminPermission::UsersEdit)?;
+        require_may_read_credentials(&admin, *user_id).await?;
 
         let db = &admin.services().db;
 
