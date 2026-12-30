@@ -821,10 +821,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use uuid::Uuid;
+    use warpgate_common::auth::{AuthCredential, SsoIdentity};
+    use warpgate_common::{
+        GlobalParams, Secret, User, UserId, WarpgateConfig, WarpgateConfigStore,
+    };
+    use warpgate_core::Services;
+    use warpgate_db_entities as entities;
 
-    use super::{error_for_log, upstream_client_builder, upstream_retry_policy, url_for_log};
+    use super::{
+        admit_user, error_for_log, upstream_client_builder, upstream_retry_policy, url_for_log,
+    };
 
     /// A request error logged before a resend shows why it failed, and not
     /// the URL it was for.
@@ -1015,5 +1025,75 @@ mod tests {
 
         assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
+    }
+    /// A user's OIDC sign-in from an address outside their allowed ranges is
+    /// refused and leaves the credential as it was; one from inside them is
+    /// accepted and stores the provider's subject.
+    #[tokio::test]
+    async fn only_an_admitted_oidc_sign_in_stores_the_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = Services::new(
+            WarpgateConfig {
+                store: WarpgateConfigStore {
+                    database_url: Secret::new(format!(
+                        "sqlite:{}",
+                        dir.path().join("db").display()
+                    )),
+                    ..Default::default()
+                },
+            },
+            None,
+            GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap(),
+        )
+        .await
+        .unwrap();
+        let user = entities::User::ActiveModel {
+            id: Set(UserId(Uuid::new_v4())),
+            username: Set("alice".into()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({})),
+            allowed_ip_ranges: Set(serde_json::json!(["192.0.2.0/24"])),
+            ..Default::default()
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+        let user = User::try_from(user).unwrap();
+        entities::SsoCredential::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(user.id),
+            provider: Set(Some("idp".into())),
+            email: Set(Some("alice@example.com".into())),
+            subject: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+        let login = AuthCredential::Sso {
+            provider: "idp".into(),
+            identity: SsoIdentity::Email {
+                email: "alice@example.com".into(),
+                subject: "subject-1".into(),
+            },
+        };
+
+        for (ip, admitted, subject) in [
+            ("198.51.100.7", false, None),
+            ("192.0.2.7", true, Some("subject-1")),
+        ] {
+            assert_eq!(
+                admit_user(&services, &user, Some(&login), Some(ip.parse().unwrap()))
+                    .await
+                    .unwrap(),
+                admitted,
+                "{ip}"
+            );
+            let stored = entities::SsoCredential::Entity::find()
+                .one(&services.db)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.subject.as_deref(), subject, "{ip}");
+        }
     }
 }

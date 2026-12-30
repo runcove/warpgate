@@ -2523,14 +2523,19 @@ mod tests {
         //! browser session and raises its user session's shared stamp.
         use std::time::Duration;
 
+        use poem::http::StatusCode;
         use poem::session::{ServerSession, Session};
         use poem::test::{TestClient, TestResponse};
         use poem::web::Data;
         use poem::{EndpointExt, FromRequest, Request, Route, get, handler};
+        use poem_openapi::OpenApiService;
+        use sea_orm::EntityTrait;
         use time::OffsetDateTime;
+        use totp_rs::TOTP;
         use warpgate_common::UserSessionId;
+        use warpgate_common::helpers::otp::{generate_key, generate_setup_url};
         use warpgate_common_http::auth::UnauthenticatedRequestContext;
-        use warpgate_db_entities::HttpSsoStamp;
+        use warpgate_db_entities::{HttpSsoStamp, OtpCredential, User};
 
         use super::super::{VerifiedSso, complete_sso_return};
         use super::*;
@@ -2567,7 +2572,7 @@ mod tests {
             };
             let outcome =
                 complete_sso_return(req, session, &ctx, None, &sso, response, &None).await?;
-            Ok(outcome.unwrap_or_else(|failure| panic!("refused: {}", failure.reason)))
+            Ok(outcome.unwrap_or_else(|failure| format!("refused: {}", failure.reason)))
         }
 
         /// The browser session's user session and last sign-in stamp.
@@ -2728,6 +2733,153 @@ mod tests {
             bound.set(SESSION_ID_SESSION_KEY, user_session);
             bound.set_last_sso_at(first);
             assert!(!is_superseded(&bound, &db).await.unwrap());
+        }
+
+        const CLIENT_IP_HEADER: &str = "x-client-ip";
+
+        /// The SSO return and the OTP step of a node running `services`, for
+        /// clients that name their address in [`CLIENT_IP_HEADER`].
+        async fn sign_in_routes(services: &warpgate_core::Services) -> impl poem::Endpoint {
+            {
+                let mut config = services.config.lock().await;
+                config.store.sso_providers = vec![provider_config()];
+                config.store.http.client_ip_header = Some(CLIENT_IP_HEADER.into());
+            }
+            let storage = SharedSessionStorage::new(services.db.clone());
+            Route::new()
+                .at("/sso-return", get(sso_return))
+                .nest(
+                    "/api",
+                    OpenApiService::new(crate::api::auth::Api, "test", "0"),
+                )
+                .data(SessionStore::new())
+                .data(storage.clone())
+                .data(UnauthenticatedRequestContext::new(services.clone()).await)
+                .with(ServerSession::new(session_cookie_config(), storage))
+        }
+
+        async fn stored_subject(services: &warpgate_core::Services) -> Option<String> {
+            SsoCredential::Entity::find()
+                .one(&services.db)
+                .await
+                .unwrap()
+                .expect("alice's credential")
+                .subject
+        }
+
+        /// The provider's subject is kept for a sign-in that was accepted, not
+        /// for one refused after the account was found.
+        #[tokio::test]
+        async fn only_an_accepted_sso_return_stores_the_subject() {
+            let (services, user_id, _) = alice_without_ops().await;
+            User::ActiveModel {
+                id: Set(user_id),
+                allowed_ip_ranges: Set(serde_json::json!(["192.0.2.0/24"])),
+                ..Default::default()
+            }
+            .update(&services.db)
+            .await
+            .unwrap();
+            let cli = TestClient::new(sign_in_routes(&services).await);
+            let sign_in_from = async |ip: &str| {
+                let resp = cli
+                    .get("/sso-return")
+                    .header("host", "gate.example")
+                    .header(CLIENT_IP_HEADER, ip)
+                    .send()
+                    .await;
+                resp.assert_status_is_ok();
+                resp.0.into_body().into_string().await.unwrap()
+            };
+
+            let refused = sign_in_from("198.51.100.7").await;
+            assert!(refused.contains("not in the allowed range"), "{refused}");
+            assert_eq!(stored_subject(&services).await, None);
+
+            let accepted = sign_in_from("192.0.2.7").await;
+            assert_eq!(accepted, format!("{ORIGIN}/cove/home"));
+            assert_eq!(
+                stored_subject(&services).await.as_deref(),
+                Some("subject-1")
+            );
+        }
+
+        /// When a one-time password must follow SSO, the subject is stored with
+        /// the step that completes the sign-in.
+        #[tokio::test]
+        async fn the_subject_is_stored_once_the_factor_after_sso_is_accepted() {
+            let (services, user_id, _) = alice_without_ops().await;
+            let key = generate_key();
+            OtpCredential::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                user_id: Set(user_id),
+                secret_key: Set(key.expose_secret().clone()),
+            }
+            .insert(&services.db)
+            .await
+            .unwrap();
+            User::ActiveModel {
+                id: Set(user_id),
+                credential_policy: Set(serde_json::json!({"http": ["sso", "otp"]})),
+                ..Default::default()
+            }
+            .update(&services.db)
+            .await
+            .unwrap();
+            let cli = TestClient::new(sign_in_routes(&services).await);
+
+            let resp = cli
+                .get("/sso-return")
+                .header("host", "gate.example")
+                .send()
+                .await;
+            resp.assert_status_is_ok();
+            let cookie = session_cookie(&resp).expect("a session cookie");
+            resp.assert_text(format!("{ORIGIN}/cove/home")).await;
+            assert_eq!(stored_subject(&services).await, None);
+
+            let submit_otp = async |otp: String| {
+                cli.post("/api/auth/otp")
+                    .header("host", "gate.example")
+                    .header("cookie", &cookie)
+                    .body_json(&serde_json::json!({ "otp": otp }))
+                    .send()
+                    .await
+            };
+            submit_otp("not-a-code".into())
+                .await
+                .assert_status(StatusCode::UNAUTHORIZED);
+            assert_eq!(stored_subject(&services).await, None);
+
+            let code = TOTP::from_url(generate_setup_url(&key, "alice").expose_secret())
+                .unwrap()
+                .generate_current()
+                .unwrap();
+            submit_otp(code).await.assert_status(StatusCode::CREATED);
+            assert_eq!(
+                stored_subject(&services).await.as_deref(),
+                Some("subject-1")
+            );
+        }
+
+        /// Finding the account of a verified login stores nothing by itself.
+        #[tokio::test]
+        async fn finding_the_account_of_an_sso_login_stores_no_subject() {
+            let (services, user_id, _) = alice_without_ops().await;
+
+            let (user, login) = services
+                .resolve_and_map_sso_user(&provider_config(), &sso_response(&[]))
+                .await
+                .unwrap()
+                .expect("alice");
+            assert_eq!(user.id, user_id);
+            assert_eq!(stored_subject(&services).await, None);
+
+            services.record_accepted_sso_login(user.id, &login).await;
+            assert_eq!(
+                stored_subject(&services).await.as_deref(),
+                Some("subject-1")
+            );
         }
     }
 }
