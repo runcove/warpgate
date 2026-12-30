@@ -935,6 +935,19 @@ pub enum TargetOptions {
 }
 
 impl TargetOptions {
+    /// Whether the target acts under the name of the Warpgate user
+    /// ([`KubernetesImpersonation::WarpgateUsername`]). A ticket opens such a
+    /// target, and keeps a session on it open, only while the user it stands
+    /// for may use the target by a role of their own.
+    #[must_use]
+    pub fn acts_as_the_user(&self) -> bool {
+        matches!(
+            self,
+            Self::Kubernetes(options)
+                if options.impersonation == KubernetesImpersonation::WarpgateUsername
+        )
+    }
+
     /// Resolve global policy overrides before using these options for a real connection.
     #[must_use]
     pub fn for_connection(mut self, policy: &PostQuantumPolicy) -> Self {

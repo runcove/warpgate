@@ -20,7 +20,9 @@ use warpgate_common::auth::{AuthCredential, AuthStateUserInfo};
 use warpgate_common::{
     Protocol, Target, TargetId, TargetOptions, UserId, UserSessionId, WarpgateError,
 };
-use warpgate_db_entities::{TargetSession, Ticket, User, UserRoleAssignment, UserSession};
+use warpgate_db_entities::{
+    Target as target, TargetSession, Ticket, User, UserRoleAssignment, UserSession,
+};
 use warpgate_sso::{SsoLoginResponse, SsoProviderConfig};
 
 use crate::cluster::ClusterNotification;
@@ -127,8 +129,9 @@ impl Services {
             .await
     }
 
-    /// Includes sessions admitted by tickets that require role access; other
-    /// ticket sessions are left to the ticket sweep.
+    /// Includes sessions admitted by tickets that require role access: those of
+    /// that origin, and any ticket on a target that acts under its user's name.
+    /// Other ticket sessions are left to the ticket sweep.
     ///
     /// A signed-in user's HTTP session is left alone: it spans several
     /// targets, and each request is authorized on its own. What still runs
@@ -138,6 +141,7 @@ impl Services {
         change: &AccessChange,
         unchecked: &Unchecked,
     ) -> Result<(), WarpgateError> {
+        let acting_as_the_user = self.targets_acting_as_the_user(change).await?;
         let mut query = TargetSession::Entity::find()
             .join(
                 JoinType::InnerJoin,
@@ -152,7 +156,12 @@ impl Services {
                             .add(TargetSession::Column::TicketId.is_null())
                             .add(UserSession::Column::Protocol.ne(Protocol::Http.name())),
                     )
-                    .add(Ticket::Column::Origin.eq(Ticket::TicketOrigin::RoleAccess)),
+                    .add(Ticket::Column::Origin.eq(Ticket::TicketOrigin::RoleAccess))
+                    .add(
+                        Condition::all()
+                            .add(TargetSession::Column::TicketId.is_not_null())
+                            .add(TargetSession::Column::TargetId.is_in(acting_as_the_user)),
+                    ),
             );
         query = match change {
             AccessChange::User(id) => query.filter(UserSession::Column::UserId.eq(*id)),
@@ -202,6 +211,30 @@ impl Services {
         }
         self.close_admitted_sessions(AdmittedSessions(lost.into_iter().collect()))
             .await
+    }
+
+    /// The targets `change` can affect on which every ticket needs its user's
+    /// role ([`TargetOptions::acts_as_the_user`]). A Kubernetes target whose
+    /// options cannot be read counts as one: whom it acts as is not known.
+    async fn targets_acting_as_the_user(
+        &self,
+        change: &AccessChange,
+    ) -> Result<Vec<TargetId>, WarpgateError> {
+        let mut query =
+            target::Entity::find().filter(target::Column::Kind.eq(target::TargetKind::Kubernetes));
+        if let AccessChange::Target(id) = change {
+            query = query.filter(target::Column::Id.eq(*id));
+        }
+        Ok(query
+            .all(&self.db)
+            .await?
+            .into_iter()
+            .filter(|target| {
+                serde_json::from_value::<TargetOptions>(target.options.clone())
+                    .map_or(true, |options| options.acts_as_the_user())
+            })
+            .map(|target| target.id)
+            .collect())
     }
 
     /// Ends this node's live proxied requests that may no longer run, by the
@@ -687,6 +720,85 @@ mod tests {
         assert!(ended(&db, ssh).await);
         assert!(ended(&db, http).await);
         assert!(!ended(&db, other).await);
+    }
+
+    async fn kubernetes_target(db: &DatabaseConnection, impersonation: &str) -> TargetId {
+        let id = target(db).await;
+        let mut model = stored(db, id).await;
+        model.kind = Set(Target::TargetKind::Kubernetes);
+        model.options = Set(serde_json::json!({"kubernetes": {
+            "cluster_url": "https://cluster",
+            "tls": {"mode": "required", "verify": true},
+            "auth": {"kind": "token", "token": "t"},
+            "impersonation": impersonation,
+        }}));
+        model.update(db).await.unwrap();
+        // The options are ones Warpgate can read.
+        let stored = Target::Entity::find_by_id(id).one(db).await.unwrap();
+        warpgate_common::Target::try_from(stored.unwrap()).unwrap();
+        id
+    }
+
+    /// A target that acts under the user's name needs the user's role for any
+    /// ticket: whoever issued it, its open session ends with the role. On every
+    /// other target a session of an administrator's ticket goes on.
+    #[tokio::test]
+    async fn a_target_that_acts_as_the_user_ends_ticket_sessions_with_the_role() {
+        for expires in [false, true] {
+            let db = migrated_db().await;
+            let services = test_services(&db).await;
+            let (alice, granting) = (user(&db).await, role(&db).await);
+            grant_user(&db, alice, granting).await;
+            let mut open = vec![];
+            for (target_id, protocol, acts_as_the_user) in [
+                (
+                    kubernetes_target(&db, "warpgate_username").await,
+                    Protocol::Kubernetes,
+                    true,
+                ),
+                (
+                    kubernetes_target(&db, "off").await,
+                    Protocol::Kubernetes,
+                    false,
+                ),
+                (
+                    kubernetes_target(&db, "allow_all").await,
+                    Protocol::Kubernetes,
+                    false,
+                ),
+                (target(&db).await, Protocol::Ssh, false),
+            ] {
+                grant_target(&db, target_id, granting).await;
+                for origin in [TicketOrigin::AdminIssued, TicketOrigin::AdminApproved] {
+                    let ticket = ticket(&db, alice, target_id, origin).await;
+                    let id = session_over(&db, protocol, alice, target_id, Some(ticket)).await;
+                    open.push((id, acts_as_the_user));
+                }
+            }
+
+            sweep(&services).await;
+            for (id, _) in &open {
+                assert!(!ended(&db, *id).await, "the role is there");
+            }
+
+            if expires {
+                let past = OffsetDateTime::now_utc() - time::Duration::minutes(1);
+                expire_roles(&db, alice, past).await;
+                sweep(&services).await;
+            } else {
+                revoke_user_role(&db, alice, granting).await;
+                services
+                    .close_sessions_no_longer_authorised(AccessChange::User(alice))
+                    .await;
+            }
+            for (n, (id, acts_as_the_user)) in open.iter().enumerate() {
+                assert_eq!(
+                    ended(&db, *id).await,
+                    *acts_as_the_user,
+                    "session {n}, role expired: {expires}"
+                );
+            }
+        }
     }
 
     /// A signed-in user's HTTP session is authorized per request instead; the
