@@ -2059,6 +2059,51 @@ a request names something that is not its own:
 - `POST /secret-backends/resolve-test` and `GET /secret-backends/{id}/usage`:
   always, as they reach every secret reference on the gateway.
 
+## Limited accounts: what they can put on a target
+
+For an account listed in `http.access_role_name_prefixes`, `POST /targets` and
+`PUT /targets/{id}` answer 403 in the cases below. The text starts with the name
+of the field, as in `` `auth.password`: this user cannot use … ``.
+
+**A credential stored on the gateway,** unless the target already has the same
+one:
+
+| Field | Refused |
+|---|---|
+| `auth.password`, `auth.token`, `auth.private_key` | a secret reference (`secret://…`), or a stored secret in the encrypted form that `GET` returns |
+| `auth.key_id` | any stored SSH key; without `key_id` the gateway's default keys are used, as before |
+| `auth.backend` | SSH certificates signed by a secret backend |
+| `auth.kind` | `iam_role`, the gateway's own cloud identity |
+
+**A change of the connection while such a credential stays.** The connection is
+the address (`host`, `port`, `cluster_url`, `kdc_url`, `jump_host`), the TLS and
+algorithm settings in either direction, the user name, `domain` and
+`impersonation`.
+
+- This includes a password the account entered itself: once it is stored
+  encrypted, send it again in plain text together with the change.
+- A target used as a jump host keeps its connection while a target behind it,
+  directly or through further jump hosts, has a stored credential.
+- `env`, `default_database_name`, `idle_timeout`, `protocol_version`,
+  `compression` and `interactive_logon` can change freely.
+
+**A `unix_socket`.** The account cannot set one. On a target that already has
+one, it can leave it in place and change only `external_host`, `public`,
+`single_websocket` and `sign_out_return`, or remove it.
+
+An update that sends the options as `GET` returned them passes these checks,
+whatever it changes in the target's name, description or limits.
+
+## Limited accounts: what they cannot read
+
+These cover every instance on the gateway, so an account listed in
+`http.access_role_name_prefixes` always gets 403:
+
+- `POST /logs`, whatever the filter, audit entries included
+- `GET /login-protection/blocked-ips`, `/login-protection/locked-users` and
+  `/login-protection/status`
+- `GET /gitops/history` and `/gitops/history/latest`
+
 ## Usernames that differ only in case
 
 A username stands for one account, whatever the case of its letters, accented
