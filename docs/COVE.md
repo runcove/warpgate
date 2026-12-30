@@ -1105,6 +1105,16 @@ These limits hold for each connection:
   - 1 MiB on a dynamic channel, or 65 MiB if the target's `compression` is
     `graphics_pipeline`.
   - 65 MiB in a fast-path update sent in fragments, or 1 MiB if it is a pointer.
+- **What an RDP target draws with `graphics_pipeline`.** A target that goes over one
+  of these is disconnected:
+  - 65 MiB in one graphics message, also after decompression, and 65,536 commands.
+  - 64 MiB at 4 bytes per pixel for the area of one bitmap.
+  - 8,192 RemoteFX Progressive tiles of 64x64 pixels kept for all surfaces together,
+    twice what the largest desktop has. A surface counts at the largest width and
+    the largest height it has had.
+  - 8,192 tiles painted by one RemoteFX Progressive update, and 65,536 blocks and
+    tiles in it.
+  - 1,048,576 changed regions waiting to be painted.
 - **The pointers an RDP target stores for later use: 32 MiB and 1,024 pointers.** A
   target that stores more is disconnected.
 - **RDP clipboard answers: one text at a time**, in each direction. A request for
@@ -1125,9 +1135,13 @@ the clipboard's text in both directions and one answer (40). While a message is
 decoded it can take more for a moment, up to about 160 MiB for the longest
 clipboard text.
 
-The figure does not hold for a target with `graphics_pipeline`, which is off by
-default: that adds a second dynamic channel, messages of up to 65 MiB on both, and
-up to 256 MiB of surfaces.
+With `graphics_pipeline`, which is off by default, a connection keeps at most about
+1,430 MiB: the 420, and messages of up to 65 MiB on two dynamic channels instead of
+1 MiB on one (129), surfaces and cached bitmaps (256), RemoteFX Progressive tiles
+(481), the last graphics command (65), and what the decompressors and the other
+decoders keep (about 79). While an update is decoded it can take more for a moment,
+up to about 460 MiB, so about 1,900 MiB in all. These figures are calculated from the
+limits, not measured.
 
 ## Web targets need a hostname of their own
 
