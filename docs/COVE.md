@@ -868,8 +868,8 @@ After that, a failure mid-session is still found only at the session's next
 write after it; what the session sent or showed in between was passed on and
 may not be on disk.
 A Kubernetes exec or attach stream passes each frame on once it is in a queue
-of 1000 frames in front of its recorder, so the stream can be up to that many
-frames ahead of the recorder when a write fails. With remote storage, the upload
+of 1000 frames and 16 MiB in front of its recorder, so the stream can be up to
+that far ahead of the recorder when a write fails. With remote storage, the upload
 is pushed in parts (5 MiB on S3, 4 MiB on Azure) and completed when the
 recording ends, so a push
 failure is only seen at a part push or at that final push. A failure at the

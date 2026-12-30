@@ -11,7 +11,7 @@ use poem::web::websocket::{WebSocket, WebSocketStream};
 use poem::{Body, IntoResponse, Request, Response, handler};
 use reqwest_websocket::Upgrade;
 use serde::Deserialize;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, warn};
@@ -779,6 +779,7 @@ const CLOSE_SIGNAL: u8 = 255;
 
 /// What is sent on [`RESIZE_CHANNEL`]. The cluster ignores the case of the names.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TerminalSize {
     #[serde(rename = "Width", alias = "width")]
     width: u32,
@@ -786,15 +787,52 @@ struct TerminalSize {
     height: u32,
 }
 
+/// How many frames of an exec / attach stream may wait for its recorder, and how
+/// many bytes of them.
+const FRAME_QUEUE_CAPACITY: usize = 1000;
+const FRAME_QUEUE_BYTES: u32 = 16 * 1024 * 1024;
+
+/// A frame, and the room it takes in its queue until it is dropped.
+type QueuedFrame = (Vec<u8>, OwnedSemaphorePermit);
+
+/// The sending end of the queue in front of a stream's recorder, which is full by
+/// frames or by bytes.
+#[derive(Clone)]
+struct FrameQueue {
+    sender: mpsc::Sender<QueuedFrame>,
+    /// What is left of [`FRAME_QUEUE_BYTES`].
+    room: Arc<Semaphore>,
+}
+
+impl FrameQueue {
+    fn new() -> (Self, mpsc::Receiver<QueuedFrame>) {
+        let (sender, receiver) = mpsc::channel(FRAME_QUEUE_CAPACITY);
+        let room = Arc::new(Semaphore::new(FRAME_QUEUE_BYTES as usize));
+        (Self { sender, room }, receiver)
+    }
+
+    /// Waits while the queue is full. A frame larger than all of it waits until it
+    /// is the only one. `false` once the recorder has stopped.
+    async fn push(&self, frame: Vec<u8>) -> bool {
+        let size = u32::try_from(frame.len())
+            .unwrap_or(u32::MAX)
+            .min(FRAME_QUEUE_BYTES);
+        let Ok(room) = self.room.clone().acquire_many_owned(size).await else {
+            return false;
+        };
+        self.sender.send((frame, room)).await.is_ok()
+    }
+}
+
 /// Records an exec / attach stream. On a failed write the recording is reported
 /// once and stops; when unrecorded sessions are refused, `recording_failed` is
 /// cancelled, which ends the stream.
 async fn run_websocket_recording(
     recorder: TerminalRecorder,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<QueuedFrame>,
     recording_failed: CancellationToken,
 ) {
-    while let Some(data) = rx.recv().await {
+    while let Some((data, _room)) = rx.recv().await {
         if data.is_empty() {
             continue;
         }
@@ -1010,7 +1048,7 @@ fn total_to_log(counter: &mut AtomicU64) -> Option<u64> {
 struct FrameRecorder {
     sender: FrameSender,
     /// `None` for a stream that is not recorded.
-    recorder_tx: Option<mpsc::Sender<Vec<u8>>>,
+    recorder_tx: Option<FrameQueue>,
     recording_failed: CancellationToken,
     /// The stream may not go on without its recording.
     required: bool,
@@ -1065,7 +1103,7 @@ impl FrameRecorder {
                 return Ok(());
             }
         };
-        if recorder_tx.send(frame).await.is_err() && self.required {
+        if !recorder_tx.push(frame).await && self.required {
             return Err(WarpgateError::SessionRecordingFailed.into());
         }
         Ok(())
@@ -1132,7 +1170,7 @@ async fn _handle_websocket_request_inner(
     // stream then ends like a session close.
     let recording_failed = closed.child_token();
     let recorder_tx = recorder.map(|recorder| {
-        let (recorder_tx, recorder_rx) = mpsc::channel::<Vec<u8>>(1000);
+        let (recorder_tx, recorder_rx) = FrameQueue::new();
         tokio::spawn(run_websocket_recording(
             recorder,
             recorder_rx,
@@ -1865,10 +1903,15 @@ mod tests {
                     Data(size.to_vec())
                 );
             }
-            assert_eq!(
-                stream_frame(&Message::binary(b"\x04secret".to_vec()), framing),
-                Unrecordable("unreadable terminal size")
-            );
+            for size in [
+                &b"\x04secret"[..],
+                b"\x04{\"Width\":80,\"Height\":24,\"Note\":\"x\"}",
+            ] {
+                assert_eq!(
+                    stream_frame(&Message::binary(size.to_vec()), framing),
+                    Unrecordable("unreadable terminal size")
+                );
+            }
             for msg in [
                 Message::binary(Vec::<u8>::new()),
                 Message::text(""),
@@ -2381,11 +2424,10 @@ mod tests {
     mod stream_recording {
         use std::time::Duration;
 
-        use tokio::sync::mpsc;
         use tokio_util::sync::CancellationToken;
         use warpgate_common::WarpgateError;
 
-        use super::super::{run_websocket_recording, start_stream_recording};
+        use super::super::{FrameQueue, run_websocket_recording, start_stream_recording};
         use crate::recording::SessionRecordingMetadata;
         use crate::recording::tests::{TestRecordings, owner, test_recordings};
 
@@ -2431,14 +2473,14 @@ mod tests {
             let r = test_recordings(true, false).await;
             let recorder = start(&r).await.unwrap().expect("recording started");
             let recording_failed = CancellationToken::new();
-            let (tx, rx) = mpsc::channel(1000);
+            let (tx, rx) = FrameQueue::new();
             let task = tokio::spawn(run_websocket_recording(
                 recorder,
                 rx,
                 recording_failed.clone(),
             ));
-            tx.send(b"\x01hello".to_vec()).await.unwrap();
-            tx.send(b"\x03status".to_vec()).await.unwrap();
+            assert!(tx.push(b"\x01hello".to_vec()).await);
+            assert!(tx.push(b"\x03status".to_vec()).await);
             drop(tx);
             tokio::time::timeout(Duration::from_secs(10), task)
                 .await
@@ -2466,19 +2508,19 @@ mod tests {
                 let recorder = start(&r).await.unwrap().expect("recording started");
                 let closed = CancellationToken::new();
                 let recording_failed = closed.child_token();
-                let (tx, rx) = mpsc::channel(1000);
+                let (tx, rx) = FrameQueue::new();
                 let task = tokio::spawn(run_websocket_recording(
                     recorder,
                     rx,
                     recording_failed.clone(),
                 ));
-                tx.send(b"\x00ls\n".to_vec()).await.unwrap();
+                assert!(tx.push(b"\x00ls\n".to_vec()).await);
                 r.fail();
                 for _ in 0..1000 {
                     if task.is_finished() {
                         break;
                     }
-                    let _ = tx.send(b"\x01output".to_vec()).await;
+                    let _ = tx.push(b"\x01output".to_vec()).await;
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 assert!(task.is_finished(), "the recording stopped at its failure");
@@ -2556,15 +2598,15 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         use futures::StreamExt;
-        use tokio::sync::mpsc;
         use tokio_tungstenite::tungstenite;
         use tokio_util::sync::CancellationToken;
         use warpgate_common::WarpgateError;
         use warpgate_common::helpers::websocket::pump_websocket;
 
         use super::super::{
-            ChannelFraming, FrameRecorder, FrameSender, StreamRecording, checked_stream_recording,
-            cluster_subprotocols, is_recordable_subprotocol, prepare_stream_recording,
+            ChannelFraming, FRAME_QUEUE_BYTES, FrameQueue, FrameRecorder, FrameSender,
+            StreamRecording, checked_stream_recording, cluster_subprotocols,
+            is_recordable_subprotocol, prepare_stream_recording,
         };
         use crate::audit::classify_stream;
         use crate::recording::SessionRecordingMetadata;
@@ -2793,7 +2835,7 @@ mod tests {
 
         fn frame_recorder(
             sender: FrameSender,
-            recorder_tx: Option<mpsc::Sender<Vec<u8>>>,
+            recorder_tx: Option<FrameQueue>,
             required: bool,
             framing: ChannelFraming,
         ) -> FrameRecorder {
@@ -2817,7 +2859,7 @@ mod tests {
             required: bool,
             framing: ChannelFraming,
         ) -> (anyhow::Result<()>, Vec<tungstenite::Message>, Vec<Vec<u8>>) {
-            let (recorder_tx, mut recorder_rx) = mpsc::channel(1000);
+            let (recorder_tx, mut recorder_rx) = FrameQueue::new();
             let (sink, passed_on) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
             let recorder = Arc::new(frame_recorder(sender, Some(recorder_tx), required, framing));
             let result = pump_websocket(
@@ -2834,7 +2876,7 @@ mod tests {
             .await;
             let passed_on = passed_on.collect().await;
             let mut recorded = Vec::new();
-            while let Ok(frame) = recorder_rx.try_recv() {
+            while let Ok((frame, _)) = recorder_rx.try_recv() {
                 recorded.push(frame);
             }
             (result, passed_on, recorded)
@@ -2871,13 +2913,41 @@ mod tests {
             }
         }
 
+        /// The frames that wait for a slow recorder are limited by their bytes, and
+        /// one that is larger than the limit waits for an empty queue.
+        #[tokio::test]
+        async fn waiting_frames_are_limited_by_bytes() {
+            const MIB: usize = 1024 * 1024;
+            let wait = std::time::Duration::from_millis(100);
+            let (queue, mut rx) = FrameQueue::new();
+            let limit = FRAME_QUEUE_BYTES as usize / MIB;
+            for _ in 0..limit {
+                assert!(queue.push(vec![0; MIB]).await);
+            }
+            let one_more = tokio::time::timeout(wait, queue.push(vec![0; 1])).await;
+            assert!(one_more.is_err(), "the queue is full");
+
+            drop(rx.recv().await);
+            assert!(queue.push(vec![0; MIB]).await);
+
+            let large = tokio::spawn({
+                let queue = queue.clone();
+                async move { queue.push(vec![0; (limit + 1) * MIB]).await }
+            });
+            for _ in 0..limit {
+                assert!(!large.is_finished());
+                drop(rx.recv().await);
+            }
+            assert!(large.await.unwrap());
+        }
+
         /// A recorder that has stopped takes no more frames. A frame it did not
         /// take is refused when the recording is required, and passes otherwise.
         #[tokio::test]
         async fn a_frame_a_stopped_recorder_did_not_take_is_refused_when_required() {
             let frame = tungstenite::Message::Binary(b"\x00ls\n".to_vec().into());
             for required in [true, false] {
-                let (recorder_tx, recorder_rx) = mpsc::channel(1);
+                let (recorder_tx, recorder_rx) = FrameQueue::new();
                 drop(recorder_rx);
                 let passed = frame_recorder(
                     FrameSender::Client,
@@ -3124,7 +3194,7 @@ mod tests {
                     capture.text()
                 }
             };
-            let (recorder_tx, _recorder_rx) = mpsc::channel(1);
+            let (recorder_tx, _recorder_rx) = FrameQueue::new();
 
             let text = log(Some(recorder_tx.clone()), 1).await;
             assert_eq!(text.matches("message=").count(), 1, "{text}");
