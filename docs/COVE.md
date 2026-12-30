@@ -2037,10 +2037,33 @@ An e-mail is compared without regard to the case of the letters A to Z, and
 otherwise exactly: `Alice@example.com` is `alice@example.com`, but `é` is not
 `e`, and `É` is not `é`. The answer is the same on SQLite, PostgreSQL and MySQL.
 
-On MySQL this is stricter than before: an e-mail that matched only because of
-the database's collation (`é` for `e`, a trailing space), or a provider's name in
-another letter case, no longer matches after the upgrade. Correct such
-credentials before it.
+**Before upgrading, on every database:** until now, an e-mail that several users
+have signed in one of them. After the upgrade it signs in nobody. So look for
+e-mails that more than one user has, without regard to the case of A to Z and
+including the credentials that name no provider, and leave each with one user.
+This query changes nothing and lists the pairs, on PostgreSQL, MySQL and SQLite:
+
+```sql
+SELECT a.email, a.provider, ua.username, b.email, b.provider, ub.username
+FROM credentials_sso a
+JOIN credentials_sso b
+  ON LOWER(REPLACE(a.email, 'I', 'i')) = LOWER(REPLACE(b.email, 'I', 'i'))
+  AND a.user_id < b.user_id
+  AND (a.provider = b.provider OR a.provider IS NULL OR b.provider IS NULL)
+JOIN users ua ON ua.id = a.user_id
+JOIN users ub ON ub.id = b.user_id;
+```
+
+It may also list e-mails that differ in more than the case of A to Z, such as
+`É` and `é`, or on MySQL `é` and `e`. Those are different e-mails after the
+upgrade. Two users with the same e-mail at two different providers are not
+listed, and both can sign in.
+
+**On MySQL, also:** an e-mail that matched only because of the database's
+collation (`é` for `e`, a trailing space), or a provider's name in another letter
+case, no longer matches after the upgrade. With `auto_create_users`, such a
+sign-in creates a second account if the credential has no stored subject and the
+user name is free. So correct such credentials before the upgrade.
 
 An e-mail that matches credentials of more than one user signs in none of them,
 not even the one whose credential is spelled exactly the same, and
