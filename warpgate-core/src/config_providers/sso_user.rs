@@ -6,13 +6,14 @@ use warpgate_sso::{RoleMapping, SsoLoginResponse, SsoProviderConfig};
 use crate::ConfigProvider;
 
 /// Resolve the Warpgate user for a verified SSO response (creating the user
-/// if `auto_create_users` is set). Returns `None` when no user matches and
-/// auto-create is disabled, or when the user's name fits several accounts.
+/// if `auto_create_users` is set), and the login it was resolved by. Returns
+/// `None` when no user matches and auto-create is disabled, or when the user's
+/// name or the login's e-mail fits several accounts.
 pub(crate) async fn resolve_sso_user<C: ConfigProvider + Send + ?Sized>(
     cp: &C,
     provider_config: &SsoProviderConfig,
     response: &SsoLoginResponse,
-) -> Result<Option<AuthStateUserInfo>, WarpgateError> {
+) -> Result<Option<(AuthStateUserInfo, AuthCredential)>, WarpgateError> {
     let identity = match SsoIdentity::from_sso_response(provider_config.match_by, response) {
         Ok(identity) => identity,
         Err(SsoIdentityError::EmailNotVerified) => {
@@ -26,12 +27,14 @@ pub(crate) async fn resolve_sso_user<C: ConfigProvider + Send + ?Sized>(
         identity,
     };
 
-    cp.user_for_sso_credential(
-        &cred,
-        response.preferred_username.clone(),
-        provider_config.clone(),
-    )
-    .await
+    let user = cp
+        .user_for_sso_credential(
+            &cred,
+            response.preferred_username.clone(),
+            provider_config.clone(),
+        )
+        .await?;
+    Ok(user.map(|user| (user, cred)))
 }
 
 /// Apply the role and admin-role mappings of a verified SSO response to

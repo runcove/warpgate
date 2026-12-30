@@ -52,15 +52,15 @@ impl Related<super::User::Entity> for Entity {
 impl ActiveModelBehavior for ActiveModel {}
 
 impl Entity {
-    pub async fn get_default_roles(db: &DatabaseConnection) -> Result<Vec<Model>, DbErr> {
+    pub async fn get_default_roles<C: ConnectionTrait>(db: &C) -> Result<Vec<Model>, DbErr> {
         Self::find()
             .filter(Column::IsDefault.eq(true))
             .all(db)
             .await
     }
 
-    pub async fn grant_default_roles(
-        db: &DatabaseConnection,
+    pub async fn grant_default_roles<C: ConnectionTrait>(
+        db: &C,
         user_id: UserId,
     ) -> Result<Vec<Model>, DbErr> {
         let roles = Self::get_default_roles(db).await?;

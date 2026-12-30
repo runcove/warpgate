@@ -61,7 +61,7 @@ use super::russh_handler::{
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
 use crate::channel_audit::HeldInput;
-use crate::connection_memory::{MemoryHolder, NODE_MEMORY, SMALLEST_PACKET};
+use crate::connection_memory::{CONNECTION_COST, MemoryHolder, NODE_MEMORY, SMALLEST_PACKET};
 use crate::server::get_allowed_auth_methods;
 use crate::server::service_output::VisualConnectionChainItem;
 use crate::server::target_menu::{
@@ -2680,8 +2680,8 @@ impl ServerSession {
                 Err(_) => return Err(WarpgateError::SessionNotRecorded.into()),
             };
             if let Some(recorder) = &recorder {
-                let share = self.channel_inputs.memory().screen_share();
-                recorder.count_screen(pty, Box::new(share)).await;
+                let room = self.channel_inputs.memory().screen_room();
+                recorder.count_screen(pty, room).await;
                 // When required, the recording's first write is flushed before
                 // anything of the channel reaches the target.
                 let first = async {
@@ -2752,10 +2752,10 @@ impl ServerSession {
             .pty_size
             .as_ref()
             .map_or((80, 24), PtyRequest::screen_size);
-        let share = self.channel_inputs.memory().screen_share();
+        let room = self.channel_inputs.memory().screen_room();
         channel_state
             .audit
-            .start_counted_command_detection(cols, rows, share);
+            .start_command_detection(cols, rows, room);
     }
 
     async fn _channel_x11_request(
@@ -3989,13 +3989,16 @@ impl ServerSession {
                                 }
                             }
                             if pubkey_used && !has_stepup && exempt_fingerprints.is_none() {
-                                // Every matched key must be fresh; no matched
-                                // key at all is stale.
-                                let mut all_fresh = !matched_pubkey_ids.is_empty();
-                                for pubkey_id in &matched_pubkey_ids {
+                                // Every key the client signed in with must be
+                                // fresh; no key, or a matched row without one,
+                                // is stale.
+                                let mut all_fresh = presented_keys_recorded(
+                                    &matched_pubkey_ids,
+                                    &self.step_up.authenticated_pubkeys,
+                                );
+                                for key in &self.step_up.authenticated_pubkeys {
                                     let last =
-                                        get_pubkey_last_sso_at(&self.services.db, *pubkey_id)
-                                            .await?;
+                                        get_pubkey_last_sso_at(&self.services.db, key).await?;
                                     all_fresh &=
                                         is_fresh(last, interval, OffsetDateTime::now_utc());
                                 }
@@ -4085,10 +4088,10 @@ impl ServerSession {
                                 granted_at: Instant::now(),
                             });
                         } else if valid_kinds.contains(&CredentialKind::PublicKey) {
-                            self.step_up.track_keys(matched_pubkey_ids.clone());
+                            self.step_up.track_keys(&matched_pubkey_ids);
                         }
 
-                        // Stamp last_sso_at on the matched pubkey rows only when
+                        // Stamp last_sso_at on the rows of the presented keys only when
                         // this accept was itself gated on a step-up - i.e. a
                         // real WebUserApproval was presented alongside the
                         // pubkey. Accepts that bypass the gate (step-up
@@ -4098,14 +4101,13 @@ impl ServerSession {
                         // That includes an approval injected by the web-approval
                         // grace period: it was granted for an earlier attempt.
                         if let Some(stamp) = approval_stamp {
-                            for pubkey_id in &matched_pubkey_ids {
+                            for key in &self.step_up.authenticated_pubkeys {
                                 if let Err(error) =
-                                    update_pubkey_last_sso_at(&self.services.db, *pubkey_id, stamp)
-                                        .await
+                                    update_pubkey_last_sso_at(&self.services.db, key, stamp).await
                                 {
                                     warn!(
                                         %error,
-                                        %pubkey_id,
+                                        pubkey_id = %key.row_id,
                                         username = %user_info.username,
                                         "Failed to stamp pubkey last_sso_at"
                                     );
@@ -4135,7 +4137,10 @@ impl ServerSession {
                 let holder = MemoryHolder::Ticket(ticket.id(), user_info.id);
                 // Asked before the ticket's use is spent: a connection that is
                 // closed for want of room must not use it up.
-                let accepted = if NODE_MEMORY.of(holder, &user_info.username).has_room() {
+                let accepted = if NODE_MEMORY
+                    .of(holder, &user_info.username)
+                    .has_room(CONNECTION_COST)
+                {
                     let Some(authorization) = ticket.spend(&self.services.db).await? else {
                         return Ok(AuthResult::Rejected);
                     };
@@ -4209,12 +4214,10 @@ impl ServerSession {
             .await?;
         // Before the client is told, and so before it can open a channel. A
         // ticket counts for the user it stands for, who may have made it.
-        let holder = authorization
+        let ticket = authorization
             .as_ref()
-            .and_then(TargetAuthorization::ticket_id)
-            .map_or(MemoryHolder::User(user_info.id), |ticket| {
-                MemoryHolder::Ticket(ticket, user_info.id)
-            });
+            .and_then(TargetAuthorization::ticket_id);
+        let holder = MemoryHolder::new(user_info.id, ticket);
         let counted = self
             .channel_inputs
             .memory()

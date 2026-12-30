@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate HTTP proxy",
-    "version": "v0.32.0-430-g6be4d38c0"
+    "version": "v0.32.0-cove.2-58-gfcbd998e90-modified"
   },
   "servers": [
     {
@@ -1293,6 +1293,16 @@
               "application/json; charset=utf-8": {
                 "schema": {
                   "$ref": "#/components/schemas/ActivatedTicketModel"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Ticket requests are switched off, for the target or altogether",
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }

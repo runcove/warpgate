@@ -22,9 +22,7 @@
 //!   command is marked as `searched`.
 //! - Text right of the cursor containing a wide run of spaces is cut there.
 
-use warpgate_core::{ScreenLoss, TerminalScreen};
-
-use crate::input_budget::Share;
+use warpgate_core::{ScreenLoss, ScreenRoom, TerminalScreen};
 
 const CR: u8 = 0x0d;
 const LF: u8 = 0x0a;
@@ -85,11 +83,11 @@ pub struct CommandDetector {
 }
 
 impl CommandDetector {
-    /// A detector whose screen is counted in `share`; `None` when there is no
+    /// A detector whose screen is counted in `room`; `None` when there is no
     /// room for it.
-    pub fn new(cols: u16, rows: u16, share: Share) -> Option<Self> {
+    pub fn new(cols: u16, rows: u16, room: Box<dyn ScreenRoom>) -> Option<Self> {
         Some(Self {
-            screen: TerminalScreen::counted(cols, rows, Box::new(share))?,
+            screen: TerminalScreen::counted(cols, rows, room)?,
             state: State::Idle,
             lost: None,
         })
@@ -317,7 +315,7 @@ mod tests {
     use crate::input_budget::Budget;
 
     fn detector(cols: u16, rows: u16) -> CommandDetector {
-        CommandDetector::new(cols, rows, Budget::new(usize::MAX).share()).unwrap()
+        CommandDetector::new(cols, rows, Box::new(Budget::new(usize::MAX).share())).unwrap()
     }
 
     fn output(d: &mut CommandDetector, data: &[u8]) -> Option<DetectedCommand> {

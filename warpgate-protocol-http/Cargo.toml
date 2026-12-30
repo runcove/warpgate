@@ -64,6 +64,7 @@ rcgen.workspace = true
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 tokio = { workspace = true, features = ["test-util"] }
+totp-rs = { version = "5.0", features = ["otpauth"], default-features = false }
 warpgate-common-http = { path = "../warpgate-common-http", default-features = false, features = [
     "test-util",
 ] }

@@ -306,6 +306,25 @@ impl DatabaseConfigProvider {
         Ok(user_model)
     }
 
+    /// The user's SSO credentials that `identity` matches
+    async fn match_sso(
+        &self,
+        user_id: UserId,
+        provider: &str,
+        identity: &SsoIdentity,
+    ) -> Result<impl Iterator<Item = entities::SsoCredential::Model>, WarpgateError> {
+        Ok(entities::SsoCredential::Entity::find()
+            .filter(entities::SsoCredential::Column::UserId.eq(user_id))
+            .filter(entities::SsoCredential::Entity::candidates(
+                provider, identity,
+            ))
+            .order_by_asc(entities::SsoCredential::Column::Id)
+            .all(&self.db)
+            .await?
+            .into_iter()
+            .filter(move |cred| cred.holds_identity(provider, identity)))
+    }
+
     async fn match_public_key(
         &self,
         user_model: &entities::User::Model,
@@ -343,6 +362,8 @@ impl DatabaseConfigProvider {
         Ok(matched)
     }
 
+    /// `None`, with nothing created, if another credential at the provider has
+    /// the subject of `credential`.
     async fn maybe_autocreate_sso_user(
         &self,
         db: &DatabaseConnection,
@@ -420,17 +441,31 @@ impl DatabaseConfigProvider {
             allowed_ip_ranges: Set(serde_json::Value::Null),
             ..Default::default()
         };
-        let user = LoginProtectionService::insert_new_user(db, values).await?;
-
-        let default_roles = entities::Role::Entity::grant_default_roles(db, user.id).await?;
-
-        entities::SsoCredential::ActiveModel {
+        let provider = credential.provider.clone();
+        // One transaction: an account is not left without its credential
+        let txn = entities::begin_write(db).await?;
+        let user = LoginProtectionService::insert_new_user_in(&txn, values).await?;
+        let default_roles = entities::Role::Entity::grant_default_roles(&txn, user.id).await?;
+        let stored = entities::SsoCredential::ActiveModel {
             id: Set(Uuid::new_v4()),
             user_id: Set(user.id),
             ..credential.into()
         }
-        .insert(db)
-        .await?;
+        .insert(&txn)
+        .await;
+        if let Err(e) = stored {
+            txn.rollback().await?;
+            if crate::db::is_unique_violation(&e) {
+                warn!(
+                    username = %preferred_username,
+                    ?provider,
+                    "SSO sign-in refused, no account created: another credential at the provider has its subject, perhaps in another letter case"
+                );
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
+        txn.commit().await?;
 
         if ldap_server_id.is_some() {
             info!(
@@ -459,48 +494,6 @@ impl DatabaseConfigProvider {
             id: user.id,
             username: user.username,
         }))
-    }
-}
-
-/// Stores the `sub` of an e-mail-matched login, so the provider can switch to
-/// `match_by: subject` without entering every user's subject by hand
-async fn record_sso_subject(
-    db: &DatabaseConnection,
-    cred: &entities::SsoCredential::Model,
-    provider: &str,
-    subject: &str,
-) -> Result<(), WarpgateError> {
-    use entities::SsoCredential::{Column, Entity};
-    // A `sub` is unique per issuer only
-    if cred.provider.as_deref() != Some(provider) {
-        return Ok(());
-    }
-    match &cred.subject {
-        Some(stored) if stored == subject => Ok(()),
-        Some(stored) => {
-            warn!(
-                credential = %cred.id,
-                "SSO login by e-mail has subject {subject}, but the credential has {stored}"
-            );
-            Ok(())
-        }
-        None => match Entity::update_many()
-            .col_expr(Column::Subject, Expr::value(subject))
-            .filter(Column::Id.eq(cred.id))
-            .filter(Column::Subject.is_null())
-            .exec(db)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if crate::db::is_unique_violation(&e) => {
-                warn!(
-                    credential = %cred.id,
-                    "Not recording SSO subject {subject}: another credential at {provider} has it"
-                );
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        },
     }
 }
 
@@ -746,29 +739,46 @@ impl ConfigProvider for DatabaseConfigProvider {
             return Ok(None);
         };
 
-        let cred = entities::SsoCredential::Entity::find()
-            .filter(entities::SsoCredential::Entity::matching(
+        let (mut found, others): (Vec<_>, Vec<_>) = entities::SsoCredential::Entity::find()
+            .filter(entities::SsoCredential::Entity::candidates(
                 client_provider,
                 identity,
             ))
             .order_by_asc(entities::SsoCredential::Column::Id)
-            .one(db)
-            .await?;
+            .all(db)
+            .await?
+            .into_iter()
+            .partition(|cred| cred.holds_identity(client_provider, identity));
 
-        if let Some(cred) = cred {
-            // No account is created either: the unique index compares the same
-            // way as the lookup, so its credential could not be stored.
-            if !cred.holds_identity(client_provider, identity) {
-                warn!(
-                    credential = %cred.id,
-                    provider = %client_provider,
-                    "SSO sign-in refused: the credential found has a subject that differs from the sign-in's in letter case"
-                );
-                return Ok(None);
-            }
-            if let SsoIdentity::Email { subject, .. } = identity {
-                record_sso_subject(db, &cred, client_provider, subject).await?;
-            }
+        // No account is created either: the unique index compares the same
+        // way as the lookup, so its credential could not be stored.
+        if let (SsoIdentity::Subject { .. }, true, Some(other)) =
+            (identity, found.is_empty(), others.first())
+        {
+            warn!(
+                credential = %other.id,
+                provider = %client_provider,
+                "SSO sign-in refused: the credential found has a subject that differs from the sign-in's in letter case"
+            );
+            return Ok(None);
+        }
+
+        // None is chosen, not even one spelled exactly so, and no account is
+        // created: the identity stands for an account already, only not for one.
+        let users: HashSet<UserId> = found.iter().map(|cred| cred.user_id).collect();
+        if users.len() > 1 {
+            let users: Vec<_> = users.iter().map(ToString::to_string).collect();
+            warn!(
+                provider = %client_provider,
+                login = %identity.matched_value(),
+                ?users,
+                "SSO sign-in refused: its e-mail fits the SSO credentials of several users. Remove it from all but one of them, or set `match_by: subject`"
+            );
+            return Ok(None);
+        }
+
+        if !found.is_empty() {
+            let cred = found.swap_remove(0);
             let user = cred.find_related(entities::User::Entity).one(db).await?;
 
             if let Some(user) = user {
@@ -792,12 +802,41 @@ impl ConfigProvider for DatabaseConfigProvider {
                 error!("The OIDC server did not provide a preferred_username claim for this user");
                 return Ok(None);
             };
+            // Somebody known by another e-mail does not get a second account
+            if let SsoIdentity::Email { email, subject } = identity {
+                let by_subject = SsoIdentity::Subject {
+                    subject: subject.clone(),
+                    email: None,
+                };
+                let holder = entities::SsoCredential::Entity::find()
+                    .filter(entities::SsoCredential::Entity::candidates(
+                        client_provider,
+                        &by_subject,
+                    ))
+                    .all(db)
+                    .await?
+                    .into_iter()
+                    .find(|cred| cred.holds_identity(client_provider, &by_subject));
+                if let Some(holder) = holder {
+                    warn!(
+                        credential = %holder.id,
+                        user = %holder.user_id,
+                        provider = %client_provider,
+                        login = %email,
+                        "SSO sign-in refused, no account created: no credential has its e-mail, but this one has its subject. If the user's e-mail has changed at the provider, change it in the credential, or set `match_by: subject`"
+                    );
+                    return Ok(None);
+                }
+            }
             return self
                 .maybe_autocreate_sso_user(
                     db,
                     UserSsoCredential {
                         email: identity.email().map(str::to_owned),
                         provider: Some(client_provider.clone()),
+                        // Stored at once, by e-mail too: the account is made
+                        // for this subject, and of two sign-ins at the same
+                        // time the unique index lets only one create it
                         subject: Some(identity.subject().to_owned()),
                     },
                     preferred_username,
@@ -807,6 +846,66 @@ impl ConfigProvider for DatabaseConfigProvider {
         }
 
         Ok(None)
+    }
+
+    async fn record_sso_subject(
+        &self,
+        user_id: UserId,
+        login: &AuthCredential,
+    ) -> Result<(), WarpgateError> {
+        use entities::SsoCredential::{Column, Entity};
+
+        let AuthCredential::Sso { provider, identity } = login else {
+            return Ok(());
+        };
+        let SsoIdentity::Email { subject, .. } = identity else {
+            return Ok(());
+        };
+        // A `sub` is unique per issuer only
+        let own: Vec<_> = self
+            .match_sso(user_id, provider, identity)
+            .await?
+            .filter(|cred| cred.provider.as_deref() == Some(provider))
+            .collect();
+        // The one that has it already, else one with room for it
+        let Some(cred) = own
+            .iter()
+            .find(|cred| cred.subject.as_ref() == Some(subject))
+            .or_else(|| own.iter().find(|cred| cred.subject.is_none()))
+            .or(own.first())
+        else {
+            return Ok(());
+        };
+        match &cred.subject {
+            Some(stored) if stored == subject => Ok(()),
+            Some(stored) => {
+                warn!(
+                    credential = %cred.id,
+                    "SSO login by e-mail has subject {subject}, but the credential has {stored}"
+                );
+                Ok(())
+            }
+            None => match Entity::update_many()
+                .col_expr(Column::Subject, Expr::value(subject))
+                .filter(Column::Id.eq(cred.id))
+                .filter(Column::Subject.is_null())
+                // Not if it was edited since it was read
+                .filter(Column::Provider.eq(provider))
+                .filter(Column::Email.eq(cred.email.as_deref()))
+                .exec(&self.db)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) if crate::db::is_unique_violation(&e) => {
+                    warn!(
+                        credential = %cred.id,
+                        "Not recording SSO subject {subject}: another credential at {provider} has it"
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            },
+        }
     }
 
     async fn validate_credential(
@@ -872,16 +971,10 @@ impl ConfigProvider for DatabaseConfigProvider {
             AuthCredential::Sso {
                 provider: client_provider,
                 identity,
-            } => user_model
-                .find_related(entities::SsoCredential::Entity)
-                .filter(entities::SsoCredential::Entity::matching(
-                    client_provider,
-                    identity,
-                ))
-                .order_by_asc(entities::SsoCredential::Column::Id)
-                .one(db)
+            } => self
+                .match_sso(user_id, client_provider, identity)
                 .await?
-                .filter(|c| c.holds_identity(client_provider, identity))
+                .next()
                 .map(|c| {
                     StoredCredential::new(
                         StoredCredentialKind::Sso,
@@ -1159,7 +1252,10 @@ impl ConfigProvider for DatabaseConfigProvider {
 mod tests {
     use sea_orm::ActiveValue::Set;
     use sea_orm::{ActiveModelTrait, Database};
-    use warpgate_common::auth::{CredentialPolicyResponse, StoredCredentials};
+    use tokio::sync::Mutex;
+    use warpgate_common::auth::{
+        AuthResult, AuthState, CredentialPolicyResponse, StoredCredentials,
+    };
     use warpgate_common::helpers::hash::hash_password;
     use warpgate_common::{LoginRefusal, RoleId, UserSessionId};
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
@@ -1766,28 +1862,276 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sso_email_login_records_the_subject() {
+    async fn an_accepted_sso_email_login_records_the_subject() {
         let db = sso_db().await;
-        user_with_sso(&db, "alice", Some("keycloak"), "alice@example", None)
+        let alice = user_with_sso(&db, "alice", Some("keycloak"), "alice@example", None)
             .await
             .unwrap();
-        user_with_sso(&db, "bob", None, "bob@example", None)
+        let bob = user_with_sso(&db, "bob", None, "bob@example", None)
             .await
             .unwrap();
+        let alice_login = by_email("keycloak", "Alice@example", "sub-alice");
+        let bob_login = by_email("keycloak", "bob@example", "sub-bob");
 
+        // Finding the account is not yet an accepted sign-in
         assert_lookups(
             &db,
             &[
-                (
-                    by_email("keycloak", "alice@example", "sub-alice"),
-                    Some("alice"),
-                ),
+                (alice_login.clone(), Some("alice")),
+                (by_subject("keycloak", "sub-alice"), None),
+                (bob_login.clone(), Some("bob")),
+            ],
+        )
+        .await;
+
+        let provider = DatabaseConfigProvider::without_policy(&db);
+        for (user_id, login) in [(alice.user_id, &alice_login), (bob.user_id, &bob_login)] {
+            provider.record_sso_subject(user_id, login).await.unwrap();
+        }
+        assert_lookups(
+            &db,
+            &[
                 (by_subject("keycloak", "sub-alice"), Some("alice")),
-                (by_email("keycloak", "bob@example", "sub-bob"), Some("bob")),
+                // Bob's credential names no provider
                 (by_subject("keycloak", "sub-bob"), None),
             ],
         )
         .await;
+    }
+
+    /// Whichever of the two rows the database returns first, and also for the
+    /// one spelled exactly so.
+    #[tokio::test]
+    async fn an_sso_email_of_two_users_signs_in_neither_and_creates_no_account() {
+        for (first, second) in [
+            ("alice@example.com", "alice@example.com"),
+            ("alice@example.com", "Alice@Example.com"),
+        ] {
+            let db = sso_db().await;
+            user_with_sso(&db, "alice", Some("idp"), first, None)
+                .await
+                .unwrap();
+            user_with_sso(&db, "other", None, second, None)
+                .await
+                .unwrap();
+            for sent in [first, second] {
+                let user = DatabaseConfigProvider::without_policy(&db)
+                    .user_for_sso_credential(
+                        &by_email("idp", sent, "sub-new"),
+                        Some("newcomer".into()),
+                        sso_provider(true),
+                    )
+                    .await
+                    .unwrap();
+                assert!(user.is_none(), "{sent:?} of {first:?} and {second:?}");
+            }
+            let users = entities::User::Entity::find().all(&db).await.unwrap();
+            assert!(users.iter().all(|user| user.username != "newcomer"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_sso_email_is_matched_in_any_ascii_case_and_never_by_a_look_alike() {
+        let db = sso_db().await;
+        user_with_sso(&db, "alice", Some("keycloak"), "Alice@example", None)
+            .await
+            .unwrap();
+        assert_lookups(
+            &db,
+            &[
+                (by_email("keycloak", "alice@Example", "1"), Some("alice")),
+                (by_email("keycloak", "alicé@example", "1"), None),
+                (by_email("other", "alice@example", "1"), None),
+            ],
+        )
+        .await;
+    }
+
+    /// The rows hold what `LOWER()` of other databases and locales makes of the
+    /// address signed in with; SQLite's leaves non-ASCII letters alone.
+    #[tokio::test]
+    async fn sso_email_candidates_are_few_and_never_too_few() {
+        let db = sso_db().await;
+        for n in 0..5 {
+            user_with_sso(&db, &format!("u{n}"), None, &format!("u{n}@example"), None)
+                .await
+                .unwrap();
+        }
+        for (n, (sent, lowered)) in [
+            ("ALICE@example", "alice@example"),
+            ("ALICE@example", "al\u{131}ce@example"),
+            ("\u{c9}mile@example", "\u{e9}mile@example"),
+            ("\u{c9}mile@example", "\u{c9}mile@example"),
+            ("\u{130}pek@example", "i\u{307}pek@example"),
+            ("J\u{301}@example", "j\u{307}\u{301}@example"),
+            ("50%@example", "50%@example"),
+            ("a_b@example", "a_b@example"),
+            ("a!b\\c@example", "a!b\\c@example"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = user_with_sso(&db, &format!("tricky{n}"), Some("idp"), lowered, None)
+                .await
+                .unwrap();
+            let AuthCredential::Sso { identity, .. } = by_email("idp", sent, "1") else {
+                unreachable!()
+            };
+            let found = entities::SsoCredential::Entity::find()
+                .filter(entities::SsoCredential::Entity::candidates(
+                    "idp", &identity,
+                ))
+                .all(&db)
+                .await
+                .unwrap();
+            assert_eq!(found, [row.clone()], "{sent:?} and {lowered:?}");
+            row.delete(&db).await.unwrap();
+        }
+        // `%` and `_` of an address stand for themselves
+        for (sent, other) in [
+            ("50%@example", "501@example"),
+            ("a_b@example", "axb@example"),
+        ] {
+            user_with_sso(&db, other, None, other, None).await.unwrap();
+            let AuthCredential::Sso { identity, .. } = by_email("idp", sent, "1") else {
+                unreachable!()
+            };
+            let found = entities::SsoCredential::Entity::find()
+                .filter(entities::SsoCredential::Entity::candidates(
+                    "idp", &identity,
+                ))
+                .all(&db)
+                .await
+                .unwrap();
+            assert_eq!(found, [], "{sent:?} and {other:?}");
+        }
+    }
+
+    /// The credential without a provider has the lower id, and so has the one
+    /// whose subject is another.
+    #[tokio::test]
+    async fn an_sso_subject_goes_to_the_credential_with_room_for_it() {
+        for first in [(None, None), (Some("idp"), Some("sub-old"))] {
+            let db = sso_db().await;
+            let id = user_named(&db, "alice").await;
+            for (n, (provider, subject)) in [first, (Some("idp"), None)].into_iter().enumerate() {
+                entities::SsoCredential::ActiveModel {
+                    id: Set(Uuid::from_u128(n as u128 + 1)),
+                    user_id: Set(id),
+                    provider: Set(provider.map(str::to_owned)),
+                    email: Set(Some("alice@example".into())),
+                    subject: Set(subject.map(str::to_owned)),
+                }
+                .insert(&db)
+                .await
+                .unwrap();
+            }
+            DatabaseConfigProvider::without_policy(&db)
+                .record_sso_subject(id, &by_email("idp", "alice@example", "sub-alice"))
+                .await
+                .unwrap();
+            let subjects: Vec<_> = entities::SsoCredential::Entity::find()
+                .order_by_asc(entities::SsoCredential::Column::Id)
+                .all(&db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|cred| cred.subject)
+                .collect();
+            assert_eq!(
+                subjects,
+                [first.1.map(str::to_owned), Some("sub-alice".into())],
+                "{first:?}"
+            );
+        }
+    }
+
+    async fn usernames(db: &DatabaseConnection) -> Vec<String> {
+        entities::User::Entity::find()
+            .order_by_asc(entities::User::Column::Username)
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|user| user.username)
+            .collect()
+    }
+
+    /// Her e-mail has changed at the provider, and perhaps her user name.
+    #[tokio::test]
+    async fn sso_creates_no_second_account_for_a_known_subject() {
+        let db = sso_db().await;
+        user_with_sso(&db, "alice", Some("idp"), "alice@example", Some("sub"))
+            .await
+            .unwrap();
+        let provider = DatabaseConfigProvider::without_policy(&db);
+        let sign_in = |subject: &'static str, username: &'static str| {
+            let provider = &provider;
+            async move {
+                provider
+                    .user_for_sso_credential(
+                        &by_email("idp", "smith@example", subject),
+                        Some(username.into()),
+                        sso_provider(true),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        // Refused before the name is looked at, which she may have kept
+        for username in ["smith", "alice"] {
+            assert!(sign_in("sub", username).await.is_none(), "{username}");
+            assert_eq!(usernames(&db).await, ["alice"]);
+        }
+
+        // Another subject, if only in letter case, is somebody else
+        assert_eq!(sign_in("Sub", "smith").await.unwrap().username, "smith");
+    }
+
+    /// Two sign-ins of one new person at the same time, both past the look for
+    /// the subject.
+    #[tokio::test]
+    async fn sso_creates_one_account_for_one_subject() {
+        let db = sso_db().await;
+        entities::Role::ActiveModel {
+            id: Set(RoleId(Uuid::new_v4())),
+            name: Set("everybody".into()),
+            description: Set(String::new()),
+            is_default: Set(true),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let first = DatabaseConfigProvider::without_policy(&db)
+            .user_for_sso_credential(
+                &by_email("idp", "alice@example", "sub"),
+                Some("alice".into()),
+                sso_provider(true),
+            )
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        let second = DatabaseConfigProvider::without_policy(&db)
+            .maybe_autocreate_sso_user(
+                &db,
+                UserSsoCredential {
+                    provider: Some("idp".into()),
+                    email: Some("smith@example".into()),
+                    subject: Some("sub".into()),
+                },
+                "smith".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(second.is_none());
+        assert_eq!(usernames(&db).await, ["alice"]);
+        let grants = entities::UserRoleAssignment::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(grants.len(), 1);
     }
 
     #[tokio::test]
@@ -2203,6 +2547,64 @@ mod tests {
             ),
             "{outcome:?}"
         );
+    }
+
+    /// A database that can be read but takes no failed attempt: whoever tries
+    /// passwords gets no second one on the same sign-in, and a name nobody has
+    /// is answered as one somebody has.
+    #[tokio::test]
+    async fn a_failed_attempt_that_cannot_be_counted_ends_the_sign_in() {
+        let db = sso_db().await;
+        user_with_password(&db, "alice", "right").await;
+        let services = test_services(&db).await;
+        let start = async |username: &str| {
+            services
+                .create_auth_state(
+                    &UserSessionId(Uuid::new_v4()),
+                    username,
+                    Protocol::Ssh,
+                    "",
+                    &[CredentialKind::Password],
+                    Some("192.0.2.1".parse().unwrap()),
+                    Some("password"),
+                )
+                .await
+        };
+        let submit = async |state: &Arc<Mutex<AuthState>>, value: &str| {
+            crate::auth::submit_credential(
+                &mut *state.lock().await,
+                password(value),
+                services.config_provider.as_ref(),
+                &services.login_protection,
+            )
+            .await
+        };
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_count BEFORE INSERT ON failed_login_attempts \
+             BEGIN SELECT RAISE(ABORT, 'not counted'); END",
+        )
+        .await
+        .unwrap();
+
+        let state = start("alice").await.unwrap();
+        let refused = submit(&state, "wrong").await;
+        assert!(
+            matches!(refused, Err(WarpgateError::DatabaseError(_))),
+            "{refused:?}"
+        );
+        assert!(matches!(state.lock().await.verify(), AuthResult::Rejected));
+        let _ = submit(&state, "right").await;
+        assert!(matches!(state.lock().await.verify(), AuthResult::Rejected));
+
+        let unknown = start("nobody").await.map(|_| ());
+        assert!(
+            matches!(unknown, Err(WarpgateError::DatabaseError(_))),
+            "{unknown:?}"
+        );
+
+        // Nothing has to be counted for a right password.
+        let state = start("alice").await.unwrap();
+        assert!(submit(&state, "right").await.unwrap().is_valid());
     }
 
     async fn bound_target(db: &DatabaseConnection, name: &str, external_host: &str) {

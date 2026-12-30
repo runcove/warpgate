@@ -65,7 +65,7 @@ The set is exactly these four. A new code is a new contract.
 |--------------------|-------------------------------------------------------------------------|
 | `ip_blocked`       | Login protection rejected the credential because the client IP is blocked. |
 | `sso_failed`       | Any other SSO validation failure: bad or missing state or code, unverified e-mail, a rejected credential. A locked account is reported as `sso_failed`, so an unproven caller learns nothing about lock status. |
-| `no_matching_user` | SSO succeeded but no Warpgate user matches the identity.                |
+| `no_matching_user` | SSO succeeded but no Warpgate user matches the identity, its e-mail matches several, or its subject belongs to a user with another e-mail (see "Which user an SSO sign-in is"). |
 | `access_denied`    | The user exists but is not allowed in (for example the user's allowed IP range excludes the client). |
 
 Warpgate logs the real underlying reason server-side.
@@ -363,6 +363,13 @@ be read. One error in the log names the unreadable secrets. To get out of it,
 restart with the key the secrets were stored with; what is missing is then
 created. If they were stored with several keys, set the current one and list the
 others, separated by commas, in `WARPGATE_ENCRYPTION_KEY_OLD`.
+
+**Before you remove the old key after a change,** restart Warpgate once more with
+both keys set. Each start stores again, with the current key, whatever is still
+stored with an old one, and logs `(Re)encrypted … credential(s) with the latest
+key` if there was any. Remove the old key from `WARPGATE_ENCRYPTION_KEY_OLD` once a
+start has logged neither that line nor `Delaying credential encryption` nor a
+secret it could not decrypt.
 
 If the encryption key of an SSH client key is lost for good, an administrator
 deletes or replaces that client key. Those an administrator has added count as
@@ -1017,15 +1024,22 @@ takes less than one piece in 60 seconds is disconnected.
   Common SSH clients and servers take 16 KiB or more.
 - **Terminals:** the commands typed in a terminal are read from a copy of its
   screen, and a terminal that is recorded has a second copy, for its recording.
-  Each counts for the user at its size: about 0.12 MiB for 80 columns by 24 rows,
-  1.1 MiB for 250 by 70, 16 MiB for the largest, and up to twice that once a
-  program inserts characters into its lines. A copy has at most 1,024 columns and
-  256 rows, and a recording shows no more of a larger terminal.
+  This holds for SSH clients and for SSH in the browser. A recorded Kubernetes
+  exec or attach that asks for a terminal has the copy for its recording only;
+  one without a terminal has none. Each copy counts for the
+  user at its size. By calculation that is about 0.12 MiB for 80 columns by 24
+  rows, 1.1 MiB for 250 by 70, 16 MiB for the largest, and up to twice that once
+  a program inserts characters into its lines. A terminal that gets wider takes
+  at least twice the columns it had. One in Kubernetes starts at 80 columns, so
+  with 81 to 159 it counts as one of 160. A copy has at most 1,024 columns
+  and 256 rows, and a recording shows no more of a larger terminal.
 - **How a program ended:** one exit status or signal and one end of output are
   passed on per channel. A signal's name is cut to 64 bytes, its message to 256
   and its language tag to 32.
 - **Per user:** 256 MiB for all of a user's SSH connections together, input and
-  output. **The limit counts per gateway node**: a user connected to two nodes
+  output, and for the copies of the screens of the user's terminals in the
+  browser and in Kubernetes. Those terminals therefore use up room for the user's
+  SSH connections, and the other way round. **The limit counts per gateway node**: a user connected to two nodes
   has it on each. Connections made with a ticket count for the user the ticket
   was issued for, and those with one ticket may take at most a quarter of what
   that user may have.
@@ -1052,6 +1066,9 @@ What a user at the limit sees:
   recording goes on and holds everything, but without snapshots of the screen from
   then on, so jumping to a point in it takes longer. Warpgate logs one warning for
   that recording, `The recording of this terminal goes on without snapshots`.
+- A terminal in the browser or in Kubernetes is never refused for this limit. It
+  loses its copies of the screen as above, with the same warnings: one for the
+  commands, which Kubernetes does not have, and one for the recording.
 - The same two things happen, with the same warnings, to a terminal whose output
   takes too much work to follow, or on which the terminal emulator fails. That is
   not a matter of the user's limit. The session and its recording go on.
@@ -1066,6 +1083,11 @@ channel each on one node, and fewer with terminals or while large transfers run.
 A connection that sends a request of more than 32 KiB (a very long command, say)
 sets aside four times what it is longer, for as long as it lasts.
 
+With nothing else open, there is room for both copies of the screen of 7 recorded
+terminals of the largest size in the browser, or for the one copy of 15 in
+Kubernetes; with one ticket, of 1 or 3. These numbers, too, are calculated from
+the sizes above.
+
 Not counted:
 
 - A session recording that waits for a slow disk: up to 16 MiB for each recorded
@@ -1077,10 +1099,12 @@ Not counted:
   the last 1,024 pieces of it and 16 MiB, once for all who watch it. A single
   piece larger than that is kept alone. Who falls further behind is sent the rest
   from the recording's file.
-- SSH sessions in the browser. They have the limits per channel and connection
-  only, and each keeps its last 2,048 pieces of output for a page that
-  reconnects, up to about 64 MiB. A user can have 100 of them. The copies of a
-  terminal's screen are of the same sizes as above, up to 32 MiB each.
+- SSH sessions in the browser, except for the copies of their terminals' screens.
+  They have the limits per channel and connection only, and each keeps its last
+  2,048 pieces of output for a page that reconnects, up to about 64 MiB by
+  calculation. A user can have 100 of them.
+- Kubernetes requests and streams, except for the copies of the screens of
+  recorded terminals.
 
 ### Desktops (RDP and VNC)
 
@@ -1358,7 +1382,9 @@ when the role is removed.
   the role that grants the target can no longer use such a ticket: it is
   refused, and a session it holds ends. Every other self-service ticket
   becomes `admin_approved`, and an ordinary ticket becomes `admin_issued`;
-  both work as before.
+  both work as before. Neither needs a role, except on a Kubernetes target that
+  is sent the user's name (see "A ticket on a Kubernetes target that is sent the
+  user's name").
 - **New tickets:** an auto-approved request issues a `role_access` ticket; an
   admin's approval issues an `admin_approved` one. Approval with the admin
   token still issues `admin_approved`, so only tickets that exist at upgrade
@@ -1371,6 +1397,39 @@ when the role is removed.
   admin token whenever it was approved (before the rollback too), comes back
   as `role_access`.
 
+## Answering and activating ticket requests
+
+A ticket request that waits for an administrator is answered with
+`POST /ticket-requests/{id}/approve` or `/deny` in the admin API
+(`/@warpgate/admin/api`), with the permission to manage ticket requests. The user
+then activates an approved one with `POST /@warpgate/api/ticket-requests/{id}/activate`.
+
+- **Own requests.** An administrator cannot approve a waiting request of their
+  own account, unless they also have the permission to edit targets. It is the
+  same rule as for the approval of a session. One's own request that was answered
+  already gets a 409 like any other. Anybody who manages ticket requests can
+  deny their own. The admin token belongs to no account, so it approves every
+  request.
+- **The first answer stands.** A request that was approved or denied keeps that
+  answer, also when two administrators answer at the same moment. The second is
+  told what the first answer was.
+- **Switching requests off counts for existing ones.** While self-service tickets
+  are off (`ticket_self_service_enabled`), or requests are off for the target
+  (`ticket_requests_disabled`), no request is approved and no approved request is
+  activated. Denying still works. A request that was waiting or approved can be
+  used again once requests are back on. Tickets already issued are not touched:
+  delete them to end them.
+
+| Status | When |
+|---|---|
+| 403 | approving one's own waiting request without the permission to edit targets: `you cannot approve your own request: it takes another administrator, or the permission to edit targets` |
+| 403 | approving or activating while requests are off: `Self-service tickets are not enabled` or `Ticket requests are not allowed for this target` |
+| 404 | approving or denying an unknown request; activating one that is not the user's own or not approved |
+| 409 | approving or denying an answered request: `This request was already approved` or `This request was already denied`; activating a second time |
+
+An answered request got a 404 before when it was approved or denied again. The
+403 for one's own session named the permission `TargetsEdit` before.
+
 ## Approving an SSH login needs a recent sign-in
 
 With `step_up_interval.ssh` set, an approval in the browser counts for a stale
@@ -1382,6 +1441,25 @@ anything. This asks for every SSH request, also one whose key is still fresh.
 
 A session that signed in with a password can approve, but its approval never
 counts for a stale key. SSH then says so and ends the login.
+
+The time of the last SSO sign-in belongs to the key itself. If a user's stored
+key is replaced by another while a sign-in with the old one is under way, the new
+key does not get that time: it needs an SSO sign-in of its own. While
+`step_up_interval.ssh` is set, an open connection made with the old key is closed
+at the next check, within about 10 seconds.
+
+## A failed sign-in that cannot be counted
+
+While login protection is on, each wrong password, one-time code and SSO answer is
+counted in the database. When one cannot be written there, that sign-in ends, and no second
+credential is tried on it:
+
+- In the browser the answer is HTTP 500 (internal error) instead of "wrong
+  password". It is the same for a username nobody has.
+- SSH answers as it does for a wrong password. The one-time code screen of a
+  remote desktop (RDP and VNC) closes.
+- The log has a warning, `Could not record a failed login`, with the username and
+  the address.
 
 ## A step-up ends older target-host sessions
 
@@ -2002,6 +2080,31 @@ order:
 - The values of `env` can be secrets: session records and the GitOps plan and
   audit keep the names and blank the values.
 
+## A ticket on a Kubernetes target that is sent the user's name
+
+A Kubernetes target whose `impersonation` is `warpgate_username` is sent the
+Warpgate user's name in `Impersonate-User`, so the cluster lets the request do
+what that user may do there. Whoever holds a ticket need not be the user it was
+issued for. So on such a target a ticket works only while the user it was issued
+for may use the target by a role of their own.
+
+- Without such a role a request is answered with HTTP 403 and a message that
+  says why. It is never sent on without the name. Warpgate logs one warning for
+  it, with the ticket's id, the user's name and the target.
+- The role is checked on every request, so one that is withdrawn or expires
+  counts from the next request on, in a session that is open already too. The
+  session the ticket opened is closed, with the streams in it (`exec`, `attach`,
+  a watch): at once when the role is withdrawn, within about 5 seconds when it
+  expires. That holds for every ticket on such a target, whoever issued it.
+- A request that waits for an administrator's approval, or for that of the session
+  it joins, is checked again once that is given. If the role was withdrawn
+  meanwhile, it is answered with HTTP 403 and not sent on. The ticket's use for
+  that session is spent, and the session is closed within about 5 seconds. A later
+  request needs the role again and then opens a new session, which spends another
+  use.
+- Any other refused request spends no use of the ticket and opens no session.
+- With `impersonation` off or `allow_all` a ticket needs no role, as before.
+
 ## Limited accounts: whose sessions they see and close
 
 An account listed in `http.access_role_name_prefixes` shares the gateway with
@@ -2131,6 +2234,105 @@ is then not limited by `http.access_role_name_prefixes`, and it applies to a
 user who takes the old name later. Whoever renames a user listed in one of them
 must change the entry together with the rename.
 
+## Which user an SSO sign-in is: `match_by`
+
+Each entry of `sso_providers` in the config file has a `match_by`, which says
+which claim of the provider is compared with the users' SSO credentials:
+
+- `email` (the default) compares the `email` claim with the credential's
+  e-mail. It considers the credentials that name this provider and those that
+  name none. The claim must be there, and a provider that reports the e-mail as
+  unverified is refused.
+- `subject` compares the `sub` claim, exactly, with the credential's subject.
+  It considers only credentials that name this provider. The `email` claim is
+  not needed.
+
+The same holds in the browser and for a Kubernetes sign-in with an OIDC token.
+The provider's name in a credential is compared exactly with its `name` in the
+config file, letter case included.
+
+An e-mail is compared without regard to the case of the letters A to Z, and
+otherwise exactly: `Alice@example.com` is `alice@example.com`, but `é` is not
+`e`, and `É` is not `é`. The answer is the same on SQLite, PostgreSQL and MySQL.
+
+**Before upgrading, on every database:** until now, an e-mail that several users
+have signed in one of them. After the upgrade it signs in nobody. So look for
+e-mails that more than one user has, without regard to the case of A to Z and
+including the credentials that name no provider, and leave each with one user.
+This query changes nothing and lists the pairs, on PostgreSQL, MySQL and SQLite:
+
+```sql
+SELECT a.email, a.provider, ua.username, b.email, b.provider, ub.username
+FROM credentials_sso a
+JOIN credentials_sso b
+  ON LOWER(REPLACE(a.email, 'I', 'i')) = LOWER(REPLACE(b.email, 'I', 'i'))
+  AND a.user_id < b.user_id
+  AND (a.provider = b.provider OR a.provider IS NULL OR b.provider IS NULL)
+JOIN users ua ON ua.id = a.user_id
+JOIN users ub ON ub.id = b.user_id;
+```
+
+It may also list e-mails that differ in more than the case of A to Z, such as
+`É` and `é`, or on MySQL `é` and `e`. Those are different e-mails after the
+upgrade. Two users with the same e-mail at two different providers are not
+listed, and both can sign in.
+
+**On MySQL, also:** an e-mail that matched only because of the database's
+collation (`é` for `e`, a trailing space), or a provider's name in another letter
+case, no longer matches after the upgrade. With `auto_create_users`, such a
+sign-in creates a second account if the credential has no stored subject and the
+user name is free. So correct such credentials before the upgrade.
+
+An e-mail that matches credentials of more than one user signs in none of them,
+not even the one whose credential is spelled exactly the same, and
+`auto_create_users` creates no account for it. The browser gets
+`no_matching_user`, and a warning in the log gives the provider, the e-mail and
+the ids of the users. A Kubernetes client gets a 401, and the attempt counts as
+a failed sign-in for its IP address, so repeated ones can block that address.
+Several matching credentials of one user are no problem.
+The way out is to remove the e-mail from all but one of the users, in the admin
+UI, or to match by subject.
+
+With `email` and `auto_create_users`, an e-mail that no credential has creates no
+account if a credential that names the provider already has the sign-in's
+subject: the user's e-mail has changed at the provider. The answer is the same
+as for an e-mail of several users, and the warning in the log names the
+credential. Change its e-mail to the new one.
+
+### Moving to `match_by: subject`
+
+`subject` is the better choice: a provider keeps a user's `sub` when the e-mail
+changes, and does not give it to somebody else. With `email`, Warpgate collects
+the subjects for the move:
+
+- Once a sign-in is accepted, its subject is stored in the credential it
+  matched. In the browser that is after every factor the user needs; for
+  Kubernetes it is after the lockout and address checks, and before a web
+  approval the target may ask for. A sign-in refused before that stores
+  nothing. An account that `auto_create_users` creates has its subject from the
+  start.
+- Only a credential that names the provider gets a subject; of several that
+  match, one that has none yet. One that already has another subject keeps it,
+  and a subject that another credential at the provider has is not stored again. Both are logged as a warning, and the
+  sign-in goes on.
+
+To move:
+
+1. See that every user has an SSO credential that names the provider. If a
+   credential names none, its user may sign in through several providers with
+   it: add one credential for each of them, with the e-mail used there, before
+   removing the one without a name. Naming one provider in it instead locks the
+   user out at the others.
+2. Let the users sign in once. The admin UI shows the subject (`sub`) of each
+   credential that has one.
+3. Set `match_by: subject` for the provider.
+
+A user whose credential has no subject by then cannot sign in to their account
+through the provider until an administrator enters it. The admin UI has the
+field for it once the provider matches by subject. With `auto_create_users`, a
+sign-in whose `preferred_username` nobody has yet creates a new account
+instead.
+
 ## A role or ticket that expires ends the sessions it allowed
 
 Every 5 seconds each node looks for two kinds of open sessions and closes them:
@@ -2138,7 +2340,10 @@ Every 5 seconds each node looks for two kinds of open sessions and closes them:
 - those opened with a ticket that has expired;
 - those on targets other than web targets whose user no longer holds a role for
   the target. For a web target every request is checked on its own. A session
-  opened with a ticket that does not depend on a role is not affected by roles.
+  opened with a ticket depends on a role when the ticket's origin is
+  `role_access`, or when the target is a Kubernetes target with
+  `impersonation: warpgate_username`, whatever the ticket's origin. Sessions of
+  other tickets are not affected by roles.
 
 What happens when that cannot be checked:
 

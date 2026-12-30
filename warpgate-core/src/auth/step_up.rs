@@ -183,58 +183,81 @@ pub fn step_up_window(
     Duration::try_from(deadline - now).map_or(StepUpWindow::Expired, StepUpWindow::Remaining)
 }
 
-/// Read the `last_sso_at` column for the given pubkey credential row.
+/// Read when `key` last had an SSO sign-in: the `last_sso_at` of its row, as
+/// long as the row still holds the key the client presented.
 ///
-/// Returns `Ok(None)` if the row exists but was never stamped, or if the row
-/// no longer exists (defensive - a missing row cannot be fresh).
+/// `Ok(None)` if the row was never stamped, is gone, or holds another key by
+/// now: none of these is fresh.
 pub async fn get_pubkey_last_sso_at(
     db: &DatabaseConnection,
-    pubkey_id: Uuid,
+    key: &AuthenticatedKey,
 ) -> Result<Option<OffsetDateTime>, WarpgateError> {
-    let Some(row) = entities::PublicKeyCredential::Entity::find_by_id(pubkey_id)
-        .one(db)
+    Ok(row_of_presented_key(db, key)
         .await?
-    else {
-        return Ok(None);
-    };
-    Ok(row.last_sso_at)
+        .and_then(|row| row.last_sso_at))
 }
 
-/// Stamp `last_sso_at` on the given pubkey credential row.
+/// Stamp `last_sso_at` on the row of `key`, as long as the row still holds the
+/// key the client presented.
 ///
-/// Idempotent and forward-only: a stamp replaces an earlier or missing one and
-/// never an equal or later one (an approval carries its web session's stamp,
-/// which can be older than the key's own).
-/// Uses a single atomic UPDATE ... WHERE id = ? - one round trip, safe
-/// against concurrent validate/stamp races. Returns the number of rows
-/// affected; if the row vanished between validate and stamp (user deleted
-/// the pubkey) the UPDATE affects zero rows. That's logged at debug and
-/// treated as a benign no-op so the auth flow doesn't fail hard on a race.
+/// Forward-only: a stamp replaces an earlier or missing one and never an equal
+/// or later one (an approval carries its web session's stamp, which can be
+/// older than the key's own). Returns the number of rows affected. A row that
+/// was deleted or given another key since the sign-in is left as it is, which
+/// is logged and is not an error: the new key has to do its own SSO sign-in.
 pub async fn update_pubkey_last_sso_at(
     db: &DatabaseConnection,
-    pubkey_id: Uuid,
+    key: &AuthenticatedKey,
     now: OffsetDateTime,
 ) -> Result<u64, WarpgateError> {
+    let rows_affected = match row_of_presented_key(db, key).await? {
+        Some(row) => stamp_unless_replaced(db, &row, now).await?,
+        None => 0,
+    };
+    if rows_affected == 0 {
+        tracing::debug!(
+            pubkey_id = %key.row_id,
+            "update_pubkey_last_sso_at: the row is gone, holds another key or is already as recent, no-op"
+        );
+    }
+    Ok(rows_affected)
+}
+
+/// The row of `key`, if it exists and holds the key the client presented.
+async fn row_of_presented_key(
+    db: &DatabaseConnection,
+    key: &AuthenticatedKey,
+) -> Result<Option<entities::PublicKeyCredential::Model>, WarpgateError> {
+    Ok(
+        entities::PublicKeyCredential::Entity::find_by_id(key.row_id)
+            .one(db)
+            .await?
+            .filter(|row| stored_key_fingerprint(row).as_deref() == Some(&key.fingerprint)),
+    )
+}
+
+/// Move the stamp of `row` forward to `now`. The key as read is part of the
+/// condition, so a key stored after `row` was read never gets the stamp.
+async fn stamp_unless_replaced(
+    db: &DatabaseConnection,
+    row: &entities::PublicKeyCredential::Model,
+    now: OffsetDateTime,
+) -> Result<u64, WarpgateError> {
+    use entities::PublicKeyCredential::Column;
     let result = entities::PublicKeyCredential::Entity::update_many()
         .set(entities::PublicKeyCredential::ActiveModel {
             last_sso_at: Set(Some(now)),
             ..Default::default()
         })
-        .filter(entities::PublicKeyCredential::Column::Id.eq(pubkey_id))
+        .filter(Column::Id.eq(row.id))
+        .filter(Column::OpensshPublicKey.eq(&row.openssh_public_key))
         .filter(
             sea_orm::Condition::any()
-                .add(entities::PublicKeyCredential::Column::LastSsoAt.is_null())
-                .add(entities::PublicKeyCredential::Column::LastSsoAt.lt(now)),
+                .add(Column::LastSsoAt.is_null())
+                .add(Column::LastSsoAt.lt(now)),
         )
         .exec(db)
         .await?;
-
-    if result.rows_affected == 0 {
-        tracing::debug!(
-            %pubkey_id,
-            "update_pubkey_last_sso_at: row vanished or already as recent, no-op"
-        );
-    }
     Ok(result.rows_affected)
 }
 
@@ -611,6 +634,14 @@ pub async fn warn_exempt_users_with_credentials(
     Ok(warned)
 }
 
+/// The OpenSSH SHA256 fingerprint of the key a row holds, `None` when the
+/// stored text is not a key.
+fn stored_key_fingerprint(row: &entities::PublicKeyCredential::Model) -> Option<String> {
+    PublicKey::from_openssh(&row.openssh_public_key)
+        .ok()
+        .map(|key| key.fingerprint(HashAlg::Sha256).to_string())
+}
+
 /// The OpenSSH SHA256 fingerprint of each given public key row of the user.
 ///
 /// `None` when there is no row to show a key for: no ids, a row that is gone
@@ -634,10 +665,10 @@ async fn matched_key_fingerprints(
         if row.user_id != user_id {
             return Ok(None);
         }
-        let Ok(key) = PublicKey::from_openssh(&row.openssh_public_key) else {
+        let Some(fingerprint) = stored_key_fingerprint(&row) else {
             return Ok(None);
         };
-        fingerprints.push(key.fingerprint(HashAlg::Sha256).to_string());
+        fingerprints.push(fingerprint);
     }
     Ok(Some(fingerprints))
 }
@@ -1041,7 +1072,7 @@ mod tests {
             date_added: Set(None),
             last_used: Set(None),
             last_sso_at: Set(None),
-            openssh_public_key: Set("ssh-ed25519 AAAA".into()),
+            openssh_public_key: Set(KEY_A.into()),
         }
         .insert(db)
         .await
@@ -1055,7 +1086,9 @@ mod tests {
         let db = setup_db().await;
         let pubkey_id = insert_user_and_pubkey(&db).await;
 
-        let got = get_pubkey_last_sso_at(&db, pubkey_id).await.unwrap();
+        let got = get_pubkey_last_sso_at(&db, &presented(pubkey_id, FP_A))
+            .await
+            .unwrap();
         assert_eq!(got, None);
     }
 
@@ -1064,7 +1097,9 @@ mod tests {
         let db = setup_db().await;
         let missing = Uuid::new_v4();
 
-        let got = get_pubkey_last_sso_at(&db, missing).await.unwrap();
+        let got = get_pubkey_last_sso_at(&db, &presented(missing, FP_A))
+            .await
+            .unwrap();
         assert_eq!(got, None);
     }
 
@@ -1074,12 +1109,14 @@ mod tests {
         let pubkey_id = insert_user_and_pubkey(&db).await;
 
         let now = OffsetDateTime::now_utc();
-        let rows_affected = update_pubkey_last_sso_at(&db, pubkey_id, now)
+        let rows_affected = update_pubkey_last_sso_at(&db, &presented(pubkey_id, FP_A), now)
             .await
             .unwrap();
         assert_eq!(rows_affected, 1, "expected exactly one row updated");
 
-        let got = get_pubkey_last_sso_at(&db, pubkey_id).await.unwrap();
+        let got = get_pubkey_last_sso_at(&db, &presented(pubkey_id, FP_A))
+            .await
+            .unwrap();
 
         // Sub-second precision can get truncated by SQLite; compare at
         // whole-second granularity.
@@ -1090,14 +1127,54 @@ mod tests {
     #[tokio::test]
     async fn unit_update_pubkey_last_sso_at_missing_row_returns_zero() {
         // Defensive: row may have been deleted between validate and stamp.
-        // The atomic UPDATE simply matches nothing - rows_affected == 0 and
-        // we don't error, so the auth flow doesn't fail hard on a race.
+        // Nothing is updated - rows_affected == 0 and we don't error, so the auth flow doesn't fail hard on a race.
         let db = setup_db().await;
         let missing = Uuid::new_v4();
         let now = OffsetDateTime::now_utc();
 
-        let rows_affected = update_pubkey_last_sso_at(&db, missing, now).await.unwrap();
+        let rows_affected = update_pubkey_last_sso_at(&db, &presented(missing, FP_A), now)
+            .await
+            .unwrap();
         assert_eq!(rows_affected, 0);
+    }
+
+    /// A key stored in the row after the client signed in neither gets the
+    /// stamp of that sign-in nor lends its own stamp to the earlier key.
+    #[tokio::test]
+    async fn a_key_replaced_during_the_sign_in_shares_no_stamp_with_the_old_one() {
+        let db = setup_db().await;
+        let row = insert_user_and_pubkey(&db).await;
+        let (old, new) = (presented(row, FP_A), presented(row, FP_B));
+        let now = OffsetDateTime::now_utc();
+
+        rewrite_key(&db, row, KEY_B).await;
+        assert_eq!(update_pubkey_last_sso_at(&db, &old, now).await.unwrap(), 0);
+        assert_eq!(get_pubkey_last_sso_at(&db, &new).await.unwrap(), None);
+
+        assert_eq!(update_pubkey_last_sso_at(&db, &new, now).await.unwrap(), 1);
+        assert_eq!(get_pubkey_last_sso_at(&db, &old).await.unwrap(), None);
+        assert!(get_pubkey_last_sso_at(&db, &new).await.unwrap().is_some());
+    }
+
+    /// The same when the key is replaced between the read of the row and the
+    /// write of the stamp.
+    #[tokio::test]
+    async fn a_key_replaced_just_before_the_stamp_is_written_does_not_get_it() {
+        let db = setup_db().await;
+        let row_id = insert_user_and_pubkey(&db).await;
+        let read = row_of_presented_key(&db, &presented(row_id, FP_A))
+            .await
+            .unwrap()
+            .expect("the row holds the key");
+
+        rewrite_key(&db, row_id, KEY_B).await;
+        let written = stamp_unless_replaced(&db, &read, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+
+        assert_eq!(written, 0);
+        let new = presented(row_id, FP_B);
+        assert_eq!(get_pubkey_last_sso_at(&db, &new).await.unwrap(), None);
     }
 
     // --- `step_up_interval.exempt_users` -----------------------------------

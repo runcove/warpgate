@@ -507,10 +507,9 @@ pub(crate) mod tests {
             assert_eq!(lines[0]["required"], required.to_string());
         }
 
-        /// Waits (bounded) until this session's recorded `data.ndjson` files contain
-        /// `needle`; false if they never do.
-        pub(crate) async fn recorded(&self, needle: &str) -> bool {
-            fn data_files(dir: &std::path::Path, out: &mut String) {
+        /// What each of this session's recorded `data.ndjson` files holds so far.
+        pub(crate) fn data(&self) -> Vec<String> {
+            fn data_files(dir: &std::path::Path, out: &mut Vec<String>) {
                 let Ok(entries) = std::fs::read_dir(dir) else {
                     return;
                 };
@@ -519,14 +518,20 @@ pub(crate) mod tests {
                     if path.is_dir() {
                         data_files(&path, out);
                     } else if path.file_name().is_some_and(|n| n == "data.ndjson") {
-                        out.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+                        out.push(std::fs::read_to_string(&path).unwrap_or_default());
                     }
                 }
             }
+            let mut data = Vec::new();
+            data_files(&self.root, &mut data);
+            data
+        }
+
+        /// Waits (bounded) until this session's recorded `data.ndjson` files contain
+        /// `needle`; false if they never do.
+        pub(crate) async fn recorded(&self, needle: &str) -> bool {
             for _ in 0..400 {
-                let mut data = String::new();
-                data_files(&self.root, &mut data);
-                if data.contains(needle) {
+                if self.data().iter().any(|data| data.contains(needle)) {
                     return true;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;

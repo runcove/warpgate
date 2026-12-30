@@ -1,32 +1,50 @@
 use poem_openapi::param::Path;
-use poem_openapi::payload::Json;
+use poem_openapi::payload::{Json, PlainText};
 use poem_openapi::{ApiResponse, Object, OpenApi};
 use sea_orm::EntityTrait;
 use uuid::Uuid;
 use warpgate_common::{AdminPermission, UserId, WarpgateError};
 use warpgate_common_http::AuthenticatedRequestContext;
-use warpgate_core::ticket_requests::{approve_ticket_request, deny_ticket_request};
+use warpgate_core::ticket_requests::{
+    ResolveTicketRequestError, approve_ticket_request, deny_ticket_request,
+};
 use warpgate_db_entities::TicketRequest;
+use warpgate_db_entities::TicketRequest::TicketRequestStatus;
 
 use super::AdminContext;
 use crate::api::common::require_target_owned;
 use crate::api::ticket_request_details::{
     TicketRequestDetails, batch_resolve_ticket_request_names,
 };
+use crate::approvals::require_may_approve_for;
 
-/// Holds a caller limited to the targets it created to the request's target.
-async fn require_request_target_owned(
+/// The request, if there is one. Holds a caller limited to the targets it
+/// created to the request's target.
+async fn find_request_on_owned_target(
     admin: &AdminContext,
     action: &str,
     request_id: Uuid,
-) -> Result<(), WarpgateError> {
+) -> Result<Option<TicketRequest::Model>, WarpgateError> {
     let Some(request) = TicketRequest::Entity::find_by_id(request_id)
         .one(&admin.services().db)
         .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    require_target_owned(admin, action, request.target_id).await
+    require_target_owned(admin, action, request.target_id).await?;
+    Ok(Some(request))
+}
+
+/// What the administrator who came second is told.
+fn already_resolved(status: &TicketRequestStatus) -> PlainText<String> {
+    PlainText(
+        match status {
+            TicketRequestStatus::Approved => "This request was already approved",
+            TicketRequestStatus::Denied => "This request was already denied",
+            TicketRequestStatus::Pending => "This request was already answered",
+        }
+        .into(),
+    )
 }
 
 const fn admin_user_id(ctx: &AuthenticatedRequestContext) -> Option<UserId> {
@@ -46,8 +64,15 @@ struct DenyTicketRequestBody {
 enum ApproveTicketRequestResponse {
     #[oai(status = 200)]
     Ok(Json<TicketRequestDetails>),
+    /// Ticket requests are switched off, for the target or altogether, or the
+    /// request is the administrator's own and they may not edit targets
+    #[oai(status = 403)]
+    SwitchedOff(PlainText<String>),
     #[oai(status = 404)]
     NotFound,
+    /// The request was approved or denied before
+    #[oai(status = 409)]
+    AlreadyResolved(PlainText<String>),
 }
 
 #[derive(ApiResponse)]
@@ -57,6 +82,9 @@ enum DenyTicketRequestResponse {
     Ok(Json<TicketRequestDetails>),
     #[oai(status = 404)]
     NotFound,
+    /// The request was approved or denied before
+    #[oai(status = 409)]
+    AlreadyResolved(PlainText<String>),
 }
 
 #[OpenApi]
@@ -72,11 +100,19 @@ impl Api {
         id: Path<Uuid>,
     ) -> Result<ApproveTicketRequestResponse, WarpgateError> {
         admin.require(AdminPermission::TicketRequestsManage)?;
-        require_request_target_owned(&admin, "approve ticket request", id.0).await?;
+        let Some(request) =
+            find_request_on_owned_target(&admin, "approve ticket request", id.0).await?
+        else {
+            return Ok(ApproveTicketRequestResponse::NotFound);
+        };
+        // An answered request is answered whoever asks.
+        if request.status == TicketRequestStatus::Pending {
+            require_may_approve_for(&admin, request.user_id).await?;
+        }
 
         let uid = admin_user_id(&admin);
-        match approve_ticket_request(&admin.services().db, id.0, uid).await? {
-            Some(request) => {
+        match approve_ticket_request(&admin.services().db, id.0, uid).await {
+            Ok(request) => {
                 match batch_resolve_ticket_request_names(&admin.services().db, vec![request])
                     .await?
                     .pop()
@@ -86,7 +122,14 @@ impl Api {
                     None => Ok(ApproveTicketRequestResponse::NotFound),
                 }
             }
-            None => Ok(ApproveTicketRequestResponse::NotFound),
+            Err(ResolveTicketRequestError::NotFound) => Ok(ApproveTicketRequestResponse::NotFound),
+            Err(ResolveTicketRequestError::AlreadyResolved(status)) => Ok(
+                ApproveTicketRequestResponse::AlreadyResolved(already_resolved(&status)),
+            ),
+            Err(ResolveTicketRequestError::SwitchedOff(off)) => Ok(
+                ApproveTicketRequestResponse::SwitchedOff(PlainText(off.to_string())),
+            ),
+            Err(ResolveTicketRequestError::Internal(e)) => Err(e),
         }
     }
 
@@ -102,11 +145,11 @@ impl Api {
         body: Json<DenyTicketRequestBody>,
     ) -> Result<DenyTicketRequestResponse, WarpgateError> {
         admin.require(AdminPermission::TicketRequestsManage)?;
-        require_request_target_owned(&admin, "deny ticket request", id.0).await?;
+        find_request_on_owned_target(&admin, "deny ticket request", id.0).await?;
 
         let uid = admin_user_id(&admin);
-        match deny_ticket_request(&admin.services().db, id.0, uid, body.reason.clone()).await? {
-            Some(request) => {
+        match deny_ticket_request(&admin.services().db, id.0, uid, body.reason.clone()).await {
+            Ok(request) => {
                 match batch_resolve_ticket_request_names(&admin.services().db, vec![request])
                     .await?
                     .pop()
@@ -116,7 +159,15 @@ impl Api {
                     None => Ok(DenyTicketRequestResponse::NotFound),
                 }
             }
-            None => Ok(DenyTicketRequestResponse::NotFound),
+            Err(ResolveTicketRequestError::NotFound) => Ok(DenyTicketRequestResponse::NotFound),
+            Err(ResolveTicketRequestError::AlreadyResolved(status)) => Ok(
+                DenyTicketRequestResponse::AlreadyResolved(already_resolved(&status)),
+            ),
+            // Denying does not ask for the settings.
+            Err(ResolveTicketRequestError::SwitchedOff(off)) => {
+                Err(WarpgateError::InvalidRequest(off.to_string()))
+            }
+            Err(ResolveTicketRequestError::Internal(e)) => Err(e),
         }
     }
 }
@@ -127,9 +178,10 @@ mod target_owner_tests {
     use sea_orm::{ActiveModelTrait, EntityTrait};
     use time::OffsetDateTime;
     use warpgate_common::TargetId;
-    use warpgate_common_http::RequestAuthorization;
-    use warpgate_db_entities::TicketRequest::TicketRequestStatus;
-    use warpgate_db_entities::{Target, TicketRequest};
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_db_entities::{
+        AdminRole, Parameters, Target, TicketRequest, UserAdminRoleAssignment,
+    };
 
     use super::*;
     use crate::api::test_support::{
@@ -225,5 +277,149 @@ mod target_owner_tests {
                 .is_ok()
         );
         assert_eq!(status(&db, unowned).await, TicketRequestStatus::Denied);
+    }
+
+    async fn self_service(db: &sea_orm::DatabaseConnection, enabled: bool) {
+        let mut parameters: Parameters::ActiveModel =
+            Parameters::Entity::get(db).await.unwrap().into();
+        parameters.ticket_self_service_enabled = Set(enabled);
+        parameters.update(db).await.unwrap();
+    }
+
+    /// An administrator approves their own request only with the permission to
+    /// edit targets, and may always deny it. The admin token has no requests
+    /// of its own.
+    #[tokio::test]
+    async fn an_own_request_is_approved_only_by_one_who_may_edit_targets() {
+        let db = setup_db().await;
+        self_service(&db, true).await;
+        let services = services(&db, &[]).await;
+        let alice = insert_user(&db, "alice").await;
+        let bob = insert_user(&db, "bob").await;
+        let role = AdminRole::Entity::find().one(&db).await.unwrap().unwrap();
+        UserAdminRoleAssignment::ActiveModel {
+            user_id: Set(alice.id),
+            admin_role_id: Set(role.id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let may_edit_targets = async |allowed| {
+            AdminRole::ActiveModel {
+                id: Set(role.id),
+                targets_edit: Set(allowed),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+        };
+        let target = insert_target(&db, "web").await.id;
+        let as_alice = async || {
+            admin_as(
+                &services,
+                RequestAuthorization::Session(SessionAuthorization::User {
+                    user_id: alice.id,
+                    username: "alice".into(),
+                }),
+            )
+            .await
+        };
+        let deny = || Json(DenyTicketRequestBody { reason: None });
+
+        may_edit_targets(false).await;
+        let own = request_on(&db, alice.id, target, None).await;
+        assert!(matches!(
+            Api.api_approve_ticket_request(as_alice().await, Path(own))
+                .await,
+            Err(WarpgateError::OwnRequestApproval)
+        ));
+        assert_eq!(status(&db, own).await, TicketRequestStatus::Pending);
+        let of_bob = request_on(&db, bob.id, target, None).await;
+        assert!(matches!(
+            Api.api_approve_ticket_request(as_alice().await, Path(of_bob))
+                .await,
+            Ok(ApproveTicketRequestResponse::Ok(_))
+        ));
+        assert!(matches!(
+            Api.api_deny_ticket_request(as_alice().await, Path(own), deny())
+                .await,
+            Ok(DenyTicketRequestResponse::Ok(_))
+        ));
+        assert!(matches!(
+            Api.api_approve_ticket_request(as_alice().await, Path(own))
+                .await,
+            Ok(ApproveTicketRequestResponse::AlreadyResolved(_))
+        ));
+
+        may_edit_targets(true).await;
+        let own = request_on(&db, alice.id, target, None).await;
+        assert!(matches!(
+            Api.api_approve_ticket_request(as_alice().await, Path(own))
+                .await,
+            Ok(ApproveTicketRequestResponse::Ok(_))
+        ));
+
+        let own = request_on(&db, alice.id, target, None).await;
+        let token = admin_as(&services, RequestAuthorization::AdminToken).await;
+        assert!(matches!(
+            Api.api_approve_ticket_request(token, Path(own)).await,
+            Ok(ApproveTicketRequestResponse::Ok(_))
+        ));
+    }
+
+    /// The answers tell an administrator why nothing was changed.
+    #[tokio::test]
+    async fn a_refused_answer_says_why() {
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let user = insert_user(&db, "requester").await.id;
+        let id = request_on(&db, user, insert_target(&db, "web").await.id, None).await;
+        let admin = async || admin_as(&services, RequestAuthorization::AdminToken).await;
+        let deny = || Json(DenyTicketRequestBody { reason: None });
+
+        self_service(&db, false).await;
+        match Api
+            .api_approve_ticket_request(admin().await, Path(id))
+            .await
+        {
+            Ok(ApproveTicketRequestResponse::SwitchedOff(PlainText(text))) => {
+                assert_eq!(text, "Self-service tickets are not enabled");
+            }
+            _ => panic!("approved although switched off"),
+        }
+        assert!(matches!(
+            Api.api_deny_ticket_request(admin().await, Path(id), deny())
+                .await,
+            Ok(DenyTicketRequestResponse::Ok(_))
+        ));
+        match Api
+            .api_approve_ticket_request(admin().await, Path(id))
+            .await
+        {
+            Ok(ApproveTicketRequestResponse::AlreadyResolved(PlainText(text))) => {
+                assert_eq!(text, "This request was already denied");
+            }
+            _ => panic!("approved although denied"),
+        }
+        match Api
+            .api_deny_ticket_request(admin().await, Path(id), deny())
+            .await
+        {
+            Ok(DenyTicketRequestResponse::AlreadyResolved(PlainText(text))) => {
+                assert_eq!(text, "This request was already denied");
+            }
+            _ => panic!("denied twice"),
+        }
+        assert!(matches!(
+            Api.api_approve_ticket_request(admin().await, Path(Uuid::new_v4()))
+                .await,
+            Ok(ApproveTicketRequestResponse::NotFound)
+        ));
+        assert!(matches!(
+            Api.api_deny_ticket_request(admin().await, Path(Uuid::new_v4()), deny())
+                .await,
+            Ok(DenyTicketRequestResponse::NotFound)
+        ));
     }
 }
