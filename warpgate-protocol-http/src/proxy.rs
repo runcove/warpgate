@@ -1150,7 +1150,18 @@ async fn session_over(close_rx: &mut broadcast::Receiver<()>, ends_at: Option<Sy
 /// The answer to a request whose session was over before the browser got any
 /// of the target's answer.
 fn session_over_error() -> poem::Error {
-    poem::Error::from_status(StatusCode::GONE)
+    gone_error()
+}
+
+/// A 410 with an empty body. Browsers may store a 410 that does not forbid it,
+/// and would show it again to the next session.
+fn gone_error() -> poem::Error {
+    poem::Error::from_response(
+        Response::builder()
+            .status(StatusCode::GONE)
+            .header(http::header::CACHE_CONTROL, "no-store")
+            .finish(),
+    )
 }
 
 /// Logs a request that ended with [`session_over_error`], or gave its viewer
@@ -1411,7 +1422,7 @@ async fn proxy_ws_inner(
             return Err(session_over_error());
         }
         () = viewer_taken_over(viewer.as_ref()) => {
-            return Err(poem::Error::from_status(StatusCode::GONE));
+            return Err(gone_error());
         }
     };
 
@@ -4397,6 +4408,11 @@ mod session_lifetime_tests {
 
         let answer = answer.unwrap_err().into_response();
         assert_eq!(answer.status(), StatusCode::GONE, "{ending:?}");
+        assert_eq!(
+            answer.header(http::header::CACHE_CONTROL),
+            Some("no-store"),
+            "{ending:?}"
+        );
         assert_eq!(answer.into_body().into_string().await.unwrap(), "");
         let logs = logs.text();
         assert_eq!(logs.matches("410 Gone").count(), 1, "{ending:?}: {logs}");
@@ -4485,6 +4501,11 @@ mod session_lifetime_tests {
                 panic!("{ending:?}: not refused: {answer:?}");
             };
             assert_eq!(answer.status(), StatusCode::GONE, "{ending:?}");
+            assert_eq!(
+                answer.headers().get(http::header::CACHE_CONTROL).unwrap(),
+                "no-store",
+                "{ending:?}"
+            );
             assert!(
                 opened.elapsed() >= ENDS_AFTER.saturating_sub(Duration::from_millis(50)),
                 "{ending:?}: answered before the session ended"

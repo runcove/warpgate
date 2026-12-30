@@ -2085,10 +2085,11 @@ with its cookie: to shorten sessions, set both.
   responses proxied to web targets, and the live views and notification
   streams of the web UI, are closed.
 - A request to a web target that is still waiting ends then too: one the target
-  has not answered, a page that gets the session menu and has not arrived
-  whole, and a WebSocket upgrade the target has not accepted. The browser gets
-  `410` with an empty body, and Warpgate closes its connection to the target. A
-  session that is closed or revoked early ends them the same way.
+  has not answered, a page that gets the session menu and has not arrived whole,
+  and a WebSocket upgrade the target has not accepted. The browser gets `410`
+  with an empty body and `Cache-Control: no-store`, and Warpgate closes its
+  connection to the target. A session that is closed or revoked early ends them
+  the same way.
 - With the defaults, a session nobody uses still ends after one day, as
   before; a session in constant use now ends one day after its sign-in.
 
