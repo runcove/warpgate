@@ -99,10 +99,19 @@ impl WebDesktopSession {
         let _ = self.backend.set(backend);
     }
 
-    /// Composite an event into the session's surface. Driven from the manager's event loop
-    /// on the *pre-JPEG* stream, so this stays a plain blit with no decode round-trip.
-    pub async fn composite(&self, event: &DesktopEvent) {
-        self.framebuffer.lock().await.0.apply(event);
+    /// Composite an event into the session's surface. `raw` carries the original pixels of
+    /// a re-encoded tile, so that one stays a plain blit with no decode round-trip.
+    pub async fn composite(&self, event: &DesktopEvent, raw: Option<&Bytes>) {
+        let mut guard = self.framebuffer.lock().await;
+        match (event, raw) {
+            (DesktopEvent::JpegImage { rect, .. }, Some(raw)) => {
+                guard.0.apply(&DesktopEvent::RawImage {
+                    rect: *rect,
+                    data: raw.clone(),
+                });
+            }
+            _ => guard.0.apply(event),
+        }
     }
 
     /// A full-canvas snapshot for a viewer that just attached. `None` until the backend has

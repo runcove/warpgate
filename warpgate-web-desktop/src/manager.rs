@@ -235,26 +235,38 @@ const fn is_recording_failure(error: &DesktopConnectionError) -> bool {
     )
 }
 
-/// Record an event, then send it. Both the live stream and refinements go out this way, so
-/// a recording plays back at the same progressive quality the viewer saw. `raw` carries a
-/// re-encoded tile's original pixels, letting the recorder composite without a decode.
+/// Record an event of the backend, composite it, then send it. `raw` carries a re-encoded
+/// tile's original pixels, so that neither the recorder nor the session's surface needs a
+/// decode.
 ///
-/// A backend state change becomes a session phase; an error is remembered and returned so
-/// the session can end with it. A failed recording write is reported once by the
-/// recorder; when unrecorded sessions are refused it is
-/// [`WarpgateError::SessionRecordingFailed`] and the event is not sent.
+/// The surface changes only once the event is recorded, so a viewer attaching later is not
+/// handed content the recording lacks; and before the event is sent, so that viewer does
+/// not miss it either.
 async fn emit(
     session: &WebDesktopSession,
     recorder: Option<&DesktopRecorder>,
     event: DesktopEvent,
     raw: Option<&Bytes>,
 ) -> Result<(), Arc<DesktopConnectionError>> {
+    record(recorder, &event, raw).await?;
+    session.composite(&event, raw).await;
+    send(session, event).await
+}
+
+/// Record an event. A failed write is reported once by the recorder; it is an error,
+/// [`WarpgateError::SessionRecordingFailed`], only when unrecorded sessions are refused.
+/// Otherwise the session goes on without its recording.
+async fn record(
+    recorder: Option<&DesktopRecorder>,
+    event: &DesktopEvent,
+    raw: Option<&Bytes>,
+) -> Result<(), Arc<DesktopConnectionError>> {
     if let Some(recorder) = recorder {
-        let result = match (&event, raw) {
+        let result = match (event, raw) {
             (DesktopEvent::JpegImage { rect, data }, Some(raw)) => {
                 recorder.write_jpeg_with_raw(*rect, data, raw).await
             }
-            _ => recorder.write_event(&event).await,
+            _ => recorder.write_event(event).await,
         };
         if let Err(error) = result
             && recorder.write_failed(&error)
@@ -264,6 +276,15 @@ async fn emit(
             )));
         }
     }
+    Ok(())
+}
+
+/// Send an event to the viewer. A backend state change becomes a session phase; an error
+/// is returned so the session can end with it.
+async fn send(
+    session: &WebDesktopSession,
+    event: DesktopEvent,
+) -> Result<(), Arc<DesktopConnectionError>> {
     match event {
         DesktopEvent::State(state) => {
             if let Some(phase) = phase_for(state) {
@@ -314,8 +335,8 @@ async fn relay_events(
     session.forward_cancellation(abort_tx);
     // Only the JPEG path loses detail, so only it has anything to refine.
     let mut dirty = DirtyTracker::new();
-    // Events between receipt and emission. Composited immediately, JPEG-encoded
-    // concurrently, emitted strictly in arrival order.
+    // Events between receipt and emission. JPEG-encoded concurrently, emitted strictly in
+    // arrival order.
     let mut pipeline: FuturesOrdered<_> = FuturesOrdered::new();
     let mut backend_done = false;
     let mut final_result: Result<(), Arc<DesktopConnectionError>> = Ok(());
@@ -339,10 +360,6 @@ async fn relay_events(
                     backend_done = true;
                     continue;
                 };
-                // Composite before any re-encoding, so this is a plain blit rather
-                // than a JPEG decode round-trip. Gives a viewer attaching later a
-                // base image, and is the source the refinement reads back from.
-                session.composite(&event).await;
                 // Ahead of the recorder, so recordings shrink along with the wire.
                 pipeline.push_back(prepare(event, encode_jpeg));
             }
@@ -363,20 +380,18 @@ async fn relay_events(
                     Ok(()) => (),
                 }
             }
-            // Gated on an empty pipeline: a refinement snapshots the composited
-            // surface, which is ahead of anything still awaiting emission — sent
-            // sooner, its newer pixels would be overwritten by the older tiles
-            // behind it.
+            // Gated on an empty pipeline: a tile still awaiting emission may be about to
+            // repaint the region, and the refinement would be wasted.
             () = refine, if pipeline.is_empty() => {
                 for rect in dirty.take_settled(Instant::now()) {
+                    // Recorded like the live stream, so a recording plays back at the same
+                    // progressive quality the viewer saw. Not composited: these are the
+                    // surface's own pixels.
                     // `None`: the region left the surface (resize) or failed to encode.
                     if let Some(event) = session.refinement(rect).await {
                         debug!(?rect, "Refining settled region");
-                        if let Err(err) = emit(session, recorder.as_deref(), event, None).await
-                            && is_recording_failure(&err)
-                        {
-                            return Err(err);
-                        }
+                        record(recorder.as_deref(), &event, None).await?;
+                        send(session, event).await?;
                     } else {
                         debug!(?rect, "Settled region no longer refinable");
                     }
@@ -577,7 +592,7 @@ mod tests {
         use std::sync::atomic::{AtomicU16, Ordering};
         use std::time::Duration;
 
-        use warpgate_core::LogonState;
+        use warpgate_core::{DesktopRect, Framebuffer, LogonState};
 
         use super::*;
         use crate::session::tests::desktop_failing_mid_session;
@@ -698,6 +713,85 @@ mod tests {
                 "every event but the last one fed was sent"
             );
             h.assert_one_failure_line(true);
+        }
+
+        const SIDE: u16 = 64;
+
+        /// A tile told apart by `n`, with edges that JPEG does not keep exactly.
+        fn tile(n: u8) -> DesktopEvent {
+            DesktopEvent::RawImage {
+                rect: DesktopRect {
+                    x: 0,
+                    y: 0,
+                    width: SIDE,
+                    height: SIDE,
+                },
+                data: [n, 0, 255, 255, 0, 255, n, 255]
+                    .repeat(usize::from(SIDE) * usize::from(SIDE) / 2)
+                    .into(),
+            }
+        }
+
+        /// The first picture of a viewer that attaches after a recording failed has what
+        /// the earlier viewers were sent, to the pixel: not the event that ended the
+        /// session, but, where the session goes on, all of it, as without a recording.
+        #[tokio::test]
+        async fn the_first_picture_is_what_was_sent() {
+            for (recorded, required) in [(true, true), (true, false), (false, true)] {
+                let h = desktop_failing_mid_session(required).await;
+                let (event_tx, event_rx) = tokio::sync::mpsc::channel(1);
+                let (input_tx, _inputs) = tokio::sync::mpsc::channel(1);
+                let (abort_tx, _abort) = tokio::sync::mpsc::unbounded_channel();
+                let handles = DesktopClientHandles {
+                    event_rx,
+                    input_tx,
+                    abort_tx,
+                    logon_state: LogonState::logged_on(),
+                };
+                let sent = RefCell::new(Framebuffer::default());
+                let feed = async {
+                    let size = DesktopEvent::Resize {
+                        width: SIDE,
+                        height: SIDE,
+                    };
+                    let mut after_failure = 0;
+                    for event in std::iter::once(size).chain((1..=250).map(tile)) {
+                        if event_tx.send(event.clone()).await.is_err() {
+                            return;
+                        }
+                        // Never for the event that ends the session.
+                        while h.session.drain_buffer().await.is_empty() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        sent.borrow_mut().apply(&event);
+                        after_failure += u8::from(!recorded || h.failures() > 0);
+                        if after_failure == 3 && !(recorded && required) {
+                            break;
+                        }
+                    }
+                    drop(event_tx);
+                };
+                let recorder = recorded.then(|| h.recorder.clone());
+                let relay = relay_events(&h.session, handles, recorder, true);
+                let mut feed = std::pin::pin!(feed);
+                let mut relay = std::pin::pin!(relay);
+                let result = tokio::select! {
+                    result = &mut relay => result,
+                    () = &mut feed => relay.await,
+                };
+                let ended = matches!(&result, Err(error) if is_recording_failure(error));
+                assert_eq!(ended, recorded && required, "{result:?}");
+                assert_eq!(h.failures() > 0, recorded);
+                let picture = match h.session.keyframe().await {
+                    Some(ServerMessage::Keyframe { data, .. }) => Some(data.to_vec()),
+                    _ => None,
+                };
+                let expected = sent.borrow().snapshot_png().map(|(_, _, png)| png);
+                assert!(
+                    picture == expected,
+                    "recorded {recorded}, required {required}: another picture than was sent"
+                );
+            }
         }
     }
 
