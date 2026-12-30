@@ -181,10 +181,7 @@ impl russh::client::Handler for ClientHandler {
                 let (host, port) = (&self.ssh_options.host, self.ssh_options.port);
                 if needs_known_host_key(self.limited_creator, &self.ssh_options.auth) {
                     warn!(session=%self.session_id, host, port, "Refusing the connection: the host key is unknown, and a limited user's target has a stored credential");
-                    return Err(ConnectionError::HostKeyNotAdded {
-                        host: host.clone(),
-                        port,
-                    });
+                    return Err(ConnectionError::HostKeyNotAdded);
                 }
                 warn!(session=%self.session_id, "Host key is unknown");
 

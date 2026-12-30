@@ -1104,6 +1104,8 @@ mod tests {
                             message,
                             ServerMessage::Error { message }
                                 if message.contains("its host key has to be added")
+                                    && !message.contains("127.0.0.1")
+                                    && !message.contains(&port.to_string())
                         )),
                         "{told:?}"
                     );
