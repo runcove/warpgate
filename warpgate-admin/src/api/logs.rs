@@ -8,7 +8,7 @@ use warpgate_common::WarpgateError;
 use warpgate_db_entities::LogEntry;
 
 use super::AdminContext;
-use crate::api::common::{case_insensitive_search_expr, json_as_text};
+use crate::api::common::{case_insensitive_search_expr, json_as_text, require_not_role_limited};
 
 pub struct Api;
 
@@ -41,6 +41,9 @@ impl Api {
         body: Json<GetLogsRequest>,
     ) -> Result<GetLogsResponse, WarpgateError> {
         use warpgate_db_entities::LogEntry;
+
+        // The entries of all instances on the gateway are in one log.
+        require_not_role_limited(&admin, "read the log").await?;
 
         let db = &admin.services().db;
         let mut q = LogEntry::Entity::find()
@@ -95,5 +98,65 @@ impl Api {
 
         let logs = q.all(db).await?;
         Ok(GetLogsResponse::Ok(Json(logs)))
+    }
+}
+
+#[cfg(test)]
+mod limited_user_tests {
+    use sea_orm::{ActiveModelTrait, Set};
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token};
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_read_the_log() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        LogEntry::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            text: Set("somebody signed in".into()),
+            values: Set(serde_json::json!({})),
+            timestamp: Set(OffsetDateTime::now_utc()),
+            session_id: Set(None),
+            username: Set(Some("svc".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        // Asking for its own entries only makes no difference.
+        let logs = |auth, username: Option<&str>| {
+            let request = GetLogsRequest {
+                before: None,
+                after: None,
+                limit: None,
+                session_id: None,
+                username: username.map(Into::into),
+                search: None,
+                target: None,
+                related_users: None,
+                related_access_roles: None,
+                related_admin_roles: None,
+            };
+            let services = &services;
+            async move {
+                Api.api_get_all_logs(admin_as(services, auth).await, Json(request))
+                    .await
+            }
+        };
+
+        for username in [None, Some("svc")] {
+            assert!(matches!(
+                logs(user_token("svc"), username).await,
+                Err(WarpgateError::AccessRolePrefixLimited)
+            ));
+            for auth in [RequestAuthorization::AdminToken, user_token("other")] {
+                let Ok(GetLogsResponse::Ok(Json(entries))) = logs(auth, username).await else {
+                    panic!("the log was refused");
+                };
+                assert_eq!(entries.len(), 1);
+            }
+        }
     }
 }
