@@ -64,7 +64,8 @@ struct DenyTicketRequestBody {
 enum ApproveTicketRequestResponse {
     #[oai(status = 200)]
     Ok(Json<TicketRequestDetails>),
-    /// Ticket requests are switched off, for the target or altogether
+    /// Ticket requests are switched off, for the target or altogether, or the
+    /// request is the administrator's own and they may not edit targets
     #[oai(status = 403)]
     SwitchedOff(PlainText<String>),
     #[oai(status = 404)]
@@ -104,7 +105,10 @@ impl Api {
         else {
             return Ok(ApproveTicketRequestResponse::NotFound);
         };
-        require_may_approve_for(&admin, request.user_id).await?;
+        // An answered request is answered whoever asks.
+        if request.status == TicketRequestStatus::Pending {
+            require_may_approve_for(&admin, request.user_id).await?;
+        }
 
         let uid = admin_user_id(&admin);
         match approve_ticket_request(&admin.services().db, id.0, uid).await {
@@ -341,6 +345,11 @@ mod target_owner_tests {
             Api.api_deny_ticket_request(as_alice().await, Path(own), deny())
                 .await,
             Ok(DenyTicketRequestResponse::Ok(_))
+        ));
+        assert!(matches!(
+            Api.api_approve_ticket_request(as_alice().await, Path(own))
+                .await,
+            Ok(ApproveTicketRequestResponse::AlreadyResolved(_))
         ));
 
         may_edit_targets(true).await;
