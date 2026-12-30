@@ -1375,7 +1375,9 @@ when the role is removed.
   the role that grants the target can no longer use such a ticket: it is
   refused, and a session it holds ends. Every other self-service ticket
   becomes `admin_approved`, and an ordinary ticket becomes `admin_issued`;
-  both work as before.
+  both work as before. Neither needs a role, except on a Kubernetes target that
+  is sent the user's name (see "A ticket on a Kubernetes target that is sent the
+  user's name").
 - **New tickets:** an auto-approved request issues a `role_access` ticket; an
   admin's approval issues an `admin_approved` one. Approval with the admin
   token still issues `admin_approved`, so only tickets that exist at upgrade
@@ -1395,9 +1397,10 @@ A ticket request that waits for an administrator is answered with
 (`/@warpgate/admin/api`), with the permission to manage ticket requests. The user
 then activates an approved one with `POST /@warpgate/api/ticket-requests/{id}/activate`.
 
-- **Own requests.** An administrator cannot approve a request of their own
-  account, unless they also have the permission to edit targets. It is the same
-  rule as for the approval of a session. Anybody who manages ticket requests can
+- **Own requests.** An administrator cannot approve a waiting request of their
+  own account, unless they also have the permission to edit targets. It is the
+  same rule as for the approval of a session. One's own request that was answered
+  already gets a 409 like any other. Anybody who manages ticket requests can
   deny their own. The admin token belongs to no account, so it approves every
   request.
 - **The first answer stands.** A request that was approved or denied keeps that
@@ -1412,7 +1415,7 @@ then activates an approved one with `POST /@warpgate/api/ticket-requests/{id}/ac
 
 | Status | When |
 |---|---|
-| 403 | approving one's own request without the permission to edit targets: `you cannot approve your own request: it takes another administrator, or the permission to edit targets` |
+| 403 | approving one's own waiting request without the permission to edit targets: `you cannot approve your own request: it takes another administrator, or the permission to edit targets` |
 | 403 | approving or activating while requests are off: `Self-service tickets are not enabled` or `Ticket requests are not allowed for this target` |
 | 404 | approving or denying an unknown request; activating one that is not the user's own or not approved |
 | 409 | approving or denying an answered request: `This request was already approved` or `This request was already denied`; activating a second time |
@@ -1431,6 +1434,25 @@ anything. This asks for every SSH request, also one whose key is still fresh.
 
 A session that signed in with a password can approve, but its approval never
 counts for a stale key. SSH then says so and ends the login.
+
+The time of the last SSO sign-in belongs to the key itself. If a user's stored
+key is replaced by another while a sign-in with the old one is under way, the new
+key does not get that time: it needs an SSO sign-in of its own. While
+`step_up_interval.ssh` is set, an open connection made with the old key is closed
+at the next check, within about 10 seconds.
+
+## A failed sign-in that cannot be counted
+
+While login protection is on, each wrong password, one-time code and SSO answer is
+counted in the database. When one cannot be written there, that sign-in ends, and no second
+credential is tried on it:
+
+- In the browser the answer is HTTP 500 (internal error) instead of "wrong
+  password". It is the same for a username nobody has.
+- SSH answers as it does for a wrong password. The one-time code screen of a
+  remote desktop (RDP and VNC) closes.
+- The log has a warning, `Could not record a failed login`, with the username and
+  the address.
 
 ## A step-up ends older target-host sessions
 
@@ -1948,14 +1970,16 @@ for may use the target by a role of their own.
   says why. It is never sent on without the name. Warpgate logs one warning for
   it, with the ticket's id, the user's name and the target.
 - The role is checked on every request, so one that is withdrawn or expires
-  counts from the next request on, in a session that is open already too. A
-  stream that is open by then (`exec`, `attach`, a watch) goes on until it ends
-  or the ticket does.
+  counts from the next request on, in a session that is open already too. The
+  session the ticket opened is closed, with the streams in it (`exec`, `attach`,
+  a watch): at once when the role is withdrawn, within about 5 seconds when it
+  expires. That holds for every ticket on such a target, whoever issued it.
 - A request that waits for an administrator's approval, or for that of the session
   it joins, is checked again once that is given. If the role was withdrawn
-  meanwhile, it is answered with HTTP 403 and not sent on. The session is open
-  then and the ticket's use for it is spent: later requests are refused as long as
-  the user has no role, and use that session if they have one again before it ends.
+  meanwhile, it is answered with HTTP 403 and not sent on. The ticket's use for
+  that session is spent, and the session is closed within about 5 seconds. A later
+  request needs the role again and then opens a new session, which spends another
+  use.
 - Any other refused request spends no use of the ticket and opens no session.
 - With `impersonation` off or `allow_all` a ticket needs no role, as before.
 
@@ -2194,7 +2218,10 @@ Every 5 seconds each node looks for two kinds of open sessions and closes them:
 - those opened with a ticket that has expired;
 - those on targets other than web targets whose user no longer holds a role for
   the target. For a web target every request is checked on its own. A session
-  opened with a ticket that does not depend on a role is not affected by roles.
+  opened with a ticket depends on a role when the ticket's origin is
+  `role_access`, or when the target is a Kubernetes target with
+  `impersonation: warpgate_username`, whatever the ticket's origin. Sessions of
+  other tickets are not affected by roles.
 
 What happens when that cannot be checked:
 
