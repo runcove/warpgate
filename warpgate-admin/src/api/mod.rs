@@ -39,6 +39,7 @@ mod ssh_connection_test;
 mod ssh_keys;
 mod sso_credentials;
 mod target_groups;
+mod target_limits;
 mod targets;
 #[cfg(test)]
 pub(crate) mod test_support;

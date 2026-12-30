@@ -19,6 +19,7 @@ use crate::api::common::{
     audited, limited_caller_target_ids, require_access_role_names, require_jump_host_owned,
     require_target_group_id, require_target_owned, target_hidden_from_caller,
 };
+use crate::api::target_limits::require_limited_target_options;
 
 /// Why an HTTP target's `unix_socket` cannot be served by this Warpgate, if
 /// it cannot.
@@ -164,6 +165,7 @@ impl ListApi {
         admin.require(AdminPermission::TargetsCreate)?;
         require_target_group_id(&admin, "create target", body.group_id).await?;
         require_jump_host_owned(&admin, "create target", &body.options).await?;
+        require_limited_target_options(&admin, "create target", None, &body.options).await?;
 
         if let Some(reason) = unix_socket_refusal(&admin, &body.options).await {
             return Ok(CreateTargetResponse::BadRequest(invalid_field(
@@ -304,6 +306,7 @@ impl DetailApi {
         require_target_owned(&admin, "update target", id.0).await?;
         require_target_group_id(&admin, "update target", body.group_id).await?;
         require_jump_host_owned(&admin, "update target", &body.options).await?;
+        require_limited_target_options(&admin, "update target", Some(id.0), &body.options).await?;
 
         if let Some(reason) = unix_socket_refusal(&admin, &body.options).await {
             warn!("Rejecting request: {reason}");

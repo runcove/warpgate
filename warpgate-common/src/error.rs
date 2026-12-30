@@ -112,6 +112,9 @@ pub enum WarpgateError {
     AccessRolePrefixLimited,
     #[error("this user can only change targets it created")]
     TargetNotOwned,
+    /// The text names the option and says why it is refused.
+    #[error("{0}")]
+    LimitedTargetOption(String),
     #[error(
         "this session is also open on targets of another instance; only that instance's targets keep it"
     )]
@@ -193,6 +196,7 @@ impl UserFacingReason for WarpgateError {
             | Self::TargetGroupOutsidePrefix(_)
             | Self::AccessRolePrefixLimited
             | Self::TargetNotOwned
+            | Self::LimitedTargetOption(_)
             | Self::SessionSharedWithOtherInstance
             | Self::UserNotOwned
             | Self::TokenOwnAccount
@@ -307,6 +311,7 @@ impl ResponseError for WarpgateError {
             | Self::TargetGroupOutsidePrefix(_)
             | Self::AccessRolePrefixLimited
             | Self::TargetNotOwned
+            | Self::LimitedTargetOption(_)
             | Self::UserNotOwned
             | Self::TokenOwnAccount => poem::http::StatusCode::FORBIDDEN,
             Self::SessionLimitReached => poem::http::StatusCode::TOO_MANY_REQUESTS,
