@@ -1701,6 +1701,9 @@ The identity named to a public target is only ever the one Warpgate checked
 for this host: the handoff session made for this target on this host, or a
 ticket for this target. Anyone else is `<public>`.
 
+WebSocket messages of an anonymous visitor may have up to 8 MiB: see "The
+largest WebSocket message through a web target".
+
 ## Who a target is told a ticket visitor is
 
 A ticket can be handed on as a link, so whoever holds it need not be the user
@@ -1785,6 +1788,43 @@ see it twice; any other request is sent once and gets the `502`.
   answer the next request with the page; if it does not, the browser stops. It
   carries `Cache-Control: no-store`, in place of the target's own value, so the
   browser asks again.
+
+## A WebSocket whose receiver is slow
+
+This holds for WebSockets to web targets, to the Kubernetes API and to another
+Warpgate node of the cluster, in each direction on its own.
+
+- **A slow receiver slows the sender down.** Up to 4,096 messages or 32 MiB,
+  whichever comes first, wait in Warpgate. After that Warpgate reads nothing
+  more from the sender until there is room. The message that waits for room
+  comes on top of this, and one larger than 32 MiB is let in once nothing else
+  waits. Messages keep their order.
+- **The other direction goes on** while one waits.
+- **A receiver that finishes no message for 300 seconds** while Warpgate waits
+  for room ends the connection, and what waits is dropped. Only whole messages
+  count, so a very large one has to be taken within that time. While there is
+  still room, this limit does not run.
+- **Pings and a close wait their turn too.** While a direction waits, Warpgate
+  does not see that its sender has closed the connection until there is room
+  again.
+- **The end of the user's session** still ends the WebSocket at once, also while
+  a direction waits.
+
+## The largest WebSocket message through a web target
+
+| Who | One message | One frame |
+| --- | --- | --- |
+| An anonymous visitor of a public target (served as `<public>`) | 8 MiB | 8 MiB |
+| Anyone else, a ticket's user included | 64 MiB | 16 MiB |
+
+- **The limits are the same in both directions**, and there is no option to
+  change them.
+- **A message is passed on whole**, in one frame, however many frames it came
+  in.
+- **A larger message ends the WebSocket.** Its sender gets a close frame with
+  code 1009 (message too big). The other side gets nothing of that message.
+  After one second it is sent the same close frame, and then both connections
+  end. Warpgate logs one line, at error level, with the size and the limit.
 
 ## One viewer per web target, and the paths it serves
 
