@@ -69,8 +69,8 @@ tokio = { workspace = true, features = ["test-util"] }
 warpgate-common = { path = "../warpgate-common", features = ["test-util"] }
 
 [features]
-# `recordings::test_support`, for other crates' tests.
-test-util = []
+# `recordings::test_support` and `test_clock`, for other crates' tests.
+test-util = ["tokio/test-util"]
 postgres = ["sea-orm/sqlx-postgres"]
 mysql = ["sea-orm/sqlx-mysql"]
 sqlite = ["sea-orm/sqlx-sqlite"]

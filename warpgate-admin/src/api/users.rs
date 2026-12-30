@@ -11,7 +11,7 @@ use tracing::warn;
 use uuid::Uuid;
 use warpgate_common::{
     AdminPermission, AdminRole as AdminRoleConfig, RoleId, User as UserConfig, UserId,
-    UserRequireCredentialsPolicy, WarpgateError,
+    UserRequireCredentialsPolicy, UserSessionId, WarpgateError,
 };
 use warpgate_common_http::errors::{bad_request, invalid_field};
 use warpgate_common_http::logging::get_client_ip_addr;
@@ -273,10 +273,37 @@ enum CloseStage {
     AfterWrite,
 }
 
+/// Closes the user's own sessions, for either stage. Returns the live ones
+/// that were too busy to close; an error means that the database failed.
+async fn close_own_sessions(
+    services: &warpgate_core::Services,
+    user_id: UserId,
+) -> Result<Vec<UserSessionId>, WarpgateError> {
+    services
+        .close_sessions_not_busy(&SessionsFilter::User { user_id })
+        .await
+}
+
+/// Runs the close before the write. Only a database failure stops the change.
+/// Live sessions that are too busy do not: they may not even be this user's
+/// (one still signing in counts for every user), and the close after the write
+/// and the row written with the change cover them.
+async fn close_before_write<Fut>(user_id: UserId, close: Fut) -> Result<(), WarpgateError>
+where
+    Fut: std::future::Future<Output = Result<Vec<UserSessionId>, WarpgateError>>,
+{
+    let busy = close.await?;
+    if !busy.is_empty() {
+        warn!(sessions = busy.len(), %user_id, "Some live sessions were too busy to close before a change of the user; saving it, and closing them after");
+    }
+    Ok(())
+}
+
 /// Writes an admin's edit of `user`. When the edit changes the allowed IP
 /// ranges or the username, the user's open sessions are closed, as deleting the
-/// user does: once before the write, so a failure to close leaves the edit
-/// unsaved and retryable, and again once it is committed, so a login admitted
+/// user does: once before the write, so a failure to end them in the database
+/// leaves the edit unsaved and retryable ([`close_before_write`]), and again
+/// once it is committed, so a login admitted
 /// under the old ranges or name in between is closed too. A sign-in still in
 /// progress is refused where it completes.
 ///
@@ -288,7 +315,7 @@ enum CloseStage {
 /// row for the next process's sweep. The second close then runs, and removes
 /// the row when it succeeds. A failure of the second close cannot be retried
 /// by the admin (the edit is saved), so the row stays for the expiry sweep and
-/// the update succeeds.
+/// the update succeeds. The same goes for live sessions still busy then.
 ///
 /// The audit entry is written as soon as the edit has committed, before the
 /// second close, so a close that fails (or a node that stops during it) cannot
@@ -306,7 +333,7 @@ async fn save_user_update<F, Fut>(
 ) -> Result<User::Model, WarpgateError>
 where
     F: Fn(CloseStage) -> Fut,
-    Fut: std::future::Future<Output = Result<(), WarpgateError>>,
+    Fut: std::future::Future<Output = Result<Vec<UserSessionId>, WarpgateError>>,
 {
     let user_id = user.id;
     // A repeat of an edit whose follow-up close is still recorded (or whose
@@ -325,7 +352,7 @@ where
     };
 
     if close_needed {
-        close(CloseStage::BeforeWrite).await?;
+        close_before_write(user_id, close(CloseStage::BeforeWrite)).await?;
     }
 
     let mut model: User::ActiveModel = user.clone().into();
@@ -365,12 +392,14 @@ where
 /// user's own sessions and runs before and after the commit; it is a parameter
 /// so tests can make a chosen run fail.
 ///
-/// The first close runs before anything is written, so a failure leaves the
-/// user in place and the admin can retry. A login can land between it and the
+/// The first close runs before anything is written, so a database failure
+/// leaves the user in place and the admin can retry ([`close_before_write`]).
+/// A login can land between it and the
 /// commit, so the user's own sessions are closed again once the delete is
 /// final. That second close cannot be retried by the admin (the user is gone),
-/// so the delete's transaction records it ([`PendingUserClose`]) and a failure
-/// leaves the record for the expiry sweep instead of failing the request. The
+/// so the delete's transaction records it ([`PendingUserClose`]) and a failure,
+/// or a live session still busy then, leaves the record for the expiry sweep
+/// instead of failing the request. The
 /// sessions the user's tickets admitted are closed the same way
 /// ([`warpgate_core::Services::close_admitted_sessions`]).
 ///
@@ -386,11 +415,11 @@ async fn delete_user_and_close<F, Fut>(
 ) -> Result<(), WarpgateError>
 where
     F: Fn(CloseStage) -> Fut,
-    Fut: std::future::Future<Output = Result<(), WarpgateError>>,
+    Fut: std::future::Future<Output = Result<Vec<UserSessionId>, WarpgateError>>,
 {
-    close(CloseStage::BeforeWrite).await?;
-
     let (user_id, username) = (user.id, user.username.clone());
+    close_before_write(user_id, close(CloseStage::BeforeWrite)).await?;
+
     let (admitted, queued) = delete_user_records(&services.db, user).await?;
     AuditEvent::UserDeleted {
         user_id,
@@ -630,7 +659,7 @@ impl DetailApi {
             user,
             &body,
             parsed_ranges,
-            |_| services.close_sessions(SessionsFilter::User { user_id }),
+            |_| close_own_sessions(services, user_id),
         )
         .await?;
 
@@ -669,7 +698,7 @@ impl DetailApi {
             user,
             admin.auth.user_id(),
             admin.auth.username().cloned(),
-            |_| services.close_sessions(SessionsFilter::User { user_id }),
+            |_| close_own_sessions(services, user_id),
         )
         .await?;
 
@@ -1852,10 +1881,16 @@ mod default_role_tests {
 #[cfg(test)]
 mod update_tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use sea_orm::{ConnectionTrait, DatabaseConnection, IntoActiveModel, PaginatorTrait};
-    use warpgate_common::UserSessionId;
-    use warpgate_core::Services;
+    use tokio::sync::Mutex;
+    use warpgate_common::Protocol;
+    use warpgate_common::auth::AuthStateUserInfo;
+    use warpgate_core::test_clock::run_on_paused_clock;
+    use warpgate_core::{
+        Services, SessionHandle, State, UserSessionStateInit, WarpgateServerHandle,
+    };
 
     use super::delete_tests::{insert_user, open_session, session_ended};
     use super::*;
@@ -1884,7 +1919,7 @@ mod update_tests {
         };
         let user_id = user.id;
         save_user_update(services, ADMIN, user, body, ranges, |_| {
-            services.close_sessions(SessionsFilter::User { user_id })
+            close_own_sessions(services, user_id)
         })
         .await
     }
@@ -1920,9 +1955,7 @@ mod update_tests {
                     }
                     return Err(WarpgateError::InvalidNetworkAddress("injected".into()));
                 }
-                services
-                    .close_sessions(SessionsFilter::User { user_id })
-                    .await
+                close_own_sessions(services, user_id).await
             }
         })
         .await;
@@ -2227,6 +2260,153 @@ mod update_tests {
         assert!(PendingUserClose::pending(&db).await.unwrap().is_empty());
     }
 
+    /// Counts how often a live session was closed.
+    struct Closes(Arc<AtomicUsize>);
+
+    impl SessionHandle for Closes {
+        fn close(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A session live on this node, of `user` when given.
+    async fn live_session(
+        services: &Services,
+        user: Option<&User::Model>,
+    ) -> (
+        Arc<Mutex<WarpgateServerHandle>>,
+        UserSessionId,
+        Arc<AtomicUsize>,
+    ) {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let handle = State::register_node_local_user_session(
+            &services.state,
+            Protocol::Ssh,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(Closes(closes.clone())),
+            },
+        )
+        .await
+        .unwrap();
+        let id = handle.lock().await.user_session_id();
+        if let Some(user) = user {
+            handle
+                .lock()
+                .await
+                .set_user_info(AuthStateUserInfo {
+                    id: user.id,
+                    username: user.username.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        (handle, id, closes)
+    }
+
+    /// Runs `change` of alice while a live session without a user is busy: it
+    /// succeeds, her own session is closed, and her row stays until a sweep
+    /// after the busy session is free again.
+    async fn assert_goes_ahead_of_a_busy_session<F, Fut>(change: F)
+    where
+        F: Fn(Services, User::Model) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let alice = insert_user(&db, "alice").await;
+        let (_own_handle, own, own_closes) = live_session(&services, Some(&alice)).await;
+        let (nameless_handle, nameless, nameless_closes) = live_session(&services, None).await;
+        let nameless_state = nameless_handle.lock().await.user_session_state().clone();
+        let busy = nameless_state.lock().await;
+
+        run_on_paused_clock(&db, change(services.clone(), alice.clone())).await;
+        assert!(session_ended(&db, own).await);
+        assert!(own_closes.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            PendingUserClose::pending(&db).await.unwrap(),
+            [alice.id],
+            "the close is still to be finished"
+        );
+
+        // However old the row is, it stays while the session is busy.
+        age_pending_rows(&db).await;
+        let sweeping = services.clone();
+        run_on_paused_clock(&db, async move { sweeping.retry_pending_closes().await }).await;
+        assert_eq!(PendingUserClose::pending(&db).await.unwrap(), [alice.id]);
+
+        drop(busy);
+        services.retry_pending_closes().await;
+        assert!(PendingUserClose::pending(&db).await.unwrap().is_empty());
+        // It turned out to be nobody's.
+        assert!(!session_ended(&db, nameless).await);
+        assert_eq!(nameless_closes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_range_change_goes_ahead_of_a_busy_session() {
+        assert_goes_ahead_of_a_busy_session(|services, alice| async move {
+            let body = edit("alice", Some(&["10.0.0.0/8"]));
+            let saved = save(&services, alice, &body).await.unwrap();
+            assert_eq!(saved.allowed_ip_ranges, serde_json::json!(["10.0.0.0/8"]));
+            // Nor does the row that is still there stop the next edit.
+            assert!(services.user_close_pending(saved.id).await);
+            save(&services, saved, &body).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_rename_goes_ahead_of_a_busy_session() {
+        assert_goes_ahead_of_a_busy_session(|services, alice| async move {
+            let saved = save(&services, alice, &edit("alicia", None)).await.unwrap();
+            assert_eq!(saved.username, "alicia");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_delete_goes_ahead_of_a_busy_session() {
+        assert_goes_ahead_of_a_busy_session(|services, alice| async move {
+            let user_id = alice.id;
+            delete_user_and_close(&services, alice, UserId(Uuid::new_v4()), None, |_| {
+                close_own_sessions(&services, user_id)
+            })
+            .await
+            .unwrap();
+            let left = User::Entity::find_by_id(user_id).one(&services.db).await;
+            assert!(left.unwrap().is_none());
+        })
+        .await;
+    }
+
+    /// Alice's own live session is busy through a change of her ranges: it
+    /// has ended in the database by then, and the sweep closes it once it is
+    /// free.
+    #[tokio::test]
+    async fn the_users_own_busy_session_is_closed_by_the_sweep() {
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let alice = insert_user(&db, "alice").await;
+        let (handle, id, closes) = live_session(&services, Some(&alice)).await;
+        let state = handle.lock().await.user_session_state().clone();
+        let busy = state.lock().await;
+
+        let saving = services.clone();
+        run_on_paused_clock(&db, async move {
+            save(&saving, alice, &edit("alice", Some(&["10.0.0.0/8"])))
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(session_ended(&db, id).await);
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+
+        drop(busy);
+        services.retry_pending_closes().await;
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
     /// Pushes the queue rows back in time, as if written long ago.
     async fn age_pending_rows(db: &DatabaseConnection) {
         PendingUserClose::Entity::update_many()
@@ -2307,7 +2487,7 @@ mod update_tests {
         let bob = insert_user(&db, "bob").await;
         let bob_id = bob.id;
         delete_user_and_close(&services, bob, UserId(Uuid::new_v4()), None, |_| async {
-            Ok(())
+            Ok(vec![])
         })
         .await
         .unwrap();
@@ -2321,7 +2501,7 @@ mod update_tests {
             alice.clone(),
             UserId(Uuid::new_v4()),
             None,
-            |_| async { Ok(()) },
+            |_| async { Ok(vec![]) },
         )
         .await;
 
@@ -2409,7 +2589,7 @@ mod update_tests {
                     if stage == CloseStage::AfterWrite {
                         std::future::pending::<()>().await;
                     }
-                    Ok(())
+                    Ok(vec![])
                 },
             ),
         )
@@ -2475,9 +2655,11 @@ mod update_tests {
         let ranges =
             Some(User::parse_allowed_ip_ranges(body.allowed_ip_ranges.clone().unwrap()).unwrap());
 
-        save_user_update(&services, ADMIN, alice, &body, ranges, |_| async { Ok(()) })
-            .await
-            .unwrap();
+        save_user_update(&services, ADMIN, alice, &body, ranges, |_| async {
+            Ok(vec![])
+        })
+        .await
+        .unwrap();
 
         let statements: Vec<String> = log
             .lock()
@@ -2769,7 +2951,7 @@ mod delete_tests {
 
         let user_id = alice.id;
         delete_user_and_close(&services, alice, UserId(Uuid::new_v4()), None, |_| {
-            services.close_sessions(SessionsFilter::User { user_id })
+            close_own_sessions(&services, user_id)
         })
         .await
         .unwrap();
@@ -2803,7 +2985,7 @@ mod delete_tests {
 
         for (queued, pending) in [(first, vec![alice]), (second, vec![alice]), (third, vec![])] {
             services
-                .settle_user_session_close(alice, queued, Ok(()))
+                .settle_user_session_close(alice, queued, Ok(vec![]))
                 .await;
             assert_eq!(PendingUserClose::pending(&db).await.unwrap(), pending);
         }
@@ -2829,7 +3011,7 @@ mod delete_tests {
                     closing.notify_one();
                     std::future::pending::<()>().await;
                 }
-                Ok(())
+                Ok(vec![])
             }
         });
         tokio::select! {
@@ -2880,11 +3062,9 @@ mod delete_tests {
             async move {
                 match stage {
                     CloseStage::BeforeWrite => {
-                        before
-                            .close_sessions(SessionsFilter::User { user_id })
-                            .await?;
+                        let busy = close_own_sessions(before, user_id).await?;
                         *late.lock().unwrap() = Some(open_session(db, Some(alice)).await);
-                        Ok(())
+                        Ok(busy)
                     }
                     CloseStage::AfterWrite => {
                         Err(WarpgateError::InconsistentState("close failed".into()))

@@ -6,7 +6,7 @@ use poem::web::websocket::WebSocket;
 use poem::{Endpoint, EndpointExt, FromRequest, IntoResponse, Request, Response};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
 use warpgate_admin::api::cluster_proxy::{Owner, forward_websocket};
@@ -190,7 +190,9 @@ pub async fn logout(
 /// closing it tries once more.
 ///
 /// The result says whether the login has ended in the database. A node that
-/// cannot be reached is only logged (`Cluster::for_each_peer`).
+/// cannot be reached is only logged (`Cluster::for_each_peer`), and so is a
+/// connection of this node that is too busy to close: the pass over the
+/// sessions ended in the database closes it later.
 pub async fn end_login_everywhere(
     session: &Session,
     session_middleware: &Mutex<SessionStore>,
@@ -202,8 +204,13 @@ pub async fn end_login_everywhere(
         return Ok(());
     };
     let closed = services
-        .close_sessions(SessionsFilter::Sessions { ids: vec![id] })
+        .close_sessions_not_busy(&SessionsFilter::Sessions { ids: vec![id] })
         .await
+        .map(|busy| {
+            if !busy.is_empty() {
+                warn!(%id, "The login has ended, but its live session on this node was too busy to close; closing it later");
+            }
+        })
         .inspect_err(|error| error!(%error, %id, "Could not close the user session at logout"));
     if ended { Ok(()) } else { closed }
 }

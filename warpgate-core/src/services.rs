@@ -123,9 +123,14 @@ impl Services {
         }
     }
 
-    /// As [`Self::close_sessions`], but returns the live sessions that were
-    /// too busy to close. All others in `scope` are done.
-    pub(crate) async fn close_sessions_not_busy(
+    /// As [`Self::close_sessions`], for a caller that goes on when only live
+    /// sessions are busy. An error means that the database failed. Otherwise
+    /// every session in `scope` has ended there, and the ids returned are the
+    /// live sessions of this node that were too busy to close. The caller sees
+    /// to it that a later sweep tries those again: it does so by itself for
+    /// one whose row is ended, and for a user's while their
+    /// [`warpgate_db_entities::PendingUserClose`] row exists.
+    pub async fn close_sessions_not_busy(
         &self,
         scope: &SessionsFilter,
     ) -> Result<Vec<UserSessionId>, WarpgateError> {
@@ -693,6 +698,7 @@ mod tests {
     use super::*;
     use crate::approvals::tests::delivery::test_services;
     use crate::approvals::tests::seed_ticket;
+    use crate::test_clock::run_on_paused_clock;
     use crate::{SessionHandle, UserSessionStateInit, WarpgateServerHandle};
 
     async fn migrated_db() -> DatabaseConnection {
@@ -824,32 +830,6 @@ mod tests {
             .await;
         assert_eq!(closed.load(Ordering::SeqCst), 1);
         assert!(services.pending_closes.is_empty());
-    }
-
-    /// Runs `task` to its end on a paused clock that moves only between
-    /// database round trips. Left to itself, a paused clock jumps to the next
-    /// timer while the database thread works, which would time out its
-    /// queries; a blocking task that is running prevents that.
-    async fn run_on_paused_clock<T: Send + 'static>(
-        db: &DatabaseConnection,
-        task: impl Future<Output = T> + Send + 'static,
-    ) -> T {
-        let (done, wait) = std::sync::mpsc::channel::<()>();
-        tokio::time::pause();
-        let blocking = tokio::task::spawn_blocking(move || wait.recv());
-        let task = tokio::spawn(task);
-        for _ in 0..3000 {
-            if task.is_finished() {
-                break;
-            }
-            db.execute_unprepared("SELECT 1").await.unwrap();
-            tokio::time::advance(Duration::from_millis(100)).await;
-        }
-        assert!(task.is_finished(), "still running after five minutes");
-        tokio::time::resume();
-        drop(done);
-        let _ = blocking.await;
-        task.await.unwrap()
     }
 
     /// A session of a new user, live on this node, and that user's recorded

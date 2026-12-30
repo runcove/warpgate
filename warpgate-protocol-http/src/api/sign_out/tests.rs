@@ -10,12 +10,16 @@ use poem::test::{TestClient, TestResponse};
 use poem::web::Query;
 use poem::{Endpoint, EndpointExt, Route, get, handler};
 use poem_openapi::OpenApiService;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    Set,
+};
 use uuid::Uuid;
 use warpgate_common::{
     NodeId, Protocol, TargetId, UserId, UserSessionId, WarpgateConfig, WarpgateConfigStore,
 };
 use warpgate_common_http::PlainHttpListener;
+use warpgate_core::test_clock::run_on_paused_clock;
 use warpgate_core::{SessionHandle, State, UserSessionStateInit, WarpgateServerHandle};
 use warpgate_db_entities::HttpSession;
 use warpgate_sso::{SsoProviderConfig, WarpgateIdToken};
@@ -930,6 +934,65 @@ async fn a_login_that_could_not_be_ended_does_not_lead_to_the_provider() {
         }
         assert!(!world.has_ended(&login).await, "{host}");
     }
+}
+
+/// Ending the login fails at first and the close that follows ends it, while a
+/// live connection of it is busy. The login has ended, so that is what the
+/// sign-out is told; the connection is closed once it is free.
+#[tokio::test]
+async fn a_busy_connection_does_not_make_an_ended_login_look_open() {
+    let world = world().await;
+    let login = world.sign_in(None).await;
+    let (handle, closes) = world.connect(&login).await;
+    let state = handle.lock().await.user_session_state().clone();
+    let busy = state.lock().await;
+    world
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_end BEFORE UPDATE ON user_sessions \
+             BEGIN SELECT RAISE(ABORT, 'not now'); END",
+        )
+        .await
+        .unwrap();
+
+    let store = SessionStore::new();
+    let mut held = store.clone().lock_owned().await;
+    let mut ending = Box::pin({
+        let (store, services) = (store.clone(), world.services.clone());
+        async move {
+            let session = Session::default();
+            session.set(SESSION_ID_SESSION_KEY, login.id);
+            end_login_everywhere(&session, &store, &services).await
+        }
+    });
+    // The first attempt is over once the call waits for the store. The lock is
+    // fair, so with a waiter it cannot be taken again.
+    loop {
+        let step = tokio::time::timeout(Duration::from_millis(10), &mut ending).await;
+        assert!(step.is_err(), "it did not wait for the store");
+        drop(held);
+        match store.clone().try_lock_owned() {
+            Ok(again) => held = again,
+            Err(_) => break,
+        }
+    }
+    assert!(user_session_open(&world.db, login.id).await);
+    world
+        .db
+        .execute_unprepared("DROP TRIGGER fail_end")
+        .await
+        .unwrap();
+
+    let result = run_on_paused_clock(&world.db, ending).await;
+    assert!(!user_session_open(&world.db, login.id).await);
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+    result.expect("the login has ended");
+
+    drop(busy);
+    State::close_local_sessions_ended_in_db(&world.services.state)
+        .await
+        .unwrap();
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
 
 /// What a target is told of the scopes a session may use.

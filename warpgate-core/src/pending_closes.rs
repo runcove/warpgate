@@ -312,16 +312,22 @@ impl Services {
     ///
     /// A close that succeeded removes the row, unless a later change wrote it
     /// again (`queued` is then older than the row, so the row stays for that
-    /// change's own close). A close that failed leaves the row for the expiry
-    /// sweep. Nothing is queued in memory: the row is the one record.
+    /// change's own close). A close that failed, or that some live sessions
+    /// were too busy for, leaves the row for the expiry sweep. Nothing is
+    /// queued in memory: the row is the one record.
+    ///
+    /// `closed` is what [`Self::close_sessions_not_busy`] returned.
     pub async fn settle_user_session_close(
         &self,
         user_id: UserId,
         queued: OffsetDateTime,
-        closed: Result<(), WarpgateError>,
+        closed: Result<Vec<UserSessionId>, WarpgateError>,
     ) {
         match closed {
-            Ok(()) => {
+            Ok(busy) if !busy.is_empty() => {
+                warn!(sessions = busy.len(), %user_id, "Some live sessions were too busy to close after saving a change of the user; retrying on the next sweep");
+            }
+            Ok(_) => {
                 if let Err(error) = PendingUserClose::clear(&self.db, user_id, queued).await {
                     warn!(%error, %user_id, "Could not clear the record of a closed user's sessions; the next sweep closes them again");
                 }
