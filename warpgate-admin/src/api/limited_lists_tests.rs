@@ -11,12 +11,12 @@ use time::OffsetDateTime;
 use warpgate_common_http::RequestAuthorization;
 use warpgate_core::Services;
 use warpgate_db_entities::{
-    AdminRole, Role, Target, TargetRoleAssignment, User, UserRoleAssignment,
+    AdminRole, Role, SshClientKey, Target, TargetRoleAssignment, User, UserRoleAssignment,
 };
 
 use super::test_support::{
-    api, grant, insert_role, insert_ssh_target, insert_user, insert_user_by, make_admin, services,
-    setup_db, signed_in,
+    api, grant, insert_role, insert_ssh_key, insert_ssh_target, insert_user, insert_user_by,
+    make_admin, services, setup_db, signed_in,
 };
 
 struct Gateway {
@@ -377,5 +377,43 @@ async fn gateway_wide_settings_are_refused() {
         for (caller, api) in gateway.unlimited().await {
             assert_eq!(get(&api, path).await.0, StatusCode::OK, "{path}, {caller}");
         }
+    }
+}
+
+#[tokio::test]
+async fn stored_ssh_keys_are_listed_when_default_or_on_an_own_target() {
+    let gateway = Gateway::new().await;
+    let db = &gateway.services.db;
+    for (label, is_default) in [
+        ("default", true),
+        ("on own target", false),
+        ("on another target", false),
+        ("unused", false),
+    ] {
+        insert_ssh_key(db, label, is_default).await;
+    }
+    let other = insert_ssh_target(db, "other", "10.0.0.2", None, None).await;
+    let keys = SshClientKey::Entity::find().all(db).await.unwrap();
+    for (target, label) in [
+        (&gateway.own_target, "on own target"),
+        (&other, "on another target"),
+    ] {
+        let key = keys.iter().find(|key| key.label == label).unwrap();
+        let mut target = target.clone().into_active_model();
+        target.options = Set(json!({
+            "ssh": {"host": "h", "auth": {"kind": "PublicKey", "key_id": key.id}}
+        }));
+        target.update(db).await.unwrap();
+    }
+    assert_eq!(
+        list(&gateway.limited().await, "/ssh/own-keys", "label").await,
+        ["default", "on own target"]
+    );
+    for (caller, api) in gateway.unlimited().await {
+        assert_eq!(
+            list(&api, "/ssh/own-keys", "label").await,
+            ["default", "on another target", "on own target", "unused"],
+            "{caller}"
+        );
     }
 }

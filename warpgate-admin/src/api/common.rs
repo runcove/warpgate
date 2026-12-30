@@ -8,7 +8,7 @@ use sea_orm::{
 use tracing::warn;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
-    AdminPermission, AdminPermissionSet, RoleId, TargetGroupId, TargetId,
+    AdminPermission, AdminPermissionSet, RoleId, SshClientKeyId, TargetGroupId, TargetId,
     TargetOptions, UserId, WarpgateError,
 };
 pub use warpgate_common_http::RequestAuthorization;
@@ -415,6 +415,28 @@ pub async fn limited_caller_ssh_endpoints(
         })
         .collect();
     Ok(Some(endpoints))
+}
+
+/// The stored SSH keys that the targets a caller limited by
+/// `http.access_role_name_prefixes` created are set to use, or `None` when the
+/// caller is not limited.
+pub async fn limited_caller_ssh_key_ids(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Result<Option<HashSet<SshClientKeyId>>, WarpgateError> {
+    let Some(ids) = limited_caller_target_ids(ctx).await? else {
+        return Ok(None);
+    };
+    let keys = Target::Entity::find()
+        .filter(Target::Column::Id.is_in(ids))
+        .filter(Target::Column::Kind.eq(Target::TargetKind::Ssh))
+        .all(&ctx.services().db)
+        .await?
+        .into_iter()
+        .filter_map(|target| {
+            serde_json::from_value(target.options.pointer("/ssh/auth/key_id")?.clone()).ok()
+        })
+        .collect();
+    Ok(Some(keys))
 }
 
 /// Refuses a caller without the configuration permission a change to the known
