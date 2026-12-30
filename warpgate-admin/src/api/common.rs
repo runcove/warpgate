@@ -5,6 +5,7 @@ use sea_orm::sea_query::{Alias, ExprTrait, Func, IntoCondition, SimpleExpr};
 use sea_orm::{
     ColumnTrait, Condition, DbBackend, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter,
 };
+use time::OffsetDateTime;
 use tracing::warn;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
@@ -857,8 +858,8 @@ pub async fn require_may_read_credentials(
 
 /// Refuses a caller limited by `http.access_role_name_prefixes` a look at the
 /// public keys of a user that has nothing to do with it. It may read those of
-/// its own account, of a user it created, and of one that holds, not revoked,
-/// an access role inside its prefix or one that opens a target it created,
+/// its own account, of a user it created, and of one that holds, not revoked
+/// or expired, an access role inside its prefix or one that opens a target it created,
 /// whatever else that user holds. A caller who is not limited always passes.
 pub async fn require_may_read_public_keys(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
@@ -880,6 +881,27 @@ pub async fn require_may_read_public_keys(
     Err(WarpgateError::AccessRolePrefixLimited)
 }
 
+/// Refuses a caller limited by `http.access_role_name_prefixes` to give or
+/// change an access role with an expiry that has passed: it would open nothing.
+/// A caller who is not limited always passes.
+pub async fn require_expiry_ahead(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<(), WarpgateError> {
+    let Some((username, _)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    if expires_at.is_none_or(|expires_at| expires_at > OffsetDateTime::now_utc()) {
+        return Ok(());
+    }
+    warn!(
+        username,
+        action, "Refusing request: the expiry of the access role has passed"
+    );
+    Err(WarpgateError::LimitedRoleExpiry)
+}
+
 /// The access roles and users a caller limited by
 /// `http.access_role_name_prefixes` finds in lists.
 pub struct LimitedSight {
@@ -895,17 +917,15 @@ impl LimitedSight {
     }
 
     /// The users among `users` that are the caller itself, were created by it,
-    /// or hold a role it sees. An assignment counts until it is revoked,
-    /// expired or not.
+    /// or hold a role it sees. An assignment counts until it is revoked or
+    /// expires.
     pub async fn users_seen(
         &self,
         db: &sea_orm::DatabaseConnection,
         users: Vec<User::Model>,
     ) -> Result<Vec<User::Model>, WarpgateError> {
         let held = UserRoleAssignment::Column::RoleId.is_in(self.role_ids.iter().copied());
-        let mut holders = UserRoleAssignment::Entity::find()
-            .filter(held)
-            .filter(UserRoleAssignment::Column::RevokedAt.is_null());
+        let mut holders = UserRoleAssignment::Entity::find_active().filter(held);
         if let [user] = users.as_slice() {
             holders = holders.filter(UserRoleAssignment::Column::UserId.eq(user.id));
         }

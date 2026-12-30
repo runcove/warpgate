@@ -30,7 +30,8 @@ use super::{
 };
 use crate::api::common::{
     caller_prefix, case_insensitive_search, limited_sight, require_access_role_names,
-    require_may_rename_user, require_not_role_limited, warn_role_outside_creator_prefix,
+    require_expiry_ahead, require_may_rename_user, require_not_role_limited,
+    warn_role_outside_creator_prefix,
 };
 
 #[derive(Object)]
@@ -1083,6 +1084,7 @@ impl RolesApi {
             return Ok(AddUserRoleResponse::AlreadyExists);
         };
         require_access_role_names(&admin, "add access role to user", &[&role.name]).await?;
+        require_expiry_ahead(&admin, "add access role to user", expires_at).await?;
 
         let assignment =
             UserRoleAssignment::Entity::idempotent_grant(db, id.0, role_id.0, expires_at).await?;
@@ -1188,6 +1190,7 @@ impl RolesApi {
             return Ok(UpdateUserRoleResponse::NotFound);
         };
         require_access_role_names(&admin, "change access role of user", &[&role.name]).await?;
+        require_expiry_ahead(&admin, "change access role of user", body.expires_at).await?;
 
         let Some(assignment) = UserRoleAssignment::Entity::find()
             .filter(UserRoleAssignment::Column::UserId.eq(id.0))

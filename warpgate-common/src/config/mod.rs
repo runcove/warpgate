@@ -697,8 +697,8 @@ pub struct HttpConfig {
     ///   clearing its revocation) and revoking one reach only roles that start
     ///   with the prefix, whatever other access roles the user holds. The user
     ///   must hold no admin role. So two listed users can share a user, and
-    ///   each can take its own role back and give it again. Revoking also
-    ///   needs a user that holds an access role that is not revoked, or one
+    ///   each can take its own role back and give it again. An expiry that
+    ///   has passed is refused. Revoking also needs a user that holds an access role that is not revoked, or one
     ///   it created.
     /// - Setting or replacing a password, adding a public key, OTP, single
     ///   sign-on or certificate credential, deleting or changing any other
@@ -743,7 +743,9 @@ pub struct HttpConfig {
     ///   secret backend, the cloud identity and a Unix socket are refused,
     ///   unless the target already has them and its connection stays the same.
     /// - It finds only the users, access roles and stored SSH keys that have
-    ///   to do with it. Any other user is found by its whole name or its id,
+    ///   to do with it: a user it created, or one who holds a role inside its
+    ///   prefix or on a target it created, not revoked or expired. Any other
+    ///   user is found by its whole name or its id,
     ///   and shown with these two only. It finds no admin roles, except those
     ///   a user holds. It reads the public keys of the users it finds, and
     ///   other credentials only of users whose credentials it may change.

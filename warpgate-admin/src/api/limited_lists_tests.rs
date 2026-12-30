@@ -3,11 +3,12 @@
 //! to what an administrator who is not limited and the admin token find.
 
 use poem::Endpoint;
-use poem::http::StatusCode;
+use poem::http::{Method, StatusCode};
 use poem::test::TestClient;
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use warpgate_common_http::RequestAuthorization;
 use warpgate_core::Services;
 use warpgate_db_entities::{
@@ -479,5 +480,69 @@ async fn a_taken_hostname_names_only_a_target_of_the_caller() {
         for text in answers(&api, moving, "theirs.example.com").await {
             assert!(text.contains("target `theirs`"), "{caller}: {text}");
         }
+    }
+}
+
+#[tokio::test]
+async fn an_expired_role_puts_nobody_in_sight() {
+    let gateway = Gateway::new().await;
+    let db = &gateway.services.db;
+    let (stranger, inside) = (gateway.stranger.id, gateway.inside.id);
+    let ended = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    UserRoleAssignment::Entity::idempotent_grant(db, stranger, inside, Some(ended))
+        .await
+        .unwrap();
+    let limited = gateway.limited().await;
+    assert_eq!(
+        list(&limited, "/users", "username").await,
+        ["made", "reaches", "shared", "svc"]
+    );
+    let (_, body) = get(&limited, &format!("/users/{stranger}")).await;
+    assert_eq!(body["description"], "");
+}
+
+/// The answer to a request to give or change a role until `expires_at`.
+async fn give(
+    api: &TestClient<impl Endpoint>,
+    method: Method,
+    path: &str,
+    expires_at: Option<OffsetDateTime>,
+) -> StatusCode {
+    let expires_at = expires_at.map(|at| at.format(&Rfc3339).unwrap());
+    api.request(method, path)
+        .header("X-Warpgate-Token", "any")
+        .body_json(&json!({ "expires_at": expires_at }))
+        .send()
+        .await
+        .0
+        .status()
+}
+
+#[tokio::test]
+async fn a_role_is_given_with_an_expiry_ahead() {
+    let gateway = Gateway::new().await;
+    let path = format!("/users/{}/roles/{}", gateway.stranger.id, gateway.inside.id);
+    let hour = time::Duration::hours(1);
+    let ended = Some(OffsetDateTime::now_utc() - hour);
+    let ahead = Some(OffsetDateTime::now_utc() + hour);
+
+    let limited = gateway.limited().await;
+    let status = give(&limited, Method::POST, &path, ended).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = get(&limited, &path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let status = give(&limited, Method::POST, &path, ahead).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let status = give(&limited, Method::PUT, &path, ended).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for expires_at in [ahead, None] {
+        let status = give(&limited, Method::PUT, &path, expires_at).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    for (caller, api) in gateway.unlimited().await {
+        let status = give(&api, Method::PUT, &path, ended).await;
+        assert_eq!(status, StatusCode::OK, "{caller}");
+        let status = give(&api, Method::POST, &path, ended).await;
+        assert_eq!(status, StatusCode::CREATED, "{caller}");
     }
 }

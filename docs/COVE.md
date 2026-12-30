@@ -2039,6 +2039,8 @@ and each can take its own role back.
 
 - A role outside the prefix is refused with 403.
 - A user who holds an admin role is refused with 403.
+- An expiry that has passed is refused with 403, on `POST` and `PUT`. To end a
+  user's access, take the role back.
 - A role can be given to any other user: one who never had a role, and one
   whose roles were all revoked, too. So an account can give a role back to
   someone whose only role it took away.
@@ -2174,7 +2176,7 @@ An account listed in `http.access_role_name_prefixes` reads a user's credentials
 | List | Whose |
 |---|---|
 | `passwords`, `otp`, `sso`, `certificates` | users whose credentials it may add: it created the user, who holds at least one access role, only roles inside its prefix, and no admin role |
-| `public-keys` | users it created, and users who hold an access role inside its prefix, or one that opens a target it created, that is not revoked. Their other roles do not matter |
+| `public-keys` | users it created, and users who hold an access role inside its prefix, or one that opens a target it created, that is not revoked or expired. Their other roles do not matter |
 
 - Its own account is always included.
 - Anything else is refused with 403. A user without public keys is the
@@ -2191,7 +2193,13 @@ API hold only what is in its sight. What is left out is not mentioned or counted
 - **A role is in sight** when its name starts with the account's prefix, or when it
   opens a target the account created.
 - **A user is in sight** when it is the account itself, was created by it, or holds a
-  role in sight that is not revoked (an expired one counts).
+  role in sight that is not revoked or expired.
+
+**Giving a user a role puts the user in sight.** The account can give a role inside
+its prefix to any user without an admin role. For as long as the user holds it, the
+account sees that user's description, credential policy, rate limit, directory link
+and allowed IP ranges, and reads the user's public keys. It does not read the user's
+other credentials.
 
 | Request | Answer |
 |---|---|
