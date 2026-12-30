@@ -503,6 +503,7 @@ impl Node {
             id: self.target_id,
             name: "box".into(),
             ssh_options: self.target.clone(),
+            limited_creator: None,
         }]
     }
 

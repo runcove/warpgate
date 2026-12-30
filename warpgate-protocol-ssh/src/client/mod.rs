@@ -43,8 +43,9 @@ use warpgate_aws::AwsError;
 use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::{
     FromTargetOptions, PostQuantumService, SSHTargetAuth, SshCryptoLevel, TargetId,
-    TargetSSHOptions, UserFacingReason, UserSessionId, WarpgateError, io_connect_reason,
+    TargetSSHOptions, UserFacingReason, UserId, UserSessionId, WarpgateError, io_connect_reason,
 };
+use warpgate_core::limited_accounts::limited_creator;
 use warpgate_core::{AdmittedTarget, ConfigProvider, Services};
 
 use self::handler::ClientHandlerEvent;
@@ -148,6 +149,8 @@ pub struct ResolvedSshChainHost {
     pub id: TargetId,
     pub name: String,
     pub ssh_options: TargetSSHOptions,
+    /// The limited account that created the target, if one did.
+    pub limited_creator: Option<UserId>,
 }
 
 /// A jump host that names a deleted or non-SSH target: a broken configuration
@@ -226,6 +229,7 @@ async fn resolve_ssh_chain(
             id,
             name: t.name.clone(),
             ssh_options: opts,
+            limited_creator: limited_creator(services, id).await?,
         });
     }
     jumps.reverse();
@@ -1068,7 +1072,8 @@ impl Connector {
         }
         let mut hops = chain.into_iter().enumerate();
         let (_, first) = hops.next().ok_or(ConnectionError::Resolve)?;
-        let (target_id, first) = (first.id, first.ssh_options);
+        let (target_id, limited_creator) = (first.id, first.limited_creator);
+        let first = first.ssh_options;
         let handshake_timeout = self
             .services
             .config
@@ -1084,6 +1089,7 @@ impl Connector {
         let (event_tx, event_rx) = unbounded_channel();
         let handler = ClientHandler {
             target_id,
+            limited_creator,
             ssh_options: first.clone(),
             event_tx,
             services: self.services.clone(),
@@ -1107,7 +1113,8 @@ impl Connector {
         };
 
         for (index, hop) in hops {
-            let (target_id, ssh_options) = (hop.id, hop.ssh_options);
+            let (target_id, limited_creator) = (hop.id, hop.limited_creator);
+            let ssh_options = hop.ssh_options;
             let _ = self.tx.send(RCEvent::HopConnected).await;
             info!(
                 host = %ssh_options.host,
@@ -1118,6 +1125,7 @@ impl Connector {
             let (event_tx, event_rx) = unbounded_channel();
             let handler = ClientHandler {
                 target_id,
+                limited_creator,
                 ssh_options: ssh_options.clone(),
                 event_tx,
                 services: self.services.clone(),

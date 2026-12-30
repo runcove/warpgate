@@ -6,7 +6,7 @@ use russh::{Channel, ChannelOpenFailure};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::*;
-use warpgate_common::{TargetId, TargetSSHOptions, UserSessionId};
+use warpgate_common::{TargetId, TargetSSHOptions, UserId, UserSessionId};
 use warpgate_core::Services;
 use warpgate_core::limited_accounts::stores_accepted_host_key;
 use warpgate_db_entities::Parameters;
@@ -63,6 +63,8 @@ pub enum ClientHandlerEvent {
 pub struct ClientHandler {
     /// The target whose host this is: of the session, or a jump host.
     pub target_id: TargetId,
+    /// The limited account that created that target, if one did.
+    pub limited_creator: Option<UserId>,
     pub ssh_options: TargetSSHOptions,
     pub event_tx: UnboundedSender<ClientHandlerEvent>,
     pub services: Services,
@@ -171,8 +173,13 @@ impl russh::client::Handler for ClientHandler {
                 let accepted = rx.await.map_err(|_| ConnectionError::Internal)?;
                 if accepted {
                     let (host, port) = (&self.ssh_options.host, self.ssh_options.port);
-                    let stores =
-                        stores_accepted_host_key(&self.services, self.target_id, host, port);
+                    let stores = stores_accepted_host_key(
+                        &self.services.db,
+                        self.limited_creator,
+                        self.target_id,
+                        host,
+                        port,
+                    );
                     match stores.await {
                         Ok(true) => {
                             if let Err(error) =

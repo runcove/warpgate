@@ -163,44 +163,64 @@ pub async fn known_host_keys_held(
     Ok(false)
 }
 
-/// Whether a host key that somebody accepts while connecting to the target
-/// `target_id`, or through it, is stored as known. Not if a limited account
-/// created the target and could not add the key itself
-/// ([`known_host_keys_held`]). Who connects makes no difference: the account
-/// issues tickets for its targets in anybody's name.
-pub async fn stores_accepted_host_key(
+/// The limited account that created the target `id`, if one did. An error if the
+/// target does not exist any more, as nobody can tell then.
+pub async fn limited_creator(
     services: &Services,
-    target_id: TargetId,
-    host: &str,
-    port: u16,
-) -> Result<bool, WarpgateError> {
+    id: TargetId,
+) -> Result<Option<UserId>, WarpgateError> {
     let limited: Vec<String> = {
         let config = services.config.lock().await;
         let prefixes = &config.store.http.access_role_name_prefixes;
         prefixes.keys().cloned().collect()
     };
     if limited.is_empty() {
-        return Ok(true);
+        return Ok(None);
     }
-    let is_limited = |user: &User::Model| {
-        limited
-            .iter()
-            .any(|name| username_eq_ci(name, &user.username))
-    };
     let db = &services.db;
-    let user = async |id: Option<UserId>| match id {
-        Some(id) => User::Entity::find_by_id(id).one(db).await,
-        None => Ok(None),
+    let Some(target) = Target::Entity::find_by_id(id).one(db).await? else {
+        return Err(WarpgateError::InconsistentState(format!(
+            "the target {id} does not exist any more"
+        )));
     };
+    let Some(creator) = target.creator_user_id else {
+        return Ok(None);
+    };
+    let creator = User::Entity::find_by_id(creator).one(db).await?;
+    Ok(creator
+        .filter(|user| {
+            limited
+                .iter()
+                .any(|name| username_eq_ci(name, &user.username))
+        })
+        .map(|user| user.id))
+}
 
-    let creator = Target::Entity::find_by_id(target_id)
-        .one(db)
-        .await?
-        .and_then(|target| target.creator_user_id);
-    let Some(creator) = user(creator).await?.filter(is_limited) else {
+/// Whether a host key that somebody accepts while connecting to the target
+/// `target_id`, or through it, at `host` and `port` is stored as known.
+/// `limited_creator` is the [`limited_creator`] of the target from when the
+/// connection was started. If there is one, the key is stored only if that
+/// account could add it itself: the target is still at that address, and the
+/// keys there are not out of its reach ([`known_host_keys_held`]). Who
+/// connects makes no difference.
+pub async fn stores_accepted_host_key(
+    db: &DatabaseConnection,
+    limited_creator: Option<UserId>,
+    target_id: TargetId,
+    host: &str,
+    port: u16,
+) -> Result<bool, WarpgateError> {
+    let Some(creator) = limited_creator else {
         return Ok(true);
     };
-    Ok(!known_host_keys_held(db, creator.id, host, port.into()).await?)
+    let target = Target::Entity::find_by_id(target_id).one(db).await?;
+    let still_there = target.is_some_and(|target| {
+        matches!(
+            serde_json::from_value(target.options),
+            Ok(TargetOptions::Ssh(options)) if options.host == host && options.port == port
+        )
+    });
+    Ok(still_there && !known_host_keys_held(db, creator, host, port.into()).await?)
 }
 
 #[cfg(test)]

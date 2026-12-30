@@ -2,6 +2,7 @@
 //! limited account created the target.
 
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use warpgate_core::resources::{Actor, targets};
 use warpgate_db_entities::{AdminRole, KnownHost, UserAdminRoleAssignment};
 
 use super::*;
@@ -25,7 +26,11 @@ async fn stored_after(node: &Node, client: &Client) -> u64 {
 /// `limited` lists that user, and `shared` puts an administrator's target at
 /// the same address.
 async fn node(limited: bool, shared: bool) -> Node {
-    let node = Node::start_with(SshHostKeyVerificationMode::AutoAccept).await;
+    node_with(SshHostKeyVerificationMode::AutoAccept, limited, shared).await
+}
+
+async fn node_with(mode: SshHostKeyVerificationMode, limited: bool, shared: bool) -> Node {
+    let node = Node::start_with(mode).await;
     let db = &node.services.db;
     let (creator, id, _) = &node.users[1];
     if limited {
@@ -100,5 +105,55 @@ async fn an_administrator_stores_no_host_key_that_matters_to_others_either() {
             node.connect(0).await
         };
         assert_eq!(stored_after(&node, &client).await, 0, "ticket: {ticket}");
+    }
+}
+
+/// Reads what the terminal shows until it holds `text`.
+async fn shown(terminal: &mut ClientChannel, text: &str) -> String {
+    let mut screen = String::new();
+    within(text, async {
+        while !screen.contains(text) {
+            match terminal.wait().await {
+                Some(ChannelMsg::Data { data }) => {
+                    screen.push_str(&String::from_utf8_lossy(&data));
+                }
+                Some(_) => {}
+                None => panic!("the terminal ended after {screen:?}"),
+            }
+        }
+    })
+    .await;
+    screen
+}
+
+#[tokio::test]
+async fn a_host_key_accepted_after_the_target_has_gone_is_not_stored() {
+    // Deleted, or moved to another address, while the question was open.
+    for deleted in [true, false] {
+        let node = node_with(SshHostKeyVerificationMode::Prompt, true, false).await;
+        let db = &node.services.db;
+        let client = node.connect(0).await;
+        let mut terminal = client.terminal().await;
+        shown(&mut terminal, "Trust this key?").await;
+        if deleted {
+            let _ = targets::delete(db, Actor::Admin, node.target_id)
+                .await
+                .unwrap();
+        } else {
+            let mut moved = node.target.clone();
+            moved.host = "localhost".into();
+            Target::ActiveModel {
+                id: Set(node.target_id),
+                options: Set(serde_json::to_value(TargetOptions::Ssh(moved)).unwrap()),
+                ..Default::default()
+            }
+            .update(db)
+            .await
+            .unwrap();
+        }
+        terminal.data(&b"y"[..]).await.unwrap();
+        wait_until("the shell started", || node.world.typed().is_some()).await;
+        let stored = KnownHost::Entity::find().count(db).await.unwrap();
+        assert_eq!(stored, 0, "deleted: {deleted}");
     }
 }

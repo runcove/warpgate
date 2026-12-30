@@ -239,6 +239,7 @@ async fn the_channels_a_target_opens_are_limited() {
         let (event_tx, _events) = tokio::sync::mpsc::unbounded_channel();
         let handler = TestedHandler {
             target_id: node.target_id,
+            limited_creator: None,
             ssh_options: node.target.clone(),
             event_tx,
             services: node.services.clone(),
