@@ -1018,10 +1018,13 @@ takes less than one piece in 60 seconds is disconnected.
 - **Terminals:** the commands typed in a terminal are read from a copy of its
   screen, and a terminal that is recorded has a second copy, for its recording.
   This holds for SSH clients and for SSH in the browser. A recorded Kubernetes
-  exec or attach has the copy for its recording only. Each copy counts for the
+  exec or attach that asks for a terminal has the copy for its recording only;
+  one without a terminal has none. Each copy counts for the
   user at its size. By calculation that is about 0.12 MiB for 80 columns by 24
   rows, 1.1 MiB for 250 by 70, 16 MiB for the largest, and up to twice that once
-  a program inserts characters into its lines. A copy has at most 1,024 columns
+  a program inserts characters into its lines. A terminal that gets wider takes
+  at least twice the columns it had. One in Kubernetes starts at 80 columns, so
+  with 81 to 159 it counts as one of 160. A copy has at most 1,024 columns
   and 256 rows, and a recording shows no more of a larger terminal.
 - **How a program ended:** one exit status or signal and one end of output are
   passed on per channel. A signal's name is cut to 64 bytes, its message to 256
@@ -1916,7 +1919,12 @@ for may use the target by a role of their own.
   counts from the next request on, in a session that is open already too. A
   stream that is open by then (`exec`, `attach`, a watch) goes on until it ends
   or the ticket does.
-- A refused request spends no use of the ticket and opens no session.
+- A request that waits for an administrator's approval, or for that of the session
+  it joins, is checked again once that is given. If the role was withdrawn
+  meanwhile, it is answered with HTTP 403 and not sent on. The session is open
+  then and the ticket's use for it is spent: later requests are refused as long as
+  the user has no role, and use that session if they have one again before it ends.
+- Any other refused request spends no use of the ticket and opens no session.
 - With `impersonation` off or `allow_all` a ticket needs no role, as before.
 
 ## Limited accounts: whose sessions they see and close
