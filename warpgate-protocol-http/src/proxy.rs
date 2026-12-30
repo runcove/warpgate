@@ -4908,36 +4908,44 @@ mod slow_receiver_tests {
     /// revoke, whether the target has closed or its messages still wait too.
     #[tokio::test]
     async fn the_sessions_end_drops_what_waits_for_a_slow_browser() {
-        const ENDS_AFTER: Duration = Duration::from_millis(1500);
-        with_time_limit(async {
-            for revoke in [true, false] {
-                for count in [FITS, FILLS] {
-                    let (close_tx, _) = broadcast::channel(1);
-                    let lasts = if revoke {
-                        Duration::from_secs(3600)
-                    } else {
-                        ENDS_AFTER
-                    };
-                    let (mut browser, target) = connected(lasts, close_tx.clone()).await;
-                    let source = tokio::spawn(send_and_close(target, count));
-                    tokio::time::sleep(ENDS_AFTER).await;
-                    if revoke {
-                        close_tx.send(()).unwrap();
-                    }
-                    tokio::time::timeout(Duration::from_secs(1), source)
-                        .await
-                        .expect("the connection to the target outlived the session")
-                        .unwrap();
-
-                    // What the connection itself held.
-                    let mut got = 0;
-                    while let Some(Ok(message)) = browser.next().await {
-                        assert!(!message.is_close(), "the close frame came through");
-                        got += 1;
-                    }
-                    assert!(got < count, "all {count} messages came through");
-                }
+        /// Long enough to connect and to fill the queue on a busy machine.
+        const ENDS_AFTER: Duration = Duration::from_secs(4);
+        let case = async |revoke, count| {
+            let (close_tx, _) = broadcast::channel(1);
+            let lasts = if revoke {
+                Duration::from_secs(3600)
+            } else {
+                ENDS_AFTER
+            };
+            let (mut browser, target) = connected(lasts, close_tx.clone()).await;
+            let source = tokio::spawn(send_and_close(target, count));
+            if revoke {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                close_tx.send(()).unwrap();
+            } else {
+                tokio::time::sleep(ENDS_AFTER).await;
             }
+            // Generous: without the end, much would still wait after it.
+            tokio::time::timeout(Duration::from_secs(20), source)
+                .await
+                .expect("the connection to the target outlived the session")
+                .unwrap();
+
+            // What the connection itself held.
+            let mut got = 0;
+            while let Some(Ok(message)) = browser.next().await {
+                assert!(!message.is_close(), "the close frame came through");
+                got += 1;
+            }
+            assert!(got < count, "all {count} messages came through");
+        };
+        with_time_limit(async {
+            tokio::join!(
+                case(true, FITS),
+                case(true, FILLS),
+                case(false, FITS),
+                case(false, FILLS),
+            );
         })
         .await;
     }

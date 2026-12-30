@@ -996,6 +996,9 @@ mod tests {
         let services =
             crate::api::test_support::services(&crate::api::test_support::setup_db().await, &[])
                 .await;
+        // From here on time passes only when nothing can go on, so a busy machine
+        // does not end a wait early.
+        tokio::time::pause();
         let test = async {
             for scope in [
                 sessions(shown),
@@ -1050,6 +1053,8 @@ mod tests {
         let services =
             crate::api::test_support::services(&crate::api::test_support::setup_db().await, &[])
                 .await;
+        // Here too a busy machine does not end a wait early.
+        tokio::time::pause();
         let test = async {
             let (mut browser, mut peer, forwarded) =
                 forwarded(&services, vec![shown], user_id).await;
