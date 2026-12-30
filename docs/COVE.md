@@ -2042,8 +2042,8 @@ and each can take its own role back.
 - A role can be given to any other user: one who never had a role, and one
   whose roles were all revoked, too. So an account can give a role back to
   someone whose only role it took away.
-- Everything else about a user (credentials, editing, deleting) still needs
-  every role of the user to be inside the prefix.
+- Changing anything else about a user (credentials, editing, deleting) still
+  needs every role of the user to be inside the prefix.
 
 ## Limited accounts: what they can name
 
