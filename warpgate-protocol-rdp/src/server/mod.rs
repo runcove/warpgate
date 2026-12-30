@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 use warpgate_common::helpers::net::{FirstSpeaker, accept_loop};
@@ -64,6 +65,9 @@ struct BackendBridge {
     input_tx: Sender<DesktopInput>,
     abort_tx: UnboundedSender<()>,
     frame_bridge: tokio::task::JoinHandle<()>,
+    /// Holds a permit once the session must end although its viewer has not taken the
+    /// shutdown.
+    viewer_stalled: Arc<Notify>,
     /// Shared with `frame_bridge`; used to record viewer input alongside the
     /// framebuffer. `None` when recording is disabled.
     recorder: Option<Arc<DesktopRecorder>>,
@@ -76,11 +80,31 @@ struct BackendBridge {
     dialed_at: Option<warpgate_desktop_ui::Screen>,
 }
 
-impl BackendBridge {
-    /// Stop the target client and its frame bridge.
-    fn shutdown(self) {
+/// However the session ends, the target client and the frame bridge stop with it.
+impl Drop for BackendBridge {
+    fn drop(&mut self) {
         let _ = self.abort_tx.send(());
         self.frame_bridge.abort();
+    }
+}
+
+/// The viewer's next event, or `None` once the session is over.
+async fn next_event(
+    events: &mut Receiver<ServerEvent>,
+    backend: Option<&BackendBridge>,
+) -> Option<ServerEvent> {
+    let viewer_stalled = async {
+        match backend {
+            Some(backend) => backend.viewer_stalled.notified().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        event = events.recv() => event,
+        () = viewer_stalled => {
+            warn!("Closing the connection: the viewer has stopped reading");
+            None
+        }
     }
 }
 
@@ -227,7 +251,7 @@ async fn control_loop(
     };
 
     loop {
-        let Some(event) = events.recv().await else {
+        let Some(event) = next_event(&mut events, backend.as_ref()).await else {
             break;
         };
         let input = match event {
@@ -468,9 +492,6 @@ async fn control_loop(
         }
     }
 
-    if let Some(backend) = backend {
-        backend.shutdown();
-    }
     Ok(())
 }
 

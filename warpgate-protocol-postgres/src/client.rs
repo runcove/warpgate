@@ -8,6 +8,7 @@ use rsasl::config::SASLConfig;
 use rsasl::prelude::{Mechname, SASLClient};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
+use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::{SecretResolver, TargetPostgresOptions, WarpgateError};
 use warpgate_core::{AdmittedTarget, DATABASE_TARGET_CONNECT_TIMEOUT};
 use warpgate_tls::{ClientTlsStream, TlsCryptoLevel, TlsMode, configure_tls_connector};
@@ -215,7 +216,8 @@ impl PostgresClient {
                     }
                     x => {
                         return Err(PostgresError::ProtocolError(format!(
-                            "Unsupported authentication method: {x:?}"
+                            "Unsupported authentication method: {}",
+                            variant_name(&x)
                         )));
                     }
                 },
@@ -300,7 +302,8 @@ impl PostgresClient {
                 }
                 payload => {
                     return Err(PostgresError::ProtocolError(format!(
-                        "Unexpected message: {payload:?}",
+                        "Unexpected message: {}",
+                        message_name(&payload)
                     )));
                 }
             }
@@ -326,9 +329,35 @@ impl PostgresClient {
     }
 }
 
+/// Which message this is, without what it holds.
+fn message_name(message: &PgWireBackendMessage) -> String {
+    match message {
+        PgWireBackendMessage::Authentication(auth) => variant_name(auth),
+        other => variant_name(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_is_named_without_its_contents() {
+        use pgwire::messages::startup::Authentication;
+
+        for (auth, name) in [
+            (
+                Authentication::SASLContinue("r=nonce".into()),
+                "SASLContinue",
+            ),
+            (Authentication::SASLFinal("v=proof".into()), "SASLFinal"),
+        ] {
+            assert_eq!(
+                message_name(&PgWireBackendMessage::Authentication(auth)),
+                name
+            );
+        }
+    }
 
     /// PLAIN would hand the target the password itself, on whatever
     /// transport the target negotiated.

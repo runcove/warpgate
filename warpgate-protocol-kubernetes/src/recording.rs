@@ -1,17 +1,20 @@
 use std::io::Read;
+use std::sync::Arc;
 
 use anyhow::Result;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
+use tracing::Instrument;
 use warpgate_core::recordings::{NDJsonRecordingWriter, Recorder, RecordingWriterOpener};
 use warpgate_db_entities::Recording::RecordingKind;
 
 /// One recorded Kubernetes API request/response as stored in a data NDJSON line.
 /// A request has two lines: its record without a response (`response_status` and
-/// `response_body` null), written before it is sent, then the complete record,
-/// which is the only one `index.ndjson` names
+/// `response_body` null), written before it is sent, then the complete record.
+/// `index.ndjson` names one of them: the complete record, or, once a request has
+/// ended without a response, the first (see `UnansweredRequest`)
 #[derive(Serialize, Deserialize, Debug)]
 pub struct KubernetesRecordingItem {
     #[serde(with = "time::serde::rfc3339")]
@@ -64,12 +67,13 @@ mod response_body {
 }
 
 #[derive(Serialize)]
-struct KubernetesIndexEntry<'a> {
+pub struct KubernetesIndexEntry {
     #[serde(with = "time::serde::rfc3339")]
     timestamp: OffsetDateTime,
-    request_method: &'a str,
-    request_path: &'a str,
-    response_status: u16,
+    request_method: String,
+    request_path: String,
+    /// `None` for a request that ended without a response
+    response_status: Option<u16>,
     offset: u64,
     length: usize,
 }
@@ -97,19 +101,23 @@ impl KubernetesRecorder {
 
     /// Writes a request's data line with no response yet, before the request is
     /// sent. [`Self::record_response`] follows it with the complete line, which
-    /// is the one the index points to; this line has no index entry.
+    /// is then the one the index points to. Returns the index entry for this line,
+    /// which is to be written only if no response follows (see
+    /// `UnansweredRequest`).
     pub async fn record_request(
         &self,
         method: &str,
         path: &str,
         headers: std::collections::HashMap<String, String>,
         request_body: &[u8],
-    ) -> Result<(), warpgate_core::recordings::Error> {
+    ) -> Result<KubernetesIndexEntry, warpgate_core::recordings::Error> {
         let mut next_offset = self.next_offset.lock().await;
+        let offset = *next_offset;
+        let timestamp = OffsetDateTime::now_utc();
         let length = self
             .writer
             .write_json_line(&KubernetesRecordingItem {
-                timestamp: OffsetDateTime::now_utc(),
+                timestamp,
                 request_method: method.to_string(),
                 request_path: path.to_string(),
                 request_headers: headers,
@@ -119,7 +127,14 @@ impl KubernetesRecorder {
             })
             .await?;
         *next_offset += length as u64;
-        Ok(())
+        Ok(KubernetesIndexEntry {
+            timestamp,
+            request_method: method.to_string(),
+            request_path: path.to_string(),
+            response_status: None,
+            offset,
+            length,
+        })
     }
 
     pub async fn record_response(
@@ -150,9 +165,9 @@ impl KubernetesRecorder {
         self.index
             .write_json_line(&KubernetesIndexEntry {
                 timestamp,
-                request_method: method,
-                request_path: path,
-                response_status: status,
+                request_method: method.to_string(),
+                request_path: path.to_string(),
+                response_status: Some(status),
                 offset,
                 length,
             })
@@ -172,6 +187,35 @@ impl Recorder for KubernetesRecorder {
             index: opener.open_index().await?,
             next_offset: Mutex::new(0),
         })
+    }
+}
+
+/// A recorded request that has no response yet. Dropped like that (the client went
+/// away, the target did not answer, the session was closed), it writes the index
+/// entry of the request's own line, so the request is still listed.
+pub(crate) struct UnansweredRequest {
+    pub(crate) recorder: Arc<KubernetesRecorder>,
+    /// `None` until the request's line is written, and once it is answered
+    pub(crate) entry: Option<KubernetesIndexEntry>,
+}
+
+impl Drop for UnansweredRequest {
+    fn drop(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let recorder = self.recorder.clone();
+        runtime.spawn(
+            async move {
+                if let Err(error) = recorder.index.write_json_line(&entry).await {
+                    recorder.write_failed(&error);
+                }
+            }
+            .in_current_span(),
+        );
     }
 }
 

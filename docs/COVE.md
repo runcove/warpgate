@@ -841,8 +841,9 @@ recorded twice in its `data.ndjson`: a line with the request and no response
 (`response_status` and `response_body` are `null`) before the request is
 sent, and a line with the request and its response afterwards; a request
 with the first line only was not answered, and may not have reached the
-cluster. Such a request is only in `data.ndjson`: the recording's page in the
-admin UI does not list it. Both bodies are base64; in a recording made by an
+cluster. Once such a request has ended, the recording's index and its page in
+the admin UI list it too, without a status (`response_status` is `null` in
+`index.ndjson`, `No answer` on the page). Both bodies are base64; in a recording made by an
 earlier release `response_body` is a list of byte values instead. With the option on,
 the first line is waited for before the request is sent, and if that write
 fails the request is refused (HTTP 503, `session closed: its recording
@@ -868,8 +869,9 @@ After that, a failure mid-session is still found only at the session's next
 write after it; what the session sent or showed in between was passed on and
 may not be on disk.
 A Kubernetes exec or attach stream passes each frame on once it is in a queue
-of 1000 frames in front of its recorder, so the stream can be up to that many
-frames ahead of the recorder when a write fails. With remote storage, the upload
+of 1000 frames and 16 MiB in front of its recorder, so the stream can be up to
+that far ahead of the recorder when a write fails. A single frame larger than
+16 MiB waits there alone, at its full size. With remote storage, the upload
 is pushed in parts (5 MiB on S3, 4 MiB on Azure) and completed when the
 recording ends, so a push
 failure is only seen at a part push or at that final push. A failure at the
@@ -883,7 +885,8 @@ and the scratch copy is kept, but no request is refused for it. In native RDP,
 frames already queued for the viewer still reach it: up to 16 in the queue
 into Warpgate's viewer-facing RDP server and up to 256 display updates in the
 queue behind it, inside that server. The target connection is cut off at
-once, even if the viewer has stopped reading. In the desktop
+once, even if the viewer has stopped reading; such a viewer's own connection
+is closed after at most 10 seconds. In the desktop
 protocols, only what is written to the recording can show a failure: pixel
 updates are written at most 30 times a second, and the desktop's clipboard
 text and cursor shapes, keyboard input that is not recorded (keyboard
@@ -1091,10 +1094,40 @@ These limits hold for each connection:
   a native VNC client a single text is limited to 8 KiB instead.
 - **Input from a native RDP client: 4,096 events.** Input beyond that is
   dropped; while the user is still signing in, the sign-in is refused instead.
+- **The desktop's size, RDP: 64 MiB at 4 bytes per pixel** (8192x2048, say), and
+  8,192 pixels per edge. **VNC: 8,294,400 pixels** (3840x2160, say), and 8,192 per
+  edge. A target that announces a larger one is disconnected.
+- **What an RDP target sends as one message.** A target that goes over one of
+  these is disconnected:
+  - 64 MiB on a static channel. A clipboard text arrives as one message, at two
+    bytes for most characters. Of a text over 10 MiB in that form the first 10 MiB
+    are passed on.
+  - 1 MiB on a dynamic channel, or 65 MiB if the target's `compression` is
+    `graphics_pipeline`.
+  - 65 MiB in a fast-path update sent in fragments, or 1 MiB if it is a pointer.
+- **The pointers an RDP target stores for later use: 32 MiB and 1,024 pointers.** A
+  target that stores more is disconnected.
+- **RDP clipboard answers: one text at a time**, in each direction. A request for
+  the text while the previous copy still waits to be sent gets an error.
+- **What a native RDP client sends while it connects or changes size: 24 MiB.** A
+  client that sends more is disconnected.
 
 The 64 MiB count an image from the moment it is queued. Before that a VNC
 connection can hold up to four decoded images, about 133 MB for the largest
-desktop, and an RDP connection one image of up to 256 MiB.
+desktop, and an RDP connection one image of up to 64 MiB.
+
+An RDP connection to a target without `graphics_pipeline` keeps at most about
+420 MiB, on top of what the queues above hold: the desktop's picture (64), the one
+image (64), an unfinished message on each of the two static channels (2 x 64) and
+on the one dynamic channel (1), an unfinished fast-path update (65), stored
+pointers (32), channel data that arrives while the desktop changes size (24), and
+the clipboard's text in both directions and one answer (40). While a message is
+decoded it can take more for a moment, up to about 160 MiB for the longest
+clipboard text.
+
+The figure does not hold for a target with `graphics_pipeline`, which is off by
+default: that adds a second dynamic channel, messages of up to 65 MiB on both, and
+up to 256 MiB of surfaces.
 
 ## Web targets need a hostname of their own
 

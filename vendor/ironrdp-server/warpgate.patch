@@ -129,7 +129,19 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
  use tracing::{debug, error, info, trace, warn};
  
  use crate::autodetect::{AutoDetectHandles, AutoDetectManager, AutoDetectOutcome};
-@@ -736,6 +736,10 @@
+@@ -134,6 +134,11 @@
+ /// seconds. A false timeout is cheap — the connection is dropped and the client
+ /// reconnects (immediately, if it holds an auto-reconnect cookie).
+ const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
++
++/// How much a client may send during a single [`ironrdp_acceptor::accept_finalize`] pass. The
++/// acceptor keeps every frame that arrives before the client's font list. A 10 MiB clipboard
++/// text under way takes 20 MiB as UTF-16, and about a twentieth more for its chunks.
++const FINALIZE_MAX_BYTES: usize = 24 * 1024 * 1024;
+ 
+ /// Monotonic milliseconds since first use, for feeding the auto-detect state machine.
+ ///
+@@ -736,6 +741,10 @@
      /// multitransport is offered. `None` disables the feature entirely. Set
      /// via [`RdpServerBuilder::with_udp_transport`](crate::RdpServerBuilder::with_udp_transport).
      pub udp_bind_addr: Option<SocketAddr>,
@@ -140,7 +152,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
  }
  
  impl RdpServerOptions {
-@@ -848,10 +852,22 @@
+@@ -848,10 +857,22 @@
      .find_map(|(codec, _)| pick(codec))
  }
  
@@ -163,7 +175,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
      /// Used for both hybrid + hybrid-ex.
      Hybrid((TlsAcceptor, Vec<u8>)),
  }
-@@ -860,7 +876,7 @@
+@@ -860,7 +881,7 @@
      pub fn flag(&self) -> nego::SecurityProtocol {
          match self {
              RdpServerSecurity::None => nego::SecurityProtocol::empty(),
@@ -172,7 +184,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
              RdpServerSecurity::Hybrid(_) => nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX,
          }
      }
-@@ -874,7 +890,7 @@
+@@ -874,7 +895,7 @@
      /// anyway (Enhanced Security only).
      fn tls_acceptor(&self) -> Option<&TlsAcceptor> {
          match self {
@@ -181,7 +193,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
              RdpServerSecurity::Tls(acceptor) | RdpServerSecurity::Hybrid((acceptor, _)) => Some(acceptor),
          }
      }
-@@ -1696,12 +1712,24 @@
+@@ -1696,12 +1717,24 @@
                      // which is empty only for `None`, and `accept_begin` yields
                      // `ShouldUpgrade` only when the negotiated flags are non-empty
                      // -- `None` always yields `Continue` instead (the arm below).
@@ -210,7 +222,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
                          Ok(accept) => accept,
                          Err(e) => {
                              warn!("Failed to TLS accept: {}", e);
-@@ -1871,6 +1899,18 @@
+@@ -1871,6 +1904,18 @@
      }
  }
  
@@ -229,7 +241,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
  /// Advance a stream that is now past the security upgrade: mark the acceptor
  /// accordingly and, under [`RdpServerSecurity::Hybrid`], run the CredSSP
  /// exchange.
-@@ -1904,7 +1944,7 @@
+@@ -1904,7 +1949,7 @@
          ironrdp_acceptor::accept_credssp_with(
              framed,
              acceptor,
@@ -238,7 +250,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
              client_name.into(),
              pub_key.clone(),
              None,
-@@ -2392,7 +2432,7 @@
+@@ -2392,7 +2437,7 @@
      fn supports_auto_reconnect(&self) -> bool {
          matches!(
              &self.opts.security,
@@ -247,7 +259,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
          )
      }
  
-@@ -2763,6 +2803,10 @@
+@@ -2763,6 +2808,10 @@
              dvc
          };
  
@@ -258,7 +270,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
          acceptor.attach_static_channel(dvc);
  
          for factory in &self.static_channel_factories {
-@@ -5183,6 +5227,9 @@
+@@ -5183,6 +5232,9 @@
              server.set_client_frame_ack_limit(core_limit);
          }
          conn.static_channels = result.static_channels;
@@ -268,7 +280,7 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
          conn.client_supports_heartbeat = result
              .client_early_capability_flags
              .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
-@@ -5522,12 +5569,13 @@
+@@ -5522,12 +5574,13 @@
                  }
  
                  unexpected => {
@@ -284,7 +296,15 @@ diff -ru ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
              }
          }
  
-@@ -6303,6 +6351,8 @@
+@@ -5792,6 +5845,7 @@
+             // called, see `PendingConnection::new`), so the handler below
+             // simply never runs and this is exactly `accept_finalize`'s own
+             // behavior.
++            framed.limit_reads(FINALIZE_MAX_BYTES);
+             let finalize = ironrdp_acceptor::accept_finalize_with_handlers(
+                 framed,
+                 &mut acceptor,
+@@ -6303,6 +6357,8 @@
                  remotefx_quant: Quant::default(),
                  remotefx_entropy_coder: None,
                  udp_bind_addr: None,

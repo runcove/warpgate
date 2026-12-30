@@ -4,9 +4,16 @@ Fork of `ironrdp-async` 0.12.0.
 
 Companion to the `vendor/ironrdp-connector` fork: `perform_credssp_step` is the sole
 caller that builds the CredSSP sequence from `connector.config`, and now calls
-`CredsspSequence::init_with_mode` with `connector.config.credssp_credentialless`. No other
-change. Drop it together with the connector fork once upstream exposes the mode on
+`CredsspSequence::init_with_mode` with `connector.config.credssp_credentialless`. Drop it together with the connector fork once upstream exposes the mode on
 `Config`.
+
+## Limit on what is read
+
+`Framed::limit_reads` makes `read_by_hint` fail once the frames it has returned exceed a
+number of bytes (each counts 64 bytes on top of its length). The `ironrdp-server` fork sets it
+while a connection is being finalized. Not upstream.
+
+## Manifest
 
 `Cargo.toml` is the published one plus `warnings = { level = "allow", priority = 1 }`
 under `[lints.rust]`, so this vendored path dependency's warnings don't surface in

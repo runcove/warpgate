@@ -37,7 +37,7 @@ members = [
 # Cranky's deny lints don't apply to their upstream code. Each carries a PATCHES.md
 # describing the fork and a warpgate.patch reproducing it. ironrdp-server is a git snapshot
 # (no release builds against the current crate generation); ironrdp-async/-connector add the
-# credential-less CredSSP mode interactive-logon targets need; ironrdp-svc/-dvc bound client
+# credential-less CredSSP mode interactive-logon targets need; ironrdp-svc/-dvc bound
 # channel message sizes. vnc-rs adds an end-of-update event; russh is the crates.io release plus
 # three regression tests (russh#806), minus one ignored timing benchmark.
 exclude = [

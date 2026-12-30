@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
+use tracing::debug;
 use warpgate_common::{UserFacingReason, WarpgateError, io_connect_reason};
 
 use super::DesktopText;
@@ -21,8 +22,14 @@ pub const MAX_CLIPBOARD_BYTES: usize = 10 * 1024 * 1024;
 
 pub const MAX_DESKTOP_DIM: u16 = 8192;
 
+/// The most bytes a whole desktop may take, at 4 per pixel.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 pub const fn check_desktop_size(width: u16, height: u16) -> Result<(), DesktopConnectionError> {
-    if width > MAX_DESKTOP_DIM || height > MAX_DESKTOP_DIM {
+    if width > MAX_DESKTOP_DIM
+        || height > MAX_DESKTOP_DIM
+        || width as usize * height as usize * 4 > MAX_FRAME_BYTES
+    {
         return Err(DesktopConnectionError::OversizedDesktop { width, height });
     }
     Ok(())
@@ -157,6 +164,22 @@ pub async fn within_deadline<T>(
         })
 }
 
+/// Run a desktop client until it ends or its session is aborted. An abort drops it
+/// wherever it waits, which closes its connection.
+pub async fn until_aborted(
+    abort_rx: &mut UnboundedReceiver<()>,
+    client: impl Future<Output = Result<(), DesktopConnectionError>>,
+) -> Result<(), DesktopConnectionError> {
+    tokio::select! {
+        biased;
+        _ = abort_rx.recv() => {
+            debug!("Desktop client aborted");
+            Ok(())
+        }
+        result = client => result,
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopConnectionError {
     #[error(transparent)]
@@ -172,7 +195,7 @@ pub enum DesktopConnectionError {
     #[error("session")]
     Session(#[source] anyhow::Error),
     #[error(
-        "target reported a {width}x{height} desktop, above the {MAX_DESKTOP_DIM} per-edge limit"
+        "target reported a {width}x{height} desktop, above the limit of {MAX_DESKTOP_DIM} per edge and {MAX_FRAME_BYTES} bytes in all"
     )]
     OversizedDesktop { width: u16, height: u16 },
     #[error(
@@ -265,6 +288,25 @@ mod tests {
     #[test]
     fn a_backend_that_cannot_tell_never_suppresses() {
         assert!(!LogonState::logged_on().still_at_logon_screen());
+    }
+
+    #[test]
+    fn a_desktop_is_limited_by_edge_and_by_size() {
+        for (width, height) in [(3840, 2160), (5120, 2880), (8192, 2048), (0, 0)] {
+            assert!(
+                check_desktop_size(width, height).is_ok(),
+                "{width}x{height}"
+            );
+        }
+        for (width, height) in [(8192, 2049), (8192, 8192), (8193, 1), (1, 8193)] {
+            assert!(
+                matches!(
+                    check_desktop_size(width, height),
+                    Err(DesktopConnectionError::OversizedDesktop { .. })
+                ),
+                "{width}x{height}"
+            );
+        }
     }
 
     #[test]

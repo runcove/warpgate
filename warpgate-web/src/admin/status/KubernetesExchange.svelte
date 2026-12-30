@@ -39,6 +39,8 @@
             >
                 {exchange.status}
             </Badge>
+        {:else if exchange.status === null}
+            <Badge color="secondary">No answer</Badge>
         {/if}
         <Badge color={exchange.method === 'GET' ? 'success' : 'warning'}>
             {exchange.method}

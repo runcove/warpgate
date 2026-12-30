@@ -20,7 +20,8 @@ interface IndexLine {
     timestamp: string
     request_method: string
     request_path: string
-    response_status: number
+    // null for a request that ended without an answer
+    response_status: number | null
     offset: number
     length: number
 }
@@ -46,7 +47,8 @@ export interface Exchange {
     timestamp: Date
     method: string
     path: string
-    status?: number
+    // null for a request that ended without an answer
+    status?: number | null
     bodies: () => Promise<ExchangeBodies>
 }
 
@@ -57,7 +59,11 @@ export async function loadExchanges(recording: Recording): Promise<Exchange[]> {
     if (recording.generation < INDEXED_GENERATION) {
         // Older recordings have no index, so the whole data file is read
         const lines = await fetchNdjson<DataLine>(`${base}/data`)
-        exchanges = lines.map(line => exchange(line, async () => bodies(line)))
+        exchanges = lines.map(line => ({
+            ...exchange(line, async () => bodies(line)),
+            // They may list an answered request twice, first without its status
+            status: line.response_status ?? undefined,
+        }))
     } else {
         const lines = await fetchNdjson<IndexLine>(`${base}/index`)
         exchanges = lines.map(line =>
@@ -79,7 +85,7 @@ function exchange(
         timestamp: new Date(line.timestamp),
         method: line.request_method,
         path: line.request_path,
-        status: line.response_status ?? undefined,
+        status: line.response_status,
         bodies: load,
     }
 }

@@ -64,7 +64,13 @@ pub struct Framed<S> {
     /// arrival time for anything `read_by_hint` returns. `None` until the first
     /// read, and always `None` on a build with no clock.
     last_read_at: Option<MonotonicInstant>,
+    /// What [`Self::read_by_hint`] may still return, if limited.
+    allowance: Option<usize>,
 }
+
+/// Counted for each frame on top of its length, since a caller that keeps frames keeps an
+/// allocation for each.
+const FRAME_OVERHEAD: usize = 64;
 
 impl<S> Framed<S> {
     pub fn peek(&self) -> &[u8] {
@@ -75,6 +81,11 @@ impl<S> Framed<S> {
     /// if nothing has been read yet or this build cannot observe time.
     pub fn last_read_at(&self) -> Option<MonotonicInstant> {
         self.last_read_at
+    }
+
+    /// Fail [`Self::read_by_hint`] once the frames it returns from now on exceed `bytes` in all.
+    pub fn limit_reads(&mut self, bytes: usize) {
+        self.allowance = Some(bytes);
     }
 }
 
@@ -91,6 +102,7 @@ where
             stream: S::from_inner(stream),
             buf: leftover,
             last_read_at: None,
+            allowance: None,
         }
     }
 
@@ -199,6 +211,11 @@ where
                     }
                     let bytes = self.read_exact(length).await?.freeze();
                     if matched {
+                        if let Some(allowance) = &mut self.allowance {
+                            *allowance = allowance
+                                .checked_sub(bytes.len().saturating_add(FRAME_OVERHEAD))
+                                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "too much data"))?;
+                        }
                         return Ok(bytes);
                     } else {
                         debug!("Received and lost an unexpected PDU");

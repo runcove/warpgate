@@ -135,6 +135,11 @@ const CLIPRDR_DRIVE_TIMEOUTS_INTERVAL: Duration = Duration::from_secs(5);
 /// reconnects (immediately, if it holds an auto-reconnect cookie).
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How much a client may send during a single [`ironrdp_acceptor::accept_finalize`] pass. The
+/// acceptor keeps every frame that arrives before the client's font list. A 10 MiB clipboard
+/// text under way takes 20 MiB as UTF-16, and about a twentieth more for its chunks.
+const FINALIZE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
 /// Monotonic milliseconds since first use, for feeding the auto-detect state machine.
 ///
 /// The clock lives here, in the I/O driver, rather than inside [`AutoDetectManager`]:
@@ -5840,6 +5845,7 @@ impl RdpServer {
             // called, see `PendingConnection::new`), so the handler below
             // simply never runs and this is exactly `accept_finalize`'s own
             // behavior.
+            framed.limit_reads(FINALIZE_MAX_BYTES);
             let finalize = ironrdp_acceptor::accept_finalize_with_handlers(
                 framed,
                 &mut acceptor,

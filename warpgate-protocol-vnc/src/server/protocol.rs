@@ -278,20 +278,31 @@ pub const VIEWER_EVENT_CHANNEL_CAPACITY: usize = 64;
 pub async fn read_client_messages<R>(
     mut reader: R,
     events: tokio::sync::mpsc::Sender<ClientEvent>,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
+    stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<R>
 where
     R: AsyncRead + Unpin,
 {
-    loop {
-        let msg_type = tokio::select! {
-            biased;
-            _ = &mut stop => break,
-            r = reader.read_u8() => match r {
-                Ok(t) => t,
-                Err(_) => break, // EOF / viewer gone
-            },
-        };
+    // Neither a viewer that pauses in the middle of a message nor a full queue may hold
+    // the reader past the end of the session.
+    tokio::select! {
+        biased;
+        _ = stop => {}
+        result = forward_client_messages(&mut reader, &events) => result?,
+    }
+    Ok(reader)
+}
+
+/// [`read_client_messages`]'s loop.
+async fn forward_client_messages<R>(
+    reader: &mut R,
+    events: &tokio::sync::mpsc::Sender<ClientEvent>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    // Until EOF / viewer gone
+    while let Ok(msg_type) = reader.read_u8().await {
         let event = match msg_type {
             0 => {
                 // SetPixelFormat: 3 padding + 16-byte pixel format.
@@ -416,18 +427,11 @@ where
             }
             other => bail!("unexpected client message type {other}"),
         };
-        // Waiting for room must not outlive the session: a stop ends the reader even
-        // while the queue is full.
-        let sent = tokio::select! {
-            biased;
-            _ = &mut stop => break,
-            sent = events.send(event) => sent,
-        };
-        if sent.is_err() {
+        if events.send(event).await.is_err() {
             break; // consumer gone
         }
     }
-    Ok(reader)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -474,6 +478,24 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), reader)
             .await
             .expect("stop ends a reader waiting for room")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reader_in_the_middle_of_a_message_ends_with_its_session() {
+        let (mut viewer, gateway) = tokio::io::duplex(1024);
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let reader = tokio::spawn(read_client_messages(gateway, events_tx, stop_rx));
+
+        // The first half of a FramebufferUpdateRequest.
+        viewer.write_all(&[3u8, 0, 0, 0, 0]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(stop_tx);
+        tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("the reader ended")
             .unwrap()
             .unwrap();
     }
