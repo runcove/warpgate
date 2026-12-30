@@ -9,7 +9,7 @@ use delegate::delegate;
 use futures::{StreamExt, TryStreamExt};
 use http::header::HeaderName;
 use http::uri::{Authority, PathAndQuery, Scheme};
-use http::{HeaderValue, StatusCode, Uri};
+use http::{HeaderValue, Method, StatusCode, Uri};
 use poem::session::Session;
 use poem::web::websocket::WebSocket;
 use poem::{Body, FromRequest, IntoResponse, Request, Response};
@@ -39,7 +39,7 @@ use warpgate_tls::{TlsMode, configure_tls_connector};
 use warpgate_web::lookup_built_file;
 
 use crate::api::common::sign_out_scopes;
-use crate::client_cache::{HttpClientCache, build_client, execute};
+use crate::client_cache::{HttpClientCache, build_client, client_may_follow, execute};
 use crate::common::{SessionExt, is_warpgate_cookie_name, session_cookie_base_host};
 use crate::handoff::is_key_cookie_name;
 use crate::public_target::is_public_session_authorization;
@@ -546,29 +546,64 @@ async fn inject_sign_out_scopes<B: SomeRequestBuilder>(
     ))
 }
 
-fn rewrite_response(
-    resp: &mut Response,
-    options: &TargetHTTPOptions,
-    source_uri: &Uri,
-) -> Result<()> {
-    let target_uri = Uri::try_from(options.url.clone())?;
+/// Whether both addresses name the same host and port. A scheme's default port
+/// counts as no port, so `http://app` and `https://app:443` are the same;
+/// credentials in either are not looked at.
+fn same_host_and_port(a: &Url, b: &Url) -> bool {
+    a.host() == b.host() && a.port() == b.port()
+}
+
+/// Whether the target answered a request for `uri` with a redirect to the same
+/// address, over https in place of http. Rewritten to the browser's address it
+/// is the address the browser has just asked for, so it would go round. A
+/// status that turns another method into a GET does not repeat the request.
+fn only_redirects_to_https(method: &Method, uri: &Uri, response: &Response) -> bool {
+    let repeats = match response.status() {
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => true,
+        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => {
+            matches!(*method, Method::GET | Method::HEAD)
+        }
+        _ => false,
+    };
+    if !repeats || uri.scheme() != Some(&Scheme::HTTP) {
+        return false;
+    }
+    let Ok(asked) = Url::parse(&uri.to_string()) else {
+        return false;
+    };
+    response
+        .header(http::header::LOCATION)
+        .and_then(|location| asked.join(location).ok())
+        .is_some_and(|location| {
+            location.scheme() == "https"
+                && same_host_and_port(&asked, &location)
+                && asked.path() == location.path()
+                && asked.query() == location.query()
+        })
+}
+
+/// Makes the target's answer to a request for `source_uri`, its address without
+/// credentials, fit for the browser.
+fn rewrite_response(resp: &mut Response, source_uri: &Uri) -> Result<()> {
     let headers = resp.headers_mut();
 
     if let Some(value) = headers.get_mut(http::header::LOCATION) {
-        let location = Url::parse(&source_uri.to_string())?.join(value.to_str()?)?;
+        let source = Url::parse(&source_uri.to_string())?;
+        let location = source.join(value.to_str()?)?;
         let redirect_uri = Uri::try_from(location.to_string())?;
 
-        if redirect_uri.authority() == target_uri.authority() {
+        if same_host_and_port(&location, &source) {
             let old_value = value.clone();
-            let mut rewritten = Uri::builder()
-                .path_and_query(
-                    redirect_uri
-                        .path_and_query()
-                        .context("No path in URL")?
-                        .clone(),
-                )
-                .build()?
-                .to_string();
+            // Browsers read a leading `//` or `/\` as the start of a host. An
+            // encoded slash is part of the path to them, and is kept.
+            let mut rewritten = format!(
+                "/{}",
+                redirect_uri
+                    .path_and_query()
+                    .context("No path in URL")?
+                    .as_str()
+                    .trim_start_matches(['/', '\\'])
+            );
             // `http::Uri` has no fragment component, so `path_and_query()` above
             // drops any `#fragment`. `url::Url` keeps it: re-append it so a
             // redirect like `/@warpgate#/login?next=<page>` survives the
@@ -909,21 +944,47 @@ pub async fn proxy_normal_request(
     body: Body,
     client_cache: &HttpClientCache,
     admitted: AdmittedTarget<TargetHTTPOptions>,
+    close_rx: broadcast::Receiver<()>,
+    keepalive_guard: Option<SessionKeepaliveGuard>,
+) -> poem::Result<Response> {
+    let options = admitted.specific_target().options();
+    // The client connects through the socket itself; checked on each request.
+    checked_unix_socket(req, options)?;
+
+    let client = client_cache
+        .get_or_build(&admitted.target().name, options, || async {
+            build_client(options)
+        })
+        .await?;
+
+    proxy_normal_inner(
+        req,
+        ctx,
+        body,
+        &client,
+        admitted.target().id,
+        &admitted.target().name,
+        options,
+        close_rx,
+        keepalive_guard,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_normal_inner(
+    req: &Request,
+    ctx: &AuthenticatedRequestContext,
+    body: Body,
+    client: &reqwest::Client,
+    target_id: TargetId,
+    target_name: &str,
+    options: &TargetHTTPOptions,
     mut close_rx: broadcast::Receiver<()>,
     keepalive_guard: Option<SessionKeepaliveGuard>,
 ) -> poem::Result<Response> {
-    let options = admitted.specific_target().options().clone();
-    let uri = construct_uri(req, &options, false)?;
-    // The client connects through the socket itself; checked on each request.
-    checked_unix_socket(req, &options)?;
-
+    let uri = construct_uri(req, options, false)?;
     tracing::debug!("URI: {}", upstream_uri_for_log(&uri));
-
-    let client = client_cache
-        .get_or_build(&admitted.target().name, &options, || async {
-            build_client(&options)
-        })
-        .await?;
 
     let (authorization_header, uri) = extract_basic_auth(uri)?;
 
@@ -931,14 +992,13 @@ pub async fn proxy_normal_request(
 
     client_request = copy_server_request(req, client_request)?;
     client_request = inject_forwarding_headers(req, ctx, client_request);
-    client_request = inject_own_headers(req, &options, client_request).await?;
-    client_request = rewrite_request(client_request, &options)?;
+    client_request = inject_own_headers(req, options, client_request).await?;
+    client_request = rewrite_request(client_request, options)?;
     client_request = apply_url_credentials(client_request, authorization_header);
-    client_request =
-        inject_sign_out_scopes(req, ctx, admitted.target().id, &options, client_request).await?;
+    client_request = inject_sign_out_scopes(req, ctx, target_id, options, client_request).await?;
     client_request = apply_session_statement(
         client_request,
-        session_statement(req, ctx, admitted.target().id, &options, &uri, true).await?,
+        session_statement(req, ctx, target_id, options, &uri, true).await?,
     );
 
     if req.headers().contains_key(http::header::CONTENT_LENGTH)
@@ -949,7 +1009,7 @@ pub async fn proxy_normal_request(
 
     let client_request = client_request.build().context("Could not build request")?;
     let client_response = tokio::select! {
-        result = execute(&client, &options, client_request) => {
+        result = execute(client, options, client_request) => {
             result.map_err(upstream_request_failed)?
         }
         _ = close_rx.recv() => {
@@ -962,12 +1022,27 @@ pub async fn proxy_normal_request(
 
     copy_client_response(&client_response, &mut response);
 
+    if !client_may_follow(options) && only_redirects_to_https(req.method(), &uri, &response) {
+        warn!(
+            target_name,
+            "The target redirects each request to the same address over https, which Warpgate does \
+             not follow for a target with a path allowlist or signed statements: give the target \
+             an https URL, with TLS not disabled"
+        );
+        return Ok(Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .content_type("text/plain; charset=utf-8")
+            .body(
+                "This target cannot be opened as it is set up. The reason is in Warpgate's log.",
+            ));
+    }
+
     // The embedded UI can go in if the response is a usable HTML page - we for example
     // don't want to embed into a 404 page or a JS file - and it has something to show:
     // the session menu, the login banner, or both. An encoded body can't be edited.
     // Not on a host bound to the target: the embedded UI reads `info` and
     // signs out, which that host does not serve ([`embeds_session_ui`]).
-    let embed_ui = page_takes_session_ui(&options, &response)
+    let embed_ui = page_takes_session_ui(options, &response)
         && ctx
             .parameters()
             .await
@@ -988,7 +1063,7 @@ pub async fn proxy_normal_request(
         status,
     );
 
-    rewrite_response(&mut response, &options, &uri)?;
+    rewrite_response(&mut response, &uri)?;
     Ok(response)
 }
 
@@ -1370,7 +1445,7 @@ async fn proxy_ws_inner(
         .into_response();
 
     copy_client_response(&client_response, &mut response);
-    rewrite_response(&mut response, &options, &uri)?;
+    rewrite_response(&mut response, &uri)?;
     Ok(response)
 }
 
@@ -3620,10 +3695,9 @@ mod tests {
             )
             .body(());
 
-        let options = make_options("https://100.0.0.1:7080");
         let source_uri = Uri::try_from("https://100.0.0.1:7080/login.php").unwrap();
 
-        rewrite_response(&mut resp, &options, &source_uri).unwrap();
+        rewrite_response(&mut resp, &source_uri).unwrap();
 
         let cookie_headers: Vec<_> = resp
             .headers()
@@ -3652,10 +3726,9 @@ mod tests {
             .header(http::header::LOCATION, "/@warpgate#/login?next=%2Fvms")
             .body(());
 
-        let options = make_options("http://100.0.0.1:8080");
         let source_uri = Uri::try_from("http://100.0.0.1:8080/vms").unwrap();
 
-        rewrite_response(&mut resp, &options, &source_uri).unwrap();
+        rewrite_response(&mut resp, &source_uri).unwrap();
 
         let location = resp
             .headers()
@@ -3666,13 +3739,152 @@ mod tests {
         assert_eq!(location, "/@warpgate#/login?next=%2Fvms");
     }
 
+    /// The `Location` the browser gets for one the target at `source` sent.
+    fn rewritten_location(source: &str, location: &str) -> String {
+        let mut resp = poem::Response::builder()
+            .status(StatusCode::FOUND)
+            .header(http::header::LOCATION, location)
+            .body(());
+        rewrite_response(&mut resp, &source.parse().unwrap()).unwrap();
+        resp.header(http::header::LOCATION).unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_rewritten_redirect_stays_on_the_browsers_host() {
+        const SOURCE: &str = "http://app:8080/a/b";
+        for (sent, expected) in [
+            ("http://app:8080//other.example/x", "/other.example/x"),
+            ("http://app:8080///other.example/x", "/other.example/x"),
+            ("http://app:8080/\\other.example/x", "/other.example/x"),
+            ("/.//other.example/x", "/other.example/x"),
+            ("/./\\other.example/x", "/other.example/x"),
+            ("/%2e//other.example/x", "/other.example/x"),
+            ("/.\t//other.example/x", "/other.example/x"),
+            ("http://app:8080//", "/"),
+            // An encoded slash, and any later one, does not start a host.
+            ("/%2Fother.example/x", "/%2Fother.example/x"),
+            ("/%5Cother.example/x", "/%5Cother.example/x"),
+            ("/x//y?next=//z#//f", "/x//y?next=//z#//f"),
+        ] {
+            let location = rewritten_location(SOURCE, sent);
+            assert_eq!(location, expected, "{sent:?}");
+            let opened = Url::parse("https://warp.example.com/a/b")
+                .unwrap()
+                .join(&location)
+                .unwrap();
+            assert_eq!(opened.host_str(), Some("warp.example.com"), "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_to_the_target_is_rewritten_whichever_way_its_port_is_given() {
+        for (source, sent, expected) in [
+            ("http://app/a", "http://app:80/x", "/x"),
+            ("http://app:80/a", "http://app/x", "/x"),
+            ("http://app:80/a", "/x", "/x"),
+            ("https://app/a", "https://app:443/x", "/x"),
+            ("http://app/a", "https://app:443/x", "/x"),
+            ("ws://app:80/a", "http://app/x", "/x"),
+            // Another port, or another host, is another address.
+            ("http://app/a", "http://app:443/x", "http://app:443/x"),
+            ("http://app:8080/a", "https://app/x", "https://app/x"),
+            ("http://app/a", "http://other/x", "http://other/x"),
+        ] {
+            assert_eq!(
+                rewritten_location(source, sent),
+                expected,
+                "{source} {sent}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_redirect_that_repeats_the_request_over_https_is_refused() {
+        let refused = |method: Method, status: StatusCode, uri: &str, location: &str| {
+            let response = Response::builder()
+                .status(status)
+                .header(http::header::LOCATION, location)
+                .finish();
+            only_redirects_to_https(&method, &uri.parse().unwrap(), &response)
+        };
+        let found = StatusCode::FOUND;
+        assert!(refused(
+            Method::GET,
+            found,
+            "http://app/x?a=1",
+            "https://app/x?a=1"
+        ));
+        assert!(refused(
+            Method::GET,
+            found,
+            "http://app:80/x",
+            "https://app:443/x"
+        ));
+        assert!(refused(
+            Method::HEAD,
+            found,
+            "http://app:8080/x",
+            "https://app:8080/x"
+        ));
+        assert!(refused(
+            Method::POST,
+            StatusCode::PERMANENT_REDIRECT,
+            "http://app/x",
+            "https://app/x"
+        ));
+
+        assert!(!refused(
+            Method::GET,
+            found,
+            "http://app/x",
+            "https://app/y"
+        ));
+        assert!(!refused(
+            Method::GET,
+            found,
+            "http://app/x?a=1",
+            "https://app/x"
+        ));
+        assert!(!refused(Method::GET, found, "http://app/x", "/x"));
+        assert!(!refused(
+            Method::GET,
+            found,
+            "http://app/x",
+            "https://other/x"
+        ));
+        assert!(!refused(
+            Method::GET,
+            found,
+            "http://app:8080/x",
+            "https://app/x"
+        ));
+        assert!(!refused(
+            Method::GET,
+            found,
+            "https://app/x",
+            "https://app/x"
+        ));
+        assert!(!refused(
+            Method::GET,
+            StatusCode::OK,
+            "http://app/x",
+            "https://app/x"
+        ));
+        // The browser asks for the address with a GET after this one.
+        assert!(!refused(
+            Method::POST,
+            StatusCode::SEE_OTHER,
+            "http://app/x",
+            "https://app/x"
+        ));
+    }
+
     fn rewrite_cookie(set_cookie: &str) -> Cookie<'static> {
         let mut resp = poem::Response::builder()
             .header(http::header::SET_COOKIE, set_cookie)
             .body(());
-        let options = make_options("https://100.0.0.1:7080");
         let source_uri = Uri::try_from("https://100.0.0.1:7080/index.php").unwrap();
-        rewrite_response(&mut resp, &options, &source_uri).unwrap();
+        rewrite_response(&mut resp, &source_uri).unwrap();
         let cookie_headers: Vec<_> = resp
             .headers()
             .get_all(http::header::SET_COOKIE)
@@ -3692,9 +3904,8 @@ mod tests {
             )
             .header(http::header::SET_COOKIE, "ok=1; Domain=100.0.0.1")
             .body(());
-        let options = make_options("https://100.0.0.1:7080");
         let source_uri = Uri::try_from("https://100.0.0.1:7080/index.php").unwrap();
-        rewrite_response(&mut resp, &options, &source_uri).unwrap();
+        rewrite_response(&mut resp, &source_uri).unwrap();
         let forwarded: Vec<_> = resp
             .headers()
             .get_all(http::header::SET_COOKIE)
@@ -3748,10 +3959,9 @@ mod tests {
             .header(http::header::SET_COOKIE, "no-equals-sign")
             .header(http::header::SET_COOKIE, "other=2; Path=/")
             .body(());
-        let options = make_options("https://100.0.0.1:7080");
         let source_uri = Uri::try_from("https://100.0.0.1:7080/index.php").unwrap();
 
-        rewrite_response(&mut resp, &options, &source_uri).unwrap();
+        rewrite_response(&mut resp, &source_uri).unwrap();
 
         let names: Vec<String> = resp
             .headers()
@@ -4028,5 +4238,150 @@ mod session_lifetime_tests {
             ),
             "the connection to the target stayed open"
         );
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use warpgate_common_http::RequestAuthorization;
+    use warpgate_common_http::auth::UnauthenticatedRequestContext;
+    use warpgate_common_http::test_log::capture;
+    use warpgate_core::recordings::test_support::log_events;
+
+    use super::*;
+    use crate::test_db::{memory_db, services};
+
+    /// A target that redirects every request to `location`, in which `{addr}`
+    /// is its own address. Counts the connections made to it.
+    async fn redirecting_target(location: &str) -> (String, Arc<Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let answer = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            location.replace("{addr}", &addr)
+        );
+        let connections = Arc::new(Mutex::new(0));
+        let counted = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                *counted.lock().unwrap() += 1;
+                let _ = stream.read(&mut [0; 4096]).await;
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (addr, connections)
+    }
+
+    async fn proxied(path: &'static str, options: &TargetHTTPOptions) -> poem::Result<Response> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let ctx = UnauthenticatedRequestContext::new(services(memory_db().await).await)
+            .await
+            .to_authenticated(RequestAuthorization::Session(SessionAuthorization::User {
+                user_id: warpgate_common::UserId(uuid::Uuid::new_v4()),
+                username: "alice".into(),
+            }));
+        let req = Request::builder()
+            .uri(Uri::from_static(path))
+            .extension(Session::default())
+            .finish();
+        let (_close_tx, close_rx) = broadcast::channel(1);
+        proxy_normal_inner(
+            &req,
+            &ctx,
+            Body::empty(),
+            &build_client(options).unwrap(),
+            TargetId(uuid::Uuid::from_u128(1)),
+            "wiki",
+            options,
+            close_rx,
+            None,
+        )
+        .await
+    }
+
+    fn options(url: String) -> TargetHTTPOptions {
+        serde_json::from_value(serde_json::json!({ "url": url })).unwrap()
+    }
+
+    fn with_allowlist(url: String) -> TargetHTTPOptions {
+        TargetHTTPOptions {
+            path_allowlist: Some(vec!["/x".into()]),
+            ..options(url)
+        }
+    }
+
+    fn with_statement(url: String) -> TargetHTTPOptions {
+        TargetHTTPOptions {
+            signed_statement: true,
+            ..options(url)
+        }
+    }
+
+    /// With either option the target is asked once, and the redirect that
+    /// would go round is a 502 whose log line names the target.
+    #[tokio::test]
+    async fn a_redirect_to_https_is_not_followed_where_an_option_forbids_it() {
+        for with_option in [with_allowlist, with_statement] {
+            let (addr, connections) = redirecting_target("https://{addr}/x").await;
+            // `capture` needs a global subscriber that wants every event.
+            log_events();
+            let logs = capture();
+            let response = proxied("/x", &with_option(format!("http://{addr}")))
+                .await
+                .unwrap();
+
+            assert_eq!(*connections.lock().unwrap(), 1);
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(response.header(http::header::LOCATION), None);
+            let line = logs.text();
+            assert_eq!(line.matches("https URL").count(), 1, "{line}");
+            assert!(line.contains("wiki"), "{line}");
+        }
+    }
+
+    /// A redirect to another path reaches the browser, which asks for it, so
+    /// that it passes the target's checks like any other request.
+    #[tokio::test]
+    async fn a_redirect_to_another_path_over_https_is_left_to_the_browser() {
+        let (addr, connections) = redirecting_target("https://{addr}/login").await;
+        let response = proxied("/x", &with_allowlist(format!("http://{addr}")))
+            .await
+            .unwrap();
+        assert_eq!(*connections.lock().unwrap(), 1);
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.header(http::header::LOCATION), Some("/login"));
+    }
+
+    /// Without the options the client follows by itself, as before: the
+    /// target is asked again, over TLS, which this one does not speak.
+    #[tokio::test]
+    async fn a_redirect_to_https_is_followed_without_the_options() {
+        let (addr, connections) = redirecting_target("https://{addr}/x").await;
+        let error = proxied("/x", &options(format!("http://{addr}")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        assert!(*connections.lock().unwrap() > 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_rewritten_when_the_targets_url_holds_credentials() {
+        let (addr, _) = redirecting_target("http://{addr}/login?next=1").await;
+        log_events();
+        let logs = capture();
+        let response = proxied("/x", &options(format!("http://name-c1:word-c2@{addr}")))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.header(http::header::LOCATION),
+            Some("/login?next=1")
+        );
+        let told = format!("{:?}{}", response.headers(), logs.text());
+        assert!(told.contains("Rewrote a redirect"), "{told}");
+        assert!(!told.contains("-c1") && !told.contains("-c2"), "{told}");
     }
 }

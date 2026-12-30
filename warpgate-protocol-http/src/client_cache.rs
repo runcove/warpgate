@@ -132,6 +132,7 @@ pub fn build_client(options: &TargetHTTPOptions) -> Result<reqwest::Client> {
 
 fn client_builder(options: &TargetHTTPOptions) -> Result<reqwest::ClientBuilder> {
     let tls_mode = options.tls.mode;
+    let may_follow = client_may_follow(options);
     let mut client = http_client_builder(
         !options.tls.verify,
         options.tls.crypto_level,
@@ -144,7 +145,7 @@ fn client_builder(options: &TargetHTTPOptions) -> Result<reqwest::ClientBuilder>
     .pool_max_idle_per_host(HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST)
     .connector_layer(NoteConnectLayer)
     .redirect(Policy::custom(move |attempt| {
-        if follows_redirect(tls_mode, attempt.previous(), attempt.url()) {
+        if may_follow && follows_redirect(tls_mode, attempt.previous(), attempt.url()) {
             tracing::debug!("Following HTTP->HTTPS redirect");
             attempt.follow()
         } else {
@@ -168,6 +169,14 @@ fn client_builder(options: &TargetHTTPOptions) -> Result<reqwest::ClientBuilder>
     }
 
     Ok(client)
+}
+
+/// Whether the client may follow a redirect of this target itself. Not with a
+/// `path_allowlist`, which the address in the redirect was not checked
+/// against, nor with a `signed_statement`, which was made for the address as
+/// the browser asked for it.
+pub const fn client_may_follow(options: &TargetHTTPOptions) -> bool {
+    options.path_allowlist.is_none() && !options.signed_statement
 }
 
 /// Only follow simple HTTP->HTTPS redirects on the same origin to prevent SSRF
