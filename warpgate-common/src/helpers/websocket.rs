@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
-use poem::web::websocket::Message;
+use poem::web::websocket::{Message, WebSocketConfig as BrowserConfig};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig as TargetConfig;
 use tokio_tungstenite::tungstenite::{self, Utf8Bytes};
 
 pub trait TungsteniteCompatibleWebsocketMessage {
@@ -112,10 +113,35 @@ const DEFAULT_MESSAGE_LIMIT: usize = 64 << 20;
 /// What a proxied WebSocket may hold unsent in the library, its
 /// `max_write_buffer_size`, when messages have at most `message_limit` bytes, or
 /// the library's default. There is room for the largest message and for answers
-/// to pings beside it. Without a limit, what a peer does not take grows with
-/// every ping it sends.
+/// to pings beside it.
 pub fn websocket_write_buffer_limit(message_limit: Option<usize>) -> usize {
     message_limit.unwrap_or(DEFAULT_MESSAGE_LIMIT) + (1 << 20)
+}
+
+/// The settings of a proxied WebSocket on the side Warpgate serves, whose
+/// messages, and the frames of one, have at most `message_limit` bytes, or as
+/// many as the library takes by default.
+pub fn served_websocket_config(message_limit: Option<usize>) -> BrowserConfig {
+    let config =
+        BrowserConfig::default().max_write_buffer_size(websocket_write_buffer_limit(message_limit));
+    if message_limit.is_none() {
+        return config;
+    }
+    config
+        .max_message_size(message_limit)
+        .max_frame_size(message_limit)
+}
+
+/// [`served_websocket_config`] for the side Warpgate connects to.
+pub fn connected_websocket_config(message_limit: Option<usize>) -> TargetConfig {
+    let config =
+        TargetConfig::default().max_write_buffer_size(websocket_write_buffer_limit(message_limit));
+    if message_limit.is_none() {
+        return config;
+    }
+    config
+        .max_message_size(message_limit)
+        .max_frame_size(message_limit)
 }
 
 /// Upper bound on what waits in one direction of [`pump_websockets`], in
@@ -1276,13 +1302,11 @@ mod tests {
     async fn a_websocket_with_the_write_limit_still_sends_the_largest_message() {
         const LARGEST: usize = 1 << 20;
         const PING_BYTES: usize = 125;
-        let limit = websocket_write_buffer_limit(Some(LARGEST));
+        let config = connected_websocket_config(Some(LARGEST));
+        let limit = config.max_write_buffer_size;
         with_time_limit(async {
             for (pinged, fits) in [(limit / 4, true), (limit + (1 << 20), false)] {
                 let (far_io, near_io) = tokio::io::duplex(1024);
-                let config = tungstenite::protocol::WebSocketConfig::default()
-                    .max_message_size(Some(LARGEST))
-                    .max_write_buffer_size(limit);
                 let mut near =
                     WebSocketStream::from_raw_socket(near_io, Role::Server, Some(config)).await;
                 let far = WebSocketStream::from_raw_socket(far_io, Role::Client, None).await;
@@ -1320,6 +1344,18 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// Both sides hold a limited amount unsent, whether or not messages have a
+    /// limit of their own.
+    #[test]
+    fn both_sides_have_a_limit_on_what_waits_unsent() {
+        for (message_limit, mib) in [(None, 65), (Some(8 << 20), 9)] {
+            let served = served_websocket_config(message_limit);
+            let connected = connected_websocket_config(message_limit);
+            assert_eq!(served.max_write_buffer_size, mib << 20);
+            assert_eq!(connected.max_write_buffer_size, mib << 20);
+        }
     }
 
     #[test]

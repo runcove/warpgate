@@ -18,7 +18,8 @@ use tracing::{Instrument, debug, error, warn};
 use url::Url;
 use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::helpers::websocket::{
-    TungsteniteCompatibleWebsocketMessage, pump_websockets, websocket_write_buffer_limit,
+    TungsteniteCompatibleWebsocketMessage, pump_websockets, served_websocket_config,
+    websocket_write_buffer_limit,
 };
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common::{
@@ -1370,10 +1371,7 @@ async fn _handle_websocket_request_inner(
     // only events that fall under a session span.
     let span = tracing::Span::current();
 
-    let ws = ws.config(
-        poem::web::websocket::WebSocketConfig::default()
-            .max_write_buffer_size(websocket_write_buffer_limit(None)),
-    );
+    let ws = ws.config(served_websocket_config(None));
 
     // Echo the API server's selection, which the library checked was offered.
     let ws = match selected_protocol {
@@ -1468,14 +1466,14 @@ fn forward_rejected_upstream_response(response: reqwest::Response) -> Response {
         .body(Body::from_bytes_stream(body))
 }
 
-/// Connect before replying downstream so both sides use the selected protocol.
-/// Audit a 101 before validation: the cluster has already started the stream.
 /// The default of a method's argument, whose type is of a version of the
 /// WebSocket library that `reqwest_websocket` does not hand on.
 fn default_argument<T, A: Default, R>(_method: fn(T, A) -> R) -> A {
     A::default()
 }
 
+/// Connect before replying downstream so both sides use the selected protocol.
+/// Audit a 101 before validation: the cluster has already started the stream.
 async fn connect_upstream_websocket(
     request: reqwest::RequestBuilder,
     protocols: &[String],
@@ -2084,6 +2082,10 @@ mod tests {
                     protocol.as_deref(),
                     selected.first().copied().filter(|p| !p.is_empty())
                 );
+                // It holds a limited amount unsent. Only its text shows that.
+                let shown = format!("{socket:?}");
+                let limit = format!("max_write_buffer_size: {}", 65 << 20);
+                assert!(shown.contains(&limit), "{shown}");
                 drop(socket);
             }
             server.await.unwrap();

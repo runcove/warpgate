@@ -21,7 +21,7 @@ use futures::{Sink, Stream, StreamExt, TryStreamExt};
 use poem::http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HOST, TRANSFER_ENCODING, UPGRADE};
 use poem::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use poem::session::Session;
-use poem::web::websocket::{WebSocket, WebSocketConfig as BrowserConfig};
+use poem::web::websocket::WebSocket;
 use poem::{Body, IntoResponse, Request, Response};
 use poem_openapi::types::ParseFromJSON;
 use sea_orm::{DatabaseConnection, EntityTrait};
@@ -32,8 +32,8 @@ use tokio_tungstenite::{
 };
 use warpgate_ca::CLUSTER_TLS_SNI_NAME;
 use warpgate_common::helpers::websocket::{
-    TungsteniteCompatibleWebsocketMessage, pump_websockets, websocket_connect_failed,
-    websocket_write_buffer_limit,
+    TungsteniteCompatibleWebsocketMessage, connected_websocket_config, pump_websockets,
+    served_websocket_config, websocket_connect_failed,
 };
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
@@ -337,7 +337,7 @@ pub async fn forward_websocket(
         .and_then(warpgate_common_http::SessionKeepalive::ends_at);
 
     Ok(ws
-        .config(BrowserConfig::default().max_write_buffer_size(websocket_write_buffer_limit(None)))
+        .config(served_websocket_config(None))
         .on_upgrade(move |socket| async move {
             relay_until_closed(socket, peer, session_ends_at, closes, session_ids, user_id).await;
         })
@@ -400,8 +400,7 @@ async fn upgrade_to_peer<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let config = tungstenite::protocol::WebSocketConfig::default()
-        .max_write_buffer_size(websocket_write_buffer_limit(None));
+    let config = connected_websocket_config(None);
     let (peer, _) = client_async_tls_with_config(request, stream, Some(config), Some(connector))
         .await
         .map_err(websocket_connect_failed)?;
@@ -716,6 +715,21 @@ mod tests {
         for secret in [COOKIE, LOCATION, BODY, body_bytes] {
             assert!(!line.contains(secret), "{line}");
         }
+    }
+
+    /// The WebSocket to a peer holds a limited amount unsent.
+    #[tokio::test]
+    async fn the_websocket_to_a_peer_has_a_limit_on_what_waits_unsent() {
+        use tokio_tungstenite::Connector;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (near, far) = tokio::io::duplex(4096);
+        let request = "ws://peer.invalid/x".into_client_request().unwrap();
+        let (peer, _far) = tokio::join!(
+            super::upgrade_to_peer(request, near, Connector::Plain),
+            tokio_tungstenite::accept_async(far),
+        );
+        assert_eq!(peer.unwrap().get_config().max_write_buffer_size, 65 << 20);
     }
 
     type FarEnd = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;

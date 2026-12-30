@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig as TargetConfig};
 use tokio_tungstenite::tungstenite::{self, Utf8Bytes};
 use warpgate_common::helpers::websocket::{
-    TungsteniteCompatibleWebsocketMessage, websocket_write_buffer_limit,
+    TungsteniteCompatibleWebsocketMessage, connected_websocket_config, served_websocket_config,
 };
 use warpgate_common_http::RequestAuthorization;
 
@@ -35,15 +35,9 @@ const CLOSE_READ_TIME: Duration = Duration::from_secs(1);
 pub(crate) fn websocket_configs(auth: &RequestAuthorization) -> (BrowserConfig, TargetConfig) {
     let anonymous = matches!(auth, RequestAuthorization::Session(auth) if is_public_session_authorization(auth));
     let limit = anonymous.then_some(ANONYMOUS_WEBSOCKET_LIMIT);
-    let write_buffer = websocket_write_buffer_limit(limit);
-    let browser = BrowserConfig::default().max_write_buffer_size(write_buffer);
-    let target = TargetConfig::default().max_write_buffer_size(write_buffer);
-    if limit.is_none() {
-        return (browser, target);
-    }
     (
-        browser.max_message_size(limit).max_frame_size(limit),
-        target.max_message_size(limit).max_frame_size(limit),
+        served_websocket_config(limit),
+        connected_websocket_config(limit),
     )
 }
 
