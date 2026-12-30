@@ -26,10 +26,10 @@ use warpgate_common::{LoginRefusal, Secret, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::{AuthenticatedRequestContext, UnauthenticatedRequestContext};
 use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
-use warpgate_core::Services;
 use warpgate_core::approvals::{ApprovalDecision, ApprovalScope};
 use warpgate_core::auth::submit_credential;
 use warpgate_core::cluster::{ClusterNotification, refresh_notification_stream};
+use warpgate_core::{ConfigProvider, Services};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest as SAR, UserSession};
 
 use super::common::{emit_unknown_authentication_failed_event, local_logout_disabled, logout};
@@ -588,6 +588,22 @@ async fn serve_login(
                 ApiAuthState::IpRejected,
             ))));
         }
+        // The attempt could not be counted. It is answered as for a user who
+        // exists, and logged as any other for a name nobody has.
+        Err(error @ WarpgateError::DatabaseError(_)) => {
+            if let Ok(None) = services.config_provider.resolve_user(&body.username).await
+                && let Ok(session_id) = session_id_for_login(req, ctx).await
+            {
+                emit_unknown_authentication_failed_event(
+                    session_id,
+                    client_ip,
+                    &body.username,
+                    "password",
+                    "unknown user",
+                );
+            }
+            return Err(error.into());
+        }
         x => x,
     }?;
     let mut state = state_arc.lock().await;
@@ -895,17 +911,20 @@ mod tests {
     //! the login, and the cookie the browser gets back must then be a new one.
     //! A step this node owns is served here and its login kept as served.
     use poem::endpoint::BoxEndpoint;
+    use poem::http::StatusCode;
     use poem::session::{ServerSession, SessionStorage};
     use poem::test::{TestClient, TestResponse};
     use poem::{Endpoint, EndpointExt, Route, post};
+    use poem_openapi::OpenApiService;
     use sea_orm::ActiveValue::Set;
-    use sea_orm::DatabaseConnection;
+    use sea_orm::{ConnectionTrait, DatabaseConnection};
     use warpgate_common::UserId;
     use warpgate_core::cluster::RemoteNode;
+    use warpgate_core::recordings::test_support::log_events;
 
     use super::*;
     use crate::session::SESSION_ID_SESSION_KEY;
-    use crate::test_db::memory_db;
+    use crate::test_db::{insert_user, memory_db, services};
 
     const ALICE: UserId = UserId(Uuid::from_u128(1));
 
@@ -1104,5 +1123,65 @@ mod tests {
             "the local login did not stick"
         );
         assert_eq!(session.get_session_id(), Some(user_session));
+    }
+
+    /// While failed attempts cannot be written, a wrong password is answered
+    /// alike for a name somebody has and one nobody has, and both are logged as
+    /// failed sign-ins.
+    #[tokio::test]
+    async fn an_attempt_that_cannot_be_counted_is_logged_and_answered_alike() {
+        let db = memory_db().await;
+        insert_user(&db, ALICE, "alice").await;
+        let services = services(db.clone()).await;
+        services.config.lock().await.store.http.client_ip_header = Some("x-client-ip".into());
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_count BEFORE INSERT ON failed_login_attempts \
+             BEGIN SELECT RAISE(ABORT, 'not counted'); END",
+        )
+        .await
+        .unwrap();
+        let cli = TestClient::new(node(
+            Route::new().nest(
+                "/api",
+                OpenApiService::new(Api, "test", "0")
+                    .data(SessionStore::new())
+                    .data(UnauthenticatedRequestContext::new(services).await),
+            ),
+            SharedSessionStorage::new(db),
+        ));
+
+        let nobody = format!("nobody-{}", Uuid::new_v4());
+        let mut answers = vec![];
+        for username in ["alice", nobody.as_str()] {
+            let resp = cli
+                .post("/api/auth/login")
+                .header("host", "gate.example")
+                .header("x-client-ip", "192.0.2.1")
+                .body_json(&serde_json::json!({"username": username, "password": "wrong"}))
+                .send()
+                .await
+                .0;
+            let mut headers: Vec<_> = resp.headers().keys().map(ToString::to_string).collect();
+            headers.sort();
+            let status = resp.status();
+            answers.push((
+                status,
+                headers,
+                resp.into_body().into_string().await.unwrap(),
+            ));
+        }
+        assert_eq!(answers[0].0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(answers[0], answers[1]);
+
+        let failures = log_events()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|values| {
+                values.get("_type").map(String::as_str) == Some("UserAuthenticationFailed1")
+                    && values.get("username") == Some(&nobody)
+            })
+            .count();
+        assert_eq!(failures, 1);
     }
 }
