@@ -128,7 +128,7 @@ impl PointerLimit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::any::TypeId;
     use std::borrow::Cow;
 
@@ -140,9 +140,7 @@ mod tests {
         CapabilitiesRequestPdu, CapsVersion, CreateRequestPdu, DataFirstCompressedPdu,
         DataFirstPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu,
     };
-    use ironrdp_egfx::pdu::{
-        CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitySet, GfxPdu, ResetGraphicsPdu,
-    };
+    use ironrdp_egfx::pdu::{CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitySet, GfxPdu};
     use ironrdp_graphics::image_processing::PixelFormat;
     use ironrdp_graphics::zgfx;
     use ironrdp_pdu::Action;
@@ -168,9 +166,9 @@ mod tests {
     const FRAGMENT: usize = 16_000;
 
     /// A session right after connecting, fed the way `active_loop` does.
-    struct Session {
-        stage: ActiveStage,
-        image: DecodedImage,
+    pub(in crate::client) struct Session {
+        pub(in crate::client) stage: ActiveStage,
+        pub(in crate::client) image: DecodedImage,
         limits: SessionLimits,
         clipboard_rx: UnboundedReceiver<ClipboardOut>,
     }
@@ -221,7 +219,7 @@ mod tests {
             length: usize,
             flags: ChannelControlFlags,
             data: &[u8],
-        ) -> Result<()> {
+        ) -> Result<Vec<ActiveStageOutput>> {
             let mut user_data = encode_vec(&ChannelPduHeader {
                 length: u32::try_from(length).unwrap(),
                 flags,
@@ -234,23 +232,28 @@ mod tests {
                 user_data: Cow::Owned(user_data),
             }))
             .unwrap();
-            self.process(Action::X224, &frame).map(|_| ())
+            self.process(Action::X224, &frame)
         }
 
         /// A whole static channel message.
-        fn message(&mut self, channel_id: u16, message: &impl Encode) -> Result<()> {
+        fn message(
+            &mut self,
+            channel_id: u16,
+            message: &impl Encode,
+        ) -> Result<Vec<ActiveStageOutput>> {
+            let mut outputs = Vec::new();
             let data = encode_vec(message).unwrap();
             let last = data.len().div_ceil(CHUNK) - 1;
             for (i, chunk) in data.chunks(CHUNK).enumerate() {
                 let mut flags = ChannelControlFlags::empty();
                 flags.set(ChannelControlFlags::FLAG_FIRST, i == 0);
                 flags.set(ChannelControlFlags::FLAG_LAST, i == last);
-                self.chunk(channel_id, data.len(), flags, chunk)?;
+                outputs.extend(self.chunk(channel_id, data.len(), flags, chunk)?);
             }
-            Ok(())
+            Ok(outputs)
         }
 
-        fn dynamic(&mut self, data: DrdynvcDataPdu) -> Result<()> {
+        fn dynamic(&mut self, data: DrdynvcDataPdu) -> Result<Vec<ActiveStageOutput>> {
             self.message(DRDYNVC, &DrdynvcServerPdu::Data(data))
         }
 
@@ -263,17 +266,38 @@ mod tests {
                 .unwrap();
         }
 
-        fn graphics(&mut self, pdu: &GfxPdu) -> Result<()> {
-            let data = zgfx::wrap_uncompressed(&encode_vec(pdu).unwrap());
-            self.dynamic(DrdynvcDataPdu::Data(DataPdu::new(DYNAMIC, data)))
+        /// A session with the Graphics Pipeline ready for use.
+        pub(in crate::client) fn with_graphics() -> Self {
+            let mut session = Self::new(true);
+            session.open_dynamic_channel(ironrdp_egfx::CHANNEL_NAME);
+            let capabilities = CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::empty(),
+            };
+            let confirm = CapabilitiesConfirmPdu::from_typed(&capabilities);
+            session
+                .graphics(&[GfxPdu::CapabilitiesConfirm(confirm)])
+                .unwrap();
+            session
         }
 
-        fn reset_graphics(&mut self, width: u32, height: u32) -> Result<()> {
-            self.graphics(&GfxPdu::ResetGraphics(ResetGraphicsPdu {
-                width,
-                height,
-                monitors: vec![],
-            }))
+        /// One graphics message with these commands.
+        pub(in crate::client) fn graphics(
+            &mut self,
+            pdus: &[GfxPdu],
+        ) -> Result<Vec<ActiveStageOutput>> {
+            let data: Vec<u8> = pdus
+                .iter()
+                .flat_map(|pdu| encode_vec(pdu).unwrap())
+                .collect();
+            self.graphics_data(zgfx::wrap_uncompressed(&data))
+        }
+
+        /// One graphics message as it is on the wire.
+        pub(in crate::client) fn graphics_data(
+            &mut self,
+            data: Vec<u8>,
+        ) -> Result<Vec<ActiveStageOutput>> {
+            self.dynamic(DrdynvcDataPdu::Data(DataPdu::new(DYNAMIC, data)))
         }
 
         fn fragment(
@@ -388,29 +412,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// `process_pdu` returns no outputs for it, so nothing is written to the target either.
-    #[test]
-    fn a_graphics_reset_to_an_oversized_desktop_ends_the_session() {
-        let mut session = Session::new(true);
-        session.open_dynamic_channel(ironrdp_egfx::CHANNEL_NAME);
-        let capabilities = CapabilitySet::V8 {
-            flags: CapabilitiesV8Flags::empty(),
-        };
-        session
-            .graphics(&GfxPdu::CapabilitiesConfirm(
-                CapabilitiesConfirmPdu::from_typed(&capabilities),
-            ))
-            .unwrap();
-
-        session.reset_graphics(1920, 1080).unwrap();
-        assert_eq!(
-            (session.image.width(), session.image.height()),
-            (1920, 1080)
-        );
-        let error = session.reset_graphics(16384, 4096).unwrap_err();
-        assert!(error.to_string().contains("16384x4096"), "{error}");
     }
 
     #[test]

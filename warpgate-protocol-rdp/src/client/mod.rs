@@ -4,6 +4,7 @@
 //! translates both directions into the shared [`DesktopEvent`]/[`DesktopInput`] vocabulary,
 //! so the web-desktop manager and the native RDP server front end both work unchanged.
 
+mod graphics;
 mod input;
 mod kdc;
 mod limits;
@@ -12,6 +13,7 @@ mod tls;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -28,8 +30,11 @@ use ironrdp_core::{MonotonicInstant, WriteBuf};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp_dvc::DrdynvcClient;
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::pdu::{Codec1Type, GfxPdu};
+use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineHandler};
+use ironrdp_egfx::pdu::{
+    CacheToSurfacePdu, Codec1Type, GfxPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu,
+    SolidFillPdu, SurfaceToSurfacePdu,
+};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::Action;
@@ -55,6 +60,7 @@ use warpgate_core::{
 };
 
 pub use self::logon::LogonWatcher;
+use crate::client::graphics::LimitedGraphics;
 use crate::client::input::InputHold;
 use crate::client::kdc::KdcClient;
 use crate::client::limits::{
@@ -391,11 +397,15 @@ fn process_pdu(
     if matches!(action, Action::FastPath) {
         limits.fast_path.check(frame)?;
     }
-    let outputs = active_stage
+    let mut outputs = active_stage
         .process(image, action, frame, received_at)
         .context("processing PDU")?;
-    // A Graphics Pipeline `ResetGraphics` gives `image` whatever size the target names.
-    check_desktop_size(image.width(), image.height())?;
+    if let Some(mut graphics) = active_stage.get_dvc_mut::<LimitedGraphics>() {
+        graphics
+            .processor_mut()
+            .composite(image, &mut outputs)
+            .context("drawing graphics")?;
+    }
     limits.pointers.check(&outputs)?;
     Ok(outputs)
 }
@@ -947,9 +957,45 @@ pub fn build_config(
 #[derive(Default)]
 struct GraphicsPipelineOutput {
     warned: Vec<(std::mem::Discriminant<GfxPdu>, Option<Codec1Type>)>,
+    /// Counts the regions that change on a surface, for [`LimitedGraphics`].
+    regions: Arc<AtomicUsize>,
+}
+
+impl GraphicsPipelineOutput {
+    fn count_regions(&self, regions: usize) {
+        self.regions.fetch_add(regions, Ordering::Relaxed);
+    }
 }
 
 impl GraphicsPipelineHandler for GraphicsPipelineOutput {
+    fn on_bitmap_updated(&mut self, _update: &BitmapUpdate) {
+        self.count_regions(1);
+    }
+
+    fn on_solid_fill(&mut self, pdu: &SolidFillPdu) {
+        self.count_regions(pdu.rectangles.len());
+    }
+
+    fn on_surface_to_surface(&mut self, pdu: &SurfaceToSurfacePdu) {
+        self.count_regions(pdu.destination_points.len());
+    }
+
+    fn on_cache_to_surface(&mut self, pdu: &CacheToSurfacePdu) {
+        self.count_regions(pdu.destination_points.len());
+    }
+
+    fn on_surface_mapped(&mut self, _surface_id: u16, _origin_x: u32, _origin_y: u32) {
+        self.count_regions(1);
+    }
+
+    fn on_map_surface_to_window(&mut self, _pdu: &MapSurfaceToWindowPdu) {
+        self.count_regions(1);
+    }
+
+    fn on_map_surface_to_scaled_window(&mut self, _pdu: &MapSurfaceToScaledWindowPdu) {
+        self.count_regions(1);
+    }
+
     fn on_unhandled_pdu(&mut self, pdu: &GfxPdu) {
         let codec = match pdu {
             GfxPdu::WireToSurface1(update) => Some(update.codec_id),
@@ -982,14 +1028,9 @@ fn dynamic_channels(graphics_pipeline: bool) -> DrdynvcClient {
     if !graphics_pipeline {
         return drdynvc.with_max_message_size(MAX_CONTROL_MESSAGE);
     }
-    // With no H.264 decoder the client advertises only the non-AVC capability sets it
-    // can actually decode.
     drdynvc
         .with_max_message_size(MAX_GRAPHICS_MESSAGE)
-        .with_dynamic_channel(GraphicsPipelineClient::new(
-            Box::new(GraphicsPipelineOutput::default()),
-            None,
-        ))
+        .with_dynamic_channel(LimitedGraphics::new())
 }
 
 async fn connect(
