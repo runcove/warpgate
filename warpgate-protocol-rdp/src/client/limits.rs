@@ -43,9 +43,6 @@ const MAX_POINTER_CACHE: usize = 32 * MIB;
 /// How many of them, whatever their size: 32 times as many as the client advertises.
 const MAX_CACHED_POINTERS: usize = 1024;
 
-/// The most graphics pixels drawn before other tasks get a turn: the largest desktop.
-const MAX_PIXELS_PER_TURN: usize = MAX_FRAME_BYTES / 4;
-
 pub(super) fn limit_static_channels(mut channels: StaticChannelSet) -> StaticChannelSet {
     channels.set_max_message_size(MAX_STATIC_MESSAGE);
     channels
@@ -58,16 +55,16 @@ pub(super) struct SessionLimits {
     pub(super) fast_path: FastPathLimit,
     pub(super) pointers: PointerLimit,
     pub(super) repaint: FullRepaint,
-    /// Pixels drawn by graphics messages since other tasks last got a turn.
-    pub(super) pixels: usize,
+    /// Whether a graphics message was handled since other tasks last got a turn.
+    pub(super) graphics_handled: bool,
 }
 
 impl SessionLimits {
-    /// Lets other tasks run after a lot of drawing. Reading the next frame doesn't wait while
-    /// the target keeps sending, and an abort only takes effect when this task waits.
+    /// Lets other tasks run after each graphics message, which can take a lot of drawing. Reading
+    /// the next frame doesn't wait while the target keeps sending, and an abort only takes effect
+    /// when this task waits.
     pub(super) async fn take_turns(&mut self) {
-        if self.pixels >= MAX_PIXELS_PER_TURN {
-            self.pixels = 0;
+        if std::mem::take(&mut self.graphics_handled) {
             tokio::task::yield_now().await;
         }
     }
@@ -540,30 +537,32 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn other_tasks_get_a_turn_after_a_lot_of_drawing() {
-        let mut limits = SessionLimits::default();
-        for (pixels, waits) in [(0, false), (MAX_PIXELS_PER_TURN - 1, false), (1, true)] {
-            limits.pixels += pixels;
-            assert_eq!(limits.take_turns().now_or_never().is_none(), waits);
+    fn other_tasks_get_a_turn_after_each_graphics_message() {
+        let mut session = Session::with_graphics();
+        for _ in 0..2 {
+            session.graphics(&[]).unwrap();
+            assert!(session.limits.take_turns().now_or_never().is_none());
+            // Once for each.
+            assert!(session.limits.take_turns().now_or_never().is_some());
         }
-        // The count starts again.
-        assert!(limits.take_turns().now_or_never().is_some());
+        session.pointer(0).unwrap();
+        assert!(session.limits.take_turns().now_or_never().is_some());
     }
 
     #[tokio::test]
-    async fn an_abort_takes_effect_between_two_messages_with_a_lot_of_drawing() {
+    async fn an_abort_takes_effect_while_graphics_messages_keep_coming() {
         let (abort_tx, mut abort_rx) = unbounded_channel();
-        let session = async {
-            let mut limits = SessionLimits::default();
-            for _ in 0..2 {
-                limits.pixels += MAX_PIXELS_PER_TURN;
-                abort_tx.send(()).unwrap();
-                limits.take_turns().await;
+        let messages = async {
+            let mut session = Session::with_graphics();
+            abort_tx.send(()).unwrap();
+            for _ in 0..100 {
+                session.graphics(&[]).unwrap();
+                session.limits.take_turns().await;
             }
             Err(DesktopConnectionError::Handshake(anyhow::anyhow!(
                 "not aborted"
             )))
         };
-        until_aborted(&mut abort_rx, session).await.unwrap();
+        until_aborted(&mut abort_rx, messages).await.unwrap();
     }
 }

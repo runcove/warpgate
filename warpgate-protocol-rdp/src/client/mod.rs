@@ -407,7 +407,7 @@ fn process_pdu(
         limits.repaint.0 |= graphics
             .composite(image, &mut outputs)
             .context("drawing graphics")?;
-        limits.pixels = limits.pixels.saturating_add(graphics.take_pixels());
+        limits.graphics_handled |= graphics.take_handled();
     }
     limits.repaint.widen(image, &mut outputs);
     limits.pointers.check(&outputs)?;

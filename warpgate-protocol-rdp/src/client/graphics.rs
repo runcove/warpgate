@@ -16,13 +16,14 @@ use ironrdp_egfx::pdu::{
     WireToSurface1Pdu,
 };
 use ironrdp_graphics::progressive::TILE_DIM;
+use ironrdp_graphics::rectangle_processing::Region;
 use ironrdp_graphics::{rfx, zgfx};
 use ironrdp_pdu::codecs::clearcodec::{ClearCodecBitmapStream, MAX_BAND_HEIGHT, SubcodecId};
 use ironrdp_pdu::codecs::rfx::RfxRectangle;
 use ironrdp_pdu::codecs::rfx::progressive::{
     ProgressiveBlockHeader, ProgressiveBlockType, ProgressiveRegion,
 };
-use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::{PduResult, decode_err, encode_err, pdu_other_err};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageOutput, SessionResult, composite_graphics_pipeline};
@@ -35,7 +36,8 @@ use super::limits::MAX_GRAPHICS_MESSAGE;
 const MAX_GRAPHICS_PDUS: usize = 65_536;
 
 /// The most pixels the commands of one message may draw, copy or clear, counted as often as they
-/// are. That is 32 full frames of 3840x2160, or 16 of the largest desktop.
+/// are. Clipping and empty rectangles count as well. That is 32 full frames of 3840x2160,
+/// or 16 of the largest desktop.
 const MAX_GRAPHICS_PIXELS: usize = 256 * 1024 * 1024;
 
 /// The most pixels of finished frames the compositor holds, by its own limit of 256 MiB.
@@ -66,6 +68,14 @@ const MAX_PROGRESSIVE_BLOCKS: usize = 65_536;
 /// pixels.
 const MAX_CHANGED_REGIONS: usize = 1024 * 1024;
 
+/// Where the decoders stop clipping one RemoteFX update, classic or Progressive, and drop it. They
+/// count the rectangles they go through.
+const MAX_CLIPPING_VISITS: usize = 1 << 20;
+
+/// What each of those counts for: going through a rectangle copies its 8 bytes and compares its
+/// edges, which takes about as long as copying a few pixels.
+const CLIPPING_VISIT_PIXELS: usize = 4;
+
 const TILE_PIXELS: usize = TILE_DIM as usize * TILE_DIM as usize;
 
 pub(super) struct LimitedGraphics {
@@ -81,6 +91,8 @@ pub(super) struct LimitedGraphics {
     cached: BTreeMap<u16, (u16, u16)>,
     /// Pixels drawn by the current message.
     pixels: usize,
+    /// Whether a message was handled since the last [`Self::take_handled`].
+    handled: bool,
     /// Counts the regions changed by the command being handled.
     regions: Arc<AtomicUsize>,
     /// Regions changed in the unfinished frame.
@@ -102,6 +114,7 @@ impl LimitedGraphics {
             kept_tiles: 0,
             cached: BTreeMap::new(),
             pixels: 0,
+            handled: false,
             regions,
             frame_regions: 0,
             ready_regions: 0,
@@ -121,9 +134,9 @@ impl LimitedGraphics {
         Ok(done.reset)
     }
 
-    /// The pixels drawn by the last message, once.
-    pub(super) fn take_pixels(&mut self) -> usize {
-        std::mem::take(&mut self.pixels)
+    /// Whether a message was handled since this was last asked.
+    pub(super) const fn take_handled(&mut self) -> bool {
+        std::mem::replace(&mut self.handled, false)
     }
 
     fn decompress(&mut self, payload: &[u8]) -> PduResult<Vec<u8>> {
@@ -168,14 +181,14 @@ impl LimitedGraphics {
                 total(
                     fill.rectangles
                         .iter()
-                        .map(|rectangle| area(clip_rectangle(rectangle, surface))),
+                        .map(|rectangle| drawn(clip_rectangle(rectangle, surface))),
                 )
             }
             GfxPdu::SurfaceToSurface(copy) => {
                 let source = self.surface_size(copy.source_surface_id);
                 let bitmap = clip_rectangle(&copy.source_rectangle, source);
                 let destination = self.surface_size(copy.destination_surface_id);
-                area(bitmap).saturating_add(copies_area(
+                drawn(bitmap).saturating_add(copies_area(
                     bitmap,
                     &copy.destination_points,
                     destination,
@@ -195,16 +208,18 @@ impl LimitedGraphics {
                 self.cached.remove(&evict.cache_slot);
                 0
             }
-            GfxPdu::WireToSurface1(update) => check_bitmap(update)?,
+            GfxPdu::WireToSurface1(update) => {
+                check_bitmap(update, self.surface_size(update.surface_id))?
+            }
             GfxPdu::WireToSurface2(update) => {
                 // Without the surface the session ends anyway.
                 let Some(surface) = self.inner.get_surface(update.surface_id) else {
                     return Ok(());
                 };
                 let size = (surface.width, surface.height);
-                let tiles = check_progressive_update(&update.bitmap_data, size)?;
+                let pixels = check_progressive_update(&update.bitmap_data, size)?;
                 self.reserve_tiles(update.surface_id, size)?;
-                tiles * TILE_PIXELS
+                pixels
             }
             _ => 0,
         };
@@ -224,20 +239,19 @@ impl LimitedGraphics {
             .map_or((0, 0), |surface| (surface.width, surface.height))
     }
 
-    /// Notes the size of a bitmap about to be cached, and returns its pixels.
+    /// Notes the size of a bitmap about to be cached, and returns the pixels it counts for.
     fn reserve_slot(&mut self, copy: &SurfaceToCachePdu) -> PduResult<usize> {
         let surface = self.surface_size(copy.surface_id);
         let bitmap = clip_rectangle(&copy.source_rectangle, surface);
-        let pixels = area(bitmap);
         // An empty bitmap leaves the slot as it is.
-        if pixels > 0 {
+        if area(bitmap) > 0 {
             // So does a surface the compositor had no room for. The slot is emptied first, so
             // that it never holds a larger bitmap than the one noted.
             let cache_slot = copy.cache_slot;
             self.apply(&GfxPdu::EvictCacheEntry(EvictCacheEntryPdu { cache_slot }))?;
             self.cached.insert(cache_slot, bitmap);
         }
-        Ok(pixels)
+        Ok(drawn(bitmap))
     }
 
     /// Counts the tiles the decoder may keep for a surface of this size, and makes it drop
@@ -304,6 +318,7 @@ impl DvcProcessor for LimitedGraphics {
         let mut replies = Vec::new();
         let mut count = 0;
         self.pixels = 0;
+        self.handled = true;
         while !cursor.is_empty() {
             count += 1;
             if count > MAX_GRAPHICS_PDUS {
@@ -357,6 +372,12 @@ fn area((width, height): (u16, u16)) -> usize {
     usize::from(width) * usize::from(height)
 }
 
+/// The pixels it counts for to draw or copy a rectangle: at least one in each row, which the
+/// compositor goes through also when it is empty, and at least one in all.
+fn drawn((width, height): (u16, u16)) -> usize {
+    area((width.max(1), height)).max(1)
+}
+
 fn total(pixels: impl Iterator<Item = usize>) -> usize {
     pixels.fold(0, usize::saturating_add)
 }
@@ -387,13 +408,16 @@ fn copies_area(bitmap: (u16, u16), points: &[Point], surface: (u16, u16)) -> usi
     total(
         points
             .iter()
-            .map(|point| area(clip(bitmap, (point.x, point.y), surface))),
+            .map(|point| drawn(clip(bitmap, (point.x, point.y), surface))),
     )
 }
 
-/// Returns the pixels it takes to draw a bitmap. Fails if it goes over a limit of its own.
-fn check_bitmap(update: &WireToSurface1Pdu) -> PduResult<usize> {
-    let pixels = area(rectangle_size(&update.destination_rectangle));
+/// Returns the pixels it takes to draw a bitmap on a surface of this size. Fails if it goes over a
+/// limit of its own.
+fn check_bitmap(update: &WireToSurface1Pdu, surface: (u16, u16)) -> PduResult<usize> {
+    let destination = &update.destination_rectangle;
+    // The decoders draw it whole before it is clipped to the surface.
+    let pixels = drawn(rectangle_size(destination));
     if pixels > MAX_FRAME_BYTES / 4 {
         return Err(pdu_other_err!(
             "target sent a graphics update larger than the largest desktop"
@@ -405,10 +429,89 @@ fn check_bitmap(update: &WireToSurface1Pdu) -> PduResult<usize> {
         // parsed is dropped before a tile is decoded.
         Codec1Type::RemoteFx => rfx::MessageDecoder::new()
             .parse(&update.bitmap_data)
-            .map_or(0, |message| message.tile_count() * TILE_PIXELS),
+            .map_or(0, |message| {
+                message.tile_count() * TILE_PIXELS
+                    + remotefx_clipping_visits(&message, destination, surface)
+                        * CLIPPING_VISIT_PIXELS
+            }),
         _ => 0,
     };
     Ok(pixels.saturating_add(layers))
+}
+
+/// Adds to `visits` the rectangles the decoder goes through to clip `tiles` to `rectangles`, up to
+/// [`MAX_CLIPPING_VISITS`], where it stops as well.
+///
+/// It merges the rectangles one at a time, going through those it has so far, and then goes through
+/// the merged ones for each tile. Rectangles that cross are split, so there can be more of them
+/// afterwards. That is why this one merges them too.
+fn add_clipping_visits(
+    mut visits: usize,
+    rectangles: impl Iterator<Item = InclusiveRectangle>,
+    tiles: usize,
+) -> usize {
+    let mut region = Region::new();
+    for rectangle in rectangles {
+        visits += region.rectangles.len() + 1;
+        if visits >= MAX_CLIPPING_VISITS {
+            return MAX_CLIPPING_VISITS;
+        }
+        region.union_rectangle(rectangle);
+    }
+    tiles
+        .saturating_mul(region.rectangles.len().max(1))
+        .saturating_add(visits)
+        .min(MAX_CLIPPING_VISITS)
+}
+
+/// The part of a rectangle of a region, placed relative to `left`, `top`, that lies before `right`
+/// and `bottom`. The decoders leave out one that has none.
+fn clip_region_rectangle(
+    rectangle: &RfxRectangle,
+    (left, top): (u16, u16),
+    (right, bottom): (u16, u16),
+) -> Option<InclusiveRectangle> {
+    let left = left.saturating_add(rectangle.x);
+    let top = top.saturating_add(rectangle.y);
+    let right = left.saturating_add(rectangle.width).min(right);
+    let bottom = top.saturating_add(rectangle.height).min(bottom);
+    (left < right && top < bottom).then(|| InclusiveRectangle {
+        left,
+        top,
+        right: right - 1,
+        bottom: bottom - 1,
+    })
+}
+
+/// The rectangles the decoder goes through to clip the tiles of a classic RemoteFX bitmap.
+fn remotefx_clipping_visits(
+    message: &rfx::Message<'_>,
+    destination: &ExclusiveRectangle,
+    surface: (u16, u16),
+) -> usize {
+    let origin = (destination.left, destination.top);
+    let end = (
+        destination.right.min(surface.0),
+        destination.bottom.min(surface.1),
+    );
+    // A frame without rectangles covers the whole destination.
+    let whole = [RfxRectangle {
+        x: 0,
+        y: 0,
+        width: u16::MAX,
+        height: u16::MAX,
+    }];
+    message.frames.iter().fold(0, |visits, frame| {
+        let rectangles = if frame.rectangles.is_empty() {
+            whole.as_slice()
+        } else {
+            &frame.rectangles
+        };
+        let clipped = rectangles
+            .iter()
+            .filter_map(|rectangle| clip_region_rectangle(rectangle, origin, end));
+        add_clipping_visits(visits, clipped, frame.tile_set.tiles.len())
+    })
 }
 
 /// Returns the pixels that the bands and the subcodec regions of a ClearCodec bitmap draw, on
@@ -441,7 +544,7 @@ fn check_clearcodec(data: &[u8]) -> PduResult<usize> {
             break;
         };
         parts += 1;
-        pixels = pixels.saturating_add(area(size));
+        pixels = pixels.saturating_add(drawn(size));
         if codec == SubcodecId::Rlex as u8 {
             runs = runs.max(region.len() / 2);
         }
@@ -487,9 +590,10 @@ fn band_columns(data: &[u8]) -> usize {
     columns
 }
 
-/// Returns how many tiles a RemoteFX Progressive update decodes and paints. Fails if it has too
-/// many blocks, or paints too many tiles. Each of its regions is painted with every tile of the
-/// frame that it touches.
+/// Returns the pixels of the tiles a RemoteFX Progressive update decodes and paints, and what it
+/// takes to clip them. Fails if it has too many blocks, or paints too many tiles. Each of its
+/// regions is painted with every tile of the frame that it touches, and clips all of them. Earlier
+/// updates can have sent those tiles, so all tiles of the surface count.
 ///
 /// The walk is that of `decode_progressive_stream`, without keeping the blocks. Where this one
 /// can't go on, the decoder can't either, and drops the update.
@@ -505,6 +609,7 @@ fn check_progressive_update(data: &[u8], (width, height): (u16, u16)) -> PduResu
     let mut blocks: usize = 0;
     let mut decoded: usize = 0;
     let mut painted: usize = 0;
+    let mut visits: usize = 0;
     while let Ok(header) = ProgressiveBlockHeader::decode(&mut cursor) {
         let Some(length) = usize::try_from(header.block_len)
             .ok()
@@ -527,6 +632,11 @@ fn check_progressive_update(data: &[u8], (width, height): (u16, u16)) -> PduResu
                 .map(|rectangle| touched_tiles(rectangle, width, height))
                 .sum::<usize>()
                 .min(surface_tiles);
+            let clipped = region
+                .rects
+                .iter()
+                .filter_map(|rectangle| clip_region_rectangle(rectangle, (0, 0), (width, height)));
+            visits = add_clipping_visits(visits, clipped, surface_tiles);
         }
         if blocks > MAX_PROGRESSIVE_BLOCKS {
             return Err(pdu_other_err!(
@@ -539,7 +649,7 @@ fn check_progressive_update(data: &[u8], (width, height): (u16, u16)) -> PduResu
             ));
         }
     }
-    Ok(decoded + painted)
+    Ok((decoded + painted) * TILE_PIXELS + visits * CLIPPING_VISIT_PIXELS)
 }
 
 /// How many tiles of a surface of `width` by `height` lie at least partly in `rectangle`.
@@ -575,7 +685,6 @@ mod tests {
         Block, CodecChannel, EntropyAlgorithm, FrameBeginPdu, FrameEndPdu, Quant, RegionPdu, Tile,
         TileSetPdu,
     };
-    use ironrdp_pdu::geometry::InclusiveRectangle;
 
     use super::*;
     use crate::client::limits::tests::Session;
@@ -777,8 +886,9 @@ mod tests {
         region
     }
 
-    /// A classic RemoteFX bitmap of `frames` with `tiles` each, all in the same place.
-    fn remotefx(frames: usize, tiles: usize) -> Vec<u8> {
+    /// A classic RemoteFX bitmap of `frames` with these rectangles and `tiles` each, all in the
+    /// same place.
+    fn remotefx(frames: usize, rectangles: &[RfxRectangle], tiles: usize) -> Vec<u8> {
         let tile = Tile {
             y_quant_index: 0,
             cb_quant_index: 0,
@@ -794,7 +904,9 @@ mod tests {
                 index: 0,
                 number_of_regions: 1,
             }),
-            CodecChannel::Region(RegionPdu { rectangles: vec![] }),
+            CodecChannel::Region(RegionPdu {
+                rectangles: rectangles.to_vec(),
+            }),
             CodecChannel::TileSet(TileSetPdu {
                 entropy_algorithm: EntropyAlgorithm::Rlgr3,
                 quants: vec![Quant::default()],
@@ -808,13 +920,45 @@ mod tests {
         .repeat(frames)
     }
 
+    /// What the last message counted for.
+    fn pixels(session: &Session) -> usize {
+        let graphics = session.stage.get_dvc::<LimitedGraphics>().unwrap();
+        graphics.processor().pixels
+    }
+
+    /// How many times `check` lets one command through in a message.
+    fn allowed(session: &mut Session, pdu: &GfxPdu) -> usize {
+        let mut graphics = session.stage.get_dvc_mut::<LimitedGraphics>().unwrap();
+        let graphics = graphics.processor_mut();
+        graphics.pixels = 0;
+        (0..MAX_GRAPHICS_PDUS)
+            .take_while(|_| graphics.check(pdu).is_ok())
+            .count()
+    }
+
+    fn at((x, y): (u16, u16), (width, height): (u16, u16)) -> RfxRectangle {
+        RfxRectangle {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// `rows` of 32 rectangles that don't touch each other.
+    fn grid(rows: u16) -> Vec<RfxRectangle> {
+        (0..rows * 32)
+            .map(|i| at((i % 32 * 4, i / 32 * 4), (2, 2)))
+            .collect()
+    }
+
     /// What `check` counts for one command.
     fn cost(session: &mut Session, pdu: &GfxPdu) -> usize {
         let mut graphics = session.stage.get_dvc_mut::<LimitedGraphics>().unwrap();
         let graphics = graphics.processor_mut();
         graphics.pixels = 0;
         graphics.check(pdu).unwrap();
-        graphics.take_pixels()
+        graphics.pixels
     }
 
     /// An update with `regions`, each of which has these rectangles and no tiles.
@@ -998,7 +1142,10 @@ mod tests {
         session.graphics(&[create(1, (64, 64))]).unwrap();
         let sync = ProgressiveBlock::Sync(ProgressiveSyncPdu);
         let tile = ProgressiveTile::Simple(EMPTY_TILE);
-        let tiles = region(vec![area((64, 64))], vec![tile; MAX_PROGRESSIVE_BLOCKS - 1]);
+        let tiles = region(
+            vec![at((64, 0), (8, 8))],
+            vec![tile; MAX_PROGRESSIVE_BLOCKS - 1],
+        );
         for mut blocks in [vec![sync.clone(); MAX_PROGRESSIVE_BLOCKS], vec![tiles]] {
             session.graphics(&[progressive(1, &blocks)]).unwrap();
             blocks.push(sync.clone());
@@ -1080,17 +1227,17 @@ mod tests {
             ("reset", reset(64, 64), MAX_FINISHED_PIXELS),
             ("create", create(3, (10, 20)), 200),
             ("delete", delete(1), 2 * 16),
-            ("fill", fills, 100 + 100),
-            ("copy", copy(1, corner(), 2, &places), 100 + 100 + 25),
-            ("no source", copy(9, corner(), 2, &places), 0),
-            ("no destination", copy(1, corner(), 9, &places), 100),
-            ("empty slot", paste(4, 2, &places), 0),
+            ("fill", fills, 100 + 100 + 10),
+            ("copy", copy(1, corner(), 2, &places), 100 + 100 + 25 + 10),
+            ("no source", copy(9, corner(), 2, &places), 1 + 3),
+            ("no destination", copy(1, corner(), 9, &places), 100 + 3),
+            ("empty slot", paste(4, 2, &places), 3),
             ("cache", cache(1, corner(), 4), 100),
-            ("paste", paste(4, 2, &places), 100 + 25),
-            ("cache nothing", cache(1, rectangle(100, 0, 110, 10), 4), 0),
-            ("paste again", paste(4, 2, &places), 100 + 25),
+            ("paste", paste(4, 2, &places), 100 + 25 + 10),
+            ("cache nothing", cache(1, rectangle(100, 0, 110, 10), 4), 10),
+            ("paste again", paste(4, 2, &places), 100 + 25 + 10),
             ("evict", evict(4), 0),
-            ("evicted slot", paste(4, 2, &places), 0),
+            ("evicted slot", paste(4, 2, &places), 3),
             (
                 "plain",
                 bitmap(Codec1Type::Uncompressed, small(), vec![]),
@@ -1103,10 +1250,10 @@ mod tests {
             ),
             (
                 "RemoteFX",
-                bitmap(Codec1Type::RemoteFx, small(), remotefx(2, 3)),
-                64 + 6 * 4096,
+                bitmap(Codec1Type::RemoteFx, small(), remotefx(2, &[], 3)),
+                64 + 6 * 4096 + 2 * (1 + 3) * 4,
             ),
-            ("Progressive", tile_regions, 3 * 2 * 4096),
+            ("Progressive", tile_regions, 3 * (2 * 4096 + (1 + 2) * 4)),
             ("end of frame", end_frame(1), 0),
         ] {
             assert_eq!(cost(&mut session, &pdu), pixels, "{name}");
@@ -1119,7 +1266,211 @@ mod tests {
         session.graphics(&[create(1, (64, 64))]).unwrap();
         let tile = ProgressiveTile::Simple(EMPTY_TILE);
         let update = progressive(1, &[region(vec![area((64, 64))], vec![tile; 5])]);
-        assert_eq!(cost(&mut session, &update), (5 + 1) * 4096);
+        assert_eq!(cost(&mut session, &update), (5 + 1) * 4096 + (1 + 1) * 4);
+    }
+
+    /// Region rectangles for 128x64 pixels, or two tiles, and how many the decoder goes through to
+    /// merge them and to clip one tile.
+    fn regions() -> Vec<(&'static str, Vec<RfxRectangle>, usize, usize)> {
+        let columns = [0, 16, 32].map(|x| at((x, 0), (8, 64)));
+        let rows = [8, 24, 40].map(|y| at((0, y), (40, 8)));
+        vec![
+            ("one", vec![at((0, 0), (64, 64))], 1, 1),
+            (
+                "apart",
+                vec![at((0, 0), (8, 8)), at((16, 0), (8, 8)), at((0, 16), (8, 8))],
+                1 + 2 + 3,
+                3,
+            ),
+            ("the same", vec![at((0, 0), (8, 8)); 3], 1 + 2 + 2, 1),
+            (
+                "outside",
+                vec![at((128, 0), (8, 8)), at((0, 64), (8, 8))],
+                0,
+                1,
+            ),
+            ("empty", vec![at((0, 0), (0, 8)), at((0, 0), (8, 0))], 0, 1),
+            // Every row splits the columns once more.
+            (
+                "crossing",
+                [columns, rows].concat(),
+                1 + 2 + 3 + 4 + 8 + 12,
+                4 * 3 + 3,
+            ),
+        ]
+    }
+
+    #[test]
+    fn clipping_a_progressive_update_counts() {
+        let mut session = Session::with_graphics();
+        session.graphics(&[create(1, (128, 64))]).unwrap();
+        for (name, rects, merge, clip) in regions() {
+            let painted: usize = rects
+                .iter()
+                .map(|rectangle| touched_tiles(rectangle, 128, 64))
+                .sum::<usize>()
+                .min(2);
+            for count in [1, 3] {
+                assert_eq!(
+                    cost(&mut session, &repaint(1, count, &rects)),
+                    usize::from(count) * (painted * 4096 + (merge + 2 * clip) * 4),
+                    "{name}"
+                );
+            }
+        }
+        // The decoder refuses a region without rectangles.
+        assert_eq!(cost(&mut session, &repaint(1, 1, &[])), 0);
+    }
+
+    #[test]
+    fn clipping_tiles_of_an_earlier_update_counts() {
+        let mut session = Session::with_graphics();
+        let tile = |x_idx| {
+            ProgressiveTile::Simple(TileSimple {
+                x_idx,
+                ..EMPTY_TILE
+            })
+        };
+        let tiles = progressive(
+            1,
+            &[region(vec![at((128, 0), (8, 8))], vec![tile(0), tile(1)])],
+        );
+        let rects = [at((0, 0), (8, 8)), at((16, 0), (8, 8))];
+        session
+            .graphics(&[
+                create(1, (128, 64)),
+                start_frame(1),
+                tiles,
+                repaint(1, 1, &rects),
+            ])
+            .unwrap();
+        assert_eq!(
+            pixels(&session),
+            128 * 64 + (2 * 4096 + 2 * 4) + (2 * 4096 + (1 + 2 + 2 * 2) * 4)
+        );
+    }
+
+    #[test]
+    fn clipping_a_remotefx_bitmap_counts() {
+        let mut session = Session::with_graphics();
+        session.graphics(&[create(1, (138, 74))]).unwrap();
+        for (name, rects, merge, clip) in regions() {
+            for (frames, tiles) in [(1, 0), (1, 3), (2, 3)] {
+                // Rectangles are relative to the destination, which ends where the surface does.
+                let update = bitmap(
+                    Codec1Type::RemoteFx,
+                    rectangle(10, 10, 148, 74),
+                    remotefx(frames, &rects, tiles),
+                );
+                assert_eq!(
+                    cost(&mut session, &update),
+                    138 * 64 + frames * (tiles * 4096 + (merge + tiles * clip) * 4),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_counts_up_to_where_the_decoder_stops() {
+        const MOST: usize = 4 * 1024 * 1024;
+        let mut session = Session::with_graphics();
+        session.graphics(&[create(1, (128, 256))]).unwrap();
+        let rects = grid(48);
+        // Merging takes 1536 * 1537 / 2 visits, which is over the limit.
+        let update = repaint(1, 2, &rects);
+        assert_eq!(cost(&mut session, &update), 2 * 8 * 4096 + MOST);
+        let update = bitmap(
+            Codec1Type::RemoteFx,
+            rectangle(0, 0, 128, 256),
+            remotefx(2, &rects, 1),
+        );
+        assert_eq!(cost(&mut session, &update), 128 * 256 + 2 * 4096 + MOST);
+        // One region merged within the limit, and its tiles going over it.
+        let update = bitmap(
+            Codec1Type::RemoteFx,
+            rectangle(0, 0, 128, 256),
+            remotefx(1, &grid(32), 512),
+        );
+        assert_eq!(cost(&mut session, &update), 128 * 256 + 512 * 4096 + MOST);
+    }
+
+    #[test]
+    fn the_clipping_in_one_message_is_limited() {
+        let mut session = Session::with_graphics();
+        session.graphics(&[create(1, HALF)]).unwrap();
+        // 256 regions times 4,096 tiles is the most one update counts for.
+        let update = repaint(1, 256, &[at((8192, 0), (8, 8))]);
+        assert_eq!(allowed(&mut session, &update), 64);
+        assert_refused(session.graphics(&vec![update; 65]), "draws too many pixels");
+        // Without the clipping it would be 127.
+        let update = bitmap(
+            Codec1Type::RemoteFx,
+            rectangle(0, 0, 128, 128),
+            remotefx(1, &grid(32), 512),
+        );
+        assert_eq!(allowed(&mut session, &update), 42);
+    }
+
+    #[test]
+    fn empty_rectangles_count_their_rows() {
+        let mut session = Session::with_graphics();
+        session
+            .graphics(&[create(1, (64, 50)), create(2, (64, 40))])
+            .unwrap();
+        let thin = || rectangle(5, 0, 5, 60);
+        let fills = fill(vec![
+            thin(),
+            rectangle(5, 0, 9, 0),
+            rectangle(9, 9, 5, 5),
+            rectangle(64, 20, 70, 60),
+        ]);
+        let subcodec = part((0, 7), SubcodecId::Raw, &[]).repeat(2);
+        for (name, pdu, pixels) in [
+            ("fill", fills, 50 + 1 + 1 + 30),
+            ("copy", copy(1, thin(), 2, &[(0, 0), (0, 30)]), 50 + 40 + 10),
+            ("copy to nowhere", copy(1, thin(), 2, &[]), 50),
+            ("cache", cache(1, thin(), 4), 50),
+            ("paste", paste(4, 2, &[(0, 0), (0, 30)]), 2),
+            // The surface doesn't limit this one.
+            ("Planar", bitmap(Codec1Type::Planar, thin(), vec![]), 60),
+            (
+                "no pixels",
+                bitmap(Codec1Type::Planar, rectangle(5, 5, 5, 5), vec![]),
+                1,
+            ),
+            (
+                "ClearCodec",
+                bitmap(
+                    Codec1Type::ClearCodec,
+                    rectangle(0, 0, 8, 8),
+                    clearcodec(&[], &[], &subcodec),
+                ),
+                64 + 2 * 7,
+            ),
+        ] {
+            assert_eq!(cost(&mut session, &pdu), pixels, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_empty_rectangles_in_one_message_are_limited() {
+        const ROWS: u16 = 16_384;
+        let mut session = Session::with_graphics();
+        session.graphics(&[create(1, (64, ROWS))]).unwrap();
+        let thin = || rectangle(5, 0, 5, ROWS);
+        for (name, pdu, most) in [
+            ("fill", fill(vec![thin()]), 16_384),
+            ("copy", copy(1, thin(), 1, &[(0, 0)]), 8_192),
+            ("cache", cache(1, thin(), 4), 16_384),
+            ("Planar", bitmap(Codec1Type::Planar, thin(), vec![]), 16_384),
+        ] {
+            assert_eq!(allowed(&mut session, &pdu), most, "{name}");
+        }
+        assert_refused(
+            session.graphics(&[fill(vec![thin(); 16_385])]),
+            "draws too many pixels",
+        );
     }
 
     #[test]
@@ -1280,7 +1631,6 @@ mod tests {
         session
             .graphics(&[reset(3840, 2160), create(1, SIZE), map(1, 0, 0)])
             .unwrap();
-        session.limits.pixels = 0;
 
         let background = encode_residual_layer(&[RgbRunSegment {
             blue: 30,
@@ -1312,8 +1662,25 @@ mod tests {
         assert_eq!(rgb(&session, 0, 80), [1, 2, 3]);
         assert_eq!(rgb(&session, 1279, 1319), [1, 2, 3]);
         assert_eq!(rgb(&session, 1280, 1319), [10, 20, 30]);
-        assert!(session.limits.pixels > 3840 * 2160);
-        assert!(session.limits.pixels < MAX_GRAPHICS_PIXELS / 4);
+        let drawn = pixels(&session);
+        assert!(drawn > 3840 * 2160);
+        assert!(drawn < MAX_GRAPHICS_PIXELS / 4);
+    }
+
+    #[test]
+    fn a_message_of_many_ordinary_progressive_updates_is_drawn() {
+        let mut session = Session::with_graphics();
+        session.graphics(&[create(1, (3840, 2160))]).unwrap();
+        // Lines of text, of different lengths.
+        let lines: Vec<_> = (0..50)
+            .map(|i| at((i % 5 * 700, i / 5 * 200 + i), (60 + i * 4, 20)))
+            .collect();
+        let mut message = vec![start_frame(1)];
+        message.extend((0..64).map(|_| repaint(1, 1, &lines)));
+        message.push(end_frame(1));
+        session.graphics(&message).unwrap();
+        let drawn = pixels(&session);
+        assert!(drawn < MAX_GRAPHICS_PIXELS / 4 * 3, "{drawn}");
     }
 
     #[test]
