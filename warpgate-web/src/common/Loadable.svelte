@@ -28,21 +28,32 @@
     const currentValue = $derived(value as T)
 
     $effect(() => {
+        // An earlier promise may still settle after a newer one replaced it.
+        let current = true
         loaded = false
         resolved = false
+        error = undefined
         promise
             .then(d => {
-                value = d
-                resolved = true
+                if (current) {
+                    value = d
+                    resolved = true
+                }
             })
-            .catch(err => {
-                stringifyError(err).then(e => {
-                    error = e
-                })
+            .catch(async err => {
+                const message = await stringifyError(err)
+                if (current) {
+                    error = message
+                }
             })
             .finally(() => {
-                loaded = true
+                if (current) {
+                    loaded = true
+                }
             })
+        return () => {
+            current = false
+        }
     })
 </script>
 

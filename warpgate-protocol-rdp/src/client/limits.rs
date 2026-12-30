@@ -9,7 +9,9 @@ use anyhow::{Result, bail};
 use ironrdp_core::{ReadCursor, decode_cursor};
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::ActiveStageOutput;
+use ironrdp_session::image::DecodedImage;
 use ironrdp_svc::StaticChannelSet;
 use warpgate_core::MAX_FRAME_BYTES;
 
@@ -46,11 +48,50 @@ pub(super) fn limit_static_channels(mut channels: StaticChannelSet) -> StaticCha
     channels
 }
 
-/// Limits on what the session keeps from one frame to the next without one of its own.
+/// Limits on what the session keeps from one frame to the next without one of its own, and
+/// what else has to be known of the frames before.
 #[derive(Default)]
 pub(super) struct SessionLimits {
     pub(super) fast_path: FastPathLimit,
     pub(super) pointers: PointerLimit,
+    pub(super) repaint: FullRepaint,
+    /// Whether a graphics message was handled since other tasks last got a turn.
+    pub(super) graphics_handled: bool,
+}
+
+impl SessionLimits {
+    /// Lets other tasks run after each graphics message, which can take a lot of drawing. Reading
+    /// the next frame doesn't wait while the target keeps sending, and an abort only takes effect
+    /// when this task waits.
+    pub(super) async fn take_turns(&mut self) {
+        if std::mem::take(&mut self.graphics_handled) {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Whether the next update must cover the whole image, since a graphics reset cleared it. The
+/// graphics channel can be closed before that update.
+#[derive(Default)]
+pub(super) struct FullRepaint(pub(super) bool);
+
+impl FullRepaint {
+    pub(super) fn widen(&mut self, image: &DecodedImage, outputs: &mut [ActiveStageOutput]) {
+        if self.0
+            && let Some(region) = outputs.iter_mut().find_map(|output| match output {
+                ActiveStageOutput::GraphicsUpdate(region) => Some(region),
+                _ => None,
+            })
+        {
+            *region = InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: image.width().saturating_sub(1),
+                bottom: image.height().saturating_sub(1),
+            };
+            self.0 = false;
+        }
+    }
 }
 
 /// Follows how much of an unfinished fast-path update the session keeps.
@@ -128,24 +169,24 @@ impl PointerLimit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::any::TypeId;
     use std::borrow::Cow;
 
+    use futures::FutureExt as _;
     use ironrdp_cliprdr::CliprdrClient;
     use ironrdp_cliprdr::pdu::{ClipboardPdu, OwnedFormatDataResponse};
     use ironrdp_core::{Encode, encode_vec};
     use ironrdp_dvc::DrdynvcClient;
     use ironrdp_dvc::pdu::{
-        CapabilitiesRequestPdu, CapsVersion, CreateRequestPdu, DataFirstCompressedPdu,
+        CapabilitiesRequestPdu, CapsVersion, ClosePdu, CreateRequestPdu, DataFirstCompressedPdu,
         DataFirstPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu,
     };
-    use ironrdp_egfx::pdu::{
-        CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitySet, GfxPdu, ResetGraphicsPdu,
-    };
+    use ironrdp_egfx::pdu::{CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitySet, GfxPdu};
     use ironrdp_graphics::image_processing::PixelFormat;
     use ironrdp_graphics::zgfx;
     use ironrdp_pdu::Action;
+    use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
     use ironrdp_pdu::fast_path::EncryptionFlags;
     use ironrdp_pdu::mcs::SendDataIndication;
     use ironrdp_pdu::pointer::{LargePointerAttribute, Point16};
@@ -154,7 +195,7 @@ mod tests {
     use ironrdp_session::image::DecodedImage;
     use ironrdp_session::{ActiveStage, ActiveStageBuilder};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-    use warpgate_core::MAX_CLIPBOARD_BYTES;
+    use warpgate_core::{DesktopConnectionError, MAX_CLIPBOARD_BYTES, until_aborted};
 
     use super::super::{ClientClipboardSink, ClipboardOut, dynamic_channels, process_pdu};
     use super::*;
@@ -168,10 +209,10 @@ mod tests {
     const FRAGMENT: usize = 16_000;
 
     /// A session right after connecting, fed the way `active_loop` does.
-    struct Session {
-        stage: ActiveStage,
-        image: DecodedImage,
-        limits: SessionLimits,
+    pub(in crate::client) struct Session {
+        pub(in crate::client) stage: ActiveStage,
+        pub(in crate::client) image: DecodedImage,
+        pub(in crate::client) limits: SessionLimits,
         clipboard_rx: UnboundedReceiver<ClipboardOut>,
     }
 
@@ -221,7 +262,7 @@ mod tests {
             length: usize,
             flags: ChannelControlFlags,
             data: &[u8],
-        ) -> Result<()> {
+        ) -> Result<Vec<ActiveStageOutput>> {
             let mut user_data = encode_vec(&ChannelPduHeader {
                 length: u32::try_from(length).unwrap(),
                 flags,
@@ -234,23 +275,28 @@ mod tests {
                 user_data: Cow::Owned(user_data),
             }))
             .unwrap();
-            self.process(Action::X224, &frame).map(|_| ())
+            self.process(Action::X224, &frame)
         }
 
         /// A whole static channel message.
-        fn message(&mut self, channel_id: u16, message: &impl Encode) -> Result<()> {
+        fn message(
+            &mut self,
+            channel_id: u16,
+            message: &impl Encode,
+        ) -> Result<Vec<ActiveStageOutput>> {
+            let mut outputs = Vec::new();
             let data = encode_vec(message).unwrap();
             let last = data.len().div_ceil(CHUNK) - 1;
             for (i, chunk) in data.chunks(CHUNK).enumerate() {
                 let mut flags = ChannelControlFlags::empty();
                 flags.set(ChannelControlFlags::FLAG_FIRST, i == 0);
                 flags.set(ChannelControlFlags::FLAG_LAST, i == last);
-                self.chunk(channel_id, data.len(), flags, chunk)?;
+                outputs.extend(self.chunk(channel_id, data.len(), flags, chunk)?);
             }
-            Ok(())
+            Ok(outputs)
         }
 
-        fn dynamic(&mut self, data: DrdynvcDataPdu) -> Result<()> {
+        fn dynamic(&mut self, data: DrdynvcDataPdu) -> Result<Vec<ActiveStageOutput>> {
             self.message(DRDYNVC, &DrdynvcServerPdu::Data(data))
         }
 
@@ -263,17 +309,38 @@ mod tests {
                 .unwrap();
         }
 
-        fn graphics(&mut self, pdu: &GfxPdu) -> Result<()> {
-            let data = zgfx::wrap_uncompressed(&encode_vec(pdu).unwrap());
-            self.dynamic(DrdynvcDataPdu::Data(DataPdu::new(DYNAMIC, data)))
+        /// A session with the Graphics Pipeline ready for use.
+        pub(in crate::client) fn with_graphics() -> Self {
+            let mut session = Self::new(true);
+            session.open_dynamic_channel(ironrdp_egfx::CHANNEL_NAME);
+            let capabilities = CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::empty(),
+            };
+            let confirm = CapabilitiesConfirmPdu::from_typed(&capabilities);
+            session
+                .graphics(&[GfxPdu::CapabilitiesConfirm(confirm)])
+                .unwrap();
+            session
         }
 
-        fn reset_graphics(&mut self, width: u32, height: u32) -> Result<()> {
-            self.graphics(&GfxPdu::ResetGraphics(ResetGraphicsPdu {
-                width,
-                height,
-                monitors: vec![],
-            }))
+        /// One graphics message with these commands.
+        pub(in crate::client) fn graphics(
+            &mut self,
+            pdus: &[GfxPdu],
+        ) -> Result<Vec<ActiveStageOutput>> {
+            let data: Vec<u8> = pdus
+                .iter()
+                .flat_map(|pdu| encode_vec(pdu).unwrap())
+                .collect();
+            self.graphics_data(zgfx::wrap_uncompressed(&data))
+        }
+
+        /// One graphics message as it is on the wire.
+        pub(in crate::client) fn graphics_data(
+            &mut self,
+            data: Vec<u8>,
+        ) -> Result<Vec<ActiveStageOutput>> {
+            self.dynamic(DrdynvcDataPdu::Data(DataPdu::new(DYNAMIC, data)))
         }
 
         fn fragment(
@@ -281,7 +348,7 @@ mod tests {
             update_code: UpdateCode,
             fragmentation: Fragmentation,
             data: &[u8],
-        ) -> Result<()> {
+        ) -> Result<Vec<ActiveStageOutput>> {
             let update = encode_vec(&FastPathUpdatePdu {
                 fragmentation,
                 update_code,
@@ -293,7 +360,35 @@ mod tests {
             let mut frame =
                 encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), update.len())).unwrap();
             frame.extend_from_slice(&update);
-            self.process(Action::FastPath, &frame).map(|_| ())
+            self.process(Action::FastPath, &frame)
+        }
+
+        /// Closes the channel of the Graphics Pipeline.
+        pub(in crate::client) fn close_graphics(&mut self) {
+            let close = DrdynvcServerPdu::Close(ClosePdu::new(DYNAMIC));
+            self.message(DRDYNVC, &close).unwrap();
+        }
+
+        /// An update of the first 4x4 pixels without the Graphics Pipeline.
+        pub(in crate::client) fn bitmap_update(&mut self) -> Result<Vec<ActiveStageOutput>> {
+            let update = encode_vec(&BitmapUpdateData {
+                rectangles: vec![BitmapData {
+                    rectangle: InclusiveRectangle {
+                        left: 0,
+                        top: 0,
+                        right: 3,
+                        bottom: 3,
+                    },
+                    width: 4,
+                    height: 4,
+                    bits_per_pixel: 16,
+                    compression_flags: Compression::empty(),
+                    compressed_data_header: None,
+                    bitmap_data: &[0xff; 4 * 4 * 2],
+                }],
+            })
+            .unwrap();
+            self.fragment(UpdateCode::Bitmap, Fragmentation::Single, &update)
         }
 
         /// The largest pointer there is, for `cache_index`.
@@ -390,29 +485,6 @@ mod tests {
         }
     }
 
-    /// `process_pdu` returns no outputs for it, so nothing is written to the target either.
-    #[test]
-    fn a_graphics_reset_to_an_oversized_desktop_ends_the_session() {
-        let mut session = Session::new(true);
-        session.open_dynamic_channel(ironrdp_egfx::CHANNEL_NAME);
-        let capabilities = CapabilitySet::V8 {
-            flags: CapabilitiesV8Flags::empty(),
-        };
-        session
-            .graphics(&GfxPdu::CapabilitiesConfirm(
-                CapabilitiesConfirmPdu::from_typed(&capabilities),
-            ))
-            .unwrap();
-
-        session.reset_graphics(1920, 1080).unwrap();
-        assert_eq!(
-            (session.image.width(), session.image.height()),
-            (1920, 1080)
-        );
-        let error = session.reset_graphics(16384, 4096).unwrap_err();
-        assert!(error.to_string().contains("16384x4096"), "{error}");
-    }
-
     #[test]
     fn an_endless_fast_path_update_ends_the_session() {
         for (update_code, limit) in [
@@ -462,5 +534,35 @@ mod tests {
                 session.pointer(cache_index).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn other_tasks_get_a_turn_after_each_graphics_message() {
+        let mut session = Session::with_graphics();
+        for _ in 0..2 {
+            session.graphics(&[]).unwrap();
+            assert!(session.limits.take_turns().now_or_never().is_none());
+            // Once for each.
+            assert!(session.limits.take_turns().now_or_never().is_some());
+        }
+        session.pointer(0).unwrap();
+        assert!(session.limits.take_turns().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_abort_takes_effect_while_graphics_messages_keep_coming() {
+        let (abort_tx, mut abort_rx) = unbounded_channel();
+        let messages = async {
+            let mut session = Session::with_graphics();
+            abort_tx.send(()).unwrap();
+            for _ in 0..100 {
+                session.graphics(&[]).unwrap();
+                session.limits.take_turns().await;
+            }
+            Err(DesktopConnectionError::Handshake(anyhow::anyhow!(
+                "not aborted"
+            )))
+        };
+        until_aborted(&mut abort_rx, messages).await.unwrap();
     }
 }
