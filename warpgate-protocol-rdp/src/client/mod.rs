@@ -6,6 +6,7 @@
 
 mod input;
 mod kdc;
+mod limits;
 mod logon;
 mod tls;
 
@@ -56,6 +57,9 @@ use warpgate_core::{
 pub use self::logon::LogonWatcher;
 use crate::client::input::InputHold;
 use crate::client::kdc::KdcClient;
+use crate::client::limits::{
+    MAX_CONTROL_MESSAGE, MAX_GRAPHICS_MESSAGE, SessionLimits, limit_static_channels,
+};
 use crate::clipboard::{Clipboard, ClipboardSink, TextClipboard};
 use crate::desktop_size::bound_desktop_size;
 
@@ -192,7 +196,7 @@ async fn active_loop(
         suppress_output: connection_result.suppress_output_support,
     };
     let mut active_stage = ActiveStageBuilder {
-        static_channels: connection_result.static_channels,
+        static_channels: limit_static_channels(connection_result.static_channels),
         user_channel_id: connection_result.user_channel_id,
         io_channel_id: connection_result.io_channel_id,
         message_channel_id: connection_result.message_channel_id,
@@ -214,6 +218,7 @@ async fn active_loop(
     let mut requested_size = (u32::from(image.width()), u32::from(image.height()));
     let mut input_hold = InputHold::new(clipboard.acks(), CLIPBOARD_ACK_TIMEOUT);
     let mut deferred = DeferredFrames::new();
+    let mut limits = SessionLimits::default();
     let mut reported_size = None;
     if !report_size(image, &mut reported_size, None, event_tx).await? {
         return Ok(());
@@ -296,16 +301,26 @@ async fn active_loop(
             }
             // This arm precedes `read_pdu` to keep the target's frames in arrival order
             Some((frame, received_at)) = async { deferred.pop_front() } => {
-                active_stage
-                    .process(image, Action::X224, &frame, received_at)
-                    .context("processing PDU")?
+                process_pdu(
+                    &mut active_stage,
+                    image,
+                    &mut limits,
+                    Action::X224,
+                    &frame,
+                    received_at,
+                )?
             }
             pdu = framed.read_pdu() => {
                 let (action, payload) = pdu.context("reading PDU")?;
                 let received_at = framed.last_read_at();
-                active_stage
-                    .process(image, action, &payload, received_at)
-                    .context("processing PDU")?
+                process_pdu(
+                    &mut active_stage,
+                    image,
+                    &mut limits,
+                    action,
+                    &payload,
+                    received_at,
+                )?
             }
         };
 
@@ -361,6 +376,28 @@ async fn active_loop(
             request_full_redraw(&mut framed, &mut active_stage, size, redraw).await?;
         }
     }
+}
+
+/// Take in one frame from the target. An error ends the session, before any answer to the
+/// frame is written.
+fn process_pdu(
+    active_stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    limits: &mut SessionLimits,
+    action: Action,
+    frame: &[u8],
+    received_at: Option<MonotonicInstant>,
+) -> Result<Vec<ActiveStageOutput>> {
+    if matches!(action, Action::FastPath) {
+        limits.fast_path.check(frame)?;
+    }
+    let outputs = active_stage
+        .process(image, action, frame, received_at)
+        .context("processing PDU")?;
+    // A Graphics Pipeline `ResetGraphics` gives `image` whatever size the target names.
+    check_desktop_size(image.width(), image.height())?;
+    limits.pointers.check(&outputs)?;
+    Ok(outputs)
 }
 
 /// Ask the target to resize its desktop over the Display Control DVC. The target replies
@@ -665,8 +702,8 @@ async fn process_outputs(
 ///
 /// Every size report goes through here, so the viewer, the recording and the shared
 /// framebuffer follow the desktop whichever path resized `image`: the initial connection,
-/// a deactivation-reactivation, or a Graphics Pipeline `ResetGraphics`. The last one is the
-/// target's own choice, so an oversized one is refused here.
+/// a deactivation-reactivation, or a Graphics Pipeline `ResetGraphics`. An oversized one is
+/// never reported.
 ///
 /// Returns `false` once the viewer is gone.
 async fn report_size(
@@ -936,6 +973,25 @@ impl GraphicsPipelineHandler for GraphicsPipelineOutput {
     }
 }
 
+fn dynamic_channels(graphics_pipeline: bool) -> DrdynvcClient {
+    // Advertise the Display Control DVC so viewer-driven resolution changes can be pushed
+    // to the target mid-session (MS-RDPEDISP). The capabilities callback has nothing to
+    // reply with; `ActiveStage::encode_resize` drives the channel once it is ready.
+    let drdynvc = DrdynvcClient::new()
+        .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+    if !graphics_pipeline {
+        return drdynvc.with_max_message_size(MAX_CONTROL_MESSAGE);
+    }
+    // With no H.264 decoder the client advertises only the non-AVC capability sets it
+    // can actually decode.
+    drdynvc
+        .with_max_message_size(MAX_GRAPHICS_MESSAGE)
+        .with_dynamic_channel(GraphicsPipelineClient::new(
+            Box::new(GraphicsPipelineOutput::default()),
+            None,
+        ))
+}
+
 async fn connect(
     config: connector::Config,
     options: &TargetRdpOptions,
@@ -963,19 +1019,7 @@ async fn connect(
         .map_err(DesktopConnectionError::Io)?;
 
     let mut framed = TokioFramed::new(tcp_stream);
-    // Advertise the Display Control DVC so viewer-driven resolution changes can be pushed
-    // to the target mid-session (MS-RDPEDISP). The capabilities callback has nothing to
-    // reply with; `ActiveStage::encode_resize` drives the channel once it is ready.
-    let mut drdynvc = DrdynvcClient::new()
-        .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
-    if config.support_dyn_vc_gfx_protocol {
-        // With no H.264 decoder the client advertises only the non-AVC capability sets it
-        // can actually decode.
-        drdynvc = drdynvc.with_dynamic_channel(GraphicsPipelineClient::new(
-            Box::new(GraphicsPipelineOutput::default()),
-            None,
-        ));
-    }
+    let drdynvc = dynamic_channels(config.support_dyn_vc_gfx_protocol);
     let mut connector = connector::ClientConnector::new(config, client_addr)
         .with_static_channel(drdynvc)
         .with_static_channel(CliprdrClient::new(Box::new(clipboard)));
