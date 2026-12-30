@@ -21,8 +21,8 @@ pub const fn rate_limited_credential_type(credential: &AuthCredential) -> Option
 /// The single credential submission chokepoint. Fails with
 /// [`WarpgateError::LoginRefused`] when login protection refuses the login.
 /// Counts an invalid credential as a failed attempt; if that cannot be
-/// written, the sign-in is rejected and the error returned, so that nobody can
-/// go on trying credentials that are not counted. Callers do neither
+/// written, the sign-in is rejected and the error returned, so that no second
+/// credential is tried on that sign-in. Callers do neither
 pub async fn submit_credential<C: ConfigProvider>(
     state: &mut AuthState,
     credential: AuthCredential,

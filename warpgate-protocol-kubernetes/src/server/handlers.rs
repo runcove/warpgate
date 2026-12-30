@@ -2844,7 +2844,9 @@ mod tests {
             }
             assert_eq!(f.uses_left().await, Some(1), "one use, for the session");
 
-            // The session stays open: with a role again, it is used as it is.
+            // The session stays open until the next sweep closes it
+            // (`Services::close_sessions_without_role_access`), and none runs in
+            // this test: with a role again, it is used as it is.
             f.give_role().await;
             let (status, sent) = f.request().await;
             assert_eq!(status, http::StatusCode::OK, "{sent}");
