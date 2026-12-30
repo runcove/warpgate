@@ -1890,7 +1890,7 @@ Warpgate node of the cluster, in each direction on its own.
   on its way to it, are sent, for 10 seconds at most.
 - **A limit holds beside the queue.** At most 65 MiB (9 MiB for an anonymous
   visitor of a public target) is handed over for sending to one side and not
-  sent yet. A side that takes nothing and goes over that loses the connection.
+  sent yet. Further answers to pings are dropped then.
 - **The end of the user's session** still ends the WebSocket at once, also while
   a direction waits. One closed early while its WebSocket goes to another node:
   see below.
@@ -1912,7 +1912,10 @@ the output and the exit status.
 - **On a very slow connection the last part can be missing.** What was handed to
   the operating system may still be on its way when those 10 seconds are over.
   It arrives all the same, unless the receiver sends something after that, a
-  ping for example: this resets the connection.
+  ping for example: this resets the connection. The same holds for a receiver
+  that has only stopped reading for a while, such as a paused
+  `kubectl exec … | less`: if it sends something after those 10 seconds, the end
+  of the output and the exit status can be missing.
 - **A receiver that has vanished without hanging up** holds the connection just
   as long: up to 10 seconds when everything was handed over, up to 300 seconds
   after the last message it took when more waits. On a target with
