@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use futures::future::join_all;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
     QuerySelect,
@@ -208,19 +209,17 @@ impl State {
 
     // close matching live sessions
     pub async fn close_local_sessions(this: &Arc<Mutex<Self>>, scope: &SessionsFilter) {
-        let user_states = this
-            .lock()
-            .await
-            .user_sessions
-            .iter()
-            .map(|(id, state)| (*id, state.clone()))
-            .collect::<Vec<_>>();
-        for (id, state) in user_states {
-            let state = state.lock().await;
-            if scope.includes(id, state.user_info.as_ref().map(|user| user.id)) {
-                state.handle.close();
+        // Side by side: one that is busy must not hold up the others.
+        let closes = join_all(this.lock().await.user_sessions.iter().map(|(id, state)| {
+            let (id, state) = (*id, state.clone());
+            async move {
+                let state = state.lock().await;
+                if scope.includes(id, state.user_info.as_ref().map(|user| user.id)) {
+                    state.handle.close();
+                }
             }
-        }
+        }));
+        closes.await;
     }
 
     /// Closes every live session of this node whose database row is ended.

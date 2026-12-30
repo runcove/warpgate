@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use futures::StreamExt;
 use time::OffsetDateTime;
 use tracing::{info, warn};
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
@@ -23,6 +24,10 @@ use crate::{Services, SessionsFilter};
 /// Queue size past which a warning is logged. Nothing is ever dropped: the
 /// queue is a set of session ids, so it cannot outgrow the real sessions.
 const PENDING_CLOSES_WARN_AT: usize = 10_000;
+
+/// Users whose sessions are closed side by side in a retry. Each may hold a database
+/// connection.
+const USER_CLOSES_AT_ONCE: usize = 8;
 
 /// Sessions closed per attempt in a retry.
 const CLOSE_RETRY_CHUNK: usize = 100;
@@ -215,7 +220,8 @@ impl Services {
     }
 
     /// Closes every open session of each user recorded in the database. A user
-    /// whose close fails keeps the row, so the next sweep retries it.
+    /// whose close fails keeps the row, so the next sweep retries it. The users are
+    /// taken side by side, so that a slow one does not hold up the others.
     ///
     /// A recorded row is removed only if it was written no later than one
     /// sweep interval before this sweep read the table: a newer record of the
@@ -231,20 +237,22 @@ impl Services {
             }
         };
         let clear_up_to = read_at - TICKET_EXPIRY_SWEEP_INTERVAL;
-        for user_id in users {
-            match self.close_sessions(SessionsFilter::User { user_id }).await {
-                Ok(()) => {
-                    if let Err(error) =
-                        PendingUserClose::clear(&self.db, user_id, clear_up_to).await
-                    {
-                        warn!(%error, %user_id, "Could not clear the record of a closed user's sessions");
+        futures::stream::iter(users)
+            .for_each_concurrent(USER_CLOSES_AT_ONCE, |user_id| async move {
+                match self.close_sessions(SessionsFilter::User { user_id }).await {
+                    Ok(()) => {
+                        if let Err(error) =
+                            PendingUserClose::clear(&self.db, user_id, clear_up_to).await
+                        {
+                            warn!(%error, %user_id, "Could not clear the record of a closed user's sessions");
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, %user_id, "Could not close a user's sessions; retrying on the next sweep");
                     }
                 }
-                Err(error) => {
-                    warn!(%error, %user_id, "Could not close a user's sessions; retrying on the next sweep");
-                }
-            }
-        }
+            })
+            .await;
     }
 
     /// Removes the database record of closes owed once the sessions are
@@ -299,13 +307,20 @@ impl Services {
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     use sea_orm::ActiveValue::Set;
     use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait};
     use uuid::Uuid;
+    use warpgate_common::Protocol;
+    use warpgate_common::auth::AuthStateUserInfo;
     use warpgate_db_entities::UserSession;
 
     use super::*;
     use crate::approvals::tests::delivery::test_services;
+    use crate::{SessionHandle, State, UserSessionStateInit};
 
     async fn migrated_db() -> DatabaseConnection {
         warpgate_db_entities::Parameters::set_config_migration_values(
@@ -467,6 +482,67 @@ mod tests {
             ..outcome
         };
         assert!(short.summary().ends_with("; first error: close failed"));
+    }
+
+    /// A session that is busy cannot be closed yet: the sessions of the other users are
+    /// closed all the same. It is the one that comes first, both of the sessions and of
+    /// the users.
+    #[tokio::test]
+    async fn a_slow_user_does_not_hold_up_the_closing_of_the_others() {
+        struct Flag(Arc<AtomicBool>);
+        impl SessionHandle for Flag {
+            fn close(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        let mut handles = HashMap::new();
+        for _ in 0..6 {
+            let closed = Arc::new(AtomicBool::new(false));
+            let handle = State::register_node_local_user_session(
+                &services.state,
+                Protocol::Ssh,
+                UserSessionStateInit {
+                    remote_address: None,
+                    handle: Box::new(Flag(closed.clone())),
+                },
+            )
+            .await
+            .unwrap();
+            let id = handle.lock().await.user_session_id();
+            handles.insert(id, (handle, closed));
+        }
+        let live = services.state.lock().await.user_sessions.clone();
+        let mut sessions = Vec::new();
+        for (n, (id, state)) in live.iter().enumerate() {
+            let (handle, closed) = handles.remove(id).unwrap();
+            let user_id = UserId(Uuid::from_u128(n as u128));
+            state.lock().await.user_info = Some(AuthStateUserInfo {
+                id: user_id,
+                username: format!("user-{n}"),
+            });
+            PendingUserClose::mark(&db, user_id).await.unwrap();
+            sessions.push((handle, state, closed));
+        }
+
+        let (_, slow, slow_closed) = &sessions[0];
+        let busy = slow.lock().await;
+        let retry = services.retry_pending_user_closes();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), retry)
+                .await
+                .is_err()
+        );
+        assert!(!slow_closed.load(Ordering::SeqCst));
+        for (n, (_, _, closed)) in sessions.iter().enumerate().skip(1) {
+            assert!(closed.load(Ordering::SeqCst), "user {n} was held up");
+        }
+
+        drop(busy);
+        services.retry_pending_user_closes().await;
+        assert!(slow_closed.load(Ordering::SeqCst));
     }
 
     /// The sweep's reported queue length is the queue's own length.
