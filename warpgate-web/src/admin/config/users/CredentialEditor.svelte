@@ -31,6 +31,7 @@
         type ExistingPublicKeyCredential,
         type ExistingSsoCredential,
         type ParameterValues,
+        ResponseError,
         type UserRequireCredentialsPolicy,
     } from 'admin/lib/api'
     import { adminPermissions } from 'admin/lib/store'
@@ -91,7 +92,15 @@
     }
 
     async function loadParameters() {
-        globalParameters = await api.getParameters({})
+        try {
+            globalParameters = await api.getParameters({})
+        } catch (err) {
+            // Not every administrator can read the parameters, and the
+            // credentials can be edited without them
+            if (!(err instanceof ResponseError && err.response.status === 403)) {
+                throw err
+            }
+        }
     }
 
     async function loadPasswords() {

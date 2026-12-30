@@ -367,3 +367,15 @@ async fn admin_roles_and_who_holds_them_are_not_shown() {
         );
     }
 }
+
+#[tokio::test]
+async fn gateway_wide_settings_are_refused() {
+    let gateway = Gateway::new().await;
+    let limited = gateway.limited().await;
+    for path in ["/parameters", "/secret-backends/summary"] {
+        assert_eq!(get(&limited, path).await.0, StatusCode::FORBIDDEN, "{path}");
+        for (caller, api) in gateway.unlimited().await {
+            assert_eq!(get(&api, path).await.0, StatusCode::OK, "{path}, {caller}");
+        }
+    }
+}
