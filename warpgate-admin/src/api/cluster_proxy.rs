@@ -24,6 +24,7 @@ use poem::session::Session;
 use poem::web::websocket::{WebSocket, WebSocketConfig as BrowserConfig};
 use poem::{Body, IntoResponse, Request, Response};
 use poem_openapi::types::ParseFromJSON;
+use sea_orm::{DatabaseConnection, EntityTrait};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
@@ -35,7 +36,7 @@ use warpgate_common::helpers::websocket::{
     websocket_write_buffer_limit,
 };
 use warpgate_common::http_headers::ForwardFilter;
-use warpgate_common::{UserId, UserSessionId};
+use warpgate_common::{UserId, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::get_client_ip;
 use warpgate_common_http::{
@@ -47,7 +48,7 @@ use warpgate_common_http::{
 use warpgate_core::cluster::PeerConnection;
 pub use warpgate_core::cluster::{Owner, RemoteNode};
 use warpgate_core::{Services, SessionCloses};
-use warpgate_db_entities::HttpSession;
+use warpgate_db_entities::{HttpSession, UserSession};
 
 /// Who a forwarded request acts as on the peer.
 enum ForwardIdentity<'a> {
@@ -278,7 +279,8 @@ async fn forward_http_inner(
 /// Forwards a WebSocket to the node `owner`. `session_id` is the session it
 /// shows, if it shows one. The WebSocket ends when that session is closed, the
 /// browser session it was opened from, or all of the user's: see
-/// [`relay_until_closed`].
+/// [`relay_until_closed`]. When the browser session is closed already, the
+/// answer is a 410.
 pub async fn forward_websocket(
     ctx: &AuthenticatedRequestContext,
     req: &Request,
@@ -292,6 +294,12 @@ pub async fn forward_websocket(
     let browser_session = req
         .data::<Session>()
         .and_then(|session| session.get(HttpSession::SESSION_ID_DATA_KEY));
+    if let Some(id) = browser_session
+        && !is_open(&ctx.services().db, id).await?
+    {
+        // Maybe closed before the watch began, which then does not show it.
+        return Err(poem::Error::from_status(StatusCode::GONE));
+    }
     let session_ids: Vec<UserSessionId> = session_id.into_iter().chain(browser_session).collect();
     let user_id = ctx.auth.as_full_user().map(|user| user.user_id());
 
@@ -334,6 +342,13 @@ pub async fn forward_websocket(
             relay_until_closed(socket, peer, session_ends_at, closes, session_ids, user_id).await;
         })
         .into_response())
+}
+
+/// Whether the session `id` has not ended, by its row, which is ended before
+/// anyone is told of the close.
+async fn is_open(db: &DatabaseConnection, id: UserSessionId) -> Result<bool, WarpgateError> {
+    let session = UserSession::Entity::find_by_id(id).one(db).await?;
+    Ok(session.is_some_and(|session| session.ended.is_none()))
 }
 
 /// How long the browser may still get messages once its session was closed. The
@@ -498,12 +513,15 @@ impl ReparseForwardedResponse for Response {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use poem::http::{HeaderMap, HeaderName};
     use uuid::Uuid;
-    use warpgate_common::UserId;
     use warpgate_common::http_headers::{
         X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
     };
+    use warpgate_common::{UserId, UserSessionId};
     use warpgate_common_http::auth::SessionAuthorization;
     use warpgate_common_http::{
         RequestAuthorization, X_WARPGATE_CLUSTER_CLIENT_HOST, X_WARPGATE_CLUSTER_CLIENT_IP,
@@ -706,7 +724,7 @@ mod tests {
     /// through connections that hold 1024 bytes.
     async fn forwarded(
         services: &warpgate_core::Services,
-        session_ids: Vec<warpgate_common::UserSessionId>,
+        session_ids: Vec<UserSessionId>,
         user_id: UserId,
     ) -> (FarEnd, FarEnd, tokio::task::JoinHandle<()>) {
         use tokio_tungstenite::WebSocketStream;
@@ -731,6 +749,234 @@ mod tests {
         )
     }
 
+    /// A peer node whose identity is `peer`, which echoes on every WebSocket. As
+    /// soon as another node connects, before it has asked for anything, the
+    /// sessions `scope` of `services` are closed. Its port, and a count of the
+    /// connections.
+    async fn echoing_peer(
+        services: &warpgate_core::Services,
+        peer: &warpgate_ca::ClusterTlsIdentity,
+        scope: warpgate_core::SessionsFilter,
+    ) -> (u16, Arc<AtomicUsize>) {
+        use futures::{SinkExt, StreamExt};
+        use poem::listener::{Listener, TcpListener};
+        use poem::web::websocket::WebSocket;
+        use poem::{FromRequest, IntoResponse, Request, Server};
+        use warpgate_common::NodeId;
+        use warpgate_common_http::cluster_tls::{
+            ClusterAwareTlsConfigs, PeerRegistry, cluster_aware_tls_acceptor,
+        };
+        use warpgate_core::{Services, SessionsFilter, State};
+        use warpgate_tls::{TlsCertificateAndPrivateKey, TlsCertificateBundle, TlsPrivateKey};
+
+        /// Asked who a node is while its TLS handshake runs.
+        struct ClosingRegistry {
+            services: Services,
+            scope: SessionsFilter,
+            asked: Arc<AtomicUsize>,
+        }
+
+        impl PeerRegistry for ClosingRegistry {
+            async fn node_for_pin(&self, _pin: String) -> Option<NodeId> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                State::close_local_sessions(&self.services.state, &self.scope).await;
+                Some(self.services.cluster.node_id)
+            }
+        }
+
+        // The listener has a certificate for browsers too.
+        let public = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let public = TlsCertificateAndPrivateKey {
+            certificate: TlsCertificateBundle::from_bytes(public.cert.pem().into_bytes()).unwrap(),
+            private_key: TlsPrivateKey::from_bytes(public.signing_key.serialize_pem().into_bytes())
+                .unwrap(),
+        };
+        let configs =
+            ClusterAwareTlsConfigs::new(vec![public], peer, || Box::pin(async { Ok(false) }))
+                .unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let port = port_of(&tcp);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let registry = ClosingRegistry {
+            services: services.clone(),
+            scope,
+            asked: asked.clone(),
+        };
+        let acceptor = cluster_aware_tls_acceptor(tcp, false, configs, Arc::new(registry));
+        let echo = poem::endpoint::make(|req: Request| async move {
+            let ws = WebSocket::from_request_without_body(&req).await?;
+            let echo = ws.on_upgrade(|mut socket| async move {
+                while let Some(Ok(message)) = socket.next().await {
+                    if socket.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok::<_, poem::Error>(echo.into_response())
+        });
+        tokio::spawn(Server::new_with_acceptor(acceptor).run(echo));
+        (port, asked)
+    }
+
+    fn port_of(acceptor: &impl poem::listener::Acceptor) -> u16 {
+        acceptor
+            .local_addr()
+            .into_iter()
+            .find_map(|addr| addr.0.as_socket_addr().map(|addr| addr.port()))
+            .unwrap()
+    }
+
+    /// What a browser gets that opens a WebSocket from the browser session
+    /// `browser_session` of the user `user_id`, which this node passes to a peer
+    /// ([`echoing_peer`] with `scope`), to show the session `shown`. And the
+    /// count of the peer's connections.
+    async fn through_a_peer(
+        services: &warpgate_core::Services,
+        user_id: UserId,
+        browser_session: UserSessionId,
+        shown: UserSessionId,
+        scope: warpgate_core::SessionsFilter,
+    ) -> (
+        Result<BrowserSocket, tokio_tungstenite::tungstenite::Error>,
+        Arc<AtomicUsize>,
+    ) {
+        use poem::listener::{Listener, TcpListener};
+        use poem::session::Session;
+        use poem::web::websocket::WebSocket;
+        use poem::{FromRequest, Request, Server};
+        use warpgate_core::cluster::{Cluster, RemoteNode};
+        use warpgate_db_entities::HttpSession;
+
+        use crate::api::test_support::{context, user_token_for};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // Its certificate is of the same CA.
+        let peer = Cluster::new(services.db.clone(), 0).await.unwrap();
+        let (peer_port, asked) = echoing_peer(services, &peer.tls_identity, scope).await;
+        let pin = peer.tls_identity.spki_sha256_hex.clone();
+
+        let ctx = context(services, user_token_for("alice", user_id)).await;
+        let tcp = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let port = port_of(&tcp);
+        let forward = poem::endpoint::make(move |mut req: Request| {
+            let (ctx, pin) = (ctx.clone(), pin.clone());
+            async move {
+                let session = Session::default();
+                session.set(HttpSession::SESSION_ID_DATA_KEY, browser_session);
+                req.extensions_mut().insert(session);
+                let ws = WebSocket::from_request_without_body(&req).await?;
+                let owner = RemoteNode {
+                    address: format!("127.0.0.1:{peer_port}"),
+                    tls_spki_sha256: Some(pin),
+                };
+                super::forward_websocket(&ctx, &req, ws, owner, Some(shown)).await
+            }
+        });
+        tokio::spawn(Server::new_with_acceptor(tcp).run(forward));
+        let browser = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/")).await;
+        (browser.map(|(socket, _)| socket), asked)
+    }
+
+    type BrowserSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// A session that is closed while the peer is still being connected to: the
+    /// WebSocket ends if it shows that session, or was opened from it, or if all
+    /// of the user's were closed. It goes on when another one was closed.
+    #[tokio::test]
+    async fn a_close_while_the_peer_is_connected_to_ends_the_websocket() {
+        use std::time::Duration;
+
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use warpgate_core::SessionsFilter;
+
+        use crate::api::test_support::{insert_session_of, services, setup_db};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Closed {
+            Shown,
+            BrowserSession,
+            User,
+            Another,
+        }
+
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let case = async |closed| {
+            let user_id = UserId(Uuid::new_v4());
+            let browser_session = insert_session_of(&db, user_id, &[]).await;
+            let shown = UserSessionId(Uuid::new_v4());
+            let sessions = |id| SessionsFilter::Sessions { ids: vec![id] };
+            let scope = match closed {
+                Closed::Shown => sessions(shown),
+                Closed::BrowserSession => sessions(browser_session),
+                Closed::User => SessionsFilter::User { user_id },
+                Closed::Another => sessions(UserSessionId(Uuid::new_v4())),
+            };
+            let (browser, asked) =
+                through_a_peer(&services, user_id, browser_session, shown, scope).await;
+            let mut browser = browser.unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            if matches!(closed, Closed::Another) {
+                // For longer than the others get.
+                tokio::time::sleep(super::CLOSED_SESSION_GRACE).await;
+                browser.send(Message::text("still here")).await.unwrap();
+                let echo = browser.next().await.unwrap().unwrap();
+                assert_eq!(echo, Message::text("still here"));
+            } else {
+                while let Some(Ok(message)) = browser.next().await {
+                    assert!(message.is_close(), "{closed:?}: got {message:?}");
+                }
+            }
+        };
+        for closed in [
+            Closed::Shown,
+            Closed::BrowserSession,
+            Closed::User,
+            Closed::Another,
+        ] {
+            tokio::time::timeout(Duration::from_secs(20), case(closed))
+                .await
+                .unwrap_or_else(|_| panic!("{closed:?}: the WebSocket goes on"));
+        }
+    }
+
+    /// A browser session that is closed already, or whose row is gone, opens no
+    /// WebSocket to a peer.
+    #[tokio::test]
+    async fn a_closed_browser_session_opens_no_websocket_to_a_peer() {
+        use tokio_tungstenite::tungstenite::Error;
+        use warpgate_core::SessionsFilter;
+
+        use crate::api::test_support::{insert_session_of, services, setup_db};
+
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let user_id = UserId(Uuid::new_v4());
+        let closed = insert_session_of(&db, user_id, &[]).await;
+        let sessions = |id| SessionsFilter::Sessions { ids: vec![id] };
+        sessions(closed).revoke(&db).await.unwrap();
+        for browser_session in [closed, UserSessionId(Uuid::new_v4())] {
+            let shown = UserSessionId(Uuid::new_v4());
+            let nothing = SessionsFilter::Sessions { ids: vec![] };
+            let (browser, asked) =
+                through_a_peer(&services, user_id, browser_session, shown, nothing).await;
+            let Err(Error::Http(answer)) = browser else {
+                panic!("{browser:?}");
+            };
+            assert_eq!(answer.status(), 410);
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "the peer was asked");
+        }
+    }
+
     /// A browser that reads nothing, and a peer whose messages fill all there is
     /// between them: a close of the session, told to this node by its scope,
     /// ends both connections within the grace, and one of another session does
@@ -741,7 +987,6 @@ mod tests {
 
         use futures::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
-        use warpgate_common::UserSessionId;
         use warpgate_core::{SessionsFilter, State};
 
         let user_id = UserId(Uuid::from_u128(1));
@@ -798,7 +1043,6 @@ mod tests {
         use futures::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
         use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-        use warpgate_common::UserSessionId;
         use warpgate_core::{SessionsFilter, State};
 
         let user_id = UserId(Uuid::from_u128(1));
