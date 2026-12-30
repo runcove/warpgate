@@ -203,16 +203,27 @@ pub async fn end_login_everywhere(
     let Some(id) = id else {
         return Ok(());
     };
-    let closed = services
-        .close_sessions_not_busy(&SessionsFilter::Sessions { ids: vec![id] })
+    let closed = close_logins(services, vec![id])
         .await
-        .map(|busy| {
-            if !busy.is_empty() {
-                warn!(%id, "The login has ended, but its live session on this node was too busy to close; closing it later");
-            }
-        })
         .inspect_err(|error| error!(%error, %id, "Could not close the user session at logout"));
     if ended { Ok(()) } else { closed }
+}
+
+/// Ends these logins in the database and closes what is open under them on
+/// every node. An error means that they may not have ended. A connection of
+/// this node that is too busy to close is only logged: the pass over the
+/// sessions ended in the database closes it later.
+pub async fn close_logins(
+    services: &Services,
+    ids: Vec<UserSessionId>,
+) -> Result<(), WarpgateError> {
+    let busy = services
+        .close_sessions_not_busy(&SessionsFilter::Sessions { ids })
+        .await?;
+    if !busy.is_empty() {
+        warn!(sessions = ?busy, "The logins have ended, but some live sessions on this node were too busy to close; closing them later");
+    }
+    Ok(())
 }
 
 /// Ends the browser session's login and detaches it from this node, leaving

@@ -25,7 +25,7 @@ use warpgate_db_entities::HttpSession;
 use warpgate_sso::{SsoProviderConfig, WarpgateIdToken};
 
 use super::*;
-use crate::api::common::sign_out_scopes;
+use crate::api::common::{close_logins, sign_out_scopes};
 use crate::common::{
     BoundSessionAuthorization, LoginProvider, SESSION_COOKIE_NAME, session_cookie_config,
 };
@@ -993,6 +993,35 @@ async fn a_busy_connection_does_not_make_an_ended_login_look_open() {
         .await
         .unwrap();
     assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
+
+/// A provider's back-channel logout ends several logins at once. One busy
+/// connection is no error for it: all of them have ended, the others are
+/// closed at once, and the busy one once it is free.
+#[tokio::test]
+async fn logins_end_although_a_connection_of_one_is_busy() {
+    let world = world().await;
+    let stuck = world.sign_in(None).await;
+    let other = world.sign_in(None).await;
+    let (handle, stuck_closes) = world.connect(&stuck).await;
+    let (_other_handle, other_closes) = world.connect(&other).await;
+    let state = handle.lock().await.user_session_state().clone();
+    let busy = state.lock().await;
+
+    let (services, ids) = (world.services.clone(), vec![stuck.id, other.id]);
+    let result =
+        run_on_paused_clock(&world.db, async move { close_logins(&services, ids).await }).await;
+    result.expect("the logins have ended");
+    assert!(!user_session_open(&world.db, stuck.id).await);
+    assert!(!user_session_open(&world.db, other.id).await);
+    assert_eq!(stuck_closes.load(Ordering::SeqCst), 0);
+    assert_eq!(other_closes.load(Ordering::SeqCst), 1);
+
+    drop(busy);
+    State::close_local_sessions_ended_in_db(&world.services.state)
+        .await
+        .unwrap();
+    assert_eq!(stuck_closes.load(Ordering::SeqCst), 1);
 }
 
 /// What a target is told of the scopes a session may use.
