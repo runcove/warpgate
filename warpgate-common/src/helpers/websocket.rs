@@ -1,10 +1,12 @@
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use poem::web::websocket::Message;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{self, Utf8Bytes};
 
 pub trait TungsteniteCompatibleWebsocketMessage {
@@ -104,18 +106,41 @@ pub fn websocket_connect_failed(error: tungstenite::Error) -> poem::Error {
     }
 }
 
-/// Upper bound on what waits in [`pump_websocket`], in messages.
+/// Upper bound on what waits in one direction of [`pump_websockets`], in
+/// messages.
 pub const PUMP_QUEUE_HIGH_WATER: usize = 4096;
 
-/// Upper bound on what waits in [`pump_websocket`], in payload bytes. A message
-/// count alone does not bound memory: tungstenite accepts messages of up to
-/// 64 MiB. A message larger than this waits until it is the only one.
+/// Upper bound on what waits in one direction of [`pump_websockets`], in payload
+/// bytes. A message count alone does not bound memory: tungstenite accepts
+/// messages of up to 64 MiB. A message larger than this waits until it is the
+/// only one.
 pub const PUMP_QUEUE_HIGH_WATER_BYTES: usize = 32 << 20;
 
-/// How long [`pump_websocket`] waits for room while the sink finishes no
-/// message at all. Only whole messages can be seen to be taken, so this also
-/// has to be enough for the largest one on a slow connection.
+/// How long a direction of [`pump_websockets`] goes on while the sink finishes
+/// no message at all: while the reader waits for room, and once the source has
+/// ended. Only whole messages can be seen to be taken, so this also has to be
+/// enough for the largest one on a slow connection.
 pub const PUMP_STALL_LIMIT: Duration = Duration::from_secs(300);
+
+/// How long a direction of [`pump_websockets`] may take in all, from the end of
+/// its source, to deliver what still waits. It ends one whose receiver takes a
+/// message now and then, each within [`PUMP_STALL_LIMIT`].
+pub const PUMP_FINISH_LIMIT: Duration = Duration::from_secs(3600);
+
+/// How long a WebSocket that nothing can be written to any more may stay silent
+/// before it counts as failed. One whose connection has ended says so at once.
+const PUMP_WRITE_FAILED_LIMIT: Duration = Duration::from_secs(10);
+
+/// How many pings a WebSocket may send while one message is being sent to it.
+/// The library answers each at once, and a message counts as sent only when no
+/// answer waits either: a peer that sends a ping for each message it reads would
+/// get nothing but answers. Reading from it then pauses until the message is
+/// sent.
+const PUMP_PINGS_PER_SEND: usize = 32;
+
+/// How long such a pause may last. After it, as many pings are read again, so a
+/// peer that takes nothing is still heard.
+const PUMP_PING_PAUSE: Duration = Duration::from_secs(10);
 
 /// How many messages the reader takes before it lets the writer run. One read
 /// from the socket can hold thousands of small frames, all ready at once;
@@ -128,7 +153,10 @@ const PUMP_READ_BURST: usize = 32;
 struct PumpBacklog {
     messages: AtomicUsize,
     bytes: AtomicUsize,
+    /// For the reader that waits for room.
     sent: Notify,
+    /// For [`PumpBacklog::limit_the_end`].
+    progress: Notify,
 }
 
 impl PumpBacklog {
@@ -138,14 +166,7 @@ impl PumpBacklog {
         while !self.has_room(len) {
             tokio::time::timeout(PUMP_STALL_LIMIT, self.sent.notified())
                 .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "the receiver of a WebSocket finished no message for {} seconds while {} messages ({} bytes) waited for it",
-                        PUMP_STALL_LIMIT.as_secs(),
-                        self.messages.load(Ordering::Acquire),
-                        self.bytes.load(Ordering::Acquire),
-                    )
-                })?;
+                .map_err(|_| self.stalled())?;
         }
         self.messages.fetch_add(1, Ordering::AcqRel);
         self.bytes.fetch_add(len, Ordering::AcqRel);
@@ -161,16 +182,208 @@ impl PumpBacklog {
                 && bytes.saturating_add(len) <= PUMP_QUEUE_HIGH_WATER_BYTES)
     }
 
+    fn is_empty(&self) -> bool {
+        self.messages.load(Ordering::Acquire) == 0
+    }
+
     /// Counts a message of `len` bytes out, once the sink has taken it whole.
     fn remove(&self, len: usize) {
         self.messages.fetch_sub(1, Ordering::AcqRel);
         self.bytes.fetch_sub(len, Ordering::AcqRel);
         self.sent.notify_one();
+        self.progress.notify_one();
+    }
+
+    fn stalled(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "the receiver of a WebSocket finished no message for {} seconds while {} messages ({} bytes) waited for it",
+            PUMP_STALL_LIMIT.as_secs(),
+            self.messages.load(Ordering::Acquire),
+            self.bytes.load(Ordering::Acquire),
+        )
+    }
+
+    /// Bounds a direction whose source is ending. Resolves with the direction's
+    /// result when it has to end before it is done:
+    ///
+    /// - with an error when the sink finishes no message for
+    ///   [`PUMP_STALL_LIMIT`], or messages still wait after
+    ///   [`PUMP_FINISH_LIMIT`];
+    /// - without one when all is delivered and, in that time, the source did not
+    ///   hang up after its close frame or the sink's peer did not answer it;
+    /// - with the write's error when the source is only known to have ended
+    ///   because nothing can be written to it, and it stays silent for
+    ///   [`PUMP_WRITE_FAILED_LIMIT`].
+    async fn limit_the_end(&self, source: &PumpPeer) -> anyhow::Result<()> {
+        source
+            .reached(|state| state.read.is_some() || state.write_failed)
+            .await;
+        let deadline = Instant::now() + PUMP_FINISH_LIMIT;
+        loop {
+            let was_empty = self.is_empty();
+            let undecided = source.state.borrow().read.is_none();
+            let limit = if was_empty && undecided {
+                PUMP_WRITE_FAILED_LIMIT
+            } else {
+                PUMP_STALL_LIMIT
+            };
+            let until = deadline.min(Instant::now() + limit);
+            if tokio::time::timeout_at(until, self.progress.notified())
+                .await
+                .is_ok()
+            {
+                continue;
+            }
+            match (was_empty, self.is_empty()) {
+                (true, true) if source.state.borrow().read.is_none() => {
+                    return Err(source.take_write_error());
+                }
+                (true, true) => return Ok(()),
+                _ if Instant::now() >= deadline => anyhow::bail!(
+                    "the receiver of a WebSocket did not take what waited for it within {} seconds of the sender's end",
+                    PUMP_FINISH_LIMIT.as_secs(),
+                ),
+                (false, false) => return Err(self.stalled()),
+                // A message has come in since, so the other limit applies.
+                _ => {}
+            }
+        }
     }
 }
 
-/// Passes one direction of a WebSocket on, from `source` through `callback` to
-/// `sink`, until the source ends.
+/// How the reading half of a WebSocket has ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadEnd {
+    /// In order: it sent a close frame, or its connection ended after one.
+    Closed,
+    Failed,
+}
+
+#[derive(Default)]
+struct PeerState {
+    read: Option<ReadEnd>,
+    write_failed: bool,
+    /// The other side's close frame has been passed on to it.
+    close_passed_on: bool,
+}
+
+/// What the two directions know about one of the two WebSockets. One direction
+/// reads from it, the other writes to it.
+#[derive(Default)]
+struct PumpPeer {
+    state: watch::Sender<PeerState>,
+    write_error: Mutex<Option<anyhow::Error>>,
+    /// A message is being sent to it.
+    sending: AtomicBool,
+    /// Pings read from it since the last message was sent to it, or since the
+    /// last pause.
+    pings: AtomicUsize,
+    /// For [`PumpPeer::ping_read`].
+    sent: Notify,
+}
+
+impl PumpPeer {
+    async fn reached(&self, condition: impl FnMut(&PeerState) -> bool) {
+        // Fails only once the sender is gone, which `self` holds.
+        let _ = self.state.subscribe().wait_for(condition).await;
+    }
+
+    /// Its close frame was read, or its end after one.
+    fn closed(&self) {
+        self.state
+            .send_modify(|state| state.read = Some(ReadEnd::Closed));
+    }
+
+    /// Reading from it failed. The error is returned as `Ok` when what it sent
+    /// before is still to be delivered first.
+    fn read_failed(&self, error: anyhow::Error) -> anyhow::Result<Option<anyhow::Error>> {
+        let mut result = Ok(Some(error));
+        self.state.send_modify(|state| {
+            if state.read == Some(ReadEnd::Closed) {
+                return;
+            }
+            if state.close_passed_on {
+                // It hung up on the close frame without an answer.
+                state.read = Some(ReadEnd::Closed);
+                result = Ok(None);
+                return;
+            }
+            state.read = Some(ReadEnd::Failed);
+            if state.write_failed {
+                result = Err(self.take_write_error());
+            }
+        });
+        result
+    }
+
+    /// Writing to it failed, which is an error only if its connection broke. If
+    /// it closed in order, its close frame may still wait to be read, behind
+    /// what it sent before: the direction that reads from it finds out.
+    fn write_failed(&self, error: anyhow::Error) -> anyhow::Result<()> {
+        let mut result = Ok(());
+        self.state.send_modify(|state| match state.read {
+            Some(ReadEnd::Closed) => {}
+            Some(ReadEnd::Failed) => result = Err(error),
+            None => {
+                state.write_failed = true;
+                *self
+                    .write_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(error);
+            }
+        });
+        result
+    }
+
+    fn take_write_error(&self) -> anyhow::Error {
+        self.write_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| anyhow::anyhow!("writing to a WebSocket failed"))
+    }
+
+    /// Sends it `message`, or drops the message if it no longer takes any.
+    async fn send<M, D>(&self, sink: &mut D, message: M) -> anyhow::Result<()>
+    where
+        D: Sink<M> + Unpin,
+        anyhow::Error: From<D::Error>,
+    {
+        self.sending.store(true, Ordering::SeqCst);
+        let result = tokio::select! {
+            biased;
+            () = self.reached(|state| state.read == Some(ReadEnd::Closed) || state.write_failed) => Ok(()),
+            result = sink.send(message) => match result {
+                Ok(()) => Ok(()),
+                Err(error) => self.write_failed(error.into()),
+            },
+        };
+        self.sending.store(false, Ordering::SeqCst);
+        self.pings.store(0, Ordering::SeqCst);
+        self.sent.notify_one();
+        result
+    }
+
+    /// A ping was read from it. Waits when [`PUMP_PINGS_PER_SEND`] have come
+    /// during one send, so that the send can finish.
+    async fn ping_read(&self) {
+        if self.pings.fetch_add(1, Ordering::SeqCst) + 1 < PUMP_PINGS_PER_SEND {
+            return;
+        }
+        let _ = tokio::time::timeout(PUMP_PING_PAUSE, async {
+            while self.sending.load(Ordering::SeqCst) {
+                self.sent.notified().await;
+            }
+        })
+        .await;
+        self.pings.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Passes messages between two WebSockets, each given as its two halves, until
+/// one direction ends. Returns the two directions, from `left` to `right` and
+/// back, each with its callback; run both, and drop (or abort) the other when
+/// one has ended: nothing of it is worth delivering any more.
 ///
 /// Reading does not wait for each send: a reader half fills a bounded queue and
 /// a writer half empties it. If a stalled send stopped the reading at once, two
@@ -180,38 +393,84 @@ impl PumpBacklog {
 /// - A sink that falls [`PUMP_QUEUE_HIGH_WATER`] messages or
 ///   [`PUMP_QUEUE_HIGH_WATER_BYTES`] behind stops the reading until there is
 ///   room, which slows the sender down. If it finishes no message for
-///   [`PUMP_STALL_LIMIT`] in that time, the pump fails. The message that waits
-///   for room comes on top of the bounds.
-/// - Each direction has a pump and a queue of its own: while one waits, the
-///   other goes on, its pings, pongs and close frame included.
-/// - `callback` is awaited before its message is queued, so nothing reaches the
-///   sink before its callback has succeeded. A slow callback slows the reading.
+///   [`PUMP_STALL_LIMIT`] in that time, the direction fails. The message that
+///   waits for room comes on top of the bounds.
+/// - Each direction has a queue of its own: while one waits, the other goes on,
+///   its pings, pongs and close frame included.
+/// - The callback is awaited before its message is queued, so nothing reaches
+///   the sink before its callback has succeeded. A slow callback slows the
+///   reading.
 /// - Messages, the close frame included, leave in the order they came.
-/// - When the source ends or fails, what is queued is still sent first. A
-///   failed callback or a failed sink ends the pump at once.
-/// - Both halves run inside this future, not in tasks of their own: dropping it
-///   (or aborting its task) drops the queue unsent, the source and the sink,
-///   also while the reader waits for room.
-pub async fn pump_websocket<
-    DM: TungsteniteCompatibleWebsocketMessage + Send,
-    D: Sink<DM> + Send + Unpin,
-    SM: TungsteniteCompatibleWebsocketMessage + Send,
-    SE: Send,
-    S: Stream<Item = Result<SM, SE>> + Send + Unpin,
-    FE: Send,
-    F: FnMut(tungstenite::Message) -> Fut,
-    Fut: Future<Output = Result<tungstenite::Message, FE>> + Send,
->(
+/// - Answers to a WebSocket's pings do not hold back what is sent to it: see
+///   [`PUMP_PINGS_PER_SEND`].
+/// - When a WebSocket closes, what it sent is still delivered, its close frame
+///   included, and that direction then ends once the other side has answered the
+///   close frame or hung up. Until then, messages for the side that has closed
+///   are dropped. [`PUMP_STALL_LIMIT`] and [`PUMP_FINISH_LIMIT`] bound this.
+/// - When reading from a WebSocket fails, what it sent is still sent first,
+///   within the same bounds, unless the other side sends something meanwhile. A
+///   failed callback ends its direction at once.
+/// - Nothing here runs in a task of its own: dropping a direction (or aborting
+///   its task) drops its queue unsent, the source and the sink, also while the
+///   reader waits for room.
+pub fn pump_websockets<LM, LE, LK, LS, LF, LFut, LFE, RM, RE, RK, RS, RF, RFut, RFE>(
+    (left_sink, left_source): (LK, LS),
+    (right_sink, right_source): (RK, RS),
+    left_to_right: LF,
+    right_to_left: RF,
+) -> (
+    impl Future<Output = anyhow::Result<()>>,
+    impl Future<Output = anyhow::Result<()>>,
+)
+where
+    LM: TungsteniteCompatibleWebsocketMessage,
+    LS: Stream<Item = Result<LM, LE>> + Unpin,
+    LK: Sink<LM> + Unpin,
+    LF: FnMut(tungstenite::Message) -> LFut,
+    LFut: Future<Output = Result<tungstenite::Message, LFE>>,
+    RM: TungsteniteCompatibleWebsocketMessage,
+    RS: Stream<Item = Result<RM, RE>> + Unpin,
+    RK: Sink<RM> + Unpin,
+    RF: FnMut(tungstenite::Message) -> RFut,
+    RFut: Future<Output = Result<tungstenite::Message, RFE>>,
+    anyhow::Error: From<LE> + From<LK::Error> + From<LFE> + From<RE> + From<RK::Error> + From<RFE>,
+{
+    let left = Arc::new(PumpPeer::default());
+    let right = Arc::new(PumpPeer::default());
+    (
+        pump(
+            left_source,
+            right_sink,
+            left_to_right,
+            left.clone(),
+            right.clone(),
+        ),
+        pump(right_source, left_sink, right_to_left, right, left),
+    )
+}
+
+/// One direction of [`pump_websockets`]: `source` reads from the WebSocket
+/// `from`, and `sink` writes to `to`.
+async fn pump<DM, D, SM, SE, S, FE, F, Fut>(
     mut source: S,
     mut sink: D,
     mut callback: F,
+    from: Arc<PumpPeer>,
+    to: Arc<PumpPeer>,
 ) -> anyhow::Result<()>
 where
+    DM: TungsteniteCompatibleWebsocketMessage,
+    D: Sink<DM> + Unpin,
+    SM: TungsteniteCompatibleWebsocketMessage,
+    S: Stream<Item = Result<SM, SE>> + Unpin,
+    F: FnMut(tungstenite::Message) -> Fut,
+    Fut: Future<Output = Result<tungstenite::Message, FE>>,
     anyhow::Error: From<D::Error> + From<SE> + From<FE>,
 {
-    // Each message travels with its size, which the writer counts out again.
+    // Each message travels with its size, which the writer counts out again, and
+    // whether it is the close frame.
     // `backlog` is what bounds the channel.
-    let (tx, mut rx) = mpsc::unbounded_channel::<(DM, usize)>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(DM, usize, bool)>();
     let backlog = PumpBacklog::default();
 
     // Returns the source's error, if it failed, as a value: an `Err` would drop
@@ -223,14 +482,23 @@ where
         while let Some(msg) = source.next().await {
             let msg = match msg {
                 Ok(msg) => msg.to_tungstenite_message(),
-                Err(error) => return Ok(Some(anyhow::Error::from(error))),
+                Err(error) => return from.read_failed(error.into()),
             };
+            if msg.is_close() {
+                from.closed();
+            }
+            let is_ping = msg.is_ping();
             let msg = callback(msg).await?;
 
             let len = msg.len();
             backlog.add(len).await?;
-            if tx.send((DM::from_tungstenite_message(msg), len)).is_err() {
+            let is_close = msg.is_close();
+            let msg = DM::from_tungstenite_message(msg);
+            if tx.send((msg, len, is_close)).is_err() {
                 anyhow::bail!("WebSocket pump writer half has gone away")
+            }
+            if is_ping {
+                from.ping_read().await;
             }
 
             burst += 1;
@@ -239,19 +507,36 @@ where
                 tokio::task::yield_now().await;
             }
         }
+        from.closed();
         Ok::<_, anyhow::Error>(None)
     };
 
     let writer = async {
-        while let Some((msg, len)) = rx.recv().await {
-            sink.send(msg).await?;
+        while let Some((msg, len, is_close)) = rx.recv().await {
+            to.send(&mut sink, msg).await?;
+            if is_close {
+                to.state.send_modify(|state| state.close_passed_on = true);
+            }
             backlog.remove(len);
         }
         Ok::<_, anyhow::Error>(())
     };
 
-    let (source_error, ()) = tokio::try_join!(reader, writer)?;
-    source_error.map_or(Ok(()), Err)
+    let all = async {
+        let (source_error, ()) = tokio::try_join!(reader, writer)?;
+        if let Some(error) = source_error {
+            return Err(error);
+        }
+        // Hanging up now could take back what the system still has to send: a
+        // message that arrives after that resets the connection.
+        to.reached(|state| state.read.is_some() || !state.close_passed_on)
+            .await;
+        Ok(())
+    };
+    tokio::select! {
+        result = all => result,
+        result = backlog.limit_the_end(&from) => result,
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +550,18 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::*;
+
+    /// One direction on its own, between two WebSockets that never end.
+    async fn pump_one<S, SE, D, F, Fut>(source: S, sink: D, callback: F) -> anyhow::Result<()>
+    where
+        S: Stream<Item = Result<tungstenite::Message, SE>> + Unpin,
+        D: Sink<tungstenite::Message> + Unpin,
+        F: FnMut(tungstenite::Message) -> Fut,
+        Fut: Future<Output = anyhow::Result<tungstenite::Message>>,
+        anyhow::Error: From<D::Error> + From<SE>,
+    {
+        pump(source, sink, callback, Arc::default(), Arc::default()).await
+    }
 
     /// A source that fits the queue is read to its end however slow the sink is. A pump that
     /// waited for each send would read only a handful here.
@@ -293,7 +590,7 @@ mod tests {
             });
 
         // Sink: drained slowly (10ms per message). With N=1000, the sink
-        // alone needs ≥10s to consume — far longer than our 100ms observation
+        // alone needs ≥10s to consume — far longer than our 2s observation
         // window. Source must still drain promptly.
         let (sink_tx, mut sink_rx) = futures::channel::mpsc::channel::<tungstenite::Message>(1);
         tokio::spawn(async move {
@@ -302,13 +599,18 @@ mod tests {
             }
         });
 
-        let pump = pump_websocket(source, sink_tx, |msg| async move { anyhow::Ok(msg) });
+        let pump = pump_one(source, sink_tx, |msg| async move { anyhow::Ok(msg) });
         let handle = tokio::spawn(pump);
 
-        // Within 100ms, the reader should have drained the entire source
+        // Within 2s, however busy the machine is, the reader should have drained the entire source
         // (1000 messages) into the queue, even though the sink will take ~10s
         // to actually consume them.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..200 {
+            if drained.load(Ordering::SeqCst) == N as usize {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let count = drained.load(Ordering::SeqCst);
         handle.abort();
@@ -316,7 +618,7 @@ mod tests {
 
         assert_eq!(
             count as u32, N,
-            "source must drain fully ({N} expected) regardless of sink speed; only {count} drained in 100ms"
+            "source must drain fully ({N} expected) regardless of sink speed; only {count} drained in 2s"
         );
     }
 
@@ -349,7 +651,7 @@ mod tests {
             assert!(sink_rx.next().await.is_none(), "more than was sent");
         };
         let (result, ()) = tokio::join!(
-            pump_websocket(source, sink_tx, |msg| async move { anyhow::Ok(msg) }),
+            pump_one(source, sink_tx, |msg| async move { anyhow::Ok(msg) }),
             receiver
         );
         result.unwrap();
@@ -402,10 +704,12 @@ mod tests {
         const LARGE: usize = PUMP_QUEUE_HIGH_WATER_BYTES + (1 << 20);
         let large = || tungstenite::Message::Binary(vec![7u8; LARGE].into());
         let messages = vec![numbered(1), large(), large(), numbered(2)];
-        let (_, bytes) = tokio::time::timeout(PUMP_STALL_LIMIT, pumped_to_a_slow_sink(messages))
-            .await
-            .expect("the large message waits forever");
-        assert!(bytes <= 2 * LARGE + 4, "{bytes} bytes were held at once");
+        let (count, bytes) =
+            tokio::time::timeout(PUMP_STALL_LIMIT, pumped_to_a_slow_sink(messages))
+                .await
+                .expect("the large message waits forever");
+        // The one being sent, and the one that waits for room.
+        assert_eq!((count, bytes), (2, 2 * LARGE));
     }
 
     /// An endless source of small messages, and how many were read from it.
@@ -441,7 +745,7 @@ mod tests {
             std::future::pending::<()>().await;
         };
         let error = tokio::select! {
-            result = pump_websocket(source, sink_tx, |msg| async move { anyhow::Ok(msg) }) => {
+            result = pump_one(source, sink_tx, |msg| async move { anyhow::Ok(msg) }) => {
                 result.expect_err("the source never ends")
             }
             () = receiver => unreachable!(),
@@ -466,9 +770,11 @@ mod tests {
     async fn aborting_a_pump_that_waits_for_room_ends_it_at_once() {
         let (source, read) = endless_source();
         let (sink_tx, sink_rx) = futures::channel::mpsc::channel::<tungstenite::Message>(0);
-        let pump = tokio::spawn(pump_websocket(source, sink_tx, |msg| async move {
-            anyhow::Ok(msg)
-        }));
+        let pump = tokio::spawn(pump_one(
+            source,
+            sink_tx,
+            |msg| async move { anyhow::Ok(msg) },
+        ));
         tokio::time::sleep(Duration::from_secs(1)).await;
         let read_while_waiting = read.load(Ordering::SeqCst);
         assert!(read_while_waiting >= PUMP_QUEUE_HIGH_WATER);
@@ -500,10 +806,10 @@ mod tests {
 
         let (to_browser, from_browser) = browser_side.split();
         let (to_target, from_target) = target_side.split();
-        let up = tokio::spawn(pump_websocket(from_browser, to_target, |msg| async move {
+        let up = tokio::spawn(pump_one(from_browser, to_target, |msg| async move {
             anyhow::Ok(msg)
         }));
-        let down = tokio::spawn(pump_websocket(from_target, to_browser, |msg| async move {
+        let down = tokio::spawn(pump_one(from_target, to_browser, |msg| async move {
             anyhow::Ok(msg)
         }));
 
@@ -581,9 +887,11 @@ mod tests {
             sink_dropped_observer.store(true, Ordering::SeqCst);
         });
 
-        let handle = tokio::spawn(pump_websocket(source, sink_tx, |msg| async move {
-            anyhow::Ok(msg)
-        }));
+        let handle = tokio::spawn(pump_one(
+            source,
+            sink_tx,
+            |msg| async move { anyhow::Ok(msg) },
+        ));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
@@ -630,9 +938,11 @@ mod tests {
         // and no more until it is read.
         let (sink_tx, sink_rx) = futures::channel::mpsc::channel::<tungstenite::Message>(1);
 
-        let pump = tokio::spawn(pump_websocket(source, sink_tx, |msg| async move {
-            anyhow::Ok(msg)
-        }));
+        let pump = tokio::spawn(pump_one(
+            source,
+            sink_tx,
+            |msg| async move { anyhow::Ok(msg) },
+        ));
         tokio::time::timeout(Duration::from_secs(10), async {
             while read.load(Ordering::SeqCst) < N as usize {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -652,12 +962,13 @@ mod tests {
     }
 
     /// Two peers that each write everything before they read anything, through
-    /// connections that hold far less than that. Pumps that stop reading while
-    /// a send waits block both peers for good.
+    /// connections that hold next to nothing: what one direction queues just fits.
+    /// Pumps that stop reading while a send waits, or any sooner than the bound
+    /// says, block both peers for good.
     #[tokio::test]
     async fn both_directions_full_do_not_deadlock() {
-        const N: u32 = 500;
-        const PIPE_BYTES: usize = 1024;
+        const N: u32 = PUMP_QUEUE_HIGH_WATER as u32;
+        const PIPE_BYTES: usize = 64;
 
         fn message(i: u32) -> tungstenite::Message {
             tungstenite::Message::Binary(i.to_le_bytes().repeat(256).into())
@@ -681,10 +992,10 @@ mod tests {
 
         let (to_browser, from_browser) = browser_side.split();
         let (to_target, from_target) = target_side.split();
-        let up = tokio::spawn(pump_websocket(from_browser, to_target, |msg| async move {
+        let up = tokio::spawn(pump_one(from_browser, to_target, |msg| async move {
             anyhow::Ok(msg)
         }));
-        let down = tokio::spawn(pump_websocket(from_target, to_browser, |msg| async move {
+        let down = tokio::spawn(pump_one(from_target, to_browser, |msg| async move {
             anyhow::Ok(msg)
         }));
 
@@ -700,7 +1011,7 @@ mod tests {
 
     /// More frames than the queue holds, all ready at once, reach a free sink
     /// in order, with the close frame last.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_burst_reaches_a_free_sink_in_order_with_the_close_frame_last() {
         let mut frames: Vec<_> = (0..PUMP_QUEUE_HIGH_WATER as u32 * 2)
             .map(numbered)
@@ -714,7 +1025,7 @@ mod tests {
         let source = futures::stream::iter(frames.clone().into_iter().map(anyhow::Ok));
         let (sink_tx, sink_rx) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
 
-        pump_websocket(source, sink_tx, |msg| async move { anyhow::Ok(msg) })
+        pump_one(source, sink_tx, |msg| async move { anyhow::Ok(msg) })
             .await
             .unwrap();
 
@@ -733,11 +1044,351 @@ mod tests {
         let (sink_tx, sink_rx) = futures::channel::mpsc::channel::<tungstenite::Message>(1);
 
         let (result, delivered) = tokio::join!(
-            pump_websocket(source, sink_tx, |msg| async move { anyhow::Ok(msg) }),
+            pump_one(source, sink_tx, |msg| async move { anyhow::Ok(msg) }),
             sink_rx.collect::<Vec<_>>(),
         );
 
         assert_eq!(result.unwrap_err().to_string(), "peer reset");
         assert_eq!(delivered, (0..10).map(numbered).collect::<Vec<_>>());
+    }
+
+    /// Fails a test that is still running after 30 seconds of real time, which a
+    /// paused clock does not see, or that waits for good.
+    async fn with_time_limit<T>(test: impl Future<Output = T>) -> T {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let started = std::time::Instant::now();
+        let mut test = std::pin::pin!(test);
+        let test = std::future::poll_fn(|cx| {
+            assert!(started.elapsed() < LIMIT, "still running after 30 seconds");
+            test.as_mut().poll(cx)
+        });
+        // Longer than every limit of the pumps, for a clock that is paused.
+        tokio::time::timeout(PUMP_FINISH_LIMIT * 2, test)
+            .await
+            .expect("waits for good")
+    }
+
+    type FarEnd = WebSocketStream<tokio::io::DuplexStream>;
+
+    /// A WebSocket over a connection that holds `bytes`: the far end, and the
+    /// near one, whose role is `near`.
+    async fn connection(bytes: usize, near: Role) -> (FarEnd, FarEnd) {
+        let (far_io, near_io) = tokio::io::duplex(bytes);
+        let far = match near {
+            Role::Server => Role::Client,
+            Role::Client => Role::Server,
+        };
+        (
+            WebSocketStream::from_raw_socket(far_io, far, None).await,
+            WebSocketStream::from_raw_socket(near_io, near, None).await,
+        )
+    }
+
+    /// Both directions between two WebSockets until the first ends, as the
+    /// callers run them.
+    async fn pump_both(left: FarEnd, right: FarEnd) -> anyhow::Result<()> {
+        let (there, back) = pump_websockets(
+            left.split(),
+            right.split(),
+            |msg| async move { anyhow::Ok(msg) },
+            |msg| async move { anyhow::Ok(msg) },
+        );
+        tokio::select! {
+            result = there => result,
+            result = back => result,
+        }
+    }
+
+    fn close_frame() -> tungstenite::Message {
+        tungstenite::Message::Close(Some(tungstenite::protocol::CloseFrame {
+            code: 4001u16.into(),
+            reason: "done".into(),
+        }))
+    }
+
+    /// How a source ends after its last message.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum SourceEnd {
+        /// Its close frame, and it waits for the answer.
+        Close,
+        /// Its close frame, and it hangs up.
+        CloseAndHangUp,
+        /// It hangs up without a close frame.
+        HangUp,
+    }
+
+    /// A source sends `count` messages and ends. Its connection holds what the
+    /// queue has no room for. Only then does the slow side act: it sends a ping
+    /// and a message, now and after every `quiet_reads` messages it reads.
+    /// Returns what it got and the pumps' result.
+    async fn from_a_source_that_ends(
+        source_role: Role,
+        count: u32,
+        end: SourceEnd,
+        quiet_reads: usize,
+    ) -> (Vec<tungstenite::Message>, anyhow::Result<()>) {
+        let (slow_role, held) = match source_role {
+            Role::Server => (Role::Client, 1 << 20),
+            Role::Client => (Role::Server, 1 << 20),
+        };
+        let (mut source, source_side) = connection(held, source_role).await;
+        let (mut slow, slow_side) = connection(64, slow_role).await;
+        let pumps = tokio::spawn(pump_both(source_side, slow_side));
+
+        for i in 0..count {
+            source.send(numbered(i)).await.unwrap();
+        }
+        if end != SourceEnd::HangUp {
+            source.send(close_frame()).await.unwrap();
+        }
+        let source = (end == SourceEnd::Close).then_some(source);
+        // Everything that can be read is read: this clock stands still otherwise.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!pumps.is_finished(), "ended with messages waiting");
+
+        let mut got = Vec::new();
+        for read in 0.. {
+            if read % quiet_reads == 0 {
+                // Fails once the pumps have hung up.
+                let _ = slow.send(tungstenite::Message::Ping(vec![1].into())).await;
+                let _ = slow.send(tungstenite::Message::text("still here")).await;
+            }
+            match slow.next().await {
+                Some(Ok(tungstenite::Message::Pong(_))) => {}
+                Some(Ok(message)) => got.push(message),
+                _ => break,
+            }
+        }
+        let result = pumps.await.unwrap();
+        drop(source);
+        (got, result)
+    }
+
+    /// Asserts that everything the source sent arrives in order, its close frame
+    /// last, whatever the slow side sends.
+    async fn assert_all_arrives(near_role: Role, count: u32, end: SourceEnd, quiet_reads: usize) {
+        let (got, _) = from_a_source_that_ends(near_role, count, end, quiet_reads).await;
+        let case = format!("{near_role:?}, {count} messages, {end:?}");
+        assert_eq!(got.len(), count as usize + 1, "{case}");
+        let mut expected: Vec<_> = (0..count).map(numbered).collect();
+        expected.push(close_frame());
+        assert!(got == expected, "not what was sent: {case}");
+    }
+
+    /// Also when the close frame still waits behind a full queue, and when the
+    /// source has hung up so that writing to it fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_side_that_sends_gets_everything_from_a_source_that_closed() {
+        with_time_limit(async {
+            for near_role in [Role::Client, Role::Server] {
+                for count in [1000, PUMP_QUEUE_HIGH_WATER as u32 * 2] {
+                    for end in [SourceEnd::Close, SourceEnd::CloseAndHangUp] {
+                        assert_all_arrives(near_role, count, end, 8).await;
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    /// A slow side that sends a ping for each message it gets, the answers to its
+    /// pings included, still gets the data between them.
+    #[tokio::test(start_paused = true)]
+    async fn answers_to_pings_do_not_hold_back_the_data() {
+        const N: u32 = 200;
+        with_time_limit(async {
+            for near_role in [Role::Client, Role::Server] {
+                let (mut source, source_side) = connection(1 << 20, Role::Client).await;
+                let (slow, slow_side) = connection(64, near_role).await;
+                let pumps = tokio::spawn(pump_both(source_side, slow_side));
+                for i in 0..N {
+                    source.send(numbered(i)).await.unwrap();
+                }
+                source.send(close_frame()).await.unwrap();
+
+                // Its reading does not wait for its writing.
+                let (mut to_pumps, mut from_pumps) = slow.split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+                let pings = tokio::spawn(async move {
+                    while rx.recv().await.is_some() {
+                        let ping = tungstenite::Message::Ping(vec![1].into());
+                        if to_pumps.send(ping).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut got = Vec::new();
+                tx.send(()).unwrap();
+                while let Some(Ok(message)) = from_pumps.next().await {
+                    let _ = tx.send(());
+                    if !message.is_pong() {
+                        got.push(message);
+                    }
+                }
+                drop(tx);
+                pings.await.unwrap();
+                pumps.await.unwrap().unwrap();
+                let mut expected: Vec<_> = (0..N).map(numbered).collect();
+                expected.push(close_frame());
+                assert_eq!(got, expected, "{near_role:?}");
+            }
+        })
+        .await;
+    }
+
+    /// A source whose connection broke is not waited for once writing to it has
+    /// failed too: that is a real failure, and ends both directions at once. The
+    /// slow side then gets no more than what was already on its way.
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_source_ends_the_pumps_when_the_slow_side_sends() {
+        const N: u32 = 1000;
+        let (got, result) = with_time_limit(from_a_source_that_ends(
+            Role::Client,
+            N,
+            SourceEnd::HangUp,
+            8,
+        ))
+        .await;
+        assert!(result.is_err());
+        assert!(got.len() < 100, "{} messages after the failure", got.len());
+    }
+
+    /// The same when writing fails first, and reading then ends without a close
+    /// frame: the error is the write's.
+    #[tokio::test]
+    async fn a_failed_write_ends_the_pumps_once_reading_fails() {
+        let from = Arc::new(PumpPeer::default());
+        from.write_failed(anyhow::anyhow!("write")).unwrap();
+        let error = from.read_failed(anyhow::anyhow!("read")).unwrap_err();
+        assert_eq!(error.to_string(), "write");
+    }
+
+    /// The pumps hang up only once the slow side has answered the close frame:
+    /// what it sends to a connection that is closed already would reset it, with
+    /// the last data still on its way.
+    #[tokio::test(start_paused = true)]
+    async fn the_pumps_wait_for_the_answer_to_the_close_frame() {
+        with_time_limit(async {
+            let (mut source, source_side) = connection(1024, Role::Client).await;
+            let (mut slow, slow_side) = connection(1024, Role::Server).await;
+            let mut pumps = tokio::spawn(pump_both(source_side, slow_side));
+            source.send(close_frame()).await.unwrap();
+            while let Some(Ok(_)) = source.next().await {}
+            drop(source);
+            tokio::time::timeout(PUMP_STALL_LIMIT / 2, &mut pumps)
+                .await
+                .expect_err("the pumps hung up");
+            assert_eq!(slow.next().await.unwrap().unwrap(), close_frame());
+            assert!(slow.next().await.is_none());
+            let answered = Instant::now();
+            pumps.await.unwrap().unwrap();
+            assert_eq!(answered.elapsed().as_secs(), 0);
+        })
+        .await;
+    }
+
+    fn silent() -> futures::stream::Pending<anyhow::Result<tungstenite::Message>> {
+        futures::stream::pending()
+    }
+
+    /// Runs both directions between a source that sends `messages` and stays
+    /// connected, silent, and a side that sends nothing and takes one message
+    /// after each `pause`, or never. Returns their result, how long they ran, and
+    /// how many messages were taken.
+    async fn to_a_side_that_vanishes(
+        messages: Vec<tungstenite::Message>,
+        pause: Option<Duration>,
+    ) -> (anyhow::Result<()>, Duration, usize) {
+        let source = futures::stream::iter(messages.into_iter().map(anyhow::Ok)).chain(silent());
+        let (to_source, _source) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
+        let (to_slow, mut slow) = futures::channel::mpsc::channel::<tungstenite::Message>(0);
+        let (there, back) = pump_websockets(
+            (to_source, source),
+            (to_slow, silent()),
+            |msg| async move { anyhow::Ok(msg) },
+            |msg| async move { anyhow::Ok(msg) },
+        );
+        let started = Instant::now();
+        let mut taken = 0;
+        let taking = async {
+            while let Some(pause) = pause {
+                tokio::time::sleep(pause).await;
+                if slow.next().await.is_none() {
+                    break;
+                }
+                taken += 1;
+            }
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(PUMP_FINISH_LIMIT * 2, async {
+            tokio::select! {
+                result = there => result,
+                result = back => result,
+                () = taking => unreachable!(),
+            }
+        })
+        .await
+        .expect("held for ever");
+        (result, started.elapsed(), taken)
+    }
+
+    /// After the source's close, a side that takes nothing more is given up after
+    /// the stall limit, also when only the answer to the close frame is missing,
+    /// and one that takes a message now and then after the limit for all.
+    #[tokio::test(start_paused = true)]
+    async fn a_side_that_vanishes_does_not_hold_the_pumps() {
+        with_time_limit(async {
+            let messages = || {
+                let mut messages: Vec<_> = (0..100).map(numbered).collect();
+                messages.push(close_frame());
+                messages
+            };
+            let (result, elapsed, _) = to_a_side_that_vanishes(messages(), None).await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("finished no message for 300 seconds"),
+                "{error}"
+            );
+            assert_eq!(elapsed.as_secs(), PUMP_STALL_LIMIT.as_secs());
+
+            let pause = PUMP_STALL_LIMIT - Duration::from_secs(1);
+            let (result, elapsed, taken) = to_a_side_that_vanishes(messages(), Some(pause)).await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("within 3600 seconds"), "{error}");
+            assert_eq!(elapsed.as_secs(), PUMP_FINISH_LIMIT.as_secs());
+            assert_eq!(taken, 12);
+
+            let all = Some(Duration::from_millis(1));
+            let (result, elapsed, taken) = to_a_side_that_vanishes(messages(), all).await;
+            result.unwrap();
+            assert_eq!(elapsed.as_secs(), PUMP_STALL_LIMIT.as_secs());
+            assert_eq!(taken, 101);
+        })
+        .await;
+    }
+
+    /// A WebSocket that cannot be written to and stays silent has failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_that_fails_only_on_writing_ends_the_pumps() {
+        with_time_limit(async {
+            let (broken, _) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
+            let (to_sender, _sender) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
+            let sender = futures::stream::iter([anyhow::Ok(numbered(1))]).chain(silent());
+            let (there, back) = pump_websockets(
+                (broken, silent()),
+                (to_sender, sender),
+                |msg| async move { anyhow::Ok(msg) },
+                |msg| async move { anyhow::Ok(msg) },
+            );
+            let started = Instant::now();
+            let result = tokio::time::timeout(PUMP_FINISH_LIMIT, async {
+                tokio::select! { result = there => result, result = back => result }
+            })
+            .await
+            .expect("held for ever");
+            assert!(result.is_err());
+            assert_eq!(started.elapsed(), PUMP_WRITE_FAILED_LIMIT);
+        })
+        .await;
     }
 }

@@ -28,7 +28,7 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config, tungstenite,
 };
 use warpgate_ca::CLUSTER_TLS_SNI_NAME;
-use warpgate_common::helpers::websocket::{pump_websocket, websocket_connect_failed};
+use warpgate_common::helpers::websocket::{pump_websockets, websocket_connect_failed};
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::get_client_ip;
@@ -310,18 +310,14 @@ pub async fn forward_websocket(
 
     Ok(ws
         .on_upgrade(move |socket| async move {
-            let (peer_sink, peer_source) = peer.split();
-            let (client_sink, client_source) = socket.split();
-            let identity = |msg| Box::pin(async move { anyhow::Ok(msg) });
-            let mut to_client = tokio::spawn(pump_websocket(peer_source, client_sink, identity));
-            let mut to_peer = tokio::spawn(pump_websocket(client_source, peer_sink, identity));
+            let identity = |msg| std::future::ready(anyhow::Ok(msg));
+            let (to_peer, to_client) =
+                pump_websockets(socket.split(), peer.split(), identity, identity);
             tokio::select! {
-                _ = &mut to_client => to_peer.abort(),
-                _ = &mut to_peer => to_client.abort(),
-                () = warpgate_common_http::session_ended_at(session_ends_at) => {
-                    to_client.abort();
-                    to_peer.abort();
-                }
+                biased;
+                () = warpgate_common_http::session_ended_at(session_ends_at) => {}
+                _ = to_client => {}
+                _ = to_peer => {}
             }
         })
         .into_response())

@@ -19,7 +19,7 @@ use tokio_tungstenite::{Connector, tungstenite};
 use tracing::{Instrument, debug, error, warn};
 use url::{Url, form_urlencoded};
 use warpgate_common::helpers::logging::variant_name;
-use warpgate_common::helpers::websocket::pump_websocket;
+use warpgate_common::helpers::websocket::pump_websockets;
 use warpgate_common::http_headers::{
     ForwardFilter, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO,
 };
@@ -1279,6 +1279,30 @@ pub async fn proxy_websocket_request(
 ) -> poem::Result<impl IntoResponse> {
     let target_id = admitted.target().id;
     let options = admitted.specific_target().options().clone();
+    proxy_ws(
+        req,
+        ws,
+        ctx,
+        target_id,
+        options,
+        close_rx,
+        keepalive_guard,
+        viewer,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_ws(
+    req: &Request,
+    ws: WebSocket,
+    ctx: &AuthenticatedRequestContext,
+    target_id: TargetId,
+    options: TargetHTTPOptions,
+    close_rx: broadcast::Receiver<()>,
+    keepalive_guard: SessionKeepaliveGuard,
+    viewer: Option<ViewerLease>,
+) -> poem::Result<impl IntoResponse> {
     let uri = construct_uri(req, &options, true)?;
     let result = proxy_ws_inner(
         req,
@@ -1438,33 +1462,26 @@ async fn proxy_ws_inner(
                 if let Some(viewer) = &mut viewer {
                     viewer.connected();
                 }
-                let (client_sink, client_source) = CloseTooLarge::new(client).split();
-                let (server_sink, server_source) = CloseTooLarge::new(socket).split();
+                let (server_to_client, client_to_server) = pump_websockets(
+                    CloseTooLarge::new(socket).split(),
+                    CloseTooLarge::new(client).split(),
+                    |msg| {
+                        Box::pin(async {
+                            tracing::debug!("Server: {}, {} bytes", variant_name(&msg), msg.len());
+                            anyhow::Ok(msg)
+                        })
+                    },
+                    |msg| {
+                        Box::pin(async {
+                            tracing::debug!("Client: {}, {} bytes", variant_name(&msg), msg.len());
+                            anyhow::Ok(msg)
+                        })
+                    },
+                );
 
                 if let Err(error) = {
-                    let mut server_to_client =
-                        tokio::spawn(pump_websocket(server_source, client_sink, |msg| {
-                            Box::pin(async {
-                                tracing::debug!(
-                                    "Server: {}, {} bytes",
-                                    variant_name(&msg),
-                                    msg.len()
-                                );
-                                anyhow::Ok(msg)
-                            })
-                        }));
-
-                    let mut client_to_server =
-                        tokio::spawn(pump_websocket(client_source, server_sink, |msg| {
-                            Box::pin(async {
-                                tracing::debug!(
-                                    "Client: {}, {} bytes",
-                                    variant_name(&msg),
-                                    msg.len()
-                                );
-                                anyhow::Ok(msg)
-                            })
-                        }));
+                    let mut server_to_client = tokio::spawn(server_to_client);
+                    let mut client_to_server = tokio::spawn(client_to_server);
 
                     let (server_finished, pump_result): (
                         bool,
@@ -4212,10 +4229,9 @@ mod session_lifetime_tests {
         let keepalive = SessionKeepalive::new(Arc::new(()))
             .ending_at(Some(upstream.ends_at))
             .guard();
-        proxy_ws_inner(
+        proxy_ws(
             req,
             ws,
-            Uri::from_str(&upstream.url).map_err(poem::error::BadRequest)?,
             &ctx,
             TargetId(uuid::Uuid::from_u128(1)),
             make_options(&upstream.url.replace("ws://", "http://")),
@@ -4435,25 +4451,48 @@ mod session_lifetime_tests {
         a_stalled_request_ends("", Ending::Revoke).await;
     }
 
+    /// Opens a WebSocket through the gateway to a target that answers its
+    /// upgrade with `answer`, or never. Returns the status the browser gets and
+    /// what is logged.
+    async fn unopened_websocket(answer: &'static str) -> (u16, String) {
+        let (addr, target_closed) = stalling_target(answer).await;
+        let ctx = signed_in_context().await;
+        let (close_tx, ends_at) = ending_session(Ending::Revoke);
+        log_events();
+        let logs = capture();
+        let upstream = Upstream {
+            url: format!("ws://{addr}/"),
+            ends_at,
+            close_tx,
+        };
+        let gateway = gateway(ctx, upstream).await;
+        let opened = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async(format!("ws://{gateway}/ws")),
+        )
+        .await
+        .expect("the request outlived its session");
+        let Err(tungstenite::Error::Http(response)) = opened else {
+            panic!("not refused: {opened:?}");
+        };
+        tokio::time::timeout(Duration::from_secs(3), target_closed)
+            .await
+            .expect("the connection to the target stayed open")
+            .unwrap();
+        (response.status().as_u16(), logs.text())
+    }
+
     /// A WebSocket whose session ended before the target accepted it is a
     /// request with a 410 in the log; any other failure stays an error.
     #[tokio::test]
     async fn a_websocket_that_ends_with_its_session_is_not_logged_as_an_error() {
-        let ctx = signed_in_context().await;
-        let req = Request::builder().uri(Uri::from_static("/ws")).finish();
-        let uri = Uri::from_static("ws://app.local/ws");
-        for (error, line, other) in [
-            (session_over_error(), "410 Gone", "WebSocket proxy failed"),
-            (
-                poem::Error::from_status(StatusCode::BAD_GATEWAY),
-                "WebSocket proxy failed",
-                "410 Gone",
-            ),
+        const REFUSED: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        for (answer, expected, line, other) in [
+            ("", 410, "410 Gone", "WebSocket proxy failed"),
+            (REFUSED, 502, "WebSocket proxy failed", "410 Gone"),
         ] {
-            log_events();
-            let logs = capture();
-            log_websocket_not_opened(&req, &ctx, &uri, &error).await;
-            let logs = logs.text();
+            let (status, logs) = unopened_websocket(answer).await;
+            assert_eq!(status, expected, "{logs}");
             assert_eq!(logs.matches(line).count(), 1, "{logs}");
             assert!(!logs.contains(other), "{logs}");
         }
@@ -4735,6 +4774,174 @@ mod websocket_limit_tests {
                 );
             }
         }
+    }
+}
+
+/// What a slow side of a proxied WebSocket gets once the other has closed.
+#[cfg(test)]
+mod slow_receiver_tests {
+    use std::time::{Duration, SystemTime};
+
+    use futures::SinkExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    use super::redirect_tests::signed_in_context;
+    use super::session_lifetime_tests::{Upstream, gateway};
+    use super::*;
+
+    const MESSAGE_BYTES: usize = 1 << 20;
+    /// More than the connections hold, so the queue is in use, and less than
+    /// both hold.
+    const FITS: u8 = 24;
+    /// More than the queue and the connections hold together.
+    const FILLS: u8 = 60;
+
+    type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    fn close() -> Message {
+        Message::Close(Some(CloseFrame {
+            code: 4001.into(),
+            reason: "done".into(),
+        }))
+    }
+
+    /// A browser and a target, connected through the gateway in a session that
+    /// ends after `lasts`.
+    async fn connected(lasts: Duration, close_tx: broadcast::Sender<()>) -> (Socket, Socket) {
+        let ctx = signed_in_context().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = Upstream {
+            url: format!("ws://{}/", listener.local_addr().unwrap()),
+            ends_at: SystemTime::now() + lasts,
+            close_tx,
+        };
+        let addr = gateway(ctx, upstream).await;
+        let (browser, target) = tokio::join!(
+            tokio_tungstenite::connect_async(format!("ws://{addr}/")),
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(MaybeTlsStream::Plain(stream))
+                    .await
+                    .unwrap()
+            }
+        );
+        (browser.unwrap().0, target)
+    }
+
+    /// Sends `count` messages and a close frame, then reads until the end.
+    async fn send_and_close(mut source: Socket, count: u8) {
+        for i in 0..count {
+            let message = Message::Binary(vec![i; MESSAGE_BYTES].into());
+            if source.send(message).await.is_err() {
+                return;
+            }
+        }
+        let _ = source.send(close()).await;
+        while let Some(Ok(_)) = source.next().await {}
+    }
+
+    /// The slow side starts to read late, and sends a ping and a message then
+    /// and before every message it reads. It gets everything all the same.
+    async fn a_slow_side_that_sends_gets_everything(from_target: bool) {
+        for count in [FITS, FILLS] {
+            let (close_tx, _) = broadcast::channel(1);
+            let (browser, target) = connected(Duration::from_secs(3600), close_tx).await;
+            let (source, mut slow) = if from_target {
+                (target, browser)
+            } else {
+                (browser, target)
+            };
+            let source = tokio::spawn(send_and_close(source, count));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            let mut next = 0;
+            loop {
+                slow.send(Message::Ping(vec![1].into())).await.unwrap();
+                slow.send(Message::text("still here")).await.unwrap();
+                let message = loop {
+                    match tokio::time::timeout(Duration::from_secs(20), slow.next())
+                        .await
+                        .expect("nothing more arrives")
+                    {
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(message)) => break message,
+                        end => panic!("{end:?} after {next} of {count} messages"),
+                    }
+                };
+                if message.is_close() {
+                    assert_eq!(message, close());
+                    break;
+                }
+                assert!(
+                    message == Message::Binary(vec![next; MESSAGE_BYTES].into()),
+                    "message {next} is not the one sent"
+                );
+                next += 1;
+            }
+            assert_eq!(next, count);
+            while let Some(Ok(_)) = slow.next().await {}
+            tokio::time::timeout(Duration::from_secs(5), source)
+                .await
+                .expect("the connection of the side that closed stayed open")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_browser_that_sends_gets_everything_and_the_close_frame() {
+        with_time_limit(a_slow_side_that_sends_gets_everything(true)).await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_target_that_sends_gets_everything_and_the_close_frame() {
+        with_time_limit(a_slow_side_that_sends_gets_everything(false)).await;
+    }
+
+    async fn with_time_limit(test: impl Future<Output = ()>) {
+        tokio::time::timeout(Duration::from_secs(50), test)
+            .await
+            .expect("still running");
+    }
+
+    /// What waits for a slow browser is dropped at the session's end and at a
+    /// revoke, whether the target has closed or its messages still wait too.
+    #[tokio::test]
+    async fn the_sessions_end_drops_what_waits_for_a_slow_browser() {
+        const ENDS_AFTER: Duration = Duration::from_millis(1500);
+        with_time_limit(async {
+            for revoke in [true, false] {
+                for count in [FITS, FILLS] {
+                    let (close_tx, _) = broadcast::channel(1);
+                    let lasts = if revoke {
+                        Duration::from_secs(3600)
+                    } else {
+                        ENDS_AFTER
+                    };
+                    let (mut browser, target) = connected(lasts, close_tx.clone()).await;
+                    let source = tokio::spawn(send_and_close(target, count));
+                    tokio::time::sleep(ENDS_AFTER).await;
+                    if revoke {
+                        close_tx.send(()).unwrap();
+                    }
+                    tokio::time::timeout(Duration::from_secs(1), source)
+                        .await
+                        .expect("the connection to the target outlived the session")
+                        .unwrap();
+
+                    // What the connection itself held.
+                    let mut got = 0;
+                    while let Some(Ok(message)) = browser.next().await {
+                        assert!(!message.is_close(), "the close frame came through");
+                        got += 1;
+                    }
+                    assert!(got < count, "all {count} messages came through");
+                }
+            }
+        })
+        .await;
     }
 }
 
