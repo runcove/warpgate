@@ -199,7 +199,7 @@ pub(crate) async fn relay_events(
             RCEvent::HostKeyReceived(key, host, port) => {
                 debug!(%session_id, "Host key received for {host}:{port}: {}", key.algorithm());
             }
-            RCEvent::HostKeyUnknown(key, host, port, reply) => {
+            RCEvent::HostKeyUnknown(key, host, port, stored, reply) => {
                 let mode = match Parameters::Entity::get(&services.db).await {
                     Ok(p) => p.ssh_host_key_verification,
                     Err(e) => {
@@ -219,6 +219,7 @@ pub(crate) async fn relay_events(
                                 port,
                                 key_type: key.algorithm().to_string(),
                                 key_base64: key.public_key_base64(),
+                                stored,
                             })
                             .await;
                         session.set_pending_host_key(PendingHostKey { reply }).await;

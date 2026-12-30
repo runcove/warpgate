@@ -308,3 +308,14 @@ async fn a_jump_host_with_a_stored_credential_waits_for_a_known_host_key() {
         assert_eq!(logins, [usize::from(!on_jump_host), 0]);
     }
 }
+
+#[tokio::test]
+async fn the_question_says_when_the_key_is_not_stored() {
+    for shared in [false, true] {
+        let node = node_with(SshHostKeyVerificationMode::Prompt, true, shared).await;
+        let client = node.connect(0).await;
+        let mut terminal = client.terminal().await;
+        let screen = shown(&mut terminal, "Trust this key?").await;
+        assert_eq!(screen.contains("It will not be stored"), shared, "{screen}");
+    }
+}

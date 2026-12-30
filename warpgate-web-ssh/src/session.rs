@@ -1110,6 +1110,54 @@ mod tests {
                     assert_eq!(server.0.load(Ordering::SeqCst), 0);
                 }
             }
+
+            #[tokio::test]
+            async fn the_question_says_whether_the_key_is_stored() {
+                let h = bound_shell(false).await;
+                let services = screens::services(&h).await;
+                verify(&services, SshHostKeyVerificationMode::Prompt).await;
+                let port = TargetServer::default().start().await;
+                let target = limited_target(&services, port, None).await;
+                for stored in [true, false] {
+                    if !stored {
+                        // Somebody else's target at the same address.
+                        let other = limited_target(&services, port, None).await;
+                        Target::ActiveModel {
+                            id: Set(other),
+                            creator_user_id: Set(None),
+                            ..Default::default()
+                        }
+                        .update(&services.db)
+                        .await
+                        .unwrap();
+                    }
+                    let chain = resolve_ssh_chain_for_admin(&services, target, None).await;
+                    let mut client =
+                        RemoteClient::create(h.session.id(), services.clone()).unwrap();
+                    let connect = RCCommand::Connect(chain.unwrap());
+                    client.command_tx.send((connect, None)).unwrap();
+                    let asked = async {
+                        loop {
+                            for message in h.session.drain_buffer().await {
+                                if let ServerMessage::HostKeyUnknown { stored, .. } = message {
+                                    return stored;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    let asked = async {
+                        tokio::select! {
+                            asked = asked => asked,
+                            end = relay_events(&h.session, &mut client.event_rx, &services) => {
+                                panic!("ended without a question: {end:?}")
+                            }
+                        }
+                    };
+                    let asked = tokio::time::timeout(Duration::from_secs(20), asked).await;
+                    assert_eq!(asked.expect("no question"), stored);
+                }
+            }
         }
 
         /// The screens kept of a terminal, to read its commands from and for its

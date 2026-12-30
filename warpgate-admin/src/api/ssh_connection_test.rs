@@ -79,7 +79,7 @@ impl Api {
                     {
                         break key;
                     }
-                    Some(RCEvent::HostKeyUnknown(_, host, port, reply)) => {
+                    Some(RCEvent::HostKeyUnknown(_, host, port, _, reply)) => {
                         // this is a jump host, target key would hit  HostKeyReceived
                         let _ = reply.send(false);
                         anyhow::bail!("Jump host {host}:{port} has an untrusted host key");

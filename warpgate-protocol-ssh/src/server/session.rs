@@ -2179,8 +2179,8 @@ impl ServerSession {
                 }
             }
             RCEvent::Opened(_) | RCEvent::Done | RCEvent::HostKeyReceived(..) => {}
-            RCEvent::HostKeyUnknown(key, _, _, reply) => {
-                self.handle_unknown_host_key(key, reply).await?;
+            RCEvent::HostKeyUnknown(key, _, _, stored, reply) => {
+                self.handle_unknown_host_key(key, stored, reply).await?;
             }
             RCEvent::ForwardedTcpIp(id, params, waiting) => {
                 // Once closed for its recording, no forward queued ahead of the
@@ -2272,6 +2272,7 @@ impl ServerSession {
     async fn handle_unknown_host_key(
         &self,
         key: PublicKey,
+        stored: bool,
         reply: oneshot::Sender<bool>,
     ) -> Result<()> {
         let mode = Parameters::Entity::get(&self.services.db)
@@ -2313,6 +2314,11 @@ impl ServerSession {
             "There is no trusted {} key for this host.",
             key.algorithm()
         ))?;
+        if !stored {
+            self.emit_service_message(
+                "It will not be stored, as other targets rely on it too: you are asked again next time.",
+            )?;
+        }
         self.emit_service_message("Trust this key? (y/n)")?;
 
         let mut sub = self

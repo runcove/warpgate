@@ -295,7 +295,9 @@ pub enum RCEvent {
     // ForwardedTCPIP(Uuid, DirectTCPIPParams),
     Done,
     HostKeyReceived(PublicKey, String, u16),
-    HostKeyUnknown(PublicKey, String, u16, oneshot::Sender<bool>),
+    /// The key, its host and port, whether it is stored if it is accepted, and
+    /// where to answer.
+    HostKeyUnknown(PublicKey, String, u16, bool, oneshot::Sender<bool>),
     /// The target opened a channel. The room its names take is held until the
     /// client has answered.
     ForwardedTcpIp(Uuid, ForwardedTcpIpParams, Option<WaitingOpen>),
@@ -1220,9 +1222,9 @@ impl Connector {
                                 return Ok(None);
                             }
                         }
-                        ClientHandlerEvent::HostKeyUnknown(key, reply) => {
+                        ClientHandlerEvent::HostKeyUnknown(key, stored, reply) => {
                             host_key_prompted = true;
-                            self.tx.send(RCEvent::HostKeyUnknown(key, ssh_options.host.clone(), ssh_options.port, reply)).await.map_err(|_| ConnectionError::Internal)?;
+                            self.tx.send(RCEvent::HostKeyUnknown(key, ssh_options.host.clone(), ssh_options.port, stored, reply)).await.map_err(|_| ConnectionError::Internal)?;
                         }
                         _ => {}
                     }

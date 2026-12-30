@@ -42,7 +42,8 @@ impl std::fmt::Debug for WaitingOpen {
 #[derive(Debug)]
 pub enum ClientHandlerEvent {
     HostKeyReceived(PublicKey),
-    HostKeyUnknown(PublicKey, oneshot::Sender<bool>),
+    /// Whether the key is stored if it is accepted, and where to answer.
+    HostKeyUnknown(PublicKey, bool, oneshot::Sender<bool>),
     ForwardedTcpIp(
         Channel<Msg>,
         ChannelPlace,
@@ -77,6 +78,22 @@ pub struct ClientHandler {
 }
 
 impl ClientHandler {
+    /// Whether the host's key is stored if somebody accepts it now.
+    async fn stores_accepted_key(&self) -> bool {
+        stores_accepted_host_key(
+            &self.services.db,
+            self.limited_creator,
+            self.target_id,
+            &self.ssh_options.host,
+            self.ssh_options.port,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            error!(?error, session=%self.session_id, "Failed to tell whether the host key is stored");
+            false
+        })
+    }
+
     /// Accepts a channel the target opens, which names `names`, each at most
     /// `longest` bytes. Refuses it, returning `None`, when a name is longer,
     /// when the target takes only packets below [`SMALLEST_PACKET`] on it, when
@@ -172,35 +189,23 @@ impl russh::client::Handler for ClientHandler {
                 warn!(session=%self.session_id, "Host key is unknown");
 
                 let (tx, rx) = oneshot::channel();
+                let stored = self.stores_accepted_key().await;
                 self.event_tx
                     .send(ClientHandlerEvent::HostKeyUnknown(
                         server_public_key.clone(),
+                        stored,
                         tx,
                     ))
                     .map_err(|_| ConnectionError::Internal)?;
                 let accepted = rx.await.map_err(|_| ConnectionError::Internal)?;
                 if accepted {
-                    let stores = stores_accepted_host_key(
-                        &self.services.db,
-                        self.limited_creator,
-                        self.target_id,
-                        host,
-                        port,
-                    );
-                    match stores.await {
-                        Ok(true) => {
-                            if let Err(error) =
-                                known_hosts.trust(host, port, &server_public_key).await
-                            {
-                                error!(?error, session=%self.session_id, "Failed to save host key");
-                            }
-                        }
-                        Ok(false) => {
-                            warn!(session=%self.session_id, host, port, "Host key accepted for this connection only: other targets rely on it, or the limited user's target is no longer there");
-                        }
-                        Err(error) => {
-                            error!(?error, session=%self.session_id, "Failed to save host key");
-                        }
+                    // Asked again: the answer may have taken a while.
+                    if !self.stores_accepted_key().await {
+                        warn!(session=%self.session_id, host, port, "Host key accepted for this connection only: other targets rely on it, or the limited user's target is no longer there");
+                    } else if let Err(error) =
+                        known_hosts.trust(host, port, &server_public_key).await
+                    {
+                        error!(?error, session=%self.session_id, "Failed to save host key");
                     }
                     Ok(true)
                 } else {
