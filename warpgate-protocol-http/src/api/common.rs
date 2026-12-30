@@ -382,7 +382,7 @@ pub fn forward_ws_to_session_owner<E: Endpoint + 'static>(
             Owner::Local => ep.call(req).await.map(IntoResponse::into_response),
             Owner::Remote(remote) => {
                 let ws = WebSocket::from_request_without_body(&req).await?;
-                forward_websocket(&ctx, &req, ws, remote).await
+                forward_websocket(&ctx, &req, ws, remote, Some(session_id)).await
             }
         }
     })

@@ -14,11 +14,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use futures::{StreamExt, TryStreamExt};
+use futures::{Sink, Stream, StreamExt, TryStreamExt};
 use poem::http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HOST, TRANSFER_ENCODING, UPGRADE};
 use poem::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use poem::session::Session;
 use poem::web::websocket::WebSocket;
 use poem::{Body, IntoResponse, Request, Response};
 use poem_openapi::types::ParseFromJSON;
@@ -28,8 +30,11 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config, tungstenite,
 };
 use warpgate_ca::CLUSTER_TLS_SNI_NAME;
-use warpgate_common::helpers::websocket::{pump_websockets, websocket_connect_failed};
+use warpgate_common::helpers::websocket::{
+    TungsteniteCompatibleWebsocketMessage, pump_websockets, websocket_connect_failed,
+};
 use warpgate_common::http_headers::ForwardFilter;
+use warpgate_common::{UserId, UserSessionId};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::get_client_ip;
 use warpgate_common_http::{
@@ -38,9 +43,10 @@ use warpgate_common_http::{
     X_WARPGATE_CLUSTER_IDENTITY_TOKEN, X_WARPGATE_CLUSTER_NODE, is_cluster_peer_request,
     trusted_host_header, trusted_proto,
 };
-use warpgate_core::Services;
 use warpgate_core::cluster::PeerConnection;
 pub use warpgate_core::cluster::{Owner, RemoteNode};
+use warpgate_core::{Services, SessionCloses};
+use warpgate_db_entities::HttpSession;
 
 /// Who a forwarded request acts as on the peer.
 enum ForwardIdentity<'a> {
@@ -176,7 +182,7 @@ where
     Fut: Future<Output = poem::Result<Response>>,
 {
     match owner {
-        Owner::Remote(remote) => forward_websocket(ctx, req, ws, remote).await,
+        Owner::Remote(remote) => forward_websocket(ctx, req, ws, remote, None).await,
         Owner::Local => serve_local(ws).await,
     }
 }
@@ -268,13 +274,26 @@ async fn forward_http_inner(
     )))
 }
 
+/// Forwards a WebSocket to the node `owner`. `session_id` is the session it
+/// shows, if it shows one. The WebSocket ends when that session is closed, the
+/// browser session it was opened from, or all of the user's: see
+/// [`relay_until_closed`].
 pub async fn forward_websocket(
     ctx: &AuthenticatedRequestContext,
     req: &Request,
     ws: WebSocket,
     owner: RemoteNode,
+    session_id: Option<UserSessionId>,
 ) -> poem::Result<Response> {
     reject_second_hop(req)?;
+    // From before the peer is asked, which refuses a session closed earlier.
+    let closes = ctx.services().state.lock().await.watch_closes();
+    let browser_session = req
+        .data::<Session>()
+        .and_then(|session| session.get(HttpSession::SESSION_ID_DATA_KEY));
+    let session_ids: Vec<UserSessionId> = session_id.into_iter().chain(browser_session).collect();
+    let user_id = ctx.auth.as_full_user().map(|user| user.user_id());
+
     let cluster = &ctx.services().cluster;
     let PeerConnection { tls, addrs, port } = cluster.peer_connection(&owner).await?;
     let host = format!("{CLUSTER_TLS_SNI_NAME}:{port}");
@@ -310,17 +329,48 @@ pub async fn forward_websocket(
 
     Ok(ws
         .on_upgrade(move |socket| async move {
-            let identity = |msg| std::future::ready(anyhow::Ok(msg));
-            let (to_peer, to_client) =
-                pump_websockets(socket.split(), peer.split(), identity, identity);
-            tokio::select! {
-                biased;
-                () = warpgate_common_http::session_ended_at(session_ends_at) => {}
-                _ = to_client => {}
-                _ = to_peer => {}
-            }
+            relay_until_closed(socket, peer, session_ends_at, closes, session_ids, user_id).await;
         })
         .into_response())
+}
+
+/// How long the browser may still get messages once its session was closed. The
+/// owner node ends the WebSocket at the same time, with a message and a close
+/// frame that say why; a web terminal that misses them opens it again and again.
+const CLOSED_SESSION_GRACE: Duration = Duration::from_secs(1);
+
+/// Passes messages between the browser and the peer until one of them is done,
+/// or the browser session ends at `session_ends_at`, or `closes` has one of
+/// `session_ids` or all sessions of `user_id`. Then hangs up on both. After such
+/// a close nothing more goes to the peer, and for [`CLOSED_SESSION_GRACE`] what
+/// it still sends goes to the browser.
+async fn relay_until_closed<C, M, CE, P>(
+    client: C,
+    peer: P,
+    session_ends_at: Option<SystemTime>,
+    mut closes: SessionCloses,
+    session_ids: Vec<UserSessionId>,
+    user_id: Option<UserId>,
+) where
+    C: Stream<Item = Result<M, CE>> + Sink<M>,
+    M: TungsteniteCompatibleWebsocketMessage,
+    P: Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
+        + Sink<tungstenite::Message, Error = tungstenite::Error>,
+    anyhow::Error: From<CE> + From<<C as Sink<M>>::Error>,
+{
+    let identity = |msg| std::future::ready(anyhow::Ok(msg));
+    let (to_peer, to_client) = pump_websockets(client.split(), peer.split(), identity, identity);
+    let mut to_client = std::pin::pin!(to_client);
+    tokio::select! {
+        biased;
+        () = closes.closed(&session_ids, user_id) => {
+            // `to_peer` is dropped by now, with what waited in it.
+            let _ = tokio::time::timeout(CLOSED_SESSION_GRACE, to_client).await;
+        }
+        () = warpgate_common_http::session_ended_at(session_ends_at) => {}
+        _ = &mut to_client => {}
+        _ = to_peer => {}
+    }
 }
 
 /// Opens the WebSocket to the peer over `stream`. A refused upgrade is a 502
@@ -644,6 +694,144 @@ mod tests {
         for secret in [COOKIE, LOCATION, BODY, body_bytes] {
             assert!(!line.contains(secret), "{line}");
         }
+    }
+
+    type FarEnd = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+
+    /// A WebSocket forwarded between a browser and a peer, whose ends these are,
+    /// through connections that hold 1024 bytes.
+    async fn forwarded(
+        services: &warpgate_core::Services,
+        session_ids: Vec<warpgate_common::UserSessionId>,
+        user_id: UserId,
+    ) -> (FarEnd, FarEnd, tokio::task::JoinHandle<()>) {
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (browser, browser_side) = tokio::io::duplex(1024);
+        let (peer, peer_side) = tokio::io::duplex(1024);
+        let browser_side = WebSocketStream::from_raw_socket(browser_side, Role::Server, None).await;
+        let peer_side = WebSocketStream::from_raw_socket(peer_side, Role::Client, None).await;
+        let closes = services.state.lock().await.watch_closes();
+        (
+            WebSocketStream::from_raw_socket(browser, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(peer, Role::Server, None).await,
+            tokio::spawn(super::relay_until_closed(
+                browser_side,
+                peer_side,
+                None,
+                closes,
+                session_ids,
+                Some(user_id),
+            )),
+        )
+    }
+
+    /// A browser that reads nothing, and a peer whose messages fill all there is
+    /// between them: a close of the session, told to this node by its scope,
+    /// ends both connections within the grace, and one of another session does
+    /// not.
+    #[tokio::test]
+    async fn a_closed_session_ends_a_forwarded_websocket_that_waits() {
+        use std::time::Duration;
+
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use warpgate_common::UserSessionId;
+        use warpgate_core::{SessionsFilter, State};
+
+        let user_id = UserId(Uuid::from_u128(1));
+        let shown = UserSessionId(Uuid::from_u128(2));
+        let browser_session = UserSessionId(Uuid::from_u128(3));
+        let sessions = |id| SessionsFilter::Sessions { ids: vec![id] };
+        let services =
+            crate::api::test_support::services(&crate::api::test_support::setup_db().await, &[])
+                .await;
+        let test = async {
+            for scope in [
+                sessions(shown),
+                sessions(browser_session),
+                SessionsFilter::User { user_id },
+            ] {
+                let (mut browser, mut peer, forwarded) =
+                    forwarded(&services, vec![shown, browser_session], user_id).await;
+
+                // Until nothing more is taken.
+                let message = || Message::Binary(vec![0; 1 << 20].into());
+                while tokio::time::timeout(Duration::from_millis(500), peer.send(message()))
+                    .await
+                    .is_ok_and(|sent| sent.is_ok())
+                {}
+                let other = UserSessionId(Uuid::from_u128(4));
+                State::close_local_sessions(&services.state, &sessions(other)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(!forwarded.is_finished(), "ended with another session");
+
+                State::close_local_sessions(&services.state, &scope).await;
+                tokio::time::timeout(super::CLOSED_SESSION_GRACE * 2, forwarded)
+                    .await
+                    .unwrap_or_else(|_| panic!("still open after {scope:?}"))
+                    .unwrap();
+                assert!(peer.send(message()).await.is_err(), "the peer's side");
+                assert!(
+                    !matches!(browser.next().await, Some(Ok(_))),
+                    "the browser got a message after the end"
+                );
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("does not end");
+    }
+
+    /// When its session is closed, the browser still gets what the peer sends
+    /// to say why, its close frame included, and the peer gets nothing that the
+    /// browser sends from then on.
+    #[tokio::test]
+    async fn a_closed_session_still_says_why_and_takes_no_more_input() {
+        use std::time::Duration;
+
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use warpgate_common::UserSessionId;
+        use warpgate_core::{SessionsFilter, State};
+
+        let user_id = UserId(Uuid::from_u128(1));
+        let shown = UserSessionId(Uuid::from_u128(2));
+        let services =
+            crate::api::test_support::services(&crate::api::test_support::setup_db().await, &[])
+                .await;
+        let test = async {
+            let (mut browser, mut peer, forwarded) =
+                forwarded(&services, vec![shown], user_id).await;
+            browser.send(Message::text("before")).await.unwrap();
+            assert_eq!(peer.next().await.unwrap().unwrap(), Message::text("before"));
+
+            let scope = SessionsFilter::Sessions { ids: vec![shown] };
+            State::close_local_sessions(&services.state, &scope).await;
+            // The forwarding task has seen it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            browser.send(Message::text("after")).await.unwrap();
+            // Not at the same moment: the owner node may be a little behind.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let close = Message::Close(Some(CloseFrame {
+                code: 4001u16.into(),
+                reason: "closed".into(),
+            }));
+            peer.send(Message::text("why")).await.unwrap();
+            peer.send(close.clone()).await.unwrap();
+            assert_eq!(browser.next().await.unwrap().unwrap(), Message::text("why"));
+            assert_eq!(browser.next().await.unwrap().unwrap(), close);
+
+            while let Some(Ok(message)) = peer.next().await {
+                assert!(message.is_close(), "the peer got {message:?}");
+            }
+            forwarded.await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("does not end");
     }
 
     #[test]

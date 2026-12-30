@@ -43,6 +43,8 @@ pub struct State {
     node_id: NodeId,
     rate_limiter_registry: Arc<Mutex<RateLimiterRegistry>>,
     change_sender: broadcast::Sender<()>,
+    /// Every close this node is told of, of its own sessions or another node's.
+    closes: broadcast::Sender<SessionsFilter>,
     post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
 }
 
@@ -60,6 +62,7 @@ impl State {
             node_id,
             rate_limiter_registry: rate_limiter_registry.clone(),
             change_sender: sender,
+            closes: broadcast::channel(256).0,
             post_quantum_policy,
         }))
     }
@@ -236,6 +239,8 @@ impl State {
         };
         let (db, mut waiting) = {
             let this = this.lock().await;
+            // Fails when nobody watches, which is fine.
+            let _ = this.closes.send(scope.clone());
             let sessions: Vec<_> = this
                 .user_sessions
                 .iter()
@@ -346,6 +351,12 @@ impl State {
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
         self.change_sender.subscribe()
+    }
+
+    /// Watches the closes this node is told of from now on. Every node is told
+    /// of each, so this also shows those of sessions that live on another node.
+    pub fn watch_closes(&self) -> SessionCloses {
+        SessionCloses(self.closes.subscribe())
     }
 
     /// Removes a session that never completed authentication, deleting its row
@@ -486,6 +497,28 @@ pub enum SessionsFilter {
     Sessions { ids: Vec<UserSessionId> },
     User { user_id: UserId },
     All,
+}
+
+/// The closes of sessions a node is told of, see [`State::watch_closes`].
+pub struct SessionCloses(broadcast::Receiver<SessionsFilter>);
+
+impl SessionCloses {
+    /// Resolves when one of the sessions `ids` is closed, or all of `user_id`.
+    /// Also when closes were missed, as one of those may have been it.
+    pub async fn closed(&mut self, ids: &[UserSessionId], user_id: Option<UserId>) {
+        while let Ok(scope) = self.0.recv().await {
+            let included = match &scope {
+                SessionsFilter::Sessions { ids: closed } => {
+                    closed.iter().any(|id| ids.contains(id))
+                }
+                SessionsFilter::User { user_id: closed } => user_id == Some(*closed),
+                SessionsFilter::All => true,
+            };
+            if included {
+                return;
+            }
+        }
+    }
 }
 
 impl SessionsFilter {
