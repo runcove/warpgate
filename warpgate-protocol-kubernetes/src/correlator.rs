@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use uuid::Uuid;
 use warpgate_common::auth::{AuthResult, AuthStateUserInfo, RememberApprovalBy};
 use warpgate_common::{
     SpecificTarget, Target, TargetId, TargetKubernetesOptions, TargetSessionId, UserId,
@@ -16,9 +17,10 @@ use warpgate_common::{
 use warpgate_common_http::logging::{get_client_ip, get_client_socket_addr};
 use warpgate_core::approvals::{Admission, GatedConnection, admit_target_session};
 use warpgate_core::recordings::{RecordingOwner, SessionRecordings};
+use warpgate_core::user_memory::{MemoryHolder, NODE_MEMORY};
 use warpgate_core::{
-    AdmittedTarget, AuthStateStore, Services, State, TargetAuthorization, TargetSessionStart,
-    UserSessionStateInit, WarpgateServerHandle,
+    AdmittedTarget, AuthStateStore, ScreenRoom, Services, State, TargetAuthorization,
+    TargetSessionStart, UserSessionStateInit, WarpgateServerHandle,
 };
 use warpgate_db_entities::KubernetesSession::{self, Claim};
 
@@ -272,6 +274,11 @@ impl KubernetesTargetSession {
         self.admitted.user_info()
     }
 
+    /// The ticket that the session was opened with.
+    pub fn ticket_id(&self) -> Option<Uuid> {
+        self.admitted.ticket_id()
+    }
+
     /// `current` is the target as this request resolved it. Fails unless it
     /// is the target the session was admitted to
     pub fn target_for_request(&self, current: Target) -> Result<SessionTarget, WarpgateError> {
@@ -289,6 +296,15 @@ impl KubernetesTargetSession {
             user: self.admitted.user_info().username.clone(),
             target: self.admitted.target().name.clone(),
         }
+    }
+
+    /// Room for the screen kept of an exec or attach stream for its recording.
+    /// It counts for the user, or the ticket, also once the session has ended.
+    pub fn screen_room(&self) -> Box<dyn ScreenRoom> {
+        let user = self.admitted.user_info();
+        NODE_MEMORY
+            .of(MemoryHolder::new(user.id, self.ticket_id()), &user.username)
+            .screen_room()
     }
 
     /// The session's API recording for one request, before it is forwarded.

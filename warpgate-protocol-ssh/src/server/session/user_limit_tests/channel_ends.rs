@@ -115,6 +115,32 @@ async fn an_ended_channel_leaves_no_entry() {
     ask(RCCommand::ForwardTCPIP("a".into(), 2)).await.unwrap();
 }
 
+/// A channel that never opens at the target is reported closed too: one closed
+/// before the target is connected, and one the target does not give.
+#[tokio::test]
+async fn a_channel_that_never_opens_is_reported_closed() {
+    let node = Node::start().await;
+    node.world.packet.store(1023, Ordering::SeqCst);
+    let mut handles =
+        RemoteClient::create(UserSessionId(Uuid::new_v4()), node.services.clone()).unwrap();
+    let commands = handles.command_tx.clone();
+    let send = |command| commands.send((command, None)).unwrap();
+    let mut closed = async |id| {
+        within("the channel is reported closed", async {
+            while !matches!(handles.event_rx.recv().await, Some(RCEvent::Close(ended)) if ended == id)
+            {}
+        })
+        .await;
+    };
+    let (early, refused) = (Uuid::new_v4(), Uuid::new_v4());
+    send(RCCommand::Channel(early, ChannelOperation::OpenShell));
+    send(RCCommand::Channel(early, ChannelOperation::Close));
+    closed(early).await;
+    send(RCCommand::Connect(vec![node.target.clone()]));
+    send(RCCommand::Channel(refused, ChannelOperation::OpenShell));
+    closed(refused).await;
+}
+
 /// A channel whose other end takes only tiny packets is refused, whoever opens
 /// it: output cut up into them takes many times its size.
 #[tokio::test]

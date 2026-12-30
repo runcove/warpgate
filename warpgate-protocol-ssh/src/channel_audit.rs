@@ -2,12 +2,11 @@ use bytes::Bytes;
 use tracing::{info, warn};
 use uuid::Uuid;
 use warpgate_common::helpers::logging::{WITHHELD, command_program};
-use warpgate_core::ScreenLoss;
 use warpgate_core::recordings::{self, TerminalRecorder, TerminalRecordingStreamId};
+use warpgate_core::{ScreenLoss, ScreenRoom};
 
 use crate::command_detector::CommandDetector;
 use crate::common::PtyRequest;
-use crate::input_budget::{Budget, Share};
 
 /// Encapsulates channel recording and command detection
 pub struct ChannelAudit {
@@ -130,16 +129,10 @@ impl ChannelAudit {
         }
     }
 
-    /// Detects the commands from now on, on a screen that counts for no user:
-    /// a session in the browser.
-    pub fn start_command_detection(&mut self, cols: u16, rows: u16) {
-        self.start_counted_command_detection(cols, rows, Budget::new(usize::MAX).share());
-    }
-
-    /// Detects the commands from now on, on a screen counted in `share`.
+    /// Detects the commands from now on, on a screen counted in `room`.
     /// Without room for that, the log says that they are not detected.
-    pub(crate) fn start_counted_command_detection(&mut self, cols: u16, rows: u16, share: Share) {
-        self.detector = CommandDetector::new(cols, rows, share);
+    pub fn start_command_detection(&mut self, cols: u16, rows: u16, room: Box<dyn ScreenRoom>) {
+        self.detector = CommandDetector::new(cols, rows, room);
         if self.detector.is_none() {
             self.warn_undetected(ScreenLoss::NoRoom);
         }
@@ -242,7 +235,12 @@ impl ChannelAudit {
 mod tests {
     use uuid::Uuid;
 
-    use super::{ChannelAudit, WITHHELD};
+    use super::{ChannelAudit, ScreenRoom, WITHHELD};
+    use crate::input_budget::Budget;
+
+    fn unlimited() -> Box<dyn ScreenRoom> {
+        Box::new(Budget::new(usize::MAX).share())
+    }
 
     /// Shows `prompt`, types `line` with the shell's echo and presses Enter.
     async fn submit(audit: &mut ChannelAudit, prompt: &str, line: &str) {
@@ -298,7 +296,7 @@ mod tests {
         warpgate_core::recordings::test_support::log_events();
         let channel = Uuid::new_v4();
         let mut audit = ChannelAudit::new(channel);
-        audit.start_command_detection(80, 40);
+        audit.start_command_detection(80, 40, unlimited());
         for (prompt, line, _) in LINES {
             submit(&mut audit, prompt, line).await;
         }
@@ -320,7 +318,7 @@ mod tests {
         warpgate_core::recordings::test_support::log_events();
         let channel = Uuid::new_v4();
         let mut audit = ChannelAudit::new(channel);
-        audit.start_command_detection(80, 24);
+        audit.start_command_detection(80, 24, unlimited());
         let prompt = format!("{:>1$}", "$ ", SEARCH.len());
         audit.on_output(prompt.as_bytes()).await.unwrap();
         audit.on_input(b"\x12x").await.unwrap();
@@ -346,7 +344,7 @@ mod tests {
         warpgate_core::recordings::test_support::log_events();
         let channel = Uuid::new_v4();
         let mut audit = ChannelAudit::new(channel);
-        audit.start_command_detection(1024, 256);
+        audit.start_command_detection(1024, 256, unlimited());
         let output = b"\x1b[2J".repeat(8192);
         for _ in 0..2 {
             audit.on_output(&output).await.unwrap();

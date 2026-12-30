@@ -61,7 +61,7 @@ use super::russh_handler::{
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
 use crate::channel_audit::HeldInput;
-use crate::connection_memory::{MemoryHolder, NODE_MEMORY, SMALLEST_PACKET};
+use crate::connection_memory::{CONNECTION_COST, MemoryHolder, NODE_MEMORY, SMALLEST_PACKET};
 use crate::server::get_allowed_auth_methods;
 use crate::server::service_output::VisualConnectionChainItem;
 use crate::server::target_menu::{
@@ -2680,8 +2680,8 @@ impl ServerSession {
                 Err(_) => return Err(WarpgateError::SessionNotRecorded.into()),
             };
             if let Some(recorder) = &recorder {
-                let share = self.channel_inputs.memory().screen_share();
-                recorder.count_screen(pty, Box::new(share)).await;
+                let room = self.channel_inputs.memory().screen_room();
+                recorder.count_screen(pty, room).await;
                 // When required, the recording's first write is flushed before
                 // anything of the channel reaches the target.
                 let first = async {
@@ -2752,10 +2752,10 @@ impl ServerSession {
             .pty_size
             .as_ref()
             .map_or((80, 24), PtyRequest::screen_size);
-        let share = self.channel_inputs.memory().screen_share();
+        let room = self.channel_inputs.memory().screen_room();
         channel_state
             .audit
-            .start_counted_command_detection(cols, rows, share);
+            .start_command_detection(cols, rows, room);
     }
 
     async fn _channel_x11_request(
@@ -4135,7 +4135,10 @@ impl ServerSession {
                 let holder = MemoryHolder::Ticket(ticket.id(), user_info.id);
                 // Asked before the ticket's use is spent: a connection that is
                 // closed for want of room must not use it up.
-                let accepted = if NODE_MEMORY.of(holder, &user_info.username).has_room() {
+                let accepted = if NODE_MEMORY
+                    .of(holder, &user_info.username)
+                    .has_room(CONNECTION_COST)
+                {
                     let Some(authorization) = ticket.spend(&self.services.db).await? else {
                         return Ok(AuthResult::Rejected);
                     };
@@ -4209,12 +4212,10 @@ impl ServerSession {
             .await?;
         // Before the client is told, and so before it can open a channel. A
         // ticket counts for the user it stands for, who may have made it.
-        let holder = authorization
+        let ticket = authorization
             .as_ref()
-            .and_then(TargetAuthorization::ticket_id)
-            .map_or(MemoryHolder::User(user_info.id), |ticket| {
-                MemoryHolder::Ticket(ticket, user_info.id)
-            });
+            .and_then(TargetAuthorization::ticket_id);
+        let holder = MemoryHolder::new(user_info.id, ticket);
         let counted = self
             .channel_inputs
             .memory()

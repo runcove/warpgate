@@ -455,16 +455,20 @@ impl Drop for PipeEntry {
 
 /// Holds `op` until the target connection is up. A channel closed or aborted
 /// before then is never opened at the target: its queued operations, an exec
-/// or shell request among them, are dropped rather than replayed.
+/// or shell request among them, are dropped rather than replayed. `true` when
+/// `op` ended the channel, and nothing else will report that it is closed.
 pub(crate) fn queue_channel_op(
     pending: &mut Vec<(Uuid, ChannelOperation)>,
     channel_id: Uuid,
     op: ChannelOperation,
-) {
+) -> bool {
     if matches!(op, ChannelOperation::Close | ChannelOperation::Abort) {
+        let waiting = pending.len();
         pending.retain(|(queued, _)| *queued != channel_id);
+        pending.len() < waiting || matches!(op, ChannelOperation::Abort)
     } else {
         pending.push((channel_id, op));
+        false
     }
 }
 
@@ -629,9 +633,7 @@ impl RemoteClient {
         reply: &mut Option<RCCommandReply>,
     ) -> Result<(), SshClientError> {
         if self.state != RCState::Connected {
-            let aborted = matches!(op, ChannelOperation::Abort);
-            queue_channel_op(&mut self.pending_ops, channel_id, op);
-            if aborted {
+            if queue_channel_op(&mut self.pending_ops, channel_id, op) {
                 // The channel never reaches the target: its client is told
                 // it is closed, as it would be by the target.
                 let _ = self.tx.send(RCEvent::Close(channel_id)).await;

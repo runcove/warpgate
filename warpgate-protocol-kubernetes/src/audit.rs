@@ -639,6 +639,17 @@ impl StreamOperation {
         matches!(self.kind, StreamKind::PortForward { .. })
     }
 
+    /// The columns and rows of the stream's terminal until the client sends its
+    /// size; `None` for a stream that did not ask for a terminal.
+    pub const fn terminal_size(&self) -> Option<(u32, u32)> {
+        match self.kind {
+            StreamKind::Exec { tty: true, .. } | StreamKind::Attach { tty: true, .. } => {
+                Some((80, 24))
+            }
+            _ => None,
+        }
+    }
+
     /// The recording to open for this operation, if it produces a terminal
     /// stream. Port forwarding carries raw TCP rather than a terminal, so it is
     /// audited but not recorded here.
@@ -951,6 +962,21 @@ mod tests {
         };
         assert_eq!(container.as_deref(), Some("api"));
         assert!(tty);
+    }
+
+    #[test]
+    fn a_stream_has_a_terminal_when_it_asks_for_one() {
+        for (request, terminal) in [
+            ("/api-7f9/exec?command=sh&stdin=true&tty=true", true),
+            ("/api-7f9/exec?command=ls&stdin=true", false),
+            ("/api-7f9/exec?command=ls&tty=false", false),
+            ("/api-7f9/attach?tty=1", true),
+            ("/api-7f9/attach", false),
+            ("/api-7f9/portforward?ports=80", false),
+        ] {
+            let size = stream(request).unwrap().terminal_size();
+            assert_eq!(size, terminal.then_some((80, 24)), "{request}");
+        }
     }
 
     #[test]

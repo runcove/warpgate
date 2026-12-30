@@ -22,6 +22,9 @@ use crate::{ChannelOperation, RCEvent};
 /// client has closed the channel. Then the input is given up.
 const CLOSED_INPUT_STALL_LIMIT: Duration = Duration::from_secs(60);
 
+/// The most input one message to the target carries, whatever the target takes.
+pub(super) const INPUT_PART: usize = 32 * 1024;
+
 /// What a message from the target is to a channel.
 pub(super) enum FromTarget {
     /// Output: plain, or extended with its code.
@@ -87,8 +90,8 @@ pub(super) trait TargetWriter: Send + Sync {
     ) -> impl Future<Output = Result<ControlFlow<()>, SshClientError>> + Send;
 }
 
-/// Writes `data` to the target as its window allows, a part at a time, and
-/// notifies `taken` after each.
+/// Writes `data` to the target as its window allows, a part of at most
+/// [`INPUT_PART`] at a time, and notifies `taken` after each.
 pub(super) async fn write_data(
     target: &ChannelWriteHalf<Msg>,
     ext: Option<u32>,
@@ -98,8 +101,8 @@ pub(super) async fn write_data(
     while !data.is_empty() {
         // Without a window this waits for one with a single byte, so that any
         // the target opens is seen.
-        let writable = target.writable_packet_size().await.clamp(1, data.len());
-        let part = data.split_to(writable);
+        let writable = target.writable_packet_size().await.clamp(1, INPUT_PART);
+        let part = data.split_to(writable.min(data.len()));
         match ext {
             None => target.data_bytes(part).await?,
             Some(ext) => target.extended_data_bytes(ext, part).await?,

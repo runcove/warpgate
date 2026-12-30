@@ -11,6 +11,7 @@ use uuid::Uuid;
 use warpgate_common::{TargetSSHOptions, TargetSessionId, UserId, UserSessionId, WarpgateError};
 use warpgate_core::WarpgateServerHandle;
 use warpgate_core::recordings::{RecordingOwner, SessionRecordings, TerminalRecorder};
+use warpgate_core::user_memory::{MemoryHolder, NODE_MEMORY, UserMemory};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_protocol_ssh::{
     ChannelAudit, ChannelOperation, PtyRequest, RCCommand, RCCommandReply, SshClientError,
@@ -43,6 +44,8 @@ pub struct WebSshSession {
     channel_counter: Arc<AtomicUsize>,
     /// Named on a failed recording's log line.
     username: String,
+    /// Where the screens kept of its terminals are counted.
+    memory: Arc<UserMemory>,
     /// Bound once the target is admitted; recordings need it, so no channel is opened before.
     target_session_id: OnceLock<TargetSessionId>,
     recordings: Arc<SessionRecordings>,
@@ -60,6 +63,7 @@ impl WebSshSession {
         id: UserSessionId,
         user_id: UserId,
         username: String,
+        ticket_id: Option<Uuid>,
         target_name: String,
         target_kind: TargetKind,
         server_handle: Arc<Mutex<WarpgateServerHandle>>,
@@ -68,6 +72,7 @@ impl WebSshSession {
         recordings: Arc<SessionRecordings>,
     ) -> Self {
         Self {
+            memory: NODE_MEMORY.of(MemoryHolder::new(user_id, ticket_id), &username),
             username,
             core: WebSession::new(
                 id,
@@ -134,6 +139,7 @@ impl WebSshSession {
         Some(rx)
     }
 
+    /// Opens a shell on the target, and tells the viewer of its channel.
     pub async fn open_shell_channel(&self, cols: u32, rows: u32) -> Option<Uuid> {
         if self.closed_for_recording_failure() {
             return None;
@@ -168,7 +174,7 @@ impl WebSshSession {
         let pty_request = make_pty_request(cols, rows);
         let mut audit = ChannelAudit::new(channel_id);
         let (cols, rows) = pty_request.screen_size();
-        audit.start_command_detection(cols, rows);
+        audit.start_command_detection(cols, rows, self.memory.screen_room());
         let recorder = match started {
             Ok(recorder) => recorder,
             // Refused before the shell is opened on the target: closed as for a failure
@@ -178,6 +184,11 @@ impl WebSshSession {
                 return None;
             }
         };
+        if let Some(recorder) = &recorder {
+            recorder
+                .count_screen(Some((cols.into(), rows.into())), self.memory.screen_room())
+                .await;
+        }
         audit.set_recorder(recorder);
         // The `Err`s below only come when unrecorded sessions are refused.
         // The resize seeds the recording with the initial screen size.
@@ -197,8 +208,14 @@ impl WebSshSession {
             return None;
         }
         audits.insert(channel_id, audit);
+        // Before the target is asked: it can refuse at once, and the viewer must know of
+        // the channel before it is told that it closed.
+        self.push(ServerMessage::ChannelOpened { channel_id }).await;
 
-        self.command(RCCommand::Channel(channel_id, ChannelOperation::OpenShell));
+        // Without a reply: a channel that cannot be opened is then reported as
+        // closed, which ends it here too.
+        let open = RCCommand::Channel(channel_id, ChannelOperation::OpenShell);
+        let _ = self.command_tx.send((open, None));
         self.command(RCCommand::Channel(
             channel_id,
             ChannelOperation::RequestPty(pty_request),
@@ -479,6 +496,11 @@ mod tests {
 
         /// A web SSH session bound to its target session, no channel open yet.
         async fn bound_shell(refuse: bool) -> Harness {
+            bound_shell_of(refuse, UserId(Uuid::new_v4()), None).await
+        }
+
+        /// The same for a certain user, or a ticket of theirs.
+        async fn bound_shell_of(refuse: bool, user: UserId, ticket: Option<Uuid>) -> Harness {
             test_support::log_events();
             let dir = tempfile::tempdir().unwrap();
             set_config_migration_values(ConfigMigrationValues::default());
@@ -533,8 +555,9 @@ mod tests {
             let (command_tx, sent) = tokio::sync::mpsc::unbounded_channel();
             let session = WebSshSession::new(
                 user_session,
-                UserId(Uuid::new_v4()),
+                user,
                 "alice".into(),
+                ticket,
                 "host".into(),
                 TargetKind::Ssh,
                 server_handle,
@@ -936,6 +959,272 @@ mod tests {
                     "{op} reached the target: {forwarded:?}"
                 );
                 assert!(op != "output" || !passed, "the output was shown");
+            }
+        }
+
+        /// The screens kept of a terminal, to read its commands from and for its
+        /// recording, count for its user.
+        mod screens {
+            use std::collections::HashSet;
+            use std::path::{Path, PathBuf};
+
+            use warpgate_common::{Secret, WarpgateConfig, WarpgateConfigStore};
+            use warpgate_core::Services;
+            use warpgate_core::user_memory::USER_BUDGET;
+            use warpgate_protocol_ssh::{RCEvent, RemoteClient};
+
+            use super::*;
+            use crate::api::handle_client_message;
+            use crate::manager::relay_events;
+            use crate::protocol::ClientMessage;
+
+            /// The two screens of a terminal of the largest size, without what
+            /// little they take besides their cells.
+            const LARGE: usize = 2 * 2 * 1024 * 256 * 32;
+
+            fn memory(user: UserId) -> Arc<UserMemory> {
+                NODE_MEMORY.of(MemoryHolder::User(user), "alice")
+            }
+
+            /// Opens a terminal of the largest size, which then shows something.
+            async fn large_terminal(h: &Harness) -> Uuid {
+                let open = async || -> HashSet<Uuid> {
+                    let audits = h.session.channel_audits.lock().await;
+                    audits.keys().copied().collect()
+                };
+                let before = open().await;
+                let message = ClientMessage::OpenChannel {
+                    cols: Some(1024),
+                    rows: Some(256),
+                };
+                handle_client_message(&h.session, message).await;
+                let channel = *open().await.difference(&before).next().unwrap();
+                assert!(h.session.on_output(channel, b"shown").await);
+                channel
+            }
+
+            fn data_files(dir: &Path, found: &mut Vec<PathBuf>) {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        data_files(&path, found);
+                    } else if path.ends_with("data.ndjson") {
+                        found.push(path);
+                    }
+                }
+            }
+
+            /// Waits until each of the `terminals` recordings holds `outputs`
+            /// times the output, and returns how many have a snapshot.
+            async fn snapshots(h: &Harness, terminals: usize, outputs: usize) -> usize {
+                let mut recorded = Vec::new();
+                for _ in 0..1000 {
+                    let mut files = Vec::new();
+                    data_files(&h._dir.path().join("recordings"), &mut files);
+                    recorded = files
+                        .iter()
+                        .map(|path| std::fs::read_to_string(path).unwrap())
+                        .collect();
+                    // "shown", in base64
+                    let whole = |data: &&String| data.matches("c2hvd24=").count() == outputs;
+                    if recorded.len() == terminals && recorded.iter().all(|d| whole(&d)) {
+                        let with = recorded.iter().filter(|d| d.contains(r#""snapshot""#));
+                        return with.count();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("the output is not recorded: {recorded:?}");
+            }
+
+            /// How often the session logged that a recording goes on without
+            /// snapshots, and that a terminal's commands are not detected.
+            fn warnings(h: &Harness) -> (usize, usize) {
+                let session = h.session.id().to_string();
+                let events = test_support::log_events().lock().unwrap();
+                let logged = |start: &str| {
+                    events
+                        .iter()
+                        .filter(|values| values.get("session") == Some(&session))
+                        .filter(|values| values["message"].starts_with(start))
+                        .count()
+                };
+                (
+                    logged("The recording of this terminal goes on without snapshots"),
+                    logged("Commands are not detected in this terminal"),
+                )
+            }
+
+            /// However many large terminals a user has in however many sessions,
+            /// their screens stay within the user's limit. Past it a terminal and
+            /// its recording go on without, and the log says so once; another
+            /// user's terminals have theirs, and room comes back with a close.
+            #[tokio::test]
+            async fn many_large_terminals_stay_within_their_users_limit() {
+                let user = UserId(Uuid::new_v4());
+                let memory = memory(user);
+                let (one, two) = (
+                    bound_shell_of(false, user, None).await,
+                    bound_shell_of(false, user, None).await,
+                );
+                let mut terminals = Vec::new();
+                for h in [&one, &two] {
+                    for _ in 0..5 {
+                        terminals.push((h, large_terminal(h).await));
+                        assert!(memory.used().0 <= USER_BUDGET);
+                    }
+                }
+                // Seven terminals have both screens, the eighth has one.
+                assert!(memory.used().0 > 7 * LARGE + LARGE / 2);
+                for (h, channel) in &terminals {
+                    assert!(h.session.on_output(*channel, b"shown").await);
+                }
+                assert_eq!(snapshots(&one, 5, 2).await, 5);
+                assert_eq!(snapshots(&two, 5, 2).await, 2);
+                assert_eq!((warnings(&one), warnings(&two)), ((0, 0), (3, 2)));
+
+                let other = bound_shell_of(false, UserId(Uuid::new_v4()), None).await;
+                large_terminal(&other).await;
+                assert_eq!(snapshots(&other, 1, 1).await, 1);
+                assert_eq!(warnings(&other), (0, 0));
+
+                let before = memory.used().0;
+                one.session.end_channel(terminals[0].1).await;
+                for _ in 0..1000 {
+                    if memory.used().0 <= before - LARGE {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(memory.used().0 <= before - LARGE, "its share came back");
+                let late = bound_shell_of(false, user, None).await;
+                large_terminal(&late).await;
+                assert_eq!(snapshots(&late, 1, 1).await, 1);
+                assert_eq!(warnings(&late), (0, 0));
+
+                drop((one, two, late));
+                nothing_counted(&memory).await;
+            }
+
+            async fn services(h: &Harness) -> Services {
+                let store = WarpgateConfigStore {
+                    database_url: Secret::new("sqlite::memory:".into()),
+                    ..Default::default()
+                };
+                let params = GlobalParams::new(h._dir.path().join("warpgate.yaml"), false).unwrap();
+                Services::new(WarpgateConfig { store }, None, params)
+                    .await
+                    .unwrap()
+            }
+
+            /// Relays `events` to the session as its task does, until they end.
+            async fn relay(h: &Harness, mut events: tokio::sync::mpsc::Receiver<RCEvent>) {
+                relay_events(&h.session, &mut events, &services(h).await)
+                    .await
+                    .unwrap();
+            }
+
+            async fn nothing_counted(memory: &UserMemory) {
+                for _ in 0..1000 {
+                    if memory.used().0 == 0 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("{} bytes are still counted", memory.used().0);
+            }
+
+            /// A terminal that the target refuses ends, and its screens with it.
+            #[tokio::test]
+            async fn a_refused_terminal_gives_its_share_back() {
+                let user = UserId(Uuid::new_v4());
+                let memory = memory(user);
+                let mut h = bound_shell_of(false, user, None).await;
+                let channel = large_terminal(&h).await;
+                assert!(memory.used().0 > LARGE);
+
+                // The target's refusal, as the client passes it on.
+                let (events, event_rx) = tokio::sync::mpsc::channel(8);
+                while let Ok((command, reply)) = h.sent.try_recv() {
+                    if let RCCommand::Channel(id, ChannelOperation::OpenShell) = command {
+                        assert_eq!(id, channel);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(SshClientError::TooManyChannels));
+                        } else {
+                            events.send(RCEvent::Close(id)).await.unwrap();
+                        }
+                    }
+                }
+                drop(events);
+                relay(&h, event_rx).await;
+                nothing_counted(&memory).await;
+            }
+
+            /// The viewer is told of a channel before it is told that the channel closed,
+            /// also when the target's refusal is passed on as soon as the shell is
+            /// requested.
+            #[tokio::test]
+            async fn a_channel_opens_before_it_closes() {
+                let h = bound_shell(false).await;
+                let channel = h.session.open_shell_channel(80, 24).await.unwrap();
+                let (events, event_rx) = tokio::sync::mpsc::channel(1);
+                events.send(RCEvent::Close(channel)).await.unwrap();
+                drop(events);
+                relay(&h, event_rx).await;
+                let told = h.session.drain_buffer().await;
+                assert!(
+                    matches!(
+                        told[..],
+                        [
+                            ServerMessage::ChannelOpened { channel_id: opened },
+                            ServerMessage::ChannelClosed { channel_id: closed },
+                        ] if opened == channel && closed == channel
+                    ),
+                    "{told:?}"
+                );
+            }
+
+            /// So does one that is closed before the target is connected.
+            #[tokio::test]
+            async fn a_terminal_closed_before_the_connection_gives_its_share_back() {
+                let user = UserId(Uuid::new_v4());
+                let memory = memory(user);
+                let mut h = bound_shell_of(false, user, None).await;
+                let channel = large_terminal(&h).await;
+                assert!(memory.used().0 > LARGE);
+                h.session.close_channel(channel);
+
+                let client = RemoteClient::create(h.session.id(), services(&h).await).unwrap();
+                while let Ok(command) = h.sent.try_recv() {
+                    client.command_tx.send(command).unwrap();
+                }
+                client
+                    .command_tx
+                    .send((RCCommand::Disconnect, None))
+                    .unwrap();
+                relay(&h, client.event_rx).await;
+                nothing_counted(&memory).await;
+            }
+
+            /// Screens count in the budget that the user's SSH connections have,
+            /// and those of a session opened with a ticket in the ticket's part.
+            #[tokio::test]
+            async fn screens_share_the_budget_of_ssh_connections() {
+                let user = UserId(Uuid::new_v4());
+                let ticket = bound_shell_of(false, user, Some(Uuid::new_v4())).await;
+                for _ in 0..2 {
+                    large_terminal(&ticket).await;
+                }
+                assert_eq!(snapshots(&ticket, 2, 1).await, 1);
+                assert_eq!(warnings(&ticket), (1, 0));
+                let memory = memory(user);
+                let used = memory.used().0;
+                assert!(used > LARGE && used <= USER_BUDGET / 4);
+
+                let _ssh = memory.total().take(USER_BUDGET - used).unwrap();
+                let own = bound_shell_of(false, user, None).await;
+                large_terminal(&own).await;
+                assert_eq!(snapshots(&own, 1, 1).await, 0);
+                assert_eq!(warnings(&own), (1, 1));
             }
         }
     }

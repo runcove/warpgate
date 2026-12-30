@@ -71,6 +71,7 @@ impl WebSshClientManager {
             session_id,
             user_id,
             username.clone(),
+            authorization.ticket_id(),
             target_name.clone(),
             target_kind,
             server_handle,
@@ -140,7 +141,7 @@ async fn run_session(
     .await;
 }
 
-async fn relay_events(
+pub(crate) async fn relay_events(
     session: &WebSshSession,
     event_rx: &mut Receiver<RCEvent>,
     services: &Services,

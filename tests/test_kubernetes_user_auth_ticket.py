@@ -98,11 +98,17 @@ def create_api_token(session, wg):
     return response.json()["secret"]
 
 
-def role_access_token(wg, api, user, target):
-    """Grants `user` the target through a new role; returns the role and an API token."""
+def grant_role(api, user, target):
+    """Grants `user` the target through a new role."""
     role = api.create_role(sdk.RoleDataRequest(name=f"k8s-role-{uuid4()}"))
     api.add_user_role(user.id, role.id)
     api.add_target_role(target.id, role.id)
+    return role
+
+
+def role_access_token(wg, api, user, target):
+    """Grants `user` the target through a new role; returns the role and an API token."""
+    role = grant_role(api, user, target)
     with login(wg, api, user) as session:
         return role, create_api_token(session, wg)
 
@@ -159,6 +165,8 @@ def test_ticket_selects_target_and_shares_one_use(shared_wg, ticket_setup):
 def test_impersonation_modes(shared_wg, ticket_setup, echo_server_port):
     api, user, target = ticket_setup
     ticket = create_ticket(ticket_setup)
+    # A ticket opens a target that is sent the user's name only with their own role
+    grant_role(api, user, target)
     modes = sdk.KubernetesImpersonation
     for mode, expected in [
         (modes.OFF, {}),
@@ -178,6 +186,34 @@ def test_impersonation_modes(shared_wg, ticket_setup, echo_server_port):
         assert response.status_code == 200, response.text
         sent = {k.lower(): v for k, v in response.json()["headers"]}
         assert {k: v for k, v in sent.items() if k.startswith("impersonate-")} == expected
+
+
+def test_username_impersonation_needs_the_ticket_users_role(
+    shared_wg, ticket_setup, echo_server_port,
+):
+    api, user, target = ticket_setup
+    ticket = create_ticket(ticket_setup, number_of_uses=1)
+    api.update_target(target.id, target_request(
+        target.name, echo_server_port,
+        impersonation=sdk.KubernetesImpersonation.WARPGATEUSERNAME,
+    ))
+
+    def refused():
+        response = request(shared_wg, ticket.secret)
+        assert response.status_code == 403, response.text
+        assert "has no role" in response.text
+
+    refused()
+    assert uses_left(ticket_setup, ticket) == 1
+
+    role = grant_role(api, user, target)
+    response = request(shared_wg, ticket.secret)
+    assert response.status_code == 200, response.text
+    sent = {k.lower(): v for k, v in response.json()["headers"]}
+    assert sent["impersonate-user"] == user.username
+
+    api.delete_user_role(user.id, role.id)
+    refused()
 
 
 def test_ticket_revocation_applies_to_cached_session(shared_wg, ticket_setup):
