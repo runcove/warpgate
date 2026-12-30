@@ -4,8 +4,9 @@ use poem_openapi::{ApiResponse, OpenApi};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tracing::warn;
 use warpgate_common::{
-    AdminPermission, Role as RoleConfig, RoleId, StoredSecrets, Target as TargetConfig,
-    TargetGroupId, TargetId, TargetOptions, WarpgateError, host_binding_conflict,
+    AdminPermission, HostBindingConflict, Role as RoleConfig, RoleId, StoredSecrets,
+    Target as TargetConfig, TargetGroupId, TargetId, TargetOptions, WarpgateError,
+    host_binding_conflict,
 };
 use warpgate_common_http::errors::invalid_field;
 use warpgate_core::AccessChange;
@@ -16,8 +17,9 @@ use warpgate_db_entities::{KnownHost, Role, Target, TargetGroup};
 
 use super::AdminContext;
 use crate::api::common::{
-    audited, limited_caller_target_ids, require_access_role_names, require_jump_host_owned,
-    require_target_group_id, require_target_owned, target_hidden_from_caller,
+    audited, limited_caller_target_ids, limited_caller_target_names, require_access_role_names,
+    require_jump_host_owned, require_target_group_id, require_target_owned,
+    target_hidden_from_caller,
 };
 use crate::api::target_limits::require_limited_target_options;
 
@@ -43,7 +45,9 @@ async fn unix_socket_refusal(admin: &AdminContext, options: &TargetOptions) -> O
 /// on the control-plane host (at any port), or another target's binding
 /// shares its hostname (at any port), compared ASCII case-insensitively
 /// ([`host_binding_conflict`]). `id` is the target being updated, left out of
-/// the comparison; `None` on create.
+/// the comparison; `None` on create. The log names the other target; the answer
+/// to a caller limited by `http.access_role_name_prefixes` does only when that
+/// target is its own.
 async fn host_binding_refusal(
     admin: &AdminContext,
     options: &TargetOptions,
@@ -51,7 +55,22 @@ async fn host_binding_refusal(
 ) -> Result<Option<String>, WarpgateError> {
     let services = admin.services();
     let control_plane = services.config.lock().await.control_plane_host();
-    binding_refusal_in(&services.db, control_plane.as_deref(), options, id).await
+    let Some(conflict) =
+        binding_refusal_in(&services.db, control_plane.as_deref(), options, id).await?
+    else {
+        return Ok(None);
+    };
+    warn!("Rejecting request: {conflict}");
+    if let HostBindingConflict::Shared { hostname, other } = &conflict
+        && limited_caller_target_names(admin)
+            .await?
+            .is_some_and(|own| !own.contains(other))
+    {
+        return Ok(Some(format!(
+            "the hostname `{hostname}` is already bound to another target; a hostname can be bound to one target only, whatever the port"
+        )));
+    }
+    Ok(Some(conflict.to_string()))
 }
 
 /// [`host_binding_refusal`] against the targets stored in `db` and the
@@ -61,7 +80,7 @@ async fn binding_refusal_in(
     control_plane: Option<&str>,
     options: &TargetOptions,
     id: Option<TargetId>,
-) -> Result<Option<String>, WarpgateError> {
+) -> Result<Option<HostBindingConflict>, WarpgateError> {
     let Some(binding) = options.external_host().filter(|host| !host.is_empty()) else {
         return Ok(None);
     };
@@ -86,8 +105,7 @@ async fn binding_refusal_in(
         others
             .iter()
             .map(|(name, host)| (name.as_str(), host.as_str())),
-    )
-    .map(|conflict| conflict.to_string()))
+    ))
 }
 
 pub fn maybe_redacted_target(
@@ -174,7 +192,6 @@ impl ListApi {
             )));
         }
         if let Some(reason) = host_binding_refusal(&admin, &body.options, None).await? {
-            warn!("Rejecting request: {reason}");
             return Ok(CreateTargetResponse::Conflict(Json(reason)));
         }
 
@@ -317,7 +334,6 @@ impl DetailApi {
         }
         let services = admin.services();
         if let Some(reason) = host_binding_refusal(&admin, &body.options, Some(*id)).await? {
-            warn!("Rejecting request: {reason}");
             return Ok(UpdateTargetResponse::Conflict(Json(reason)));
         }
         let target = match store::update(&services.db, Actor::Admin, id.0, &body).await {
@@ -711,9 +727,7 @@ mod host_binding_tests {
                 .await
                 .unwrap();
             assert!(
-                refusal
-                    .as_deref()
-                    .is_some_and(|r| r.contains("Warpgate's own host")),
+                matches!(refusal, Some(HostBindingConflict::ControlPlane { .. })),
                 "{binding}: {refusal:?}"
             );
         }
@@ -729,7 +743,7 @@ mod host_binding_tests {
                 .await
                 .unwrap();
             assert!(
-                refusal.as_deref().is_some_and(|r| r.contains("`other`")),
+                matches!(&refusal, Some(HostBindingConflict::Shared { other, .. }) if other == "other"),
                 "{binding}: {refusal:?}"
             );
         }

@@ -15,8 +15,8 @@ use warpgate_db_entities::{
 };
 
 use super::test_support::{
-    api, grant, insert_role, insert_ssh_key, insert_ssh_target, insert_user, insert_user_by,
-    make_admin, services, setup_db, signed_in,
+    api, grant, insert_role, insert_ssh_key, insert_ssh_target, insert_target, insert_user,
+    insert_user_by, make_admin, services, setup_db, signed_in,
 };
 
 struct Gateway {
@@ -415,5 +415,69 @@ async fn stored_ssh_keys_are_listed_when_default_or_on_an_own_target() {
             ["default", "on another target", "on own target", "unused"],
             "{caller}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_taken_hostname_names_only_a_target_of_the_caller() {
+    let gateway = Gateway::new().await;
+    let db = &gateway.services.db;
+    for (name, host, creator) in [
+        ("theirs", "theirs.example.com", None),
+        ("mine", "mine.example.com", Some(gateway.acc.id)),
+        ("moving", "moving.example.com", Some(gateway.acc.id)),
+    ] {
+        let mut target = insert_target(db, name).await.into_active_model();
+        target.options = Set(json!({"http": {"url": "http://h", "external_host": host}}));
+        target.creator_user_id = Set(creator);
+        target.update(db).await.unwrap();
+    }
+    let moving = Target::Entity::find().all(db).await.unwrap();
+    let moving = moving.iter().find(|t| t.name == "moving").unwrap().id;
+
+    async fn answers(
+        api: &TestClient<impl Endpoint>,
+        moving: warpgate_common::TargetId,
+        host: &str,
+    ) -> [String; 2] {
+        let body = |name: &str| {
+            json!({
+                "name": name,
+                "options": {"kind": "Http", "url": "http://h", "external_host": host, "headers": {},
+                    "tls": {"mode": "Preferred", "verify": true}},
+                "ticket_requests_disabled": false,
+                "ticket_require_approval": false,
+                "require_approval": false,
+            })
+        };
+        let mut texts = vec![];
+        for request in [
+            api.post("/targets").body_json(&body("new")),
+            api.put(format!("/targets/{moving}"))
+                .body_json(&body("moving")),
+        ] {
+            let response = request.header("X-Warpgate-Token", "any").send().await.0;
+            let status = response.status();
+            let text = response.into_body().into_string().await.unwrap();
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+            texts.push(text);
+        }
+        texts.try_into().unwrap()
+    }
+
+    let limited = gateway.limited().await;
+    for text in answers(&limited, moving, "theirs.example.com").await {
+        assert!(
+            text.contains("another target") && !text.contains("theirs`"),
+            "{text}"
+        );
+    }
+    for text in answers(&limited, moving, "mine.example.com").await {
+        assert!(text.contains("target `mine`"), "{text}");
+    }
+    for (caller, api) in gateway.unlimited().await {
+        for text in answers(&api, moving, "theirs.example.com").await {
+            assert!(text.contains("target `theirs`"), "{caller}: {text}");
+        }
     }
 }
