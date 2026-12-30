@@ -208,7 +208,10 @@ impl WebSshSession {
         }
         audits.insert(channel_id, audit);
 
-        self.command(RCCommand::Channel(channel_id, ChannelOperation::OpenShell));
+        // Without a reply: a channel that cannot be opened is then reported as
+        // closed, which ends it here too.
+        let open = RCCommand::Channel(channel_id, ChannelOperation::OpenShell);
+        let _ = self.command_tx.send((open, None));
         self.command(RCCommand::Channel(
             channel_id,
             ChannelOperation::RequestPty(pty_request),
@@ -961,10 +964,14 @@ mod tests {
             use std::collections::HashSet;
             use std::path::{Path, PathBuf};
 
+            use warpgate_common::{Secret, WarpgateConfig, WarpgateConfigStore};
+            use warpgate_core::Services;
             use warpgate_core::user_memory::USER_BUDGET;
+            use warpgate_protocol_ssh::{RCEvent, RemoteClient};
 
             use super::*;
             use crate::api::handle_client_message;
+            use crate::manager::relay_events;
             use crate::protocol::ClientMessage;
 
             /// The two screens of a terminal of the largest size, without what
@@ -1091,13 +1098,83 @@ mod tests {
                 assert_eq!(warnings(&late), (0, 0));
 
                 drop((one, two, late));
+                nothing_counted(&memory).await;
+            }
+
+            async fn services(h: &Harness) -> Services {
+                let store = WarpgateConfigStore {
+                    database_url: Secret::new("sqlite::memory:".into()),
+                    ..Default::default()
+                };
+                let params = GlobalParams::new(h._dir.path().join("warpgate.yaml"), false).unwrap();
+                Services::new(WarpgateConfig { store }, None, params)
+                    .await
+                    .unwrap()
+            }
+
+            /// Relays `events` to the session as its task does, until they end.
+            async fn relay(h: &Harness, mut events: tokio::sync::mpsc::Receiver<RCEvent>) {
+                relay_events(&h.session, &mut events, &services(h).await)
+                    .await
+                    .unwrap();
+            }
+
+            async fn nothing_counted(memory: &UserMemory) {
                 for _ in 0..1000 {
                     if memory.used().0 == 0 {
-                        break;
+                        return;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                assert_eq!(memory.used(), (0, 0));
+                panic!("{} bytes are still counted", memory.used().0);
+            }
+
+            /// A terminal that the target refuses ends, and its screens with it.
+            #[tokio::test]
+            async fn a_refused_terminal_gives_its_share_back() {
+                let user = UserId(Uuid::new_v4());
+                let memory = memory(user);
+                let mut h = bound_shell_of(false, user, None).await;
+                let channel = large_terminal(&h).await;
+                assert!(memory.used().0 > LARGE);
+
+                // The target's refusal, as the client passes it on.
+                let (events, event_rx) = tokio::sync::mpsc::channel(8);
+                while let Ok((command, reply)) = h.sent.try_recv() {
+                    if let RCCommand::Channel(id, ChannelOperation::OpenShell) = command {
+                        assert_eq!(id, channel);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(SshClientError::TooManyChannels));
+                        } else {
+                            events.send(RCEvent::Close(id)).await.unwrap();
+                        }
+                    }
+                }
+                drop(events);
+                relay(&h, event_rx).await;
+                nothing_counted(&memory).await;
+            }
+
+            /// So does one that is closed before the target is connected.
+            #[tokio::test]
+            async fn a_terminal_closed_before_the_connection_gives_its_share_back() {
+                let user = UserId(Uuid::new_v4());
+                let memory = memory(user);
+                let mut h = bound_shell_of(false, user, None).await;
+                let channel = large_terminal(&h).await;
+                assert!(memory.used().0 > LARGE);
+                h.session.close_channel(channel);
+
+                let client = RemoteClient::create(h.session.id(), services(&h).await).unwrap();
+                while let Ok(command) = h.sent.try_recv() {
+                    client.command_tx.send(command).unwrap();
+                }
+                client
+                    .command_tx
+                    .send((RCCommand::Disconnect, None))
+                    .unwrap();
+                relay(&h, client.event_rx).await;
+                nothing_counted(&memory).await;
             }
 
             /// Screens count in the budget that the user's SSH connections have,

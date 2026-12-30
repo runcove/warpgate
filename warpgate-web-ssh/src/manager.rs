@@ -141,7 +141,7 @@ async fn run_session(
     .await;
 }
 
-async fn relay_events(
+pub(crate) async fn relay_events(
     session: &WebSshSession,
     event_rx: &mut Receiver<RCEvent>,
     services: &Services,
