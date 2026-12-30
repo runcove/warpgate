@@ -1,7 +1,7 @@
 //! What a caller limited by `http.access_role_name_prefixes` may put in the
 //! options of a target: nothing that stands for something stored on the
-//! gateway, unless the target already has it and still connects to the same
-//! place in the same way.
+//! gateway, and no Unix socket, unless the target already has it and still
+//! connects to the same place in the same way.
 
 use std::collections::HashSet;
 
@@ -82,7 +82,7 @@ fn gateway_credential(options: &TargetOptions) -> Option<(&'static str, GatewayC
 }
 
 /// The options that say nothing about where a target connects to, how the
-/// connection is protected, or whom it signs in as. Any other option counts as
+/// connection is protected, what is sent over it, or whom it signs in as. Any other option counts as
 /// part of the connection, one added later too. `allow_insecure_algos` only
 /// repeats `crypto_level`.
 const NOT_CONNECTION: &[&str] = &[
@@ -91,9 +91,13 @@ const NOT_CONNECTION: &[&str] = &[
     "compression",
     "default_database_name",
     "env",
+    "external_host",
     "idle_timeout",
     "interactive_logon",
     "protocol_version",
+    "public",
+    "sign_out_return",
+    "single_websocket",
 ];
 
 /// The name of the first connection option that differs, if any.
@@ -134,7 +138,7 @@ fn refuse(admin: &AdminContext, action: &str, reason: String) -> WarpgateError {
 /// Holds the `options` a limited caller sends for a target to what it typed in
 /// itself. A credential stored on the gateway is refused unless the target
 /// being updated (`id`, `None` on create) already has it, and then stays only
-/// while the connection is unchanged. Call it before writing; a target that
+/// while the connection is unchanged; so is a `unix_socket`. Call it before writing; a target that
 /// does not exist is left to the store. A caller who is not limited always
 /// passes.
 pub(super) async fn require_limited_target_options(
@@ -181,6 +185,31 @@ pub(super) async fn require_limited_target_options(
                 action,
                 format!(
                     "`{changed}`: this user can only change it together with a new credential in `{field}`"
+                ),
+            ));
+        }
+    }
+
+    if let TargetOptions::Http(http) = options
+        && http.unix_socket.is_some()
+    {
+        let kept = matches!(
+            &stored,
+            Some((_, TargetOptions::Http(before))) if before.unix_socket == http.unix_socket
+        );
+        if !kept {
+            return Err(refuse(
+                admin,
+                action,
+                "`unix_socket`: this user cannot connect a target to a Unix socket".into(),
+            ));
+        }
+        if let Some(changed) = &changed {
+            return Err(refuse(
+                admin,
+                action,
+                format!(
+                    "`{changed}`: this user cannot change it on a target that connects to a Unix socket"
                 ),
             ));
         }
@@ -596,5 +625,74 @@ mod tests {
         for auth in gateway.unlimited() {
             gateway.update(auth, first, moved.clone()).await.unwrap();
         }
+    }
+
+    /// A limited caller sets no Unix socket, and leaves a target that has one
+    /// from somebody else connected as it is.
+    #[tokio::test]
+    async fn a_limited_user_cannot_connect_a_target_to_a_unix_socket() {
+        let gateway = Gateway::new().await;
+        gateway
+            .services
+            .config
+            .lock()
+            .await
+            .store
+            .http
+            .plain_http_on_loopback = true;
+        let plain = json!({"http": {"url": "http://app.local"}});
+        let socket = with(&plain, "unix_socket", json!("/run/app/app.sock"));
+
+        assert_refused(
+            gateway.create(gateway.limited(), socket.clone()).await,
+            "unix_socket",
+            &socket,
+        );
+        let own = gateway
+            .create(gateway.limited(), plain.clone())
+            .await
+            .unwrap();
+        assert_refused(
+            gateway.update(gateway.limited(), own, socket.clone()).await,
+            "unix_socket",
+            &socket,
+        );
+        for auth in gateway.unlimited() {
+            gateway.create(auth.clone(), socket.clone()).await.unwrap();
+            gateway.update(auth, own, socket.clone()).await.unwrap();
+        }
+
+        // Now it has one: it stays with the connection as it is.
+        gateway
+            .update(
+                gateway.limited(),
+                own,
+                with(&socket, "external_host", json!("app.example.com")),
+            )
+            .await
+            .unwrap();
+        for (name, value) in [
+            ("unix_socket", json!("/run/other/other.sock")),
+            ("url", json!("http://elsewhere.local")),
+            ("tls", json!({"mode": "preferred", "verify": false})),
+            ("headers", json!({"x-user": "somebody"})),
+            ("path_allowlist", json!(["/"])),
+            ("websocket_paths", json!(["/ws"])),
+            ("signed_statement", json!(true)),
+        ] {
+            let changed = with(&socket, name, value);
+            assert_refused(
+                gateway
+                    .update(gateway.limited(), own, changed.clone())
+                    .await,
+                name,
+                &changed,
+            );
+            for auth in gateway.unlimited() {
+                let id = gateway.create(auth.clone(), socket.clone()).await.unwrap();
+                gateway.update(auth, id, changed.clone()).await.unwrap();
+            }
+        }
+        gateway.update(gateway.limited(), own, plain).await.unwrap();
     }
 }
