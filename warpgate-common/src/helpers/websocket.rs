@@ -1371,16 +1371,26 @@ mod tests {
     }
 
     /// A side that sends pings and reads nothing is not read from on and on, also
-    /// while nothing else is sent to it: the answers would pile up.
+    /// while nothing else is sent to it, not even the other side's answers: its
+    /// own answers would pile up.
     #[tokio::test(start_paused = true)]
     async fn answers_to_pings_that_are_not_taken_do_not_pile_up() {
         const PAUSES: u32 = 10;
         with_time_limit(async {
-            let (mut other, other_side) = connection(1 << 20, Role::Client).await;
+            let (to_other, _other) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
             let (mut slow, slow_side) = connection(64, Role::Server).await;
-            let pumps = tokio::spawn(pump_both(other_side, slow_side));
-            let forwarded =
-                tokio::spawn(async move { while let Some(Ok(_)) = other.next().await {} });
+            let (there, back) = pump_websockets(
+                slow_side.split(),
+                (to_other, silent()),
+                |msg| async move { anyhow::Ok(msg) },
+                |msg| async move { anyhow::Ok(msg) },
+            );
+            let pumps = tokio::spawn(async move {
+                tokio::select! {
+                    result = there => result,
+                    result = back => result,
+                }
+            });
 
             let ping = || tungstenite::Message::Ping(vec![0; 100].into());
             let mut sent = 0;
@@ -1394,7 +1404,6 @@ mod tests {
             assert!(sent <= most, "{sent} pings were read, not {most} at most");
             assert!(!pumps.is_finished());
             pumps.abort();
-            forwarded.await.unwrap();
         })
         .await;
     }
