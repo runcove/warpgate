@@ -140,7 +140,7 @@ impl PumpBacklog {
                 .await
                 .map_err(|_| {
                     anyhow::anyhow!(
-                        "the receiver of a WebSocket took nothing for {} seconds while {} messages ({} bytes) waited for it",
+                        "the receiver of a WebSocket finished no message for {} seconds while {} messages ({} bytes) waited for it",
                         PUMP_STALL_LIMIT.as_secs(),
                         self.messages.load(Ordering::Acquire),
                         self.bytes.load(Ordering::Acquire),
@@ -447,7 +447,9 @@ mod tests {
             () = receiver => unreachable!(),
         };
         assert!(
-            error.to_string().contains("took nothing for 300 seconds"),
+            error
+                .to_string()
+                .contains("finished no message for 300 seconds"),
             "{error}"
         );
         let expected = pause * TAKEN + PUMP_STALL_LIMIT;
