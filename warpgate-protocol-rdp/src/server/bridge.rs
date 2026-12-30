@@ -2,6 +2,7 @@
 //! viewer-facing RDP server, and record the session.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::Notify;
@@ -37,6 +38,7 @@ async fn frame_bridge(
     abort_tx: UnboundedSender<()>,
     recorder: Option<Arc<DesktopRecorder>>,
     required: bool,
+    viewer_stalled: Arc<Notify>,
 ) {
     // Holds a permit once the recording failed and the session must close.
     let recording_failed = Arc::new(Notify::new());
@@ -59,7 +61,7 @@ async fn frame_bridge(
         );
         (tx, recorder)
     });
-    forward_frames(
+    if forward_frames(
         event_rx,
         &server_in,
         &abort_tx,
@@ -67,12 +69,17 @@ async fn frame_bridge(
         required,
         &recording_failed,
     )
-    .await;
+    .await
+    {
+        // A viewer that takes the shutdown ends the session, and this task with it.
+        tokio::time::sleep(SHUTDOWN_LIMIT).await;
+        viewer_stalled.notify_one();
+    }
 }
 
 /// [`frame_bridge`]'s loop. `record` is the queue to the recording task and its
 /// recorder; `recording_failed` holds a permit once that task found the recording
-/// failed and the session must close.
+/// failed and the session must close. Returns whether it closed the session for that.
 async fn forward_frames(
     mut event_rx: Receiver<DesktopEvent>,
     server_in: &Sender<ServerInput>,
@@ -80,7 +87,7 @@ async fn forward_frames(
     record: Option<&(Sender<DesktopEvent>, Arc<DesktopRecorder>)>,
     required: bool,
     recording_failed: &Notify,
-) {
+) -> bool {
     loop {
         let event = tokio::select! {
             biased;
@@ -88,7 +95,7 @@ async fn forward_frames(
             event = event_rx.recv() => event,
         };
         let Some(event) = event else {
-            return;
+            return false;
         };
         if let Some((record_tx, recorder)) = record
             && !queue_for_recording(record_tx, recorder, required, event.clone())
@@ -119,7 +126,7 @@ async fn forward_frames(
             DesktopEvent::Clipboard(text) => ServerInput::Clipboard(text),
             DesktopEvent::State(DesktopState::Disconnected) => {
                 let _ = server_in.send(ServerInput::Shutdown).await;
-                return;
+                return false;
             }
             DesktopEvent::Error(error) => {
                 warn!(%error, "RDP target reported an error");
@@ -141,11 +148,15 @@ async fn forward_frames(
             sent = server_in.send(message) => sent,
         };
         if sent.is_err() {
-            return;
+            return false;
         }
     }
     close_for_recording_failure(event_rx, abort_tx, server_in).await;
+    true
 }
+
+/// How long a viewer may take to accept the shutdown, and then to act on it.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 /// Depth of the queue to the recording task.
 const RECORD_QUEUE_CAPACITY: usize = 256;
@@ -176,7 +187,8 @@ fn queue_for_recording(
 
 /// The recording failed and unrecorded sessions are refused. The target is told to
 /// disconnect and its frames are no longer taken before the viewer is shut down, so
-/// a viewer that has stopped reading cannot hold the target connection open.
+/// a viewer that has stopped reading cannot hold the target connection open, nor the
+/// session for longer than [`SHUTDOWN_LIMIT`].
 async fn close_for_recording_failure(
     event_rx: Receiver<DesktopEvent>,
     abort_tx: &UnboundedSender<()>,
@@ -185,7 +197,9 @@ async fn close_for_recording_failure(
     warn!("Closing the RDP session: its recording failed");
     let _ = abort_tx.send(());
     drop(event_rx);
-    let _ = server_in.send(ServerInput::Shutdown).await;
+    let _ = server_in
+        .send_timeout(ServerInput::Shutdown, SHUTDOWN_LIMIT)
+        .await;
 }
 
 /// Connect to the target and start bridging its framebuffer, once auth is complete.
@@ -215,6 +229,7 @@ pub(super) async fn connect_backend(
     if let Some(recorder) = &recorder {
         recorder.track_logon_state(logon_state);
     }
+    let viewer_stalled = Arc::new(Notify::new());
     let frame_bridge = tokio::spawn(
         frame_bridge(
             event_rx,
@@ -222,6 +237,7 @@ pub(super) async fn connect_backend(
             abort_tx.clone(),
             recorder.clone(),
             services.recordings.refuses_unrecorded_sessions(),
+            viewer_stalled.clone(),
         )
         .in_current_span(),
     );
@@ -229,6 +245,7 @@ pub(super) async fn connect_backend(
         input_tx,
         abort_tx,
         frame_bridge,
+        viewer_stalled,
         recorder,
         dialed_at: Some(screen),
     })
@@ -236,8 +253,6 @@ pub(super) async fn connect_backend(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use sea_orm::ActiveValue::Set;
     use sea_orm::{ActiveModelTrait, Database, IntoActiveModel};
     use tokio::sync::Mutex;
@@ -452,7 +467,7 @@ mod tests {
                     true,
                     &recording_failed,
                 )
-                .await;
+                .await
             }
         });
         // The first frame fills the viewer's queue; the bridge blocks on the second.
@@ -473,9 +488,73 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), event_tx.closed())
             .await
             .expect("target frames are no longer taken");
-        // Its shutdown still waits for the viewer, which never reads.
-        assert!(!bridge.is_finished());
-        bridge.abort();
+        // Its shutdown does not wait for the viewer, which never reads.
+        let closed = tokio::time::timeout(2 * SHUTDOWN_LIMIT, bridge)
+            .await
+            .expect("the bridge returned")
+            .unwrap();
+        assert!(closed);
+    }
+
+    /// The viewer has stopped reading when the recording fails, so it never acts on
+    /// the shutdown: the session's event loop ends all the same.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failed_recording_ends_the_session_of_a_stalled_viewer() {
+        let r = recording(true).await;
+        assert!(test_support::fail_open_recording_files(&r._dir.path().join("recordings")) >= 2);
+        // A write is buffered, so only a flush reaches the failing files.
+        assert!(r.recorder.write_header().await.is_err());
+        let (event_tx, event_rx) = channel(16);
+        let (server_in, _viewer) = channel(1);
+        server_in.try_send(ServerInput::CursorDefault).unwrap();
+        let (abort_tx, mut abort_rx) = unbounded_channel();
+        let (input_tx, _input_rx) = channel(1);
+        let viewer_stalled = Arc::new(Notify::new());
+        let backend = BackendBridge {
+            input_tx,
+            abort_tx: abort_tx.clone(),
+            frame_bridge: tokio::spawn(frame_bridge(
+                event_rx,
+                server_in,
+                abort_tx,
+                Some(r.recorder.clone()),
+                true,
+                viewer_stalled.clone(),
+            )),
+            viewer_stalled,
+            recorder: Some(r.recorder.clone()),
+            dialed_at: None,
+        };
+        event_tx.send(resize()).await.unwrap();
+        assert!(aborted(&mut abort_rx).await, "the target was cut off");
+
+        let (_events_tx, mut events) = channel(1);
+        let next = crate::server::next_event(&mut events, Some(&backend));
+        let next = tokio::time::timeout(3 * SHUTDOWN_LIMIT, next)
+            .await
+            .expect("the session ended");
+        assert!(next.is_none());
+    }
+
+    /// The bridge holds a sender of its own, so a dropped session has to tell the
+    /// target client to stop.
+    #[tokio::test]
+    async fn dropping_the_backend_stops_the_target_client() {
+        let (abort_tx, mut abort_rx) = unbounded_channel();
+        let (input_tx, _input_rx) = channel(1);
+        let bridge_abort_tx = abort_tx.clone();
+        drop(BackendBridge {
+            input_tx,
+            abort_tx,
+            frame_bridge: tokio::spawn(async move {
+                bridge_abort_tx.closed().await;
+            }),
+            viewer_stalled: Arc::default(),
+            recorder: None,
+            dialed_at: None,
+        });
+        assert!(aborted(&mut abort_rx).await);
     }
 
     /// A recording task that has already failed (its queue is closed). Required:

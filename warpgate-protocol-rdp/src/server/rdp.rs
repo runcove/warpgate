@@ -843,35 +843,285 @@ mod framed_tests {
 #[cfg(test)]
 mod tls_tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use ironrdp_connector::{ClientConnector, Sequence as _};
+    use ironrdp_core::WriteBuf;
+    use ironrdp_tokio::{FramedWrite as _, TokioFramed, single_sequence_step};
     use rustls::ClientConfig;
+    use rustls::crypto::SupportedKxGroup;
     use rustls::crypto::aws_lc_rs::kx_group;
     use rustls::pki_types::ServerName;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+    use tokio_rustls::client::TlsStream;
+    use warpgate_common::{
+        Secret, SecretError, SecretRef, SecretResolver, TargetId, TargetSessionId, UserId,
+    };
+    use warpgate_core::{DesktopEvent, DesktopEventSender, DesktopInput, LogonState, Scancode};
     use warpgate_tls::{
         DummyTlsVerifier, PostQuantumPreferringServerConfig, TlsCertificateAndPrivateKey,
         TlsCertificateBundle, TlsPrivateKey,
     };
 
-    use super::run_on_thread;
+    use super::{AuthVerdict, Event, Input, run_on_thread};
 
-    #[tokio::test]
-    async fn viewer_listing_a_classical_group_first_gets_a_post_quantum_one() {
+    fn server_tls() -> PostQuantumPreferringServerConfig {
         let (certificate, key) = warpgate_ca::issue_ca_root_certificate().unwrap();
-        let tls = PostQuantumPreferringServerConfig::with_single_certificate(
+        PostQuantumPreferringServerConfig::with_single_certificate(
             TlsCertificateAndPrivateKey {
                 certificate: TlsCertificateBundle::from_bytes(certificate.into_bytes()).unwrap(),
                 private_key: TlsPrivateKey::from_bytes(key.into_bytes()).unwrap(),
             },
             || Box::pin(async { Ok(false) }),
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    async fn upgrade(
+        viewer: DuplexStream,
+        groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> TlsStream<DuplexStream> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = groups;
+        let client = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(DummyTlsVerifier))
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("warpgate").unwrap(), viewer)
+            .await
+            .unwrap()
+    }
+
+    /// The viewer signs in, and then sends everything but the font list that would
+    /// complete the connection.
+    #[tokio::test]
+    async fn a_viewer_that_never_completes_the_connection_is_cut_off_by_size() {
+        let (viewer, server_io) = tokio::io::duplex(65536);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let (_in_tx, in_rx) = mpsc::channel(1);
+        let done = run_on_thread(server_io, server_tls(), (1024, 768), out_tx, in_rx);
+        tokio::spawn(async move {
+            while let Some(event) = out_rx.recv().await {
+                if let Event::AuthRequest { reply, .. } = event {
+                    let _ = reply.send(AuthVerdict::StartSession);
+                }
+            }
+        });
+
+        let options = serde_json::from_value(serde_json::json!({})).unwrap();
+        let mut config = crate::client::build_config(&options, "password", 1024, 768);
+        config.enable_credssp = false;
+        let mut connector = ClientConnector::new(config, ([127, 0, 0, 1], 1).into());
+        let mut framed = TokioFramed::new(viewer);
+        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+            .await
+            .unwrap();
+        let stream = upgrade(framed.into_inner_no_leftover(), vec![kx_group::X25519]).await;
+        ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let mut framed = TokioFramed::new(stream);
+        let mut buf = WriteBuf::new();
+        while connector.state().name() != "ConnectionFinalization" {
+            single_sequence_step(&mut framed, &mut connector, &mut buf)
+                .await
+                .unwrap();
+        }
+        // Synchronize, Control Cooperate and Request Control; the font list is next.
+        for _ in 0..3 {
+            single_sequence_step(&mut framed, &mut connector, &mut buf)
+                .await
+                .unwrap();
+        }
+
+        let mut frame = vec![0; usize::from(u16::MAX)];
+        frame[..4].copy_from_slice(&[3, 0, 0xff, 0xff]);
+        tokio::spawn(async move { while framed.write_all(&frame).await.is_ok() {} });
+        // Well before the time limit on this phase.
+        tokio::time::timeout(Duration::from_secs(15), done)
+            .await
+            .expect("the connection ended")
+            .unwrap()
+            .unwrap();
+    }
+
+    struct NoSecrets;
+
+    #[async_trait::async_trait]
+    impl SecretResolver for NoSecrets {
+        async fn resolve(&self, reference: &SecretRef) -> Result<Secret<String>, SecretError> {
+            Err(SecretError::BackendNotConfigured {
+                backend: reference.backend.clone(),
+            })
+        }
+    }
+
+    /// What the server reads in a [`Session`], which is far more than it takes to connect.
+    const SERVER_READS: u64 = 512 * 1024;
+
+    /// Warpgate's client, connected to Warpgate's server as its target.
+    struct Session {
+        client_input: mpsc::Sender<DesktopInput>,
+        client_events: mpsc::Receiver<DesktopEvent>,
+        abort: mpsc::UnboundedSender<()>,
+        server_input: mpsc::Sender<Input>,
+        /// The texts the server was given.
+        server_texts: mpsc::UnboundedReceiver<String>,
+    }
+
+    async fn connected_session() -> Session {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = serde_json::from_value(serde_json::json!({
+            "host": "127.0.0.1",
+            "port": listener.local_addr().unwrap().port(),
+        }))
+        .unwrap();
+        let (event_tx, mut client_events) = DesktopEventSender::channel(64);
+        let (client_input, input_rx) = mpsc::channel(64);
+        let (abort, abort_rx) = mpsc::unbounded_channel();
+        let logon = crate::client::LogonWatcher {
+            target_session_id: TargetSessionId(uuid::Uuid::new_v4()),
+            target_id: TargetId(uuid::Uuid::new_v4()),
+            target_name: "desktop".into(),
+            user_id: UserId(uuid::Uuid::new_v4()),
+            username: "alice".into(),
+            sign_in: LogonState::logged_on(),
+        };
+        tokio::spawn(crate::client::run(
+            options,
+            (1024, 768),
+            event_tx,
+            input_rx,
+            abort_rx,
+            logon,
+            Arc::new(NoSecrets),
+        ));
+
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (tcp_rd, mut tcp_wr) = tcp.into_split();
+        let mut tcp_rd = tcp_rd.take(SERVER_READS);
+        let (relay, server_io) = tokio::io::duplex(65536);
+        let (mut relay_rd, mut relay_wr) = tokio::io::split(relay);
+        tokio::spawn(async move { tokio::io::copy(&mut tcp_rd, &mut relay_wr).await });
+        tokio::spawn(async move { tokio::io::copy(&mut relay_rd, &mut tcp_wr).await });
+
+        let (out_tx, mut out_rx) = mpsc::channel(4096);
+        let (server_input, in_rx) = mpsc::channel(16);
+        let _done = run_on_thread(server_io, server_tls(), (1024, 768), out_tx, in_rx);
+        let (texts_tx, server_texts) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(event) = out_rx.recv().await {
+                match event {
+                    Event::AuthRequest { reply, .. } => {
+                        let _ = reply.send(AuthVerdict::StartSession);
+                    }
+                    Event::Input(DesktopInput::Clipboard(text)) => {
+                        let _ = texts_tx.send(text.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !matches!(
+                client_events.recv().await,
+                Some(DesktopEvent::Resize { .. })
+            ) {}
+        })
+        .await
+        .expect("the session is up");
+        Session {
+            client_input,
+            client_events,
+            abort,
+            server_input,
+            server_texts,
+        }
+    }
+
+    /// Each text is asked for as soon as it is offered, so the one before it has to be
+    /// known as sent by then. While the channel comes up, a text may be offered twice.
+    #[tokio::test]
+    async fn texts_follow_each_other_in_both_directions() {
+        let mut session = connected_session().await;
+        let limit = Duration::from_secs(10);
+        for text in ["one", "two", "three"] {
+            session
+                .client_input
+                .send(DesktopInput::Clipboard(text.to_owned().into()))
+                .await
+                .unwrap();
+            let taken = async { while session.server_texts.recv().await.unwrap() != text {} };
+            tokio::time::timeout(limit, taken)
+                .await
+                .expect("the target got the text");
+        }
+        for text in ["four", "five", "six"] {
+            session
+                .server_input
+                .send(Input::Clipboard(text.to_owned().into()))
+                .await
+                .unwrap();
+            let taken = async {
+                loop {
+                    let event = session.client_events.recv().await.unwrap();
+                    if matches!(event, DesktopEvent::Clipboard(taken) if *taken == *text) {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(limit, taken)
+                .await
+                .expect("the viewer got the text");
+        }
+    }
+
+    /// The target asks for a large text and stops reading in the middle of it.
+    #[tokio::test]
+    async fn an_abort_ends_the_wait_for_a_target_that_does_not_read() {
+        let mut session = connected_session().await;
+        tokio::spawn(async move { while session.client_events.recv().await.is_some() {} });
+        let text = "x".repeat(8 * 1024 * 1024);
+        session
+            .client_input
+            .send(DesktopInput::Clipboard(text.into()))
+            .await
+            .unwrap();
+        let mut down = false;
+        let key = |down| DesktopInput::Key {
+            keysym: None,
+            scancode: Some(Scancode {
+                code: 0x1e,
+                extended: false,
+            }),
+            down,
+        };
+        while session
+            .client_input
+            .send_timeout(key(down), Duration::from_secs(1))
+            .await
+            .is_ok()
+        {
+            down = !down;
+        }
+        assert!(!session.client_input.is_closed());
+
+        session.abort.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), session.client_input.closed())
+            .await
+            .expect("the client ended");
+    }
+
+    #[tokio::test]
+    async fn viewer_listing_a_classical_group_first_gets_a_post_quantum_one() {
         let (mut viewer, server_io) = tokio::io::duplex(65536);
         let (out_tx, _out_rx) = mpsc::channel(16);
         let (_in_tx, in_rx) = mpsc::channel(1);
-        let _done = run_on_thread(server_io, tls, (1024, 768), out_tx, in_rx);
+        let _done = run_on_thread(server_io, server_tls(), (1024, 768), out_tx, in_rx);
 
         // X.224 Connection Request asking for TLS; the Connection Confirm that
         // answers it is the same length
@@ -879,18 +1129,7 @@ mod tls_tests {
         viewer.write_all(&request).await.unwrap();
         viewer.read_exact(&mut [0; 19]).await.unwrap();
 
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider.kx_groups = vec![kx_group::X25519, kx_group::X25519MLKEM768];
-        let client = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(DummyTlsVerifier))
-            .with_no_client_auth();
-        let stream = tokio_rustls::TlsConnector::from(Arc::new(client))
-            .connect(ServerName::try_from("warpgate").unwrap(), viewer)
-            .await
-            .unwrap();
+        let stream = upgrade(viewer, vec![kx_group::X25519, kx_group::X25519MLKEM768]).await;
         assert_eq!(
             stream
                 .get_ref()

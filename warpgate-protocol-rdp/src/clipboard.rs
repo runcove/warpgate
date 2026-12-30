@@ -8,8 +8,11 @@ use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
     FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+    OwnedFormatDataResponse,
 };
 use ironrdp_core::{AsAny, IntoOwned as _};
+use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 use tracing::debug;
 use warpgate_core::MAX_CLIPBOARD_BYTES;
 
@@ -90,7 +93,12 @@ fn preferred_text_format(formats: &[ClipboardFormat]) -> Option<ClipboardFormatI
 
 /// Underlying sink for TextClipboard
 pub trait ClipboardSink: core::fmt::Debug + Send + 'static {
+    type Sent: core::fmt::Debug + Send;
+
     fn request(&self, message: ClipboardMessage);
+    /// Queue clipboard contents for the remote. The receiver stays empty until they are
+    /// written, and then gets a value or is closed.
+    fn send_data(&self, data: OwnedFormatDataResponse) -> oneshot::Receiver<Self::Sent>;
     fn text_received(&self, text: String);
 }
 
@@ -154,6 +162,7 @@ impl<S: ClipboardSink + Clone> Clipboard<S> {
             acks: self.acks.clone(),
             sink: self.sink.clone(),
             paste_format: None,
+            unsent: None,
         }
     }
 
@@ -173,12 +182,14 @@ impl<S: ClipboardSink + Clone> Clipboard<S> {
 
 /// The "many" per-channel side of the clipboard bridge
 #[derive(Debug)]
-pub struct TextClipboard<S> {
+pub struct TextClipboard<S: ClipboardSink> {
     store: ClipboardText,
     ready: Arc<AtomicBool>,
     acks: OfferAcks,
     sink: S,
     paste_format: Option<ClipboardFormatId>,
+    /// The contents last queued for the remote.
+    unsent: Option<oneshot::Receiver<S::Sent>>,
 }
 
 impl<S: ClipboardSink> AsAny for TextClipboard<S> {
@@ -242,14 +253,20 @@ impl<S: ClipboardSink> CliprdrBackend for TextClipboard<S> {
         }
     }
 
+    /// One copy of the text waits to be sent at a time; a request that comes in the
+    /// meantime is refused.
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
-        let response = if request.format == ClipboardFormatId::CF_UNICODETEXT {
-            FormatDataResponse::new_unicode_string(&self.store.get())
-        } else {
-            FormatDataResponse::new_error()
-        };
-        self.sink
-            .request(ClipboardMessage::SendFormatData(response.into_owned()));
+        let unsent = self
+            .unsent
+            .as_mut()
+            .is_some_and(|sent| matches!(sent.try_recv(), Err(TryRecvError::Empty)));
+        if unsent || request.format != ClipboardFormatId::CF_UNICODETEXT {
+            let refusal = FormatDataResponse::new_error().into_owned();
+            self.sink.request(ClipboardMessage::SendFormatData(refusal));
+            return;
+        }
+        let text = FormatDataResponse::new_unicode_string(&self.store.get()).into_owned();
+        self.unsent = Some(self.sink.send_data(text));
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
@@ -291,9 +308,19 @@ mod tests {
     struct TestSink {
         requests: Sender<ClipboardMessage>,
         texts: Sender<String>,
+        unsent: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     }
 
     impl ClipboardSink for TestSink {
+        type Sent = ();
+
+        fn send_data(&self, data: OwnedFormatDataResponse) -> oneshot::Receiver<()> {
+            let (sent_tx, sent) = oneshot::channel();
+            self.unsent.lock().unwrap().push(sent_tx);
+            self.request(ClipboardMessage::SendFormatData(data));
+            sent
+        }
+
         fn request(&self, message: ClipboardMessage) {
             let _ = self.requests.send(message);
         }
@@ -321,7 +348,11 @@ mod tests {
     fn build_fixture(make: fn(TestSink) -> Clipboard<TestSink>) -> Fixture {
         let (requests, requests_rx) = channel();
         let (texts, texts_rx) = channel();
-        let clipboard = make(TestSink { requests, texts });
+        let clipboard = make(TestSink {
+            requests,
+            texts,
+            unsent: Arc::default(),
+        });
         let backend = clipboard.backend();
         (clipboard, backend, requests_rx, texts_rx)
     }
@@ -404,6 +435,31 @@ mod tests {
         };
         assert!(response.is_error());
         assert!(response.data().is_empty());
+    }
+
+    #[test]
+    fn one_copy_of_the_text_waits_to_be_sent_at_a_time() {
+        let (clipboard, mut backend, requests, _texts) = fixture();
+        clipboard.offer("text".to_owned());
+        let _ = requests.try_recv();
+        let mut ask = || {
+            backend.on_format_data_request(FormatDataRequest {
+                format: ClipboardFormatId::CF_UNICODETEXT,
+            });
+            match requests.try_recv() {
+                Ok(ClipboardMessage::SendFormatData(response)) => !response.is_error(),
+                _ => panic!("expected format data"),
+            }
+        };
+
+        assert!(ask());
+        for _ in 0..100 {
+            assert!(!ask());
+        }
+
+        clipboard.sink().unsent.lock().unwrap().clear();
+        assert!(ask());
+        assert!(!ask());
     }
 
     #[test]

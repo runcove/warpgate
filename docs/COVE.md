@@ -883,7 +883,8 @@ and the scratch copy is kept, but no request is refused for it. In native RDP,
 frames already queued for the viewer still reach it: up to 16 in the queue
 into Warpgate's viewer-facing RDP server and up to 256 display updates in the
 queue behind it, inside that server. The target connection is cut off at
-once, even if the viewer has stopped reading. In the desktop
+once, even if the viewer has stopped reading; such a viewer's own connection
+is closed after at most 10 seconds. In the desktop
 protocols, only what is written to the recording can show a failure: pixel
 updates are written at most 30 times a second, and the desktop's clipboard
 text and cursor shapes, keyboard input that is not recorded (keyboard
@@ -1093,6 +1094,8 @@ These limits hold for each connection:
   dropped; while the user is still signing in, the sign-in is refused instead.
 - **The desktop's size: 64 MiB at 4 bytes per pixel** (8192x2048, say), and 8,192
   pixels per edge. A target that announces a larger one is disconnected.
+- **RDP clipboard answers: one text at a time**, in each direction. A request for
+  the text while the previous copy still waits to be sent gets an error.
 - **What a native RDP client sends while it connects or changes size: 24 MiB.** A
   client that sends more is disconnected.
 

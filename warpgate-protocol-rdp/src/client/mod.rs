@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_cliprdr::backend::ClipboardMessage;
+use ironrdp_cliprdr::pdu::OwnedFormatDataResponse;
 use ironrdp_connector::connection_activation::{
     ConnectionActivationFactory, ConnectionActivationState,
 };
@@ -42,12 +43,13 @@ use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tracing::{debug, warn};
 use warpgate_common::helpers::logging::variant_name;
 use warpgate_common::{RdpTargetAuth, RdpTargetCompression, SecretResolver, TargetRdpOptions};
 use warpgate_core::{
     DESKTOP_CONNECT_TIMEOUT, DESKTOP_HANDSHAKE_TIMEOUT, DesktopConnectionError, DesktopEvent,
-    DesktopEventSender, DesktopInput, DesktopRect, DesktopState, check_desktop_size,
+    DesktopEventSender, DesktopInput, DesktopRect, DesktopState, check_desktop_size, until_aborted,
     within_deadline,
 };
 
@@ -59,9 +61,6 @@ use crate::desktop_size::bound_desktop_size;
 
 type Framed = TokioFramed<tls::TargetTlsStream>;
 
-/// Signals that the session was aborted from the Warpgate side.
-struct Aborted;
-
 /// How long input is held for a target that does not acknowledge a clipboard offer.
 const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -69,6 +68,8 @@ const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 enum ClipboardOut {
     Request(ClipboardMessage),
+    /// The sender is dropped once the data is written to the target.
+    Data(OwnedFormatDataResponse, oneshot::Sender<()>),
     Text(String),
 }
 
@@ -76,8 +77,16 @@ enum ClipboardOut {
 struct ClientClipboardSink(UnboundedSender<ClipboardOut>);
 
 impl ClipboardSink for ClientClipboardSink {
+    type Sent = ();
+
     fn request(&self, message: ClipboardMessage) {
         let _ = self.0.send(ClipboardOut::Request(message));
+    }
+
+    fn send_data(&self, data: OwnedFormatDataResponse) -> oneshot::Receiver<()> {
+        let (sent_tx, sent) = oneshot::channel();
+        let _ = self.0.send(ClipboardOut::Data(data, sent_tx));
+        sent
     }
 
     fn text_received(&self, text: String) {
@@ -88,10 +97,22 @@ impl ClipboardSink for ClientClipboardSink {
 /// Connect to `options` and pump the session until it ends or is aborted.
 pub async fn run(
     options: TargetRdpOptions,
-    (width, height): (u16, u16),
+    size: (u16, u16),
     event_tx: DesktopEventSender,
     input_rx: Receiver<DesktopInput>,
     mut abort_rx: UnboundedReceiver<()>,
+    logon: LogonWatcher,
+    secrets: Arc<dyn SecretResolver>,
+) -> Result<(), DesktopConnectionError> {
+    let session = connect_and_pump(options, size, event_tx, input_rx, logon, secrets);
+    until_aborted(&mut abort_rx, Box::pin(session)).await
+}
+
+async fn connect_and_pump(
+    options: TargetRdpOptions,
+    (width, height): (u16, u16),
+    event_tx: DesktopEventSender,
+    input_rx: Receiver<DesktopInput>,
     logon: LogonWatcher,
     secrets: Arc<dyn SecretResolver>,
 ) -> Result<(), DesktopConnectionError> {
@@ -134,15 +155,14 @@ pub async fn run(
         connected_size.width,
         connected_size.height,
     );
-    // `active_loop` reports an abort or a closed channel as a clean end, so anything it
-    // returns as an error is a genuine session failure.
+    // `active_loop` reports a closed channel as a clean end, so anything it returns as an
+    // error is a genuine session failure.
     active_loop(
         connection_result,
         framed,
         &mut image,
         input_rx,
         &event_tx,
-        &mut abort_rx,
         &clipboard,
         clipboard_rx,
         &logon,
@@ -158,7 +178,6 @@ async fn active_loop(
     image: &mut DecodedImage,
     mut input_rx: Receiver<DesktopInput>,
     event_tx: &DesktopEventSender,
-    abort_rx: &mut UnboundedReceiver<()>,
     clipboard: &Clipboard<ClientClipboardSink>,
     mut clipboard_rx: UnboundedReceiver<ClipboardOut>,
     logon: &LogonWatcher,
@@ -196,10 +215,7 @@ async fn active_loop(
     let mut input_hold = InputHold::new(clipboard.acks(), CLIPBOARD_ACK_TIMEOUT);
     let mut deferred = DeferredFrames::new();
     let mut reported_size = None;
-    if report_size(image, &mut reported_size, None, event_tx, abort_rx)
-        .await
-        .is_err()
-    {
+    if !report_size(image, &mut reported_size, None, event_tx).await? {
         return Ok(());
     }
 
@@ -213,7 +229,6 @@ async fn active_loop(
 
         let outputs = tokio::select! {
             biased;
-            _ = abort_rx.recv() => return Ok(()),
             ops = input_hold.released() => {
                 let events = input_db.apply(ops);
                 active_stage
@@ -244,9 +259,7 @@ async fn active_loop(
                 // Flush cliprdr offers enqueued in the loop above ahead of the input that
                 // followed them.
                 while let Ok(out) = clipboard_rx.try_recv() {
-                    if !handle_clipboard_out(out, &mut framed, &mut active_stage, event_tx, abort_rx)
-                        .await?
-                    {
+                    if !handle_clipboard_out(out, &mut framed, &mut active_stage, event_tx).await? {
                         return Ok(());
                     }
                 }
@@ -276,9 +289,7 @@ async fn active_loop(
                 let Some(out) = out else {
                     return Ok(());
                 };
-                if !handle_clipboard_out(out, &mut framed, &mut active_stage, event_tx, abort_rx)
-                    .await?
-                {
+                if !handle_clipboard_out(out, &mut framed, &mut active_stage, event_tx).await? {
                     return Ok(());
                 }
                 continue;
@@ -314,18 +325,8 @@ async fn active_loop(
             }
         }
 
-        match process_outputs(
-            &mut framed,
-            image,
-            &mut reported_size,
-            outputs,
-            event_tx,
-            abort_rx,
-        )
-        .await
-        {
-            Ok(true) | Err(Aborted) => return Ok(()),
-            Ok(false) => {}
+        if process_outputs(&mut framed, image, &mut reported_size, outputs, event_tx).await? {
+            return Ok(());
         }
 
         // A malformed fast-path bitmap was dropped; only the target can repaint that region.
@@ -354,10 +355,7 @@ async fn active_loop(
             // (overlap kept, new margin black) so it isn't blank until the full refresh lands.
             let keyframe = encode_resized_keyframe(image, size);
             *image = DecodedImage::new(PixelFormat::RgbA32, size.width, size.height);
-            if report_size(image, &mut reported_size, keyframe, event_tx, abort_rx)
-                .await
-                .is_err()
-            {
+            if !report_size(image, &mut reported_size, keyframe, event_tx).await? {
                 return Ok(());
             }
             request_full_redraw(&mut framed, &mut active_stage, size, redraw).await?;
@@ -396,21 +394,22 @@ async fn handle_clipboard_out(
     framed: &mut Framed,
     active_stage: &mut ActiveStage,
     event_tx: &DesktopEventSender,
-    abort_rx: &mut UnboundedReceiver<()>,
 ) -> Result<bool> {
     match out {
         ClipboardOut::Request(message) => {
             send_clipboard(framed, active_stage, message).await?;
             Ok(true)
         }
-        ClipboardOut::Text(text) => {
-            Ok(
-                // false = receiver gone
-                send_event(event_tx, abort_rx, DesktopEvent::Clipboard(text.into()))
-                    .await
-                    .is_ok(),
-            )
+        ClipboardOut::Data(data, _sent) => {
+            let message = ClipboardMessage::SendFormatData(data);
+            send_clipboard(framed, active_stage, message).await?;
+            Ok(true)
         }
+        // false = receiver gone
+        ClipboardOut::Text(text) => Ok(event_tx
+            .send(DesktopEvent::Clipboard(text.into()))
+            .await
+            .is_ok()),
     }
 }
 
@@ -619,14 +618,13 @@ async fn process_outputs(
     reported_size: &mut Option<(u16, u16)>,
     outputs: Vec<ActiveStageOutput>,
     event_tx: &DesktopEventSender,
-    abort_rx: &mut UnboundedReceiver<()>,
-) -> Result<bool, Aborted> {
+) -> Result<bool> {
     let mut terminate = false;
     for out in &outputs {
         match out {
             ActiveStageOutput::ResponseFrame(frame) => {
                 if framed.write_all(frame).await.is_err() {
-                    return Err(Aborted);
+                    return Ok(true);
                 }
             }
             ActiveStageOutput::Terminate(_) => terminate = true,
@@ -636,7 +634,9 @@ async fn process_outputs(
 
     // A Graphics Pipeline `ResetGraphics` resizes `image` in place, and the next update
     // covers the whole new surface, so the viewer only needs the new size first.
-    report_size(image, reported_size, None, event_tx, abort_rx).await?;
+    if !report_size(image, reported_size, None, event_tx).await? {
+        return Ok(true);
+    }
 
     for out in outputs {
         let event = match out {
@@ -648,8 +648,10 @@ async fn process_outputs(
             // put its own would fight the user's mouse.
             _ => None,
         };
-        if let Some(event) = event {
-            send_event(event_tx, abort_rx, event).await?;
+        if let Some(event) = event
+            && event_tx.send(event).await.is_err()
+        {
+            return Ok(true);
         }
     }
     Ok(terminate)
@@ -660,45 +662,34 @@ async fn process_outputs(
 ///
 /// Every size report goes through here, so the viewer, the recording and the shared
 /// framebuffer follow the desktop whichever path resized `image`: the initial connection,
-/// a deactivation-reactivation, or a Graphics Pipeline `ResetGraphics`.
+/// a deactivation-reactivation, or a Graphics Pipeline `ResetGraphics`. The last one is the
+/// target's own choice, so an oversized one is refused here.
+///
+/// Returns `false` once the viewer is gone.
 async fn report_size(
     image: &DecodedImage,
     reported_size: &mut Option<(u16, u16)>,
     keyframe: Option<DesktopEvent>,
     event_tx: &DesktopEventSender,
-    abort_rx: &mut UnboundedReceiver<()>,
-) -> Result<(), Aborted> {
+) -> Result<bool> {
     let size = (image.width(), image.height());
     if *reported_size != Some(size) {
+        check_desktop_size(size.0, size.1)?;
         *reported_size = Some(size);
-        send_event(
-            event_tx,
-            abort_rx,
-            DesktopEvent::Resize {
-                width: size.0,
-                height: size.1,
-            },
-        )
-        .await?;
+        let resize = DesktopEvent::Resize {
+            width: size.0,
+            height: size.1,
+        };
+        if event_tx.send(resize).await.is_err() {
+            return Ok(false);
+        }
     }
-    if let Some(keyframe) = keyframe {
-        send_event(event_tx, abort_rx, keyframe).await?;
+    if let Some(keyframe) = keyframe
+        && event_tx.send(keyframe).await.is_err()
+    {
+        return Ok(false);
     }
-    Ok(())
-}
-
-/// Send one event, racing the (possibly blocking) send against abort so a slow consumer
-/// can't starve abort handling while the target floods us with updates.
-async fn send_event(
-    event_tx: &DesktopEventSender,
-    abort_rx: &mut UnboundedReceiver<()>,
-    event: DesktopEvent,
-) -> Result<(), Aborted> {
-    tokio::select! {
-        biased;
-        _ = abort_rx.recv() => Err(Aborted),
-        result = event_tx.send(event) => result.map_err(|_| Aborted),
-    }
+    Ok(true)
 }
 
 /// Build the BGRA update for a changed rectangle.
@@ -824,7 +815,7 @@ fn encode_resized_keyframe(
     })
 }
 
-fn build_config(
+pub fn build_config(
     options: &TargetRdpOptions,
     password: &str,
     width: u16,
@@ -1044,15 +1035,86 @@ fn connector_error(step: &'static str, error: connector::ConnectorError) -> Desk
 
 #[cfg(test)]
 mod tests {
-    use ironrdp_graphics::image_processing::PixelFormat;
-    use ironrdp_graphics::pointer::DecodedPointer;
-    use ironrdp_session::image::DecodedImage;
-    use warpgate_core::{DesktopEvent, DesktopRect};
+    use warpgate_common::{Secret, SecretError, SecretRef, TargetId, TargetSessionId, UserId};
+    use warpgate_core::LogonState;
 
-    use super::{
-        GraphicsPipelineOutput, connector, encode_pointer, encode_resized_keyframe,
-        is_virtual_channel_pdu,
-    };
+    use super::*;
+
+    struct NoSecrets;
+
+    #[async_trait::async_trait]
+    impl SecretResolver for NoSecrets {
+        async fn resolve(&self, reference: &SecretRef) -> Result<Secret<String>, SecretError> {
+            Err(SecretError::BackendNotConfigured {
+                backend: reference.backend.clone(),
+            })
+        }
+    }
+
+    /// The target accepts the connection and never answers.
+    #[tokio::test]
+    async fn an_abort_ends_the_wait_for_a_silent_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = serde_json::from_value(serde_json::json!({
+            "host": "127.0.0.1",
+            "port": listener.local_addr().unwrap().port(),
+        }))
+        .unwrap();
+        let (event_tx, _event_rx) = DesktopEventSender::channel(16);
+        let (_input_tx, input_rx) = tokio::sync::mpsc::channel(1);
+        let (abort_tx, abort_rx) = unbounded_channel();
+        let logon = LogonWatcher {
+            target_session_id: TargetSessionId(uuid::Uuid::new_v4()),
+            target_id: TargetId(uuid::Uuid::new_v4()),
+            target_name: "desktop".into(),
+            user_id: UserId(uuid::Uuid::new_v4()),
+            username: "alice".into(),
+            sign_in: LogonState::logged_on(),
+        };
+        let client = tokio::spawn(run(
+            options,
+            (800, 600),
+            event_tx,
+            input_rx,
+            abort_rx,
+            logon,
+            Arc::new(NoSecrets),
+        ));
+        let (_target, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!client.is_finished());
+
+        abort_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("the client ended")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A Graphics Pipeline reset gives the image whatever size the target names.
+    #[tokio::test]
+    async fn an_oversized_desktop_is_refused_before_the_viewer_hears_of_it() {
+        let (event_tx, mut event_rx) = DesktopEventSender::channel(16);
+        let mut reported = None;
+        let image = DecodedImage::new(PixelFormat::RgbA32, 800, 600);
+        assert!(
+            report_size(&image, &mut reported, None, &event_tx)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(DesktopEvent::Resize { .. })
+        ));
+
+        let image = DecodedImage::new(PixelFormat::RgbA32, 8192, 8192);
+        let error = report_size(&image, &mut reported, None, &event_tx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("8192x8192"), "{error}");
+        assert_eq!(event_rx.len(), 0);
+    }
 
     #[test]
     fn only_other_channels_are_kept_from_the_activation_sequence() {
