@@ -839,7 +839,7 @@ mod target_owner_tests {
 
     use super::*;
     use crate::api::test_support::{
-        admin_as, insert_role, insert_target, services, setup_db, user_token_for,
+        admin_as, insert_role, insert_ssh_key, insert_target, services, setup_db, user_token_for,
     };
 
     fn refused<T>(result: &Result<T, WarpgateError>) -> bool {
@@ -905,6 +905,7 @@ mod target_owner_tests {
     #[tokio::test]
     async fn a_limited_user_names_only_its_own_targets_as_jump_host() {
         let db = setup_db().await;
+        insert_ssh_key(&db, "default", true).await;
         let services = services(&db, &[("svc", "team-a/")]).await;
         let svc_id = UserId(Uuid::new_v4());
         let svc = || admin_as(&services, user_token_for("svc", svc_id));

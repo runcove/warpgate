@@ -2071,9 +2071,16 @@ one:
 | Field | Refused |
 |---|---|
 | `auth.password`, `auth.token`, `auth.private_key` | a secret reference (`secret://…`), or a stored secret in the encrypted form that `GET` returns |
-| `auth.key_id` | any stored SSH key; without `key_id` the gateway's default keys are used, as before |
+| `auth.key_id` | any stored SSH key; without `key_id` the default keys are used, see below |
 | `auth.backend` | SSH certificates signed by a secret backend |
 | `auth.kind` | `iam_role`, the gateway's own cloud identity |
+
+**The default SSH keys while there are none.** An SSH target with
+`auth.kind: publickey` and no `key_id` uses the keys marked as default. If no key
+is marked, every stored key is offered to it, so the account can then neither
+create nor update such a target, not even its name. Mark a key as default before
+you list an account, and keep one marked: a target that already exists is not
+checked again when the mark is removed.
 
 **A change of the connection while such a credential stays.** The connection is
 the address (`host`, `port`, `cluster_url`, `kdc_url`, `jump_host`), the TLS and
@@ -2091,8 +2098,9 @@ algorithm settings in either direction, the user name, `domain` and
 one, it can leave it in place and change only `external_host`, `public`,
 `single_websocket` and `sign_out_return`, or remove it.
 
-An update that sends the options as `GET` returned them passes these checks,
-whatever it changes in the target's name, description or limits.
+Apart from the default SSH keys above, an update that sends the options as `GET`
+returned them passes these checks, whatever it changes in the target's name,
+description or limits.
 
 ## Limited accounts: what they cannot read
 

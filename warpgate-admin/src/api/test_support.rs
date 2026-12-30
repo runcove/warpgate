@@ -9,8 +9,8 @@ use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, Set};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use warpgate_common::{
-    AdminPermissionSet, GlobalParams, PostQuantumPolicy, RoleId, TargetId, UserId, WarpgateConfig,
-    WarpgateConfigStore,
+    AdminPermissionSet, GlobalParams, PostQuantumPolicy, RoleId, SshClientKeyId, TargetId, UserId,
+    WarpgateConfig, WarpgateConfigStore,
 };
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::{AuthenticatedRequestContext, RequestAuthorization};
@@ -23,7 +23,7 @@ use warpgate_core::{
     SecretBackendRegistry, Services, State,
 };
 use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
-use warpgate_db_entities::{Role, Target, User, UserRoleAssignment};
+use warpgate_db_entities::{Role, SshClientKey, Target, User, UserRoleAssignment};
 use warpgate_db_migrations::migrate_database;
 
 use super::AdminContext;
@@ -168,6 +168,21 @@ pub async fn insert_role(db: &DatabaseConnection, name: &str) -> Role::Model {
     .insert(db)
     .await
     .unwrap()
+}
+
+/// A stored SSH key, marked as default or not.
+pub async fn insert_ssh_key(db: &DatabaseConnection, label: &str, is_default: bool) {
+    SshClientKey::ActiveModel {
+        id: Set(SshClientKeyId(Uuid::new_v4())),
+        label: Set(label.into()),
+        secret_key: Set("secret://vault/kv/ssh#key".parse().unwrap()),
+        public_key: Set(label.into()),
+        is_default: Set(is_default),
+        provider: Set(None),
+    }
+    .insert(db)
+    .await
+    .unwrap();
 }
 
 /// An SSH target at `host`:`port` (`None` leaves the port out, so it is 22)

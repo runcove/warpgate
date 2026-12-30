@@ -13,7 +13,7 @@ use warpgate_common::{
     SshClientKeyId, SshTargetCertificateAuth, TargetId, TargetMySqlOptions, TargetOptions,
     TargetPostgresOptions, VncTargetAuth, WarpgateError,
 };
-use warpgate_db_entities::Target;
+use warpgate_db_entities::{SshClientKey, Target};
 
 use super::AdminContext;
 use super::common::caller_prefix;
@@ -138,9 +138,10 @@ fn refuse(admin: &AdminContext, action: &str, reason: String) -> WarpgateError {
 /// Holds the `options` a limited caller sends for a target to what it typed in
 /// itself. A credential stored on the gateway is refused unless the target
 /// being updated (`id`, `None` on create) already has it, and then stays only
-/// while the connection is unchanged; so is a `unix_socket`. Call it before writing; a target that
-/// does not exist is left to the store. A caller who is not limited always
-/// passes.
+/// while the connection is unchanged; so is a `unix_socket`. The default SSH
+/// keys are refused while no key is marked as default, because every stored key
+/// is offered then. Call it before writing; a target that does not exist is
+/// left to the store. A caller who is not limited always passes.
 pub(super) async fn require_limited_target_options(
     admin: &AdminContext,
     action: &str,
@@ -188,6 +189,21 @@ pub(super) async fn require_limited_target_options(
                 ),
             ));
         }
+    }
+
+    if let TargetOptions::Ssh(ssh) = options
+        && matches!(&ssh.auth, SSHTargetAuth::PublicKey(auth) if auth.key_id.is_none())
+        && SshClientKey::Entity::find_default()
+            .one(&admin.services().db)
+            .await?
+            .is_none()
+    {
+        return Err(refuse(
+            admin,
+            action,
+            "`auth.key_id`: this user can only use the default SSH keys, and no key is marked as default"
+                .into(),
+        ));
     }
 
     if let TargetOptions::Http(http) = options
@@ -268,6 +284,7 @@ mod tests {
     use poem::http::StatusCode;
     use poem_openapi::param::Path;
     use poem_openapi::payload::Json;
+    use sea_orm::prelude::Expr;
     use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
     use serde_json::{Value, json};
     use uuid::Uuid;
@@ -278,7 +295,7 @@ mod tests {
 
     use super::*;
     use crate::api::targets::{CreateTargetResponse, DetailApi, ListApi, UpdateTargetResponse};
-    use crate::api::test_support::{admin_as, services, setup_db, user_token_for};
+    use crate::api::test_support::{admin_as, insert_ssh_key, services, setup_db, user_token_for};
 
     const REFERENCE: &str = "secret://vault/kv/other#password";
 
@@ -315,10 +332,21 @@ mod tests {
     impl Gateway {
         async fn new() -> Self {
             let db = setup_db().await;
+            insert_ssh_key(&db, "default", true).await;
+            insert_ssh_key(&db, "other", false).await;
             Self {
                 services: services(&db, &[("svc", "team-a/")]).await,
                 limited: UserId(Uuid::new_v4()),
             }
+        }
+
+        /// Marks every stored SSH key as a default one, or none.
+        async fn mark_default_keys(&self, is_default: bool) {
+            SshClientKey::Entity::update_many()
+                .col_expr(SshClientKey::Column::IsDefault, Expr::value(is_default))
+                .exec(&self.services.db)
+                .await
+                .unwrap();
         }
 
         fn limited(&self) -> RequestAuthorization {
@@ -624,6 +652,57 @@ mod tests {
             .unwrap();
         for auth in gateway.unlimited() {
             gateway.update(auth, first, moved.clone()).await.unwrap();
+        }
+    }
+
+    /// Without a default key every stored key is offered to a target that names
+    /// none, so a limited caller cannot write such a target then.
+    #[tokio::test]
+    async fn a_limited_user_uses_the_default_keys_only_while_there_are_some() {
+        let gateway = Gateway::new().await;
+        let default_keys = json!({"ssh": {"host": "h", "auth": {"kind": "publickey"}}});
+        let password = typed_in(&default_keys);
+        let own = gateway
+            .create(gateway.limited(), default_keys.clone())
+            .await
+            .unwrap();
+        gateway
+            .update(gateway.limited(), own, default_keys.clone())
+            .await
+            .unwrap();
+
+        gateway.mark_default_keys(false).await;
+        assert_refused(
+            gateway
+                .create(gateway.limited(), default_keys.clone())
+                .await,
+            "auth.key_id",
+            &default_keys,
+        );
+        assert_refused(
+            gateway
+                .update(gateway.limited(), own, default_keys.clone())
+                .await,
+            "auth.key_id",
+            &default_keys,
+        );
+        gateway
+            .create(gateway.limited(), password.clone())
+            .await
+            .unwrap();
+        gateway
+            .update(gateway.limited(), own, password)
+            .await
+            .unwrap();
+        for auth in gateway.unlimited() {
+            gateway
+                .create(auth.clone(), default_keys.clone())
+                .await
+                .unwrap();
+            gateway
+                .update(auth, own, default_keys.clone())
+                .await
+                .unwrap();
         }
     }
 
