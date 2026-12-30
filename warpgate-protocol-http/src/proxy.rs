@@ -47,6 +47,7 @@ use crate::public_target::is_public_session_authorization;
 use crate::step_up::StepUpSessionExt;
 use crate::unix_socket::{checked_unix_socket, connect_target_websocket};
 use crate::viewer::ViewerLease;
+use crate::websocket_limit::{CloseTooLarge, websocket_configs};
 
 /// Injecting the embedded UI needs the whole page in memory. A larger page is
 /// passed through unmodified.
@@ -1386,6 +1387,10 @@ async fn proxy_ws_inner(
             .map_err(poem::error::InternalServerError)?;
     let connector = Connector::Rustls(Arc::new(tls_config));
 
+    let (ws, target_config) = match websocket_configs(&ctx.auth) {
+        Some((browser, target)) => (ws.config(browser), Some(target)),
+        None => (ws, None),
+    };
     let connect = connect_target_websocket(
         req,
         &options,
@@ -1393,6 +1398,7 @@ async fn proxy_ws_inner(
             .body(())
             .map_err(poem::error::InternalServerError)?,
         connector,
+        target_config,
     );
     let (client, client_response) = tokio::select! {
         result = connect => result?,
@@ -1416,8 +1422,8 @@ async fn proxy_ws_inner(
                 if let Some(viewer) = &mut viewer {
                     viewer.connected();
                 }
-                let (client_sink, client_source) = client.split();
-                let (server_sink, server_source) = socket.split();
+                let (client_sink, client_source) = CloseTooLarge::new(client).split();
+                let (server_sink, server_source) = CloseTooLarge::new(socket).split();
 
                 if let Err(error) = {
                     let mut server_to_client =
@@ -4173,11 +4179,11 @@ mod session_lifetime_tests {
     const LIFETIME: Duration = Duration::from_secs(2);
 
     #[derive(Clone)]
-    struct Upstream {
-        url: String,
-        ends_at: SystemTime,
+    pub(super) struct Upstream {
+        pub(super) url: String,
+        pub(super) ends_at: SystemTime,
         /// Held so the pump's revocation channel stays open.
-        close_tx: broadcast::Sender<()>,
+        pub(super) close_tx: broadcast::Sender<()>,
     }
 
     #[handler]
@@ -4241,7 +4247,10 @@ mod session_lifetime_tests {
     }
 
     /// Serves [`proxied`] to `upstream` and returns its address.
-    async fn gateway(ctx: AuthenticatedRequestContext, upstream: Upstream) -> std::net::SocketAddr {
+    pub(super) async fn gateway(
+        ctx: AuthenticatedRequestContext,
+        upstream: Upstream,
+    ) -> std::net::SocketAddr {
         let app = proxied
             .before(|mut req: Request| async move {
                 req.extensions_mut().insert(Session::default());
@@ -4486,6 +4495,223 @@ mod session_lifetime_tests {
     }
 }
 
+/// How large a message through a proxied WebSocket may be.
+#[cfg(test)]
+mod websocket_limit_tests {
+    use std::time::{Duration, SystemTime};
+
+    use futures::{SinkExt, Stream};
+    use tokio::io::{AsyncRead, AsyncWrite};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+    use tokio_tungstenite::tungstenite::{Error, Message};
+    use warpgate_common::UserId;
+
+    use super::redirect_tests::context_as;
+    use super::session_lifetime_tests::{Upstream, gateway};
+    use super::*;
+    use crate::public_target::public_session_authorization;
+    use crate::websocket_limit::ANONYMOUS_WEBSOCKET_LIMIT as LIMIT;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Sender {
+        Browser,
+        Target,
+    }
+
+    /// What one side of the WebSocket got: the sizes of the messages, and the
+    /// code of the close frame.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Got {
+        messages: Vec<usize>,
+        closed: Option<u16>,
+    }
+
+    fn got(messages: &[usize], closed: CloseCode) -> Got {
+        Got {
+            messages: messages.to_vec(),
+            closed: Some(closed.into()),
+        }
+    }
+
+    fn anonymous() -> SessionAuthorization {
+        public_session_authorization(TargetId(uuid::Uuid::from_u128(1)))
+    }
+
+    /// A message of `len` bytes in frames of at most `frame` bytes, and a close
+    /// frame.
+    fn in_frames(len: usize, frame: usize) -> Vec<Message> {
+        let mut left = len;
+        let mut frames = Vec::new();
+        while left > 0 {
+            let part = left.min(frame);
+            left -= part;
+            let kind = if frames.is_empty() {
+                Data::Binary
+            } else {
+                Data::Continue
+            };
+            let frame = Frame::message(vec![0u8; part], OpCode::Data(kind), left == 0);
+            frames.push(Message::Frame(frame));
+        }
+        frames.push(Message::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "".into(),
+        })));
+        frames
+    }
+
+    async fn read_to_end(mut source: impl Stream<Item = Result<Message, Error>> + Unpin) -> Got {
+        let mut got = Got {
+            messages: vec![],
+            closed: None,
+        };
+        while let Some(Ok(message)) = source.next().await {
+            match message {
+                Message::Close(frame) => got.closed = frame.map(|frame| frame.code.into()),
+                message => got.messages.push(message.len()),
+            }
+        }
+        got
+    }
+
+    /// Sends `messages` to `sender` while both sides are read, as browsers do.
+    /// Returns what the sender and the receiver got.
+    async fn send<A, B>(
+        sender: WebSocketStream<A>,
+        receiver: WebSocketStream<B>,
+        messages: Vec<Message>,
+    ) -> (Got, Got)
+    where
+        A: AsyncRead + AsyncWrite + Unpin,
+        B: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (mut sink, source) = sender.split();
+        let sending = async {
+            for message in messages {
+                // Fails once the gateway has closed the connection.
+                if sink.send(message).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let ((), sender, receiver) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(sending, read_to_end(source), read_to_end(receiver))
+        })
+        .await
+        .expect("the WebSocket stayed open");
+        (sender, receiver)
+    }
+
+    /// Sends a message of `len` bytes in frames of `frame` bytes through a
+    /// gateway that serves `auth`. Returns what the sender and the receiver got.
+    async fn pass(
+        auth: SessionAuthorization,
+        from: Sender,
+        len: usize,
+        frame: usize,
+    ) -> (Got, Got) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (close_tx, _) = broadcast::channel(1);
+        let upstream = Upstream {
+            url: format!("ws://{}/", listener.local_addr().unwrap()),
+            ends_at: SystemTime::now() + Duration::from_secs(3600),
+            close_tx,
+        };
+        let addr = gateway(context_as(auth).await, upstream).await;
+        // A message arrives in one frame, however it was sent, so a receiver
+        // with the library's limit on frames would refuse the largest ones.
+        let no_limits = Some(
+            WebSocketConfig::default()
+                .max_message_size(None)
+                .max_frame_size(None),
+        );
+        let url = format!("ws://{addr}/");
+        let (browser, target) = tokio::join!(
+            tokio_tungstenite::connect_async_with_config(url, no_limits, false),
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async_with_config(stream, no_limits)
+                    .await
+                    .unwrap()
+            }
+        );
+        let (browser, _) = browser.unwrap();
+        let messages = in_frames(len, frame);
+        match from {
+            Sender::Browser => send(browser, target, messages).await,
+            Sender::Target => send(target, browser, messages).await,
+        }
+    }
+
+    /// A message above the limit, in one frame or in several that are each
+    /// below it: both sides get a close frame with code 1009, and the receiver
+    /// nothing of the message.
+    async fn assert_too_large(from: Sender) {
+        for frame in [LIMIT + 1, LIMIT / 2] {
+            assert_eq!(
+                pass(anonymous(), from, LIMIT + 1, frame).await,
+                (got(&[], CloseCode::Size), got(&[], CloseCode::Size)),
+                "in frames of {frame} bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_visitor_cannot_send_a_message_above_the_limit() {
+        assert_too_large(Sender::Browser).await;
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_visitor_does_not_get_a_message_above_the_limit() {
+        assert_too_large(Sender::Target).await;
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_visitors_messages_pass_up_to_the_limit() {
+        for from in [Sender::Browser, Sender::Target] {
+            for frame in [LIMIT, LIMIT / 2] {
+                let (_, receiver) = pass(anonymous(), from, LIMIT, frame).await;
+                assert_eq!(
+                    receiver,
+                    got(&[LIMIT], CloseCode::Normal),
+                    "{from:?}, in frames of {frame} bytes"
+                );
+            }
+        }
+    }
+
+    /// The library's defaults: 64 MiB for a message, 16 MiB for a frame.
+    #[tokio::test]
+    async fn a_named_users_messages_keep_the_librarys_limits() {
+        const MESSAGE: usize = 64 << 20;
+        let user_id = UserId(uuid::Uuid::from_u128(7));
+        let user = SessionAuthorization::User {
+            user_id,
+            username: "alice".into(),
+        };
+        let ticket = SessionAuthorization::Ticket {
+            user_id,
+            username: "alice".into(),
+            target_id: TargetId(uuid::Uuid::from_u128(1)),
+            ticket_id: None,
+        };
+        for auth in [user, ticket] {
+            for from in [Sender::Browser, Sender::Target] {
+                let (_, receiver) = pass(auth.clone(), from, MESSAGE, 16 << 20).await;
+                assert_eq!(
+                    receiver,
+                    got(&[MESSAGE], CloseCode::Normal),
+                    "{from:?}, {auth:?}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod redirect_tests {
     use std::sync::Mutex;
@@ -4573,12 +4799,17 @@ mod redirect_tests {
     }
 
     pub(super) async fn signed_in_context() -> AuthenticatedRequestContext {
+        context_as(SessionAuthorization::User {
+            user_id: warpgate_common::UserId(uuid::Uuid::new_v4()),
+            username: "alice".into(),
+        })
+        .await
+    }
+
+    pub(super) async fn context_as(auth: SessionAuthorization) -> AuthenticatedRequestContext {
         UnauthenticatedRequestContext::new(services(memory_db().await).await)
             .await
-            .to_authenticated(RequestAuthorization::Session(SessionAuthorization::User {
-                user_id: warpgate_common::UserId(uuid::Uuid::new_v4()),
-                username: "alice".into(),
-            }))
+            .to_authenticated(RequestAuthorization::Session(auth))
     }
 
     fn options(url: String) -> TargetHTTPOptions {
