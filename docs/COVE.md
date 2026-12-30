@@ -364,6 +364,13 @@ restart with the key the secrets were stored with; what is missing is then
 created. If they were stored with several keys, set the current one and list the
 others, separated by commas, in `WARPGATE_ENCRYPTION_KEY_OLD`.
 
+**Before you remove the old key after a change,** restart Warpgate once more with
+both keys set. Each start stores again, with the current key, whatever is still
+stored with an old one, and logs `(Re)encrypted … credential(s) with the latest
+key` if there was any. Remove the old key from `WARPGATE_ENCRYPTION_KEY_OLD` once a
+start has logged neither that line nor `Delaying credential encryption` nor a
+secret it could not decrypt.
+
 If the encryption key of an SSH client key is lost for good, an administrator
 deletes or replaces that client key. Those an administrator has added count as
 the gateway's own keys too.
