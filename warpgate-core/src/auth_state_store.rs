@@ -102,19 +102,22 @@ pub async fn vet_credential_bearer(
 /// `credential_type` is `None` for contexts that must not be penalised —
 /// notably SSH public-key offers, which legitimately fail as clients try
 /// each agent key in turn — in which case nothing is recorded.
+///
+/// An attempt that cannot be recorded is an error, as it is for a user who
+/// exists.
 async fn record_unknown_user_attempt(
     login_protection: &LoginProtectionService,
     username: &str,
     protocol: Protocol,
     remote_ip: Option<IpAddr>,
     credential_type: Option<&str>,
-) {
+) -> Result<(), WarpgateError> {
     let (Some(remote_ip), Some(credential_type)) = (remote_ip, credential_type) else {
-        return;
+        return Ok(());
     };
     login_protection
-        .note_failed_login(remote_ip, username, protocol, credential_type)
-        .await;
+        .count_failed_login(remote_ip, username, protocol, credential_type)
+        .await
 }
 
 /// Waits until the auth state reaches a terminal result (accepted or
@@ -236,7 +239,7 @@ impl AuthStateStore {
                 remote_ip,
                 rate_limit_credential_type,
             )
-            .await;
+            .await?;
             return Err(WarpgateError::UserNotFound(username.into()));
         };
 
@@ -253,7 +256,7 @@ impl AuthStateStore {
                 remote_ip,
                 rate_limit_credential_type,
             )
-            .await;
+            .await?;
             return Err(WarpgateError::UserNotFound(username.into()));
         };
 

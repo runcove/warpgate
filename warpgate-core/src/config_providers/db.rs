@@ -1252,7 +1252,10 @@ impl ConfigProvider for DatabaseConfigProvider {
 mod tests {
     use sea_orm::ActiveValue::Set;
     use sea_orm::{ActiveModelTrait, Database};
-    use warpgate_common::auth::{CredentialPolicyResponse, StoredCredentials};
+    use tokio::sync::Mutex;
+    use warpgate_common::auth::{
+        AuthResult, AuthState, CredentialPolicyResponse, StoredCredentials,
+    };
     use warpgate_common::helpers::hash::hash_password;
     use warpgate_common::{LoginRefusal, RoleId, UserSessionId};
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
@@ -2544,6 +2547,64 @@ mod tests {
             ),
             "{outcome:?}"
         );
+    }
+
+    /// A database that can be read but takes no failed attempt: whoever tries
+    /// passwords gets no second one on the same sign-in, and a name nobody has
+    /// is answered as one somebody has.
+    #[tokio::test]
+    async fn a_failed_attempt_that_cannot_be_counted_ends_the_sign_in() {
+        let db = sso_db().await;
+        user_with_password(&db, "alice", "right").await;
+        let services = test_services(&db).await;
+        let start = async |username: &str| {
+            services
+                .create_auth_state(
+                    &UserSessionId(Uuid::new_v4()),
+                    username,
+                    Protocol::Ssh,
+                    "",
+                    &[CredentialKind::Password],
+                    Some("192.0.2.1".parse().unwrap()),
+                    Some("password"),
+                )
+                .await
+        };
+        let submit = async |state: &Arc<Mutex<AuthState>>, value: &str| {
+            crate::auth::submit_credential(
+                &mut *state.lock().await,
+                password(value),
+                services.config_provider.as_ref(),
+                &services.login_protection,
+            )
+            .await
+        };
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_count BEFORE INSERT ON failed_login_attempts \
+             BEGIN SELECT RAISE(ABORT, 'not counted'); END",
+        )
+        .await
+        .unwrap();
+
+        let state = start("alice").await.unwrap();
+        let refused = submit(&state, "wrong").await;
+        assert!(
+            matches!(refused, Err(WarpgateError::DatabaseError(_))),
+            "{refused:?}"
+        );
+        assert!(matches!(state.lock().await.verify(), AuthResult::Rejected));
+        let _ = submit(&state, "right").await;
+        assert!(matches!(state.lock().await.verify(), AuthResult::Rejected));
+
+        let unknown = start("nobody").await.map(|_| ());
+        assert!(
+            matches!(unknown, Err(WarpgateError::DatabaseError(_))),
+            "{unknown:?}"
+        );
+
+        // Nothing has to be counted for a right password.
+        let state = start("alice").await.unwrap();
+        assert!(submit(&state, "right").await.unwrap().is_valid());
     }
 
     async fn bound_target(db: &DatabaseConnection, name: &str, external_host: &str) {
