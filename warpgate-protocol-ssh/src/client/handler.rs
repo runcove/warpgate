@@ -171,13 +171,8 @@ impl russh::client::Handler for ClientHandler {
                 let accepted = rx.await.map_err(|_| ConnectionError::Internal)?;
                 if accepted {
                     let (host, port) = (&self.ssh_options.host, self.ssh_options.port);
-                    let stores = stores_accepted_host_key(
-                        &self.services,
-                        self.session_id,
-                        self.target_id,
-                        host,
-                        port,
-                    );
+                    let stores =
+                        stores_accepted_host_key(&self.services, self.target_id, host, port);
                     match stores.await {
                         Ok(true) => {
                             if let Err(error) =

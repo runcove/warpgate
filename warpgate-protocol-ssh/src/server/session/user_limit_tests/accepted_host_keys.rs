@@ -8,7 +8,11 @@ use super::*;
 
 /// How often the key of the target is stored after `user` has opened its shell.
 async fn stored_after_connecting(node: &Node, user: usize) -> u64 {
-    let client = node.connect(user).await;
+    stored_after(node, &node.connect(user).await).await
+}
+
+/// The same for a client that is signed in.
+async fn stored_after(node: &Node, client: &Client) -> u64 {
     let _shell = client.terminal().await;
     wait_until("the shell started", || node.world.typed().is_some()).await;
     KnownHost::Entity::find()
@@ -72,9 +76,9 @@ async fn a_host_key_that_matters_to_others_is_accepted_but_not_stored() {
 }
 
 #[tokio::test]
-async fn an_administrator_stores_a_host_key_that_matters_to_others() {
-    // A limited account does not, whatever its roles say.
-    for (user, stored) in [(0, 1), (1, 0)] {
+async fn an_administrator_stores_no_host_key_that_matters_to_others_either() {
+    // Nor does a ticket: the account can issue one in the administrator's name.
+    for ticket in [false, true] {
         let node = node(true, true).await;
         let db = &node.services.db;
         let role = AdminRole::Entity::find()
@@ -84,12 +88,17 @@ async fn an_administrator_stores_a_host_key_that_matters_to_others() {
             .unwrap()
             .unwrap();
         UserAdminRoleAssignment::ActiveModel {
-            user_id: Set(node.users[user].1),
+            user_id: Set(node.users[0].1),
             admin_role_id: Set(role.id),
         }
         .insert(db)
         .await
         .unwrap();
-        assert_eq!(stored_after_connecting(&node, user).await, stored);
+        let client = if ticket {
+            node.connect_with_ticket(0).await
+        } else {
+            node.connect(0).await
+        };
+        assert_eq!(stored_after(&node, &client).await, 0, "ticket: {ticket}");
     }
 }

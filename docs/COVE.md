@@ -2134,8 +2134,9 @@ a target.
 
 A host key accepted while connecting follows the same rule. When a limited account
 created the target and could not add the key itself, the connection goes on but the
-key is not stored, so the question comes again the next time. It is stored as usual
-if the person who connects may edit the configuration and is not limited. The
+key is not stored, so the question comes again the next time. This is the same for
+everybody who connects, administrators and tickets included; an administrator who
+wants the key stored adds it with `POST /ssh/known-hosts`. The
 setting for unknown host keys decides, as before, whether the connection is made at
 all. For a target of a limited account with a stored credential, add its host key
 when you store the credential.

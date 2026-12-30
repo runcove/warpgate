@@ -4,15 +4,15 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, ModelTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use warpgate_common::encryption::is_envelope;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
     DatabaseTargetAuth, KubernetesTargetAuth, MaybeSecretRef, RdpTargetAuth, SSHTargetAuth,
     SshClientKeyId, SshTargetCertificateAuth, TargetId, TargetMySqlOptions, TargetOptions,
-    TargetPostgresOptions, UserId, UserSessionId, VncTargetAuth, WarpgateError,
+    TargetPostgresOptions, UserId, VncTargetAuth, WarpgateError,
 };
-use warpgate_db_entities::{AdminRole, Target, User, UserSession};
+use warpgate_db_entities::{Target, User};
 
 use crate::Services;
 
@@ -166,11 +166,10 @@ pub async fn known_host_keys_held(
 /// Whether a host key that somebody accepts while connecting to the target
 /// `target_id`, or through it, is stored as known. Not if a limited account
 /// created the target and could not add the key itself
-/// ([`known_host_keys_held`]), unless the session is of a user who may add any:
-/// one with the configuration permission who is not limited.
+/// ([`known_host_keys_held`]). Who connects makes no difference: the account
+/// issues tickets for its targets in anybody's name.
 pub async fn stores_accepted_host_key(
     services: &Services,
-    session_id: UserSessionId,
     target_id: TargetId,
     host: &str,
     port: u16,
@@ -201,20 +200,7 @@ pub async fn stores_accepted_host_key(
     let Some(creator) = user(creator).await?.filter(is_limited) else {
         return Ok(true);
     };
-    if !known_host_keys_held(db, creator.id, host, port.into()).await? {
-        return Ok(true);
-    }
-    let session = UserSession::Entity::find_by_id(session_id).one(db).await?;
-    let Some(caller) = user(session.and_then(|session| session.user_id)).await? else {
-        return Ok(false);
-    };
-    Ok(!is_limited(&caller)
-        && caller
-            .find_related(AdminRole::Entity)
-            .all(db)
-            .await?
-            .iter()
-            .any(|role| role.config_edit))
+    Ok(!known_host_keys_held(db, creator.id, host, port.into()).await?)
 }
 
 #[cfg(test)]
