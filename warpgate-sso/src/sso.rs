@@ -560,13 +560,21 @@ impl SsoClient {
         crate::request::map_sso_result(self, result).await
     }
 
-    pub async fn logout(&self, token: WarpgateIdToken, redirect_url: Url) -> Result<Url, SsoError> {
+    /// The provider's sign-out address. Without `token` the provider cannot
+    /// tell whose sign-in to end, and asks the user.
+    pub async fn logout(
+        &self,
+        token: Option<&WarpgateIdToken>,
+        redirect_url: Url,
+    ) -> Result<Url, SsoError> {
         let metadata = discover_metadata(&self.config, &self.http_client).await?;
         let Some(ref url) = metadata.additional_metadata().end_session_endpoint else {
             return Err(SsoError::LogoutNotSupported);
         };
         let mut req: LogoutRequest = url.clone().into();
-        req = req.set_id_token_hint(&token);
+        if let Some(token) = token {
+            req = req.set_id_token_hint(token);
+        }
         req = req.set_client_id(self.config.client_id().clone());
         req = req.set_post_logout_redirect_uri(PostLogoutRedirectUrl::from_url(redirect_url));
         Ok(req.http_get_url())

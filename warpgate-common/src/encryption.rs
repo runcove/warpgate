@@ -186,6 +186,31 @@ impl Keyring {
         })
     }
 
+    /// Whether a new secret may be stored next to the stored values `own` (the
+    /// gateway's own keys) and `others`. Plaintext among them never matters. If
+    /// any is encrypted, there must be a current key, every encrypted one of
+    /// `own` must open, and at least one of them all must open; a key that
+    /// opens nothing is a wrong key, while a value among `others` that does not
+    /// open beside one that does is only stale. A value that a retired key
+    /// opens counts as opened.
+    pub fn may_store_beside(&self, own: &[String], others: &[String]) -> bool {
+        let opens = |value: &String| self.decrypt(value).is_ok();
+        let mut own = own.iter().filter(|value| is_envelope(value)).peekable();
+        let mut others = others.iter().filter(|value| is_envelope(value)).peekable();
+
+        if own.peek().is_none() && others.peek().is_none() {
+            return true;
+        }
+        if self.primary.is_none() {
+            return false;
+        }
+        if own.peek().is_some() {
+            own.all(opens)
+        } else {
+            others.any(opens)
+        }
+    }
+
     pub fn reencrypt(&self, value: &str) -> Result<String, EncryptionError> {
         let Some(primary) = self.primary() else {
             // One-way: without an active key nothing is written, and an envelope is
@@ -331,6 +356,41 @@ mod tests {
 
     fn key(seed: u8) -> MasterKey {
         MasterKey::new([seed; KEY_LEN])
+    }
+
+    #[test]
+    fn a_new_secret_is_stored_only_under_a_key_that_matches_the_stored_ones() {
+        let ring = |primary: Option<u8>, retired: &[u8]| Keyring {
+            primary: primary.map(key),
+            retired: retired.iter().copied().map(key).collect(),
+        };
+        let stored = |seed: u8| key(seed).encrypt("hunter2").unwrap();
+        let plain = || ["".to_owned(), "hunter2".to_owned()];
+
+        // The same for one value, whichever sort it is
+        for (own, others) in [(vec![stored(1)], vec![]), (vec![], vec![stored(1)])] {
+            assert!(ring(Some(1), &[]).may_store_beside(&own, &others));
+            assert!(ring(Some(2), &[1]).may_store_beside(&own, &others));
+            assert!(!ring(Some(2), &[]).may_store_beside(&own, &others));
+            assert!(!ring(None, &[]).may_store_beside(&own, &others));
+            // Readable, but the new secret would be stored in plain
+            assert!(!ring(None, &[1]).may_store_beside(&own, &others));
+        }
+
+        // A stale value among the others is no reason, an own key is
+        let right = ring(Some(1), &[]);
+        assert!(right.may_store_beside(&[stored(1)], &[stored(3)]));
+        assert!(right.may_store_beside(&plain(), &[stored(3), stored(1)]));
+        assert!(!right.may_store_beside(&[stored(3)], &[stored(1)]));
+        assert!(!right.may_store_beside(&[stored(1), stored(3)], &[stored(1)]));
+
+        // Plaintext does not count as opened
+        assert!(!right.may_store_beside(&plain(), &[stored(3), "hunter2".to_owned()]));
+
+        for ring in [ring(Some(2), &[]), ring(None, &[])] {
+            assert!(ring.may_store_beside(&plain(), &plain()));
+            assert!(ring.may_store_beside(&[], &[]));
+        }
     }
 
     #[test]

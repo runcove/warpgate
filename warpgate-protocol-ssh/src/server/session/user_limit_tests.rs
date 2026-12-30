@@ -830,6 +830,23 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("never happened: {what}"));
 }
 
+/// Waits until what the windows take is more than `enough`, for as long as it grows. On a
+/// busy machine that takes minutes: they only grow as fast as data gets through.
+async fn until_windows_hold(enough: usize, held: impl Fn() -> usize) {
+    let mut most = 0;
+    while most <= enough {
+        let before = most;
+        tokio::time::timeout(PATIENCE, async {
+            while held() <= before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the windows stopped growing at {before} bytes"));
+        most = held().max(before);
+    }
+}
+
 /// Takes all that is free of the share's budget.
 fn take_all(share: &mut Share) {
     for step in [1024, 1] {
@@ -874,7 +891,7 @@ async fn one_users_connections_stay_within_the_limit() {
         clients.push(client);
     }
     world.stalled.send_replace(false);
-    wait_until("the windows grew", || memory.used().1 > 50 * MIB).await;
+    until_windows_hold(50 * MIB, || memory.used().1).await;
     world.stalled.send_replace(true);
 
     // As many more as there is room for, from the first refusal on.
@@ -1018,7 +1035,7 @@ async fn everything_comes_back_however_it_ends() {
         for _ in 0..4 {
             channels.push(client.flow().await.unwrap());
         }
-        wait_until("the windows grew", || memory.used().1 > 4 * MIB).await;
+        until_windows_hold(4 * MIB, || memory.used().1).await;
         world.stalled.send_replace(true);
         world.settle().await;
 

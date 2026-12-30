@@ -15,7 +15,8 @@ pub async fn command(params: &GlobalParams) -> Result<()> {
     println!("Warpgate SSH client keys:");
     println!("(add these to your target's authorized_keys file)");
     println!();
-    for key in keys {
+    // A key without a public half is still to be generated
+    for key in keys.into_iter().filter(|key| !key.public_key.is_empty()) {
         let default = if key.is_default { " (default)" } else { "" };
         let backend = key
             .secret_key

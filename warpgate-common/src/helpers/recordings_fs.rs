@@ -786,7 +786,16 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
+    /// While only one subscriber exists, `tracing` asks the thread that first
+    /// reaches a log line whether anybody listens, and keeps the answer. Another
+    /// test's thread would then switch the line off for the one that counts it.
+    static SECOND_SUBSCRIBER: std::sync::LazyLock<tracing::Dispatch> =
+        std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(CountWarnings(std::sync::Arc::default()))
+        });
+
     fn warnings_logged(f: impl FnOnce()) -> usize {
+        std::sync::LazyLock::force(&SECOND_SUBSCRIBER);
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tracing::subscriber::with_default(CountWarnings(count.clone()), f);
         count.load(Ordering::Relaxed)

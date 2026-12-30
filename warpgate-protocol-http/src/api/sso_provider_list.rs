@@ -845,9 +845,11 @@ impl Api {
             construct_external_url(Some(req), &*ctx.services().config.lock().await, None).await?;
         debug!("Return URL: {}", &return_url);
 
-        let provider = login.provider.clone();
+        let provider = login.provider;
         Ok(
-            match provider_sign_out(ctx.services(), login, return_url).await? {
+            match provider_sign_out(ctx.services(), &provider, Some(&login.token), return_url)
+                .await?
+            {
                 ProviderSignOut::Address(url) => {
                     StartSloResponse::Ok(Json(StartSloResponseParams { url }))
                 }

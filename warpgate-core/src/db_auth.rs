@@ -18,9 +18,10 @@ use warpgate_common::{Protocol, Secret, UserSessionId, WarpgateError};
 use crate::approvals::{GateOutcome, GatedConnection};
 use crate::auth::{submit_credential, unless_refused};
 use crate::auth_state_store::TIMEOUT;
+use crate::target_refusals::RequestOrigin;
 use crate::{
     ApprovedTarget, AuthorizedIdentity, Services, TargetAuthorization, authorize_and_spend_ticket,
-    authorize_for_target_by_name, wait_for_auth_completion,
+    wait_for_auth_completion,
 };
 
 /// Credential kinds the database protocols can collect. In-browser approval
@@ -225,12 +226,16 @@ async fn authorize_user<T: DbAuthTransport>(
                     return Ok(None);
                 };
 
-                let Some(authorization) = authorize_for_target_by_name(
-                    services.config_provider.as_ref(),
-                    &identity,
-                    target_name,
-                )
-                .await?
+                let Some(authorization) = services
+                    .authorize_target_by_name(
+                        &identity,
+                        target_name,
+                        RequestOrigin {
+                            session_id: Some(session_id),
+                            client_ip: Some(remote_ip.to_string()),
+                        },
+                    )
+                    .await?
                 else {
                     warn!("Target {target_name} not authorized for user {username}");
                     services

@@ -200,7 +200,7 @@ pub(crate) fn request_hostname(host: &str) -> Option<&str> {
 /// (the host is what identifies the control plane; a proxy may change the
 /// port). A value that is not a plain `host[:port]` ([`request_hostname`])
 /// never matches.
-fn host_names(host: &str, name: &str) -> bool {
+pub(crate) fn host_names(host: &str, name: &str) -> bool {
     let Some(hostname) = request_hostname(host) else {
         return false;
     };

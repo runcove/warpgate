@@ -4,6 +4,7 @@ use tracing::info;
 use uuid::Uuid;
 use warpgate_common::helpers::rng::get_crypto_rng;
 use warpgate_common::{StoredSecret, private_key_openssh, public_key_line};
+use warpgate_db_entities::may_store_new_secrets;
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -32,8 +33,15 @@ impl MigrationTrait for Migration {
             return Ok(());
         }
 
-        info!("Generating SSH client key ({LABEL})");
+        // Under a key that does not match the stored secrets, only the row is
+        // made; `ensure_client_keys` fills it at the first start with the right
+        // one. Unlike a missing row, it says that no admin deleted the key.
+        let may_store = may_store_new_secrets(db).await?;
         let generated = || {
+            if !may_store {
+                return Ok((StoredSecret::default(), String::new()));
+            }
+            info!("Generating SSH client key ({LABEL})");
             let key = PrivateKey::random(&mut get_crypto_rng(), Algorithm::MlDsa44Ed25519)
                 .map_err(russh::keys::Error::from)?;
             let secret_key = StoredSecret::encrypted(private_key_openssh(&key)?)?;
@@ -111,6 +119,30 @@ mod tests {
         };
         let decoded = decode_secret_key(secret_key.reveal().unwrap().expose_secret(), None);
         assert_eq!(decoded.unwrap().algorithm(), Algorithm::MlDsa44Ed25519);
+    }
+
+    /// The test process has no encryption key, so no stored envelope opens
+    #[tokio::test]
+    async fn beside_an_unreadable_key_only_an_empty_row_is_made() {
+        let db = migrated_with(
+            "INSERT INTO ssh_client_keys (id, label, secret_key, public_key, is_default)
+             VALUES (randomblob(16), 'client-ed25519',
+                     'wgenc:v1:abcdef12:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'existing', 1)",
+        )
+        .await;
+
+        let key = SshClientKey::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|key| key.label == LABEL)
+            .unwrap();
+        assert_eq!(key.public_key, "");
+        let MaybeSecretRef::Inline(secret_key) = &key.secret_key else {
+            panic!("expected an inline key");
+        };
+        assert_eq!(secret_key.stored_value(), "");
     }
 
     #[tokio::test]

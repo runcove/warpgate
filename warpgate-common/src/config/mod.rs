@@ -24,6 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub use specific_target::*;
 pub use target::*;
+use url::Url;
 use uuid::Uuid;
 pub use warnings::{clear_config_warnings, emit_config_warning, emit_runtime_warning, warnings};
 use warpgate_sso::SsoProviderConfig;
@@ -822,14 +823,18 @@ pub struct HttpConfig {
     #[schemars(with = "String")]
     pub session_max_age: Duration,
 
+    /// How long a browser keeps the session cookie after sign-in. Using the
+    /// session does not renew the cookie, so in a browser the session ends
+    /// after this time or `session_lifetime`, whichever is shorter. The server
+    /// enforces `session_lifetime`, whatever a client does with its cookie: to
+    /// shorten sessions, set both.
     #[serde(default = "_default_cookie_max_age", with = "humantime_serde")]
     #[schemars(with = "String")]
     pub cookie_max_age: Duration,
 
     /// How long a browser session lasts after its sign-in, however it is used
-    /// meanwhile. Using the session does not extend it (unlike
-    /// `cookie_max_age`, which each use renews); only a new sign-in starts the
-    /// time again. Re-authenticating as the same user within the session (a
+    /// meanwhile. Using the session does not extend it; only a new sign-in
+    /// starts the time again. Re-authenticating as the same user within the session (a
     /// step-up for a sensitive action) and a change of the session's id do
     /// not. Applies to the sessions on target hosts opened from it and to
     /// ticket sessions alike, from when the ticket was used.
@@ -916,6 +921,20 @@ pub struct HttpConfig {
     #[serde(default)]
     pub unauthenticated_message: Option<String>,
 
+    /// Where a browser goes that opens a page on a host under the global
+    /// `external_host` that no target is bound to, in place of Warpgate's
+    /// login page: an absolute `http` or `https` URL without a user name,
+    /// password, query or fragment, else Warpgate refuses to start. The host
+    /// asked for is added as the one query parameter `host`; the path and the
+    /// query asked for are not passed on. Not set by default. Warpgate's own
+    /// hosts, the host of this URL, a host bound to a target and a name under
+    /// `app_domain` are never redirected, nor is anything but a page load
+    /// (API calls, websockets, other methods). A target served through
+    /// `serve_unbound_http_targets` can then be opened on Warpgate's own host
+    /// only.
+    #[serde(default)]
+    pub unknown_host_url: Option<String>,
+
     /// API endpoints allowed when using token auth. Each item is a "<METHOD> <path>".
     /// `<METHOD>` may be `*`. In `<path>`, `*` matches one segment and `**` any number.
     #[serde(default)]
@@ -943,6 +962,7 @@ impl Default for HttpConfig {
             plain_http_on_loopback: false,
             serve_unbound_http_targets: false,
             unauthenticated_message: None,
+            unknown_host_url: None,
             user_api_token_allowed_endpoints: None,
         }
     }
@@ -989,6 +1009,33 @@ impl HttpConfig {
         anyhow::bail!(
             "`http.app_domain` is `{domain}`, which is not a domain name; use a bare one like `apps.example.com`, or leave it out"
         );
+    }
+
+    /// `unknown_host_url` as a URL, `None` when it is not set. Refuses
+    /// anything but an absolute `http` or `https` URL with a host and without
+    /// a user name, password, query or fragment. Stricter than the URL parser,
+    /// which repairs what it can (`https:host`, a backslash, a line break).
+    /// The error leaves the value out: it may hold a password.
+    pub fn unknown_host_url(&self) -> anyhow::Result<Option<Url>> {
+        let Some(value) = self.unknown_host_url.as_deref() else {
+            return Ok(None);
+        };
+        let url = value.split_once("://").and_then(|(scheme, rest)| {
+            let authority = rest.split('/').next().unwrap_or_default();
+            let plain = (scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https"))
+                && !authority.is_empty()
+                && !authority.contains('@')
+                && !value.contains(|c: char| {
+                    c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\')
+                });
+            plain.then(|| Url::parse(value).ok()).flatten()
+        });
+        url.map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "`http.unknown_host_url` must be an absolute http or https URL with a host and without a user name, password, query or fragment, like `https://www.example.com/unknown-address`; or leave it out"
+            )
+        })
     }
 
     /// The start-up warning for `serve_unbound_http_targets`, when it is on.
@@ -2551,6 +2598,65 @@ ssh:
         ] {
             let error = check(bad).expect_err(bad).to_string();
             assert!(error.contains("http.app_domain"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unit_unknown_host_url_is_unset_or_a_plain_web_address() {
+        assert!(
+            http_config(r#"{"proxy_protocol": false}"#)
+                .unknown_host_url()
+                .unwrap()
+                .is_none()
+        );
+        let check = |value: &str| {
+            HttpConfig {
+                unknown_host_url: Some(value.to_owned()),
+                ..Default::default()
+            }
+            .unknown_host_url()
+        };
+        for (good, url) in [
+            ("https://www.example.com", "https://www.example.com/"),
+            (
+                "http://www.example.com:8080/a/b",
+                "http://www.example.com:8080/a/b",
+            ),
+            ("HTTPS://WWW.example.com:443/A", "https://www.example.com/A"),
+            ("https://192.0.2.1/a@b", "https://192.0.2.1/a@b"),
+        ] {
+            assert_eq!(check(good).unwrap().unwrap().as_str(), url, "{good:?}");
+        }
+        for bad in [
+            "",
+            " ",
+            "www.example.com",
+            "/unknown",
+            "//www.example.com/unknown",
+            "https:www.example.com",
+            "https:/www.example.com",
+            "https://",
+            "https:///unknown",
+            "https://:443/",
+            "ftp://www.example.com/",
+            "javascript://www.example.com/",
+            "https://user@www.example.com/",
+            "https://:hunter2@www.example.com/",
+            "https://user:hunter2@www.example.com/",
+            "https://@www.example.com/",
+            "https://www.example.com/?",
+            "https://www.example.com/?a=1",
+            "https://www.example.com/#",
+            "https://www.example.com/#a",
+            "https://www.example.com\\a",
+            " https://www.example.com/",
+            "https://www.example.com/\n",
+            "https://www.example.com:99999/",
+            "https://www exa mple.com/",
+        ] {
+            let error = check(bad).expect_err(bad).to_string();
+            assert!(error.contains("http.unknown_host_url"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
         }
     }
 

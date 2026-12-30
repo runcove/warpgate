@@ -18,6 +18,7 @@ use uuid::Uuid;
 use warpgate_common::{PostQuantumService, ProviderId, SecretResolver, UserId, WarpgateError};
 use warpgate_db_entities::Parameters::{self, GitopsSource};
 use warpgate_db_entities::ProviderSync::{self, SyncPlan, SyncStatus, SyncTrigger};
+use warpgate_db_entities::may_store_new_secrets;
 use warpgate_gitops::format_text;
 use warpgate_gitops::plan::{Plan, Prune, format_errors, plan};
 use warpgate_gitops::source::{Checkout, checkout, checkout_text, content_hash};
@@ -63,6 +64,8 @@ pub enum SyncError {
     NotConfigured,
     #[error("a GitOps source is configured; remove it to apply files directly")]
     SourceConfigured,
+    #[error("skipped: the encryption key does not match the stored secrets")]
+    KeyMismatch,
     #[error(transparent)]
     Other(#[from] WarpgateError),
 }
@@ -236,7 +239,8 @@ impl Outcome {
 }
 
 /// Syncs once. The caller holds [`RUNNING`]. `files`, when given, is the full
-/// desired state. The caller records the returned outcome and closes the
+/// desired state. A sync that no admin asked for is refused while the
+/// encryption key does not match. The caller records the returned outcome and closes the
 /// returned sessions of deleted targets.
 async fn sync_locked(
     db: &DatabaseConnection,
@@ -247,6 +251,10 @@ async fn sync_locked(
     // The history shows when a sync began, and the fetch can take minutes
     let started_at = OffsetDateTime::now_utc();
     let (input, prune) = current_config(db, request, files, true).await?;
+    // A sync stores the secrets in the files under the configured key
+    if request.admin().is_none() && !may_store_new_secrets(db).await? {
+        return Err(SyncError::KeyMismatch);
+    }
     let mut attempt = Attempt {
         id: Uuid::new_v4(),
         admin: request.admin(),
@@ -307,10 +315,10 @@ fn audit_changes(sync_id: Uuid, admin: Option<UserId>, applied: &Applied) {
         admin,
     };
     for entry in &applied.entries {
-        entry.log(by);
+        entry.log(by.clone());
     }
     for change in &applied.role_assignments {
-        change.audit(by);
+        change.audit(by.clone());
     }
 }
 
@@ -743,6 +751,46 @@ mod tests {
         let again = run(&db).await;
         assert_eq!(again.id, failed.id, "the same failure extends its row");
         assert_eq!(rows(&db).await, 3);
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_syncs_while_the_encryption_key_does_not_match() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("roles.yaml"), ROLES).unwrap();
+        let db = db().await;
+        configure(&db, dir.path(), false).await;
+        // An encrypted secret, and no key to read it with
+        let mut parameters = Parameters::Entity::get(&db)
+            .await
+            .unwrap()
+            .into_active_model();
+        parameters.gitops_webhook_secret = Set(Some(
+            "wgenc:v1:abcdef12:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .to_owned()
+                .into(),
+        ));
+        parameters.update(&db).await.unwrap();
+
+        for request in [
+            SyncRequest::Startup,
+            SyncRequest::Interval,
+            SyncRequest::Webhook,
+        ] {
+            let refused = sync(&db, request, None).await;
+            assert!(
+                matches!(refused, Err(SyncError::KeyMismatch)),
+                "{request:?}: {refused:?}"
+            );
+        }
+        assert_eq!(rows(&db).await, 0);
+        assert_eq!(Role::Entity::find().count(&db).await.unwrap(), 0);
+
+        let admin = SyncRequest::Admin {
+            user_id: UserId(Uuid::new_v4()),
+            force_prune: false,
+        };
+        let row = sync(&db, admin, None).await.unwrap();
+        assert_eq!(row.status, SyncStatus::Applied);
     }
 
     #[tokio::test]

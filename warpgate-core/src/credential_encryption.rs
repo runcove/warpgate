@@ -12,6 +12,7 @@ use warpgate_common::{
 use warpgate_db_entities::Parameters::RecordingsStorageConfig;
 use warpgate_db_entities::{
     Parameters, SecretBackend, SshClientKey, StatementKey, Target, begin_write,
+    may_store_new_secrets,
 };
 
 use crate::cluster::alive_nodes;
@@ -38,10 +39,23 @@ pub async fn backfill_credential_encryption(
     db: &DatabaseConnection,
 ) -> Result<BackfillOutcome, WarpgateError> {
     let ring = env_keyring();
-    let position = advance_key_state(db, ring).await?;
+    let may_store = may_store_new_secrets(db).await?;
+    let position = advance_key_state(db, ring, may_store).await?;
 
     let undecryptable = probe_undecryptable(db).await?;
+    if !may_store {
+        error!("{}", mismatch_message(&undecryptable, ring));
+    } else if !undecryptable.is_empty() {
+        error!(
+            "Could not decrypt stored credentials for: {}",
+            undecryptable.join(", ")
+        );
+    }
     report_undecryptable(&undecryptable, ring);
+
+    if !may_store {
+        return Ok(BackfillOutcome::Settled);
+    }
 
     if matches!(position, Position::Behind) {
         // Can't do anything with these keys
@@ -102,6 +116,7 @@ pub async fn backfill_credential_encryption(
 async fn advance_key_state(
     db: &DatabaseConnection,
     ring: &Keyring,
+    may_store: bool,
 ) -> Result<Position, WarpgateError> {
     loop {
         let params = Parameters::Entity::get(db).await?;
@@ -129,6 +144,11 @@ async fn advance_key_state(
             }
             // cluster has no key yet or its current key is being retired
             _ => {}
+        }
+
+        // A key that does not match the stored secrets never becomes the cluster's
+        if !may_store {
+            return Ok(Position::Behind);
         }
 
         if cas_key_state(db, current.as_deref(), own).await? {
@@ -232,13 +252,29 @@ async fn probe_undecryptable(db: &DatabaseConnection) -> Result<Vec<String>, War
     Ok(undecryptable)
 }
 
+/// Says once, at startup, why no secret is created and how to get out of it
+fn mismatch_message(undecryptable: &[String], ring: &Keyring) -> String {
+    let problem = if ring.primary().is_some() {
+        "`WARPGATE_ENCRYPTION_KEY` does not match the stored secrets: it cannot read one of Warpgate's own keys, or none of the encrypted secrets"
+    } else {
+        "`WARPGATE_ENCRYPTION_KEY` is not set, but there are encrypted stored secrets"
+    };
+    let list = if undecryptable.is_empty() {
+        String::new()
+    } else {
+        format!(" Unreadable: {}.", undecryptable.join(", "))
+    };
+    format!(
+        "{problem}. No new secret is created or encrypted, and SSH stays down while an SSH host key cannot be read.{list} To fix this, restart Warpgate with the key the secrets were stored with. If they were stored with several keys, set the current one and list the others in `WARPGATE_ENCRYPTION_KEY_OLD`. If the encryption key of an SSH client key is lost for good, delete or replace that client key."
+    )
+}
+
 fn report_undecryptable(undecryptable: &[String], ring: &Keyring) {
     if undecryptable.is_empty() {
         return;
     }
     let list = undecryptable.join(", ");
     let count = undecryptable.len();
-    error!("Could not decrypt stored credentials for: {list}");
     emit_runtime_warning(match ring.primary() {
         Some(key) => format!(
             "{count} stored credential(s) were encrypted with a key other than the current `WARPGATE_ENCRYPTION_KEY` ({}) and cannot be used: {list}",

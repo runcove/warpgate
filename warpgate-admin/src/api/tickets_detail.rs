@@ -55,6 +55,7 @@ impl Api {
                 username: user.username,
                 target: target.name,
                 actor_user_id: admin.auth.user_id(),
+                actor_username: admin.auth.username().cloned(),
             }
             .emit();
         }

@@ -29,13 +29,14 @@ use url::{Origin, Url};
 use warpgate_common_http::auth::{AuthenticatedRequestContext, UnauthenticatedRequestContext};
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
 use warpgate_core::{ConfigProvider, Services};
+use warpgate_sso::WarpgateIdToken;
 
 use super::common::{
     ProviderSignOut, configured_sign_out_url, end_login_everywhere, local_logout_disabled,
     provider_sign_out,
 };
 use crate::app_names::is_session_for;
-use crate::common::{SessionExt, SsoLoginState, is_ticket_session};
+use crate::common::{SessionExt, SsoLoginState, is_ticket_session, storage_session_id};
 use crate::middleware::{
     bound_host_origin, sign_out_return_of, stated_own_origin, target_bound_to_request_host,
 };
@@ -152,12 +153,25 @@ impl Api {
             Some((target, _)) => is_session_for(session, target),
             None => matches!(session.get_auth(), Some(SessionAuthorization::User { .. })),
         };
+        let scope = form.scope.unwrap_or_default();
+        let cookie = storage_session_id(req.cookie());
         if !signed_in {
             let path = return_path(services, bound.map(|(_, path)| path), &form).await;
-            return Ok(SignOutResponse::see_other(marked(
-                return_page(&own, &path)?,
-                NOTHING_ENDED,
-            )));
+            let page = return_page(&own, &path)?;
+            // A second press within seconds: the browser dropped the answer
+            // that led to the provider, so it gets one more.
+            let provider = match &cookie {
+                Some(cookie) if scope == SignOutScope::All => {
+                    session_middleware.lock().await.sign_outs.provider(cookie)
+                }
+                _ => None,
+            };
+            return Ok(SignOutResponse::see_other(match provider {
+                Some(provider) => provider_address(services, &provider, None, page.clone())
+                    .await
+                    .unwrap_or_else(|| marked(page, PROVIDER_KEPT)),
+                None => marked(page, NOTHING_ENDED),
+            }));
         }
 
         // Read before the login ends: its stored sessions go with it.
@@ -173,7 +187,6 @@ impl Api {
             (None, None) => None,
         };
         let came_through_sso = provider.is_some() || session.get_last_sso_at().is_some();
-        let scope = form.scope.unwrap_or_default();
         if scope == SignOutScope::Gateway
             && let Some(provider) = &provider
             && local_logout_disabled(provider, &*services.config.lock().await)
@@ -187,9 +200,19 @@ impl Api {
             };
         }
 
+        // Before the login ends: a second press may come at any moment.
+        let second_press = cookie.zip(provider.as_ref().filter(|_| scope == SignOutScope::All));
+        if let Some((cookie, provider)) = &second_press {
+            let mut store = session_middleware.lock().await;
+            store.sign_outs.hold(cookie, &provider.name);
+        }
+
         // An error leaves the browser its session, so it can try again. It is
         // logged there.
         if let Err(error) = end_login_everywhere(session, session_middleware.0, services).await {
+            if let Some((cookie, _)) = &second_press {
+                session_middleware.lock().await.sign_outs.forget(cookie);
+            }
             return match &bound {
                 Some((_, path)) => Ok(SignOutResponse::see_other(marked(
                     return_page(&own, path)?,
@@ -202,14 +225,19 @@ impl Api {
 
         let path = return_path(services, bound.map(|(_, path)| path), &form).await;
         let page = return_page(&own, &path)?;
-        if scope == SignOutScope::All {
-            let address = match (login, provider) {
-                (Some(login), _) => provider_address(services, login, page.clone()).await,
-                (None, Some(provider)) => configured_sign_out_url(services, &provider.name).await,
-                (None, None) => None,
+        if let Some((cookie, provider)) = second_press {
+            let address = match &login {
+                Some(login) => {
+                    let token = Some(&login.token);
+                    provider_address(services, &provider.name, token, page.clone()).await
+                }
+                // Without the control plane's stored session there is no ID
+                // token, and only an address in the settings works.
+                None => configured_sign_out_url(services, &provider.name).await,
             };
-            if let Some(address) = address {
-                return Ok(SignOutResponse::see_other(address));
+            match address {
+                Some(address) => return Ok(SignOutResponse::see_other(address)),
+                None => session_middleware.lock().await.sign_outs.forget(&cookie),
             }
         }
         Ok(SignOutResponse::see_other(if came_through_sso {
@@ -282,13 +310,13 @@ fn marked(mut page: Url, (name, value): (&str, &str)) -> String {
 /// name it now.
 async fn provider_address(
     services: &Services,
-    login: SsoLoginState,
+    provider: &str,
+    token: Option<&WarpgateIdToken>,
     return_page: Url,
 ) -> Option<String> {
-    let provider = login.provider.clone();
     let found = tokio::time::timeout(
         PROVIDER_TIMEOUT,
-        provider_sign_out(services, login, return_page),
+        provider_sign_out(services, provider, token, return_page),
     )
     .await;
     match found {

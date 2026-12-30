@@ -119,8 +119,12 @@ impl AdminContext {
         self.access().require(permission)
     }
 
-    pub(crate) const fn changed_by(&self) -> ChangedBy {
-        ChangedBy::Admin(self.access().ctx.auth.user_id())
+    pub(crate) fn changed_by(&self) -> ChangedBy {
+        let auth = &self.access().ctx.auth;
+        ChangedBy::Admin(
+            auth.user_id(),
+            auth.username().map(|name| name.as_str().into()),
+        )
     }
 
     /// A context holding `permissions`, for handler tests.

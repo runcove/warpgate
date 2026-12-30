@@ -346,6 +346,33 @@ after `promote`: an early `retire` deletes the key while a node may still sign
 with it, and those statements fail closed at a verifier that has dropped the
 key.
 
+### When the encryption key does not match
+
+A start creates, imports and re-encrypts nothing if one of these holds:
+
+- a stored secret is encrypted and `WARPGATE_ENCRYPTION_KEY` is not set;
+- one of the gateway's own keys (an SSH host or client key, a statement key)
+  cannot be read with `WARPGATE_ENCRYPTION_KEY` or
+  `WARPGATE_ENCRYPTION_KEY_OLD`;
+- there are encrypted secrets and none of them can be read with those keys.
+
+Then there is no new SSH host or client key, no statement key, no encryption of
+plain values and no GitOps sync, except one an administrator starts. The web
+listener and sign-in still start. SSH stays down while a stored host key cannot
+be read. One error in the log names the unreadable secrets. To get out of it,
+restart with the key the secrets were stored with; what is missing is then
+created. If they were stored with several keys, set the current one and list the
+others, separated by commas, in `WARPGATE_ENCRYPTION_KEY_OLD`.
+
+If the encryption key of an SSH client key is lost for good, an administrator
+deletes or replaces that client key. Those an administrator has added count as
+the gateway's own keys too.
+
+Any other secret that cannot be read, such as one target's password, stops
+nothing but its own use as long as another secret can be read: it is named in
+the log and in the admin warnings. A database with no encrypted value is not
+affected.
+
 ### Shared test vector
 
 Seed: the 32 bytes 0, 1, ..., 31. Session id
@@ -603,6 +630,56 @@ the session's recording:
   crates.
 - **A command that is not recorded is nowhere in full:** with recording off, or
   for `scp` with `record_scp` off.
+
+## Audit entries: refused targets, and who made a change
+
+Entries with `target` set to `audit`, as `POST /@warpgate/admin/api/logs`
+returns them. The fields below are in an entry's `values`, except
+`related_users`, which is a field of the entry itself.
+
+**`TargetAccessRefused1`** is written when a signed-in user asks for an
+existing target that none of their roles gives them:
+
+| Field | Value |
+|---|---|
+| `session_id` | the user session; absent for an HTTP request made with an API token, and for a Kubernetes request, whose session ends with the refusal (unless it joins one opened on another node) |
+| `client_ip` | the client's address; absent when it is not known |
+| `user_id`, `username` | who asked |
+| `target_id`, `target_name` | the target |
+| `protocol` | `HTTP`, `SSH`, `MySQL`, `PostgreSQL`, `Kubernetes`, `VNC` or `RDP` |
+| `reason` | always `not authorized` |
+| `attempts` | how many refusals the entry stands for |
+
+- One page load is many requests, so each node counts them by user, target and
+  protocol. The first refusal is written at once with `attempts` 1. Further ones
+  within 10 minutes of it are only counted. If there were any, one more entry is
+  written when the 10 minutes are over, with the number counted since the first
+  as `attempts`, and the session and client address of the latest. The sum of
+  `attempts` is the number of refusals; parallel requests of one `kubectl`
+  command that wait for the same check count as one. The counts are in memory,
+  so a restart may lose one that is not yet written. A node counts at most
+  10,000 at a time; past that each refusal is written at once with `attempts` 1.
+- A name or id that matches no target writes no entry, and neither does a
+  visitor who is not signed in. What the client is told is the same as before
+  this entry existed.
+- A ticket is for one target, so a ticket session writes none. Nor does asking
+  for a ticket to a target the user may not use, or a target asked for over
+  HTTP on a host that does not serve it, such as an SSH target.
+
+**`actor_user_id`** is the id of the user who made a change, in every entry
+about a change to users, credentials, roles, admin roles, tickets, a user's
+LDAP link, a target's roles or any other resource, and in those about
+releasing a resource from its provider, exporting resources and provider
+syncs. An entry from a sync has it only if an admin requested that sync.
+`related_users` still holds the same id beside the others.
+
+**`actor_username`** is that user's name, beside `actor_user_id` in the entries
+about users, credentials, roles, admin roles, tickets, LDAP links, a target's
+roles and other resources. It is absent from a sync's entries and from those
+about releasing a resource, exporting resources and provider syncs.
+
+A change made with the admin token has neither field, as the token is no
+account. `related_users` holds the all-zero id for it.
 
 ## Sessions whose recording fails: `--recordings-refuse-unrecorded-sessions`
 
@@ -1085,6 +1162,41 @@ come back to the cove web UI. Bind that host to the target or set
 "Under" means `external_host` itself or a subdomain of it, on whole DNS
 labels (`session_cookie_base_host`); nothing is derived from a parent domain.
 
+### A page of your own for unknown hosts
+
+`http.unknown_host_url` names a page a browser goes to instead when it opens
+an unbound host as above: one that is under `external_host`, is not one of
+Warpgate's own hosts, and has no target bound to it. It is not set by
+default, and then every answer is as described above. With
+`http.unknown_host_url: https://www.example.com/unknown-address`:
+
+- **A page navigation (GET)**, whatever its path, gets a 303 with
+  `Cache-Control: no-store` to
+  `https://www.example.com/unknown-address?host=<the host asked for>`. The
+  host is percent-encoded, with its port if the request named one. Nothing
+  else of the request is passed on: not the path, the query or a user name.
+- **The routes under `/@warpgate` and `/_warpgate`** are redirected in the
+  same way, `/api/health` included, but only for a page navigation: a probe
+  that does not accept HTML gets its answer as before.
+- **A session cookie or a ticket changes nothing.** The redirect comes before
+  either is read: no session is started and no use of a ticket is spent.
+- **Everything else is answered as before:** other methods, a fetch or XHR, a
+  websocket, a Host that is not a DNS name with an optional port, a host
+  outside `external_host`, and a cluster peer's forwarded request.
+- **Never redirected:** `external_host`, `http.external_host` and the host of
+  `http.unknown_host_url` itself (in any letter case, at any port), a host
+  bound to a target, whether or not the visitor may use it, and an app's name
+  under `http.app_domain`.
+- **With `http.serve_unbound_http_targets: true`,** a target with no hostname
+  can no longer be opened by a page navigation on such a host, only on
+  Warpgate's own host.
+
+The value must be an absolute `http` or `https` URL with a host and without a
+user name, password, query or fragment. Any other value stops Warpgate from
+starting and fails `warpgate check`; a changed config file with one is
+refused, and the running config stays. Without `external_host` the setting has
+no effect. A release that does not know it ignores it and logs a warning.
+
 ## App names that do not show whether an app exists
 
 `http.app_domain` names the domain web apps get their hostnames under, one
@@ -1308,7 +1420,7 @@ the sign-in at the SSO provider too. It takes an ordinary form post:
 | Field | Values | |
 |---|---|---|
 | `scope` | `all` (default), `gateway` | `gateway` leaves the sign-in at the provider alone |
-| `target` | a target's name | on the control plane only: return to that target's return page |
+| `target` | a target's name | on the control plane only: return to that target's return path, on the gateway's own host |
 
 It answers `303` with a `Location`, never with the address in a body:
 
@@ -1320,6 +1432,12 @@ It answers `303` with a `Location`, never with the address in a body:
 - to the return page with `?ended=none` when this call ended nothing: the
   browser was not signed in on this host. A sign-in may still be open on the
   gateway's own host, such as a newer one that this host has not taken over.
+
+A second press within 30 seconds, as in a double click, leads to the provider's
+sign-out once more, because browsers follow only the last answer. Then the
+gateway no longer has the ID token, so a provider that names its own address asks
+the user to confirm. For those seconds the browser keeps its session cookie, which
+opens nothing any more, and this node keeps a hash of it and the provider's name.
 
 It answers `403` and ends nothing when the `Origin` header is missing, `null` or
 any origin but the address's own, when the request is authorized by a ticket or
@@ -1869,8 +1987,11 @@ What happens when that cannot be checked:
 ## A browser session ends a fixed time after sign-in
 
 `http.session_lifetime` (default `1day`) is how long a browser session lasts
-after its sign-in, however it is used. Using it does not extend it, unlike
-`http.cookie_max_age`, which each use renews.
+after its sign-in, however it is used. Using it does not extend it. The browser
+also drops the session cookie `http.cookie_max_age` (default `1day`) after the
+sign-in, and using the session does not renew the cookie, so the shorter of the
+two counts. The server enforces `http.session_lifetime`, whatever a client does
+with its cookie: to shorten sessions, set both.
 
 - Only a new sign-in starts the time again. Signing in again as the same user
   on the same session (a step-up for a sensitive action) and the change of
@@ -1972,8 +2093,8 @@ database keeps every browser session. Dropped are:
   again to every role that has `config_edit`;
 - Kubernetes session records, and the node of each recording;
 - the limits before sign-in;
-- when each browser session signed in: the older release ends a session only
-  when nobody uses it (`http.cookie_max_age`);
+- when each browser session signed in: the older release has no
+  `http.session_lifetime`, only the end of the cookie (`http.cookie_max_age`);
 - the post-quantum settings and the post-quantum SSH host key.
 
 Some changes stay, because their revert does not undo them:

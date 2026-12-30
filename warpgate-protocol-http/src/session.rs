@@ -16,6 +16,7 @@ use warpgate_db_entities::HttpSession;
 
 use crate::common::{PROTOCOL_NAME, SessionExt};
 use crate::middleware::ticket::{TicketSessionKey, ticket_session_key};
+use crate::second_press::RecentSignOuts;
 use crate::session_handle::{HttpSessionHandle, SessionHandleCommand};
 
 /// The node's view of one user session. Removing the entry fires its
@@ -52,6 +53,8 @@ pub struct SessionStore {
     /// How long a browser session lasts after its sign-in
     /// (`http.session_lifetime`): connections opened from it end then too.
     session_lifetime: Duration,
+    /// The sign-outs of the last seconds, for a second press of the button
+    pub sign_outs: RecentSignOuts,
 }
 
 /// A server handle vetted against the request's own authorization: minted only
@@ -113,6 +116,7 @@ impl SessionStore {
                 ticket_sessions: HashMap::new(),
                 this: me.clone(),
                 session_lifetime: warpgate_common::HttpConfig::default().session_lifetime,
+                sign_outs: RecentSignOuts::default(),
             })
         })
     }
