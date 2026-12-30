@@ -2156,6 +2156,9 @@ target, or the jump host on the way:
 | a stored credential, as in the table above | The connection is refused before anything is sent to that host to sign in, for everybody, SSH and web terminal alike. The text says that the host key has to be added first |
 | default SSH keys, or a password stored in plain text | The setting for unknown host keys decides, as before. An accepted key is stored if the account could add it itself. If not, the question says so, the connection goes on, and the question comes again the next time |
 
+- The refusal goes by who created the target or jump host that has the stored
+  credential. An administrator's target behind a limited account's jump host is not
+  covered: its own host key follows the setting for unknown host keys.
 - Who connects makes no difference, administrators and tickets included. An
   administrator who wants a key stored adds it with `POST /ssh/known-hosts`.
 - A key is not stored either when the target was deleted or moved to another
@@ -2224,8 +2227,11 @@ other credentials.
   `description`, and `credential_policy`, `rate_limit_bytes_per_second`,
   `ldap_server_id` and `allowed_ip_ranges` are null. So `ldap_server_id: null` does
   not say that such a user has no link to a directory.
-- A role that exists but is out of sight looks like one that does not. Making
-  one with that name is refused by the prefix rule either way.
+- In the lists and in the requests above that answer 404, a role out of sight looks
+  like one that does not exist. Requests that name a role by `id` can still tell the
+  two apart: giving, changing or taking back a role out of the prefix answers 403,
+  and `GET /role/{id}/targets` answers with a list, which is empty when the role
+  opens none of the account's targets.
 - `GET /users` without `search` can no longer be used to look for names that other
   accounts' users have. A `search` for a whole name returns every spelling of it that
   differs only in letter case, accented letters included.
