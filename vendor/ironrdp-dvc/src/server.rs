@@ -179,10 +179,10 @@ impl DrdynvcServer {
         }
     }
 
-    /// Bounds the messages of every dynamic channel. A message whose declared length is over
-    /// the limit fails [`SvcProcessor::process`] before any fragment is kept. An unfragmented
-    /// message is bounded by the DRDYNVC static channel's own limit, and reassembly never
-    /// keeps more than the declared length.
+    /// Bounds the messages of every dynamic channel. A message over the limit fails
+    /// [`SvcProcessor::process`] and nothing of it is kept: one that declares a greater length,
+    /// before its first block is decompressed, and one sent as a single block, by its size
+    /// after decompression.
     #[must_use]
     pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
         self.max_message_size = Some(max_message_size);
@@ -410,23 +410,18 @@ impl DrdynvcServer {
 
     fn process_data(&mut self, data: crate::pdu::DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
         let channel_id = data.channel_id();
-        let declared_length = match &data {
-            crate::pdu::DrdynvcDataPdu::DataFirst(first) => Some(first.length()),
-            crate::pdu::DrdynvcDataPdu::DataFirstCompressed(first) => Some(first.length()),
-            crate::pdu::DrdynvcDataPdu::Data(_) | crate::pdu::DrdynvcDataPdu::DataCompressed(_) => None,
-        };
-        if let (Some(max_message_size), Some(length)) = (self.max_message_size, declared_length) {
-            if usize::try_from(length).map_or(true, |length| length > max_message_size) {
-                return Err(pdu_other_err!("dynamic channel message exceeds the maximum message size"));
-            }
-        }
+        let max_message_size = self.max_message_size;
         let c = self.channel_by_id(channel_id).map_err(|e| decode_err!(e))?;
         if c.state != ChannelState::Opened {
             debug!(?channel_id, ?c.state, "Invalid channel state");
             return Err(pdu_other_err!("invalid channel state"));
         }
         let mut resp = Vec::new();
-        if let Some(complete) = c.complete_data.process_data(data).map_err(|e| decode_err!(e))? {
+        if let Some(complete) = c
+            .complete_data
+            .process_data(data, max_message_size)
+            .map_err(|e| decode_err!(e))?
+        {
             let msg = c.processor.process(channel_id, &complete)?;
             resp.extend(encode_dvc_messages(channel_id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
         }
@@ -630,7 +625,31 @@ mod tests {
         };
 
         assert!(server.process(&data_first(1024)).is_ok());
+        assert!(server.process(&data_first(1025)).is_err());
         assert!(server.process(&data_first(u32::MAX)).is_err());
+    }
+
+    #[test]
+    fn max_message_size_rejects_an_oversized_decompressed_block() {
+        let mut server = DrdynvcServer::new().with_max_message_size(4096);
+        let channel_id = server.dynamic_channels.insert_channel(TestDvc, ChannelState::Opened);
+        let compressed = |data: &[u8]| {
+            ironrdp_core::encode_vec(&DrdynvcClientPdu::Data(crate::pdu::DrdynvcDataPdu::DataCompressed(
+                crate::pdu::DataCompressedPdu::new(channel_id, data.to_vec()),
+            )))
+            .unwrap()
+        };
+
+        assert!(
+            server
+                .process(&compressed(&crate::complete_data::COMPRESSED_4096_ZEROS))
+                .is_ok()
+        );
+        assert!(
+            server
+                .process(&compressed(&crate::complete_data::COMPRESSED_8192_ZEROS))
+                .is_err()
+        );
     }
 
     #[test]

@@ -126,9 +126,12 @@ impl DynamicVirtualChannel {
         Ok(messages)
     }
 
-    fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Vec<DvcMessage>> {
+    fn process(&mut self, pdu: DrdynvcDataPdu, max_message_size: Option<usize>) -> PduResult<Vec<DvcMessage>> {
         let channel_id = pdu.channel_id();
-        let complete_data = self.complete_data.process_data(pdu).map_err(|e| decode_err!(e))?;
+        let complete_data = self
+            .complete_data
+            .process_data(pdu, max_message_size)
+            .map_err(|e| decode_err!(e))?;
         if let Some(complete_data) = complete_data {
             self.channel_processor.process(channel_id, &complete_data)
         } else {
@@ -157,6 +160,7 @@ pub struct DrdynvcClient {
     soft_sync_complete: bool,
     /// Recent client-closed channels and their tunnels, ordered from oldest to newest close.
     client_closed: VecDeque<(DynamicChannelId, Option<SoftSyncTunnelType>)>,
+    max_message_size: Option<usize>,
 }
 
 impl fmt::Debug for DrdynvcClient {
@@ -186,7 +190,18 @@ impl DrdynvcClient {
             switched_tunnels: BTreeSet::new(),
             soft_sync_complete: false,
             client_closed: VecDeque::new(),
+            max_message_size: None,
         }
+    }
+
+    /// Bounds the messages of every dynamic channel. A message over the limit fails
+    /// [`SvcProcessor::process`] and nothing of it is kept: one that declares a greater length,
+    /// before its first block is decompressed, and one sent as a single block, by its size
+    /// after decompression.
+    #[must_use]
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.max_message_size = Some(max_message_size);
+        self
     }
 
     /// Registers a pre-initialized dynamic virtual channel with the [`DrdynvcClient`],
@@ -568,11 +583,12 @@ impl DrdynvcClient {
 
     fn process_data(&mut self, data: DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
         let channel_id = data.channel_id();
+        let max_message_size = self.max_message_size;
         let messages = self
             .dynamic_channels
             .get_by_channel_id_mut(channel_id)
             .ok_or_else(|| pdu_other_err!("access to non existing DVC channel"))?
-            .process(data)?;
+            .process(data, max_message_size)?;
 
         encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|e| encode_err!(e))
     }
@@ -897,6 +913,66 @@ mod tests {
             .dynamic_channels
             .active_channels
             .insert(channel_id, DynamicVirtualChannel::from_boxed(Box::new(TestDvc)));
+    }
+
+    fn data_pdu(data: DrdynvcDataPdu) -> Vec<u8> {
+        ironrdp_core::encode_vec(&DrdynvcServerPdu::Data(data)).unwrap()
+    }
+
+    #[test]
+    fn max_message_size_rejects_an_oversized_declared_length() {
+        let mut client = DrdynvcClient::new().with_max_message_size(4096);
+        add_active_channel(&mut client, 1);
+        let first = |length| crate::pdu::DataFirstPdu::new(1, length, alloc::vec![0; 16]);
+        let compressed = |length| {
+            crate::pdu::DataFirstCompressedPdu::new(1, length, crate::complete_data::COMPRESSED_4096_ZEROS.to_vec())
+        };
+
+        assert!(
+            client
+                .process(&data_pdu(DrdynvcDataPdu::DataFirst(first(4097))))
+                .is_err()
+        );
+        assert!(
+            client
+                .process(&data_pdu(DrdynvcDataPdu::DataFirstCompressed(compressed(4097))))
+                .is_err()
+        );
+        assert!(
+            client
+                .process(&data_pdu(DrdynvcDataPdu::DataFirst(first(4096))))
+                .is_ok()
+        );
+        assert!(
+            client
+                .process(&data_pdu(DrdynvcDataPdu::DataFirstCompressed(compressed(4096))))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn max_message_size_rejects_an_oversized_single_block() {
+        let mut client = DrdynvcClient::new().with_max_message_size(4096);
+        add_active_channel(&mut client, 1);
+        let plain = |length| crate::pdu::DataPdu::new(1, alloc::vec![0; length]);
+        let compressed = |data: &[u8]| crate::pdu::DataCompressedPdu::new(1, data.to_vec());
+
+        assert!(client.process(&data_pdu(DrdynvcDataPdu::Data(plain(4096)))).is_ok());
+        assert!(client.process(&data_pdu(DrdynvcDataPdu::Data(plain(4097)))).is_err());
+        assert!(
+            client
+                .process(&data_pdu(DrdynvcDataPdu::DataCompressed(compressed(
+                    &crate::complete_data::COMPRESSED_4096_ZEROS
+                ))))
+                .is_ok()
+        );
+        assert!(
+            client
+                .process(&data_pdu(DrdynvcDataPdu::DataCompressed(compressed(
+                    &crate::complete_data::COMPRESSED_8192_ZEROS
+                ))))
+                .is_err()
+        );
     }
 
     #[test]
