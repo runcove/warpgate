@@ -1109,6 +1109,11 @@ These limits hold for each connection:
   of these is disconnected:
   - 65 MiB in one graphics message, also after decompression, and 65,536 commands.
   - 64 MiB at 4 bytes per pixel for the area of one bitmap.
+  - 268,435,456 pixels drawn, copied or cleared by one message, counted as often as
+    they are. That is 32 full frames of 3840x2160.
+  - 16,384 pixels for each edge of a surface.
+  - 2,097,152 band columns and subcodec regions together in one ClearCodec bitmap,
+    and 16,777,216 runs in one of its layers or regions.
   - 8,192 RemoteFX Progressive tiles of 64x64 pixels kept for all surfaces together,
     twice what the largest desktop has. A surface counts at the largest width and
     the largest height it has had.
