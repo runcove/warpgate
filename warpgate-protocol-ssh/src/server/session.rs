@@ -3989,13 +3989,16 @@ impl ServerSession {
                                 }
                             }
                             if pubkey_used && !has_stepup && exempt_fingerprints.is_none() {
-                                // Every matched key must be fresh; no matched
-                                // key at all is stale.
-                                let mut all_fresh = !matched_pubkey_ids.is_empty();
-                                for pubkey_id in &matched_pubkey_ids {
+                                // Every key the client signed in with must be
+                                // fresh; no key, or a matched row without one,
+                                // is stale.
+                                let mut all_fresh = presented_keys_recorded(
+                                    &matched_pubkey_ids,
+                                    &self.step_up.authenticated_pubkeys,
+                                );
+                                for key in &self.step_up.authenticated_pubkeys {
                                     let last =
-                                        get_pubkey_last_sso_at(&self.services.db, *pubkey_id)
-                                            .await?;
+                                        get_pubkey_last_sso_at(&self.services.db, key).await?;
                                     all_fresh &=
                                         is_fresh(last, interval, OffsetDateTime::now_utc());
                                 }
@@ -4085,10 +4088,10 @@ impl ServerSession {
                                 granted_at: Instant::now(),
                             });
                         } else if valid_kinds.contains(&CredentialKind::PublicKey) {
-                            self.step_up.track_keys(matched_pubkey_ids.clone());
+                            self.step_up.track_keys(&matched_pubkey_ids);
                         }
 
-                        // Stamp last_sso_at on the matched pubkey rows only when
+                        // Stamp last_sso_at on the rows of the presented keys only when
                         // this accept was itself gated on a step-up - i.e. a
                         // real WebUserApproval was presented alongside the
                         // pubkey. Accepts that bypass the gate (step-up
@@ -4098,14 +4101,13 @@ impl ServerSession {
                         // That includes an approval injected by the web-approval
                         // grace period: it was granted for an earlier attempt.
                         if let Some(stamp) = approval_stamp {
-                            for pubkey_id in &matched_pubkey_ids {
+                            for key in &self.step_up.authenticated_pubkeys {
                                 if let Err(error) =
-                                    update_pubkey_last_sso_at(&self.services.db, *pubkey_id, stamp)
-                                        .await
+                                    update_pubkey_last_sso_at(&self.services.db, key, stamp).await
                                 {
                                     warn!(
                                         %error,
-                                        %pubkey_id,
+                                        pubkey_id = %key.row_id,
                                         username = %user_info.username,
                                         "Failed to stamp pubkey last_sso_at"
                                     );

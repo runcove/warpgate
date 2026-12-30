@@ -52,12 +52,12 @@ async fn bound_step_up_read<T>(
 /// is accepted: other sign-ins are not time-limited here.
 #[derive(Default)]
 pub(super) struct StepUpTracker {
-    /// The distinct public key rows this connection authenticated with, set for
-    /// every key login (step-up may be switched on while it is open). Each key's
-    /// `last_sso_at` plus the live interval bounds the connection; it closes
-    /// when any of them passes, and a key login with no matched row counts as
-    /// expired once step-up applies.
-    pubkeys: Option<Vec<Uuid>>,
+    /// The keys this connection authenticated with, set for every key login
+    /// (step-up may be switched on while it is open). Each key's `last_sso_at`
+    /// plus the live interval bounds the connection; it closes when any of them
+    /// passes or is no longer in its row, and a key login with no recorded key
+    /// counts as expired once step-up applies.
+    pubkeys: Option<Vec<AuthenticatedKey>>,
     /// For each public key row a submission matched on the current auth state,
     /// the fingerprint of the key the client signed with. It is what
     /// `step_up_interval.exempt_users` is decided on, so a key row rewritten
@@ -78,9 +78,15 @@ pub(super) struct StepUpTracker {
 }
 
 impl StepUpTracker {
-    /// Track a key sign-in by the SSO stamps of the keys it used.
-    pub(super) fn track_keys(&mut self, pubkey_ids: Vec<Uuid>) {
-        self.pubkeys = Some(pubkey_ids);
+    /// Track a key sign-in by the SSO stamps of the keys the client presented
+    /// for the rows it matched.
+    pub(super) fn track_keys(&mut self, matched_pubkey_ids: &[Uuid]) {
+        let recorded = presented_keys_recorded(matched_pubkey_ids, &self.authenticated_pubkeys);
+        self.pubkeys = Some(if recorded {
+            self.authenticated_pubkeys.clone()
+        } else {
+            vec![]
+        });
         self.recheck_at = Some(Instant::now());
     }
 
@@ -259,9 +265,9 @@ fn read_failure_closes(
 }
 
 /// Whether the sign-in recorded the key the client presented for every key
-/// row it matched. `exempt_users` is decided on those recorded fingerprints,
-/// so a key sign-in without one for a matched row is never exempt: step-up
-/// applies to it as to a user who is not listed.
+/// row it matched. `exempt_users` and the SSO stamps are decided on those
+/// recorded fingerprints, so a key sign-in without one for a matched row is
+/// never exempt and never fresh.
 pub(super) fn presented_keys_recorded(
     matched_pubkey_ids: &[Uuid],
     authenticated: &[AuthenticatedKey],
@@ -331,17 +337,17 @@ impl ServerSession {
             .map_or_else(|| "unknown".to_owned(), |u| u.username.clone());
         let mut window = StepUpWindow::NotApplicable;
         if interval.is_some() {
-            // A key login with no matched row cannot show a fresh SSO.
+            // A key login with no recorded key cannot show a fresh SSO.
             window = if pubkeys.is_empty() {
                 StepUpWindow::Expired
             } else {
                 StepUpWindow::Remaining(Duration::MAX)
             };
-            for pubkey_id in &pubkeys {
+            for key in &pubkeys {
                 let last = match bound_step_up_read(
                     &username,
                     STEP_UP_READ_TIMEOUT,
-                    get_pubkey_last_sso_at(&self.services.db, *pubkey_id),
+                    get_pubkey_last_sso_at(&self.services.db, key),
                 )
                 .await
                 {
@@ -1064,6 +1070,21 @@ mod tests {
             row_id,
             fingerprint: fingerprint.to_owned(),
         }
+    }
+
+    /// The window of an open connection is read by the presented keys.
+    #[test]
+    fn an_open_connection_is_tracked_by_the_keys_it_presented() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut tracker = super::StepUpTracker::default();
+        tracker.authenticated_pubkeys.push(key(a, "SHA256:a"));
+
+        tracker.track_keys(&[a]);
+        assert_eq!(tracker.pubkeys, Some(vec![key(a, "SHA256:a")]));
+
+        // A matched row without a presented key: none, which counts as expired.
+        tracker.track_keys(&[a, b]);
+        assert_eq!(tracker.pubkeys, Some(vec![]));
     }
 
     /// A key sign-in that recorded no presented key for a matched row never
