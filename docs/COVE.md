@@ -841,8 +841,9 @@ recorded twice in its `data.ndjson`: a line with the request and no response
 (`response_status` and `response_body` are `null`) before the request is
 sent, and a line with the request and its response afterwards; a request
 with the first line only was not answered, and may not have reached the
-cluster. Such a request is only in `data.ndjson`: the recording's page in the
-admin UI does not list it. Both bodies are base64; in a recording made by an
+cluster. Once such a request has ended, the recording's index and its page in
+the admin UI list it too, without a status (`response_status` is `null` in
+`index.ndjson`, `No answer` on the page). Both bodies are base64; in a recording made by an
 earlier release `response_body` is a list of byte values instead. With the option on,
 the first line is waited for before the request is sent, and if that write
 fails the request is refused (HTTP 503, `session closed: its recording

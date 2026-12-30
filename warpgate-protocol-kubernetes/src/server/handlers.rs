@@ -44,7 +44,8 @@ use crate::correlator::{
     correlated_authorization,
 };
 use crate::recording::{
-    KubernetesRecorder, SessionRecordingMetadata, decode_response_body_for_recording,
+    KubernetesRecorder, SessionRecordingMetadata, UnansweredRequest,
+    decode_response_body_for_recording,
 };
 use crate::server::UpstreamClientCache;
 use crate::server::auth::{
@@ -614,9 +615,9 @@ async fn _handle_normal_request_inner(
         headers: &redacted_headers,
         body: &body_bytes,
     };
-    let (pending_run, sent) = record_then_send(
+    let (unanswered, sent) = record_then_send(
         session.api_recording(),
-        recorder.clone(),
+        recorder,
         required,
         &record,
         async {
@@ -643,7 +644,8 @@ async fn _handle_normal_request_inner(
             Ok((pending_run, sent))
         },
     )
-    .await??;
+    .await?;
+    let (pending_run, sent) = sent?;
 
     // Audit before a response read error aborts this task.
     if let Some(write) = classify_pod_write(method, api_path, req.uri().query()) {
@@ -696,29 +698,21 @@ async fn _handle_normal_request_inner(
             ),
         };
 
-    if let Some(recorder) = recorder {
-        // A failure is logged and counted by `record`, and refuses the session's
-        // later requests when required; this response still goes out
-        let _response_recorded = session
-            .api_recording()
-            .record(recorder, required, async |recorder| {
-                let body_for_recording = decode_response_body_for_recording(
-                    response_headers.get(http::header::CONTENT_ENCODING),
-                    &body_for_recording,
-                    MAX_BUFFERED_RESPONSE_BYTES,
-                );
-                recorder
-                    .record_response(
-                        method,
-                        full_url.as_ref(),
-                        redacted_headers,
-                        &body_bytes,
-                        status.as_u16(),
-                        &body_for_recording,
-                    )
-                    .await
-            })
-            .await;
+    if let Some(unanswered) = unanswered {
+        let body_for_recording = decode_response_body_for_recording(
+            response_headers.get(http::header::CONTENT_ENCODING),
+            &body_for_recording,
+            MAX_BUFFERED_RESPONSE_BYTES,
+        );
+        record_answer(
+            session.api_recording(),
+            unanswered,
+            required,
+            &record,
+            status.as_u16(),
+            &body_for_recording,
+        )
+        .await;
     }
 
     let poem_response =
@@ -743,27 +737,70 @@ struct ApiRequestRecord<'a> {
 /// runs, and every later request of the session is refused too (see
 /// [`SessionApiRecording::record`]). Otherwise a failed write is logged and
 /// counted once and the request goes on. Without a recording, `send` runs at once.
+///
+/// The recorded request is returned as unanswered, for [`record_answer`]. Dropped
+/// before that, also while `send` runs, it is listed without a status.
 async fn record_then_send<T>(
     api: &SessionApiRecording,
     recorder: Option<Arc<KubernetesRecorder>>,
     required: bool,
     record: &ApiRequestRecord<'_>,
     send: impl Future<Output = T>,
-) -> Result<T, WarpgateError> {
-    if let Some(recorder) = recorder {
+) -> Result<(Option<UnansweredRequest>, T), WarpgateError> {
+    let mut unanswered = recorder.map(|recorder| UnansweredRequest {
+        recorder,
+        entry: None,
+    });
+    if let Some(unanswered) = &mut unanswered {
+        let recorder = unanswered.recorder.clone();
         api.record(recorder, required, async |recorder| {
-            recorder
+            let entry = recorder
                 .record_request(
                     record.method,
                     record.url,
                     record.headers.clone(),
                     record.body,
                 )
-                .await
+                .await?;
+            unanswered.entry = Some(entry);
+            Ok(())
         })
         .await?;
     }
-    Ok(send.await)
+    let sent = send.await;
+    Ok((unanswered, sent))
+}
+
+/// Writes the record of an API request with its response. The request then no
+/// longer counts as unanswered. A failure is logged and counted by
+/// [`SessionApiRecording::record`], and refuses the session's later requests when
+/// required; the response still goes out.
+async fn record_answer(
+    api: &SessionApiRecording,
+    mut unanswered: UnansweredRequest,
+    required: bool,
+    record: &ApiRequestRecord<'_>,
+    status: u16,
+    body: &[u8],
+) {
+    let recorder = unanswered.recorder.clone();
+    let _response_recorded = api
+        .record(recorder, required, async |recorder| {
+            recorder
+                .record_response(
+                    record.method,
+                    record.url,
+                    record.headers.clone(),
+                    record.body,
+                    status,
+                    body,
+                )
+                .await?;
+            // Before the flush: dropped during it, the request is listed already
+            unanswered.entry = None;
+            Ok(())
+        })
+        .await;
 }
 
 /// The program's input, from the client. Channels 1 to 3 (output, error output,
@@ -3220,10 +3257,12 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
+        use sea_orm::EntityTrait;
         use tokio::sync::mpsc;
         use warpgate_common::WarpgateError;
+        use warpgate_db_entities::Recording;
 
-        use super::super::{ApiRequestRecord, record_then_send};
+        use super::super::{ApiRequestRecord, record_answer, record_then_send};
         use crate::correlator::SessionApiRecording;
         use crate::recording::tests::{TestRecordings, owner, test_recordings};
 
@@ -3301,7 +3340,7 @@ mod tests {
                 async { reqwest::Client::new().delete(&url).send().await },
             )
             .await
-            .map(|response| response.unwrap().status().as_u16());
+            .map(|(_, response)| response.unwrap().status().as_u16());
             // Whatever reached the cluster has arrived by the time the send has
             // returned its response, or, refused, was never sent.
             let mut seen = Vec::new();
@@ -3372,11 +3411,109 @@ mod tests {
                                 recorder
                                     .record_request("GET", "/api/v1/pods", HashMap::new(), b"")
                                     .await
+                                    .map(|_| ())
                             })
                             .await;
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     r.assert_one_failure_line("write", false);
+                }
+            }
+        }
+
+        /// The recording's index entries, once it has ended, and its data file.
+        async fn ended_recording(r: &TestRecordings) -> (Vec<serde_json::Value>, String) {
+            fn file(dir: &std::path::Path, wanted: &str) -> Option<String> {
+                std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        return file(&path, wanted);
+                    }
+                    (entry.file_name() == wanted).then(|| std::fs::read_to_string(&path).unwrap())
+                })
+            }
+
+            for _ in 0..1000 {
+                let recording = Recording::Entity::find().one(&r.db).await.unwrap();
+                if recording.unwrap().ended.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let index = file(&r.root, "index.ndjson").unwrap();
+            let entries = index
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            (entries, file(&r.root, "data.ndjson").unwrap())
+        }
+
+        /// The data line an index entry selects.
+        fn selected(entry: &serde_json::Value, data: &str) -> serde_json::Value {
+            let offset = usize::try_from(entry["offset"].as_u64().unwrap()).unwrap();
+            let length = usize::try_from(entry["length"].as_u64().unwrap()).unwrap();
+            serde_json::from_str(&data[offset..offset + length]).unwrap()
+        }
+
+        /// Sends one request that is answered, and then one to a listener that never
+        /// answers, which is dropped: the index has one entry for each, the second
+        /// without a status, and each selects its request's line.
+        #[tokio::test]
+        async fn a_request_without_an_answer_is_listed_once_it_has_ended() {
+            for required in [true, false] {
+                let r = test_recordings(required, false).await;
+                let api = SessionApiRecording::default();
+                let recorder = api
+                    .recorder(&owner(), &r.id, &r.recordings)
+                    .await
+                    .unwrap()
+                    .expect("recording started");
+                let headers = HashMap::new();
+                let request = |url| ApiRequestRecord {
+                    method: "DELETE",
+                    url,
+                    headers: &headers,
+                    body: b"",
+                };
+
+                let answered = request("https://cluster/answered");
+                let (unanswered, ()) =
+                    record_then_send(&api, Some(recorder.clone()), required, &answered, async {})
+                        .await
+                        .unwrap();
+                record_answer(&api, unanswered.unwrap(), required, &answered, 200, b"{}").await;
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/hangs", listener.local_addr().unwrap());
+                let record = request(&url);
+                let sent = record_then_send(&api, Some(recorder), required, &record, async {
+                    reqwest::Client::new().delete(&url).send().await
+                });
+                tokio::select! {
+                    _ = sent => panic!("the listener does not answer"),
+                    connection = listener.accept() => drop(connection.unwrap()),
+                }
+                drop(api);
+
+                let (entries, data) = ended_recording(&r).await;
+                assert_eq!(entries.len(), 2, "{entries:?}");
+                assert_eq!(data.lines().filter(|line| !line.is_empty()).count(), 3);
+                for (entry, path, status) in [
+                    (&entries[0], "https://cluster/answered", 200.into()),
+                    (&entries[1], url.as_str(), serde_json::Value::Null),
+                ] {
+                    assert_eq!(entry["request_path"], path);
+                    assert_eq!(entry["response_status"], status);
+                    let line = selected(entry, &data);
+                    for field in [
+                        "timestamp",
+                        "request_method",
+                        "request_path",
+                        "response_status",
+                    ] {
+                        assert_eq!(line[field], entry[field], "{field}");
+                    }
                 }
             }
         }
