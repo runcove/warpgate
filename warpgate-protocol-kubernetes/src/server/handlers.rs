@@ -917,14 +917,15 @@ impl FrameQueue {
 /// once and stops; when unrecorded sessions are refused, `recording_failed` is
 /// cancelled, which ends the stream. The screen that its snapshots are made of is
 /// counted in `room`; without room the recording goes on, and has no snapshots.
+/// A stream without a `terminal` has no screen.
 async fn run_websocket_recording(
     recorder: TerminalRecorder,
+    terminal: Option<(u32, u32)>,
     room: Box<dyn ScreenRoom>,
     mut rx: mpsc::Receiver<QueuedFrame>,
     recording_failed: CancellationToken,
 ) {
-    // The size until the client sends the terminal's.
-    recorder.count_screen(Some((80, 24)), room).await;
+    recorder.count_screen(terminal, room).await;
     while let Some((data, _room)) = rx.recv().await {
         if data.is_empty() {
             continue;
@@ -1264,9 +1265,11 @@ async fn _handle_websocket_request_inner(
     let recording_failed = closed.child_token();
     let recorder_tx = recorder.map(|recorder| {
         let (recorder_tx, recorder_rx) = FrameQueue::new();
+        let terminal = operation.as_ref().and_then(StreamOperation::terminal_size);
         // Under the request's span: the log is kept by session.
         let recording = run_websocket_recording(
             recorder,
+            terminal,
             session.screen_room(),
             recorder_rx,
             recording_failed.clone(),
@@ -2928,6 +2931,7 @@ mod tests {
             let (tx, rx) = FrameQueue::new();
             let task = tokio::spawn(run_websocket_recording(
                 recorder,
+                Some((80, 24)),
                 unlimited(),
                 rx,
                 recording_failed.clone(),
@@ -2964,6 +2968,7 @@ mod tests {
                 let (tx, rx) = FrameQueue::new();
                 let task = tokio::spawn(run_websocket_recording(
                     recorder,
+                    Some((80, 24)),
                     unlimited(),
                     rx,
                     recording_failed.clone(),
@@ -3032,6 +3037,7 @@ mod tests {
                 let (queue, frames) = FrameQueue::new();
                 let recording = run_websocket_recording(
                     recorder,
+                    Some((80, 24)),
                     session.screen_room(),
                     frames,
                     CancellationToken::new(),
@@ -3133,6 +3139,38 @@ mod tests {
                     .filter(|data| data.contains("bW9yZQ=="))
                     .count();
                 assert_eq!(whole, 18, "every recording goes on");
+            }
+
+            /// A stream without a terminal has no screen, so there is nothing to
+            /// count for it, nor to warn of when its user is at the limit.
+            #[tokio::test]
+            async fn a_stream_without_a_terminal_counts_for_nobody() {
+                let (f, r) = (
+                    fixture_with_role().await,
+                    test_recordings(false, false).await,
+                );
+                let memory = memory(f.user_id);
+                let session = f.session_of_user().await;
+                for left in [USER_BUDGET, 0] {
+                    let _taken = memory.total().take(USER_BUDGET - left).unwrap();
+                    let recorder = start(&r).await.unwrap().expect("recording started");
+                    let (queue, frames) = FrameQueue::new();
+                    let recording = run_websocket_recording(
+                        recorder,
+                        None,
+                        session.screen_room(),
+                        frames,
+                        CancellationToken::new(),
+                    );
+                    let span = info_span!("test", stream=%r.id);
+                    let recording = tokio::spawn(recording.instrument(span));
+                    assert!(queue.push(b"\x01shown".to_vec()).await);
+                    let streams = if left == 0 { 2 } else { 1 };
+                    assert_eq!(snapshots(&r, streams).await, 0);
+                    assert_eq!(memory.used().0, USER_BUDGET - left);
+                    Stream { queue, recording }.end().await;
+                }
+                assert_eq!(warnings(&r), 0);
             }
 
             /// A stream that outlives its session, here one opened with a ticket,
