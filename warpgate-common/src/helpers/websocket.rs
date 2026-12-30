@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -131,11 +131,11 @@ pub const PUMP_FINISH_LIMIT: Duration = Duration::from_secs(3600);
 /// before it counts as failed. One whose connection has ended says so at once.
 const PUMP_WRITE_FAILED_LIMIT: Duration = Duration::from_secs(10);
 
-/// How many pings a WebSocket may send while one message is being sent to it.
-/// The library answers each at once, and a message counts as sent only when no
-/// answer waits either: a peer that sends a ping for each message it reads would
-/// get nothing but answers. Reading from it then pauses until the message is
-/// sent.
+/// How many pings a WebSocket may send before the answers to them have to be
+/// with it. The library answers each at once, whether or not the peer takes the
+/// answers, and a message counts as sent only when no answer waits either: a
+/// peer that sends a ping for each message it reads would get nothing but
+/// answers. Reading from it then pauses until what waits for it is sent.
 const PUMP_PINGS_PER_SEND: usize = 32;
 
 /// How long such a pause may last. After it, as many pings are read again, so a
@@ -273,13 +273,13 @@ struct PeerState {
 struct PumpPeer {
     state: watch::Sender<PeerState>,
     write_error: Mutex<Option<anyhow::Error>>,
-    /// A message is being sent to it.
-    sending: AtomicBool,
-    /// Pings read from it since the last message was sent to it, or since the
+    /// Pings read from it since everything was last sent to it, or since the
     /// last pause.
     pings: AtomicUsize,
-    /// For [`PumpPeer::ping_read`].
-    sent: Notify,
+    /// How often everything for it was sent, for [`PumpPeer::ping_read`].
+    sent: watch::Sender<u64>,
+    /// Asks the direction that writes to it to send the answers to its pings.
+    flush: Notify,
 }
 
 impl PumpPeer {
@@ -349,33 +349,41 @@ impl PumpPeer {
         D: Sink<M> + Unpin,
         anyhow::Error: From<D::Error>,
     {
-        self.sending.store(true, Ordering::SeqCst);
+        self.written(sink.send(message)).await
+    }
+
+    /// Waits for `write`, unless it no longer takes any.
+    async fn written<E>(&self, write: impl Future<Output = Result<(), E>>) -> anyhow::Result<()>
+    where
+        anyhow::Error: From<E>,
+    {
         let result = tokio::select! {
             biased;
             () = self.reached(|state| state.read == Some(ReadEnd::Closed) || state.write_failed) => Ok(()),
-            result = sink.send(message) => match result {
+            result = write => match result {
                 Ok(()) => Ok(()),
                 Err(error) => self.write_failed(error.into()),
             },
         };
-        self.sending.store(false, Ordering::SeqCst);
         self.pings.store(0, Ordering::SeqCst);
-        self.sent.notify_one();
+        self.sent.send_modify(|sent| *sent = sent.wrapping_add(1));
         result
     }
 
     /// A ping was read from it. Waits when [`PUMP_PINGS_PER_SEND`] have come
-    /// during one send, so that the send can finish.
+    /// since everything was last sent to it, until that is so again.
     async fn ping_read(&self) {
         if self.pings.fetch_add(1, Ordering::SeqCst) + 1 < PUMP_PINGS_PER_SEND {
             return;
         }
-        let _ = tokio::time::timeout(PUMP_PING_PAUSE, async {
-            while self.sending.load(Ordering::SeqCst) {
-                self.sent.notified().await;
-            }
-        })
-        .await;
+        if self.state.borrow().close_passed_on {
+            // The library answers no pings after a close frame.
+            return;
+        }
+        // The next to finish counts, also when another begins at once.
+        let mut sent = self.sent.subscribe();
+        self.flush.notify_one();
+        let _ = tokio::time::timeout(PUMP_PING_PAUSE, sent.changed()).await;
         self.pings.store(0, Ordering::SeqCst);
     }
 }
@@ -401,8 +409,8 @@ impl PumpPeer {
 ///   the sink before its callback has succeeded. A slow callback slows the
 ///   reading.
 /// - Messages, the close frame included, leave in the order they came.
-/// - Answers to a WebSocket's pings do not hold back what is sent to it: see
-///   [`PUMP_PINGS_PER_SEND`].
+/// - Answers to a WebSocket's pings do not hold back what is sent to it, and do
+///   not pile up when it does not take them: see [`PUMP_PINGS_PER_SEND`].
 /// - When a WebSocket closes, what it sent is still delivered, its close frame
 ///   included, and that direction then ends once the other side has answered the
 ///   close frame or hung up. Until then, messages for the side that has closed
@@ -512,7 +520,18 @@ where
     };
 
     let writer = async {
-        while let Some((msg, len, is_close)) = rx.recv().await {
+        loop {
+            let (msg, len, is_close) = tokio::select! {
+                biased;
+                msg = rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                () = to.flush.notified() => {
+                    to.written(sink.flush()).await?;
+                    continue;
+                }
+            };
             to.send(&mut sink, msg).await?;
             if is_close {
                 to.state.send_modify(|state| state.close_passed_on = true);
@@ -1231,6 +1250,103 @@ mod tests {
                 let mut expected: Vec<_> = (0..N).map(numbered).collect();
                 expected.push(close_frame());
                 assert_eq!(got, expected, "{near_role:?}");
+            }
+        })
+        .await;
+    }
+
+    /// A side that sends pings and reads nothing is not read from on and on, also
+    /// while nothing else is sent to it: the answers would pile up.
+    #[tokio::test(start_paused = true)]
+    async fn answers_to_pings_that_are_not_taken_do_not_pile_up() {
+        const PAUSES: u32 = 10;
+        with_time_limit(async {
+            let (mut other, other_side) = connection(1 << 20, Role::Client).await;
+            let (mut slow, slow_side) = connection(64, Role::Server).await;
+            let pumps = tokio::spawn(pump_both(other_side, slow_side));
+            let forwarded =
+                tokio::spawn(async move { while let Some(Ok(_)) = other.next().await {} });
+
+            let ping = || tungstenite::Message::Ping(vec![0; 100].into());
+            let mut sent = 0;
+            let _ = tokio::time::timeout(PUMP_PING_PAUSE * PAUSES, async {
+                while sent < 10_000 && slow.send(ping()).await.is_ok() {
+                    sent += 1;
+                }
+            })
+            .await;
+            let most = PUMP_PINGS_PER_SEND * (PAUSES as usize + 2);
+            assert!(sent <= most, "{sent} pings were read, not {most} at most");
+            assert!(!pumps.is_finished());
+            pumps.abort();
+            forwarded.await.unwrap();
+        })
+        .await;
+    }
+
+    /// A side that sends many pings and reads the answers is not held up, though
+    /// the other side sends nothing, not even answers of its own.
+    #[tokio::test(start_paused = true)]
+    async fn pings_whose_answers_are_taken_do_not_pause_reading() {
+        const N: usize = PUMP_PINGS_PER_SEND * 10;
+        with_time_limit(async {
+            let (to_other, mut other) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
+            let (side, near) = connection(1024, Role::Server).await;
+            let (there, back) = pump_websockets(
+                near.split(),
+                (to_other, silent()),
+                |msg| async move { anyhow::Ok(msg) },
+                |msg| async move { anyhow::Ok(msg) },
+            );
+            let (mut to_pumps, mut from_pumps) = side.split();
+            let started = Instant::now();
+            let pings = async {
+                for _ in 0..N {
+                    let ping = tungstenite::Message::Ping(vec![1].into());
+                    to_pumps.send(ping).await.unwrap();
+                }
+                let last = tungstenite::Message::text("last");
+                to_pumps.send(last).await.unwrap();
+            };
+            let answers = async { while from_pumps.next().await.is_some() {} };
+            let last = async { while other.next().await.unwrap().is_ping() {} };
+            tokio::select! {
+                () = answers => panic!("hung up"),
+                _ = there => panic!("ended"),
+                _ = back => panic!("ended"),
+                _ = async { tokio::join!(pings, last) } => {}
+            }
+            assert_eq!(started.elapsed().as_secs(), 0);
+        })
+        .await;
+    }
+
+    /// Reading goes on when one send has finished, also when the next begins at
+    /// once and does not finish.
+    #[tokio::test(start_paused = true)]
+    async fn the_pause_for_pings_ends_with_the_first_send_that_finishes() {
+        with_time_limit(async {
+            let peer = PumpPeer::default();
+            let sends = async {
+                let first = async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    anyhow::Ok(())
+                };
+                peer.written(first).await.unwrap();
+                peer.written(std::future::pending::<anyhow::Result<()>>())
+                    .await
+                    .unwrap();
+            };
+            let pings = async {
+                let started = Instant::now();
+                for _ in 0..PUMP_PINGS_PER_SEND {
+                    peer.ping_read().await;
+                }
+                started.elapsed().as_secs()
+            };
+            tokio::select! {
+                () = sends => unreachable!(),
+                paused = pings => assert_eq!(paused, 1),
             }
         })
         .await;
