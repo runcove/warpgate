@@ -38,6 +38,9 @@ pub enum OtpActionApplyOutcome {
     Applied,
     AcceptedAndValidated,
     TooManyFailures,
+    /// The code could not be checked or counted, or login protection refuses
+    /// the login: no further code can complete this sign-in.
+    SignInEnded,
 }
 
 impl OtpEntry {
@@ -83,17 +86,27 @@ impl OtpEntry {
 
         let credential = AuthCredential::Otp(Secret::new(std::mem::take(&mut self.entered)));
         // Route through the shared validator so a bad OTP emits the same audit event as the
-        // other protocols. A validation error counts as an invalid code (fail closed).
-        let valid = submit_credential(
+        // other protocols.
+        let outcome = submit_credential(
             &mut *state.lock().await,
             credential,
             services.config_provider.as_ref(),
             &services.login_protection,
         )
-        .await
-        .is_ok_and(|outcome| outcome.is_valid());
-        if valid {
-            return OtpActionApplyOutcome::AcceptedAndValidated;
+        .await;
+        match outcome {
+            Ok(outcome) if outcome.is_valid() => {
+                return OtpActionApplyOutcome::AcceptedAndValidated;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    protocol = %self.protocol,
+                    %error,
+                    "One-time password not accepted, ending the sign-in"
+                );
+                return OtpActionApplyOutcome::SignInEnded;
+            }
         }
 
         warn!(

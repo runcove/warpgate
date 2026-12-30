@@ -229,6 +229,7 @@ where
                                     warn!("too many incorrect one-time passwords");
                                     return Ok(None);
                                 }
+                                OtpActionApplyOutcome::SignInEnded => return Ok(None),
                             }
                         }
                     }
@@ -238,5 +239,134 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+    use uuid::Uuid;
+    use warpgate_common::auth::{AuthCredential, CredentialKind};
+    use warpgate_common::{
+        GlobalParams, Secret, UserId, WarpgateConfig, WarpgateConfigStore, WarpgateError,
+    };
+    use warpgate_core::auth::submit_credential;
+    use warpgate_db_entities as entities;
+
+    use super::*;
+
+    /// Types one code, then notes that it was asked for more and disconnects.
+    struct OneCode {
+        left: Vec<char>,
+        asked_again: bool,
+    }
+
+    impl HoldInputSource for OneCode {
+        async fn next(&mut self) -> HoldEvent {
+            if let Some(digit) = self.left.pop() {
+                return HoldEvent::Otp(OtpAction::Digit(digit));
+            }
+            self.asked_again = true;
+            HoldEvent::Disconnected
+        }
+    }
+
+    struct NoPainter;
+
+    impl HoldPainter for NoPainter {
+        async fn paint(&mut self, _: HoldFrame<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn render_interval(&self) -> Duration {
+            Duration::from_millis(100)
+        }
+    }
+
+    /// Whether the screen stays open after a mistyped code.
+    async fn stays_open_after_a_wrong_code(services: &Services, username: &str) -> bool {
+        let state_id = UserSessionId(Uuid::new_v4());
+        let remote_ip = "192.0.2.1".parse().unwrap();
+        let state = services
+            .create_auth_state(
+                &state_id,
+                username,
+                Protocol::Rdp,
+                "",
+                &[CredentialKind::Password, CredentialKind::Totp],
+                Some(remote_ip),
+                Some("password"),
+            )
+            .await
+            .unwrap();
+        let password = submit_credential(
+            &mut *state.lock().await,
+            AuthCredential::Password(Secret::new("right".into())),
+            services.config_provider.as_ref(),
+            &services.login_protection,
+        )
+        .await;
+        assert!(password.unwrap().is_valid());
+
+        let mut input = OneCode {
+            left: vec!['0'; 6],
+            asked_again: false,
+        };
+        let identity = run_hold_screen(
+            services,
+            state_id,
+            Protocol::Rdp,
+            remote_ip,
+            &mut input,
+            &mut NoPainter,
+            Deadline::until_auth_state_expires(),
+        )
+        .await
+        .unwrap();
+        assert!(identity.is_none());
+        assert!(input.left.is_empty(), "the code was typed");
+        input.asked_again
+    }
+
+    /// A wrong code that cannot be counted ends the sign-in, so the screen ends
+    /// too instead of asking for a code that can no longer be right.
+    #[tokio::test]
+    async fn a_wrong_code_that_cannot_be_counted_ends_the_screen() -> Result<(), WarpgateError> {
+        let dir = tempfile::tempdir().unwrap();
+        let params = GlobalParams::new(dir.path().join("warpgate.yaml"), false)?;
+        let store = WarpgateConfigStore {
+            database_url: Secret::new("sqlite::memory:".into()),
+            ..Default::default()
+        };
+        let services = Services::new(WarpgateConfig { store }, None, params).await?;
+        let db = &services.db;
+        let user = entities::User::ActiveModel {
+            id: Set(UserId(Uuid::new_v4())),
+            username: Set("alice".into()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({"rdp": ["password", "otp"]})),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+        entities::PasswordCredential::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(user.id),
+            argon_hash: Set(warpgate_common::helpers::hash::hash_password("right")),
+        }
+        .insert(db)
+        .await?;
+
+        assert!(
+            stays_open_after_a_wrong_code(&services, "alice").await,
+            "another code may be typed"
+        );
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_count BEFORE INSERT ON failed_login_attempts \
+             BEGIN SELECT RAISE(ABORT, 'not counted'); END",
+        )
+        .await?;
+        assert!(!stays_open_after_a_wrong_code(&services, "alice").await);
+        Ok(())
     }
 }
