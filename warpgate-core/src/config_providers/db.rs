@@ -459,7 +459,7 @@ impl DatabaseConfigProvider {
                 warn!(
                     username = %preferred_username,
                     ?provider,
-                    "SSO sign-in refused, no account created: another credential at the provider has its subject"
+                    "SSO sign-in refused, no account created: another credential at the provider has its subject, perhaps in another letter case"
                 );
                 return Ok(None);
             }
