@@ -12,7 +12,7 @@ use warpgate_common_http::auth::AuthenticatedRequestContext;
 use warpgate_web_clients_common::{ClientManager, run_stream_loop};
 
 use crate::manager::WebSshClientManager;
-use crate::protocol::{ClientMessage, ServerMessage};
+use crate::protocol::ClientMessage;
 use crate::session::WebSshSession;
 
 #[handler]
@@ -85,11 +85,7 @@ async fn act_on_client_message(session: &WebSshSession, msg: ClientMessage) {
         ClientMessage::OpenChannel { cols, rows } => {
             let cols = cols.unwrap_or(80);
             let rows = rows.unwrap_or(24);
-            if let Some(channel_id) = session.open_shell_channel(cols, rows).await {
-                session
-                    .push(ServerMessage::ChannelOpened { channel_id })
-                    .await;
-            }
+            session.open_shell_channel(cols, rows).await;
         }
         ClientMessage::Input { channel_id, data } => {
             session.send_input(channel_id, data).await;

@@ -139,6 +139,7 @@ impl WebSshSession {
         Some(rx)
     }
 
+    /// Opens a shell on the target, and tells the viewer of its channel.
     pub async fn open_shell_channel(&self, cols: u32, rows: u32) -> Option<Uuid> {
         if self.closed_for_recording_failure() {
             return None;
@@ -207,6 +208,9 @@ impl WebSshSession {
             return None;
         }
         audits.insert(channel_id, audit);
+        // Before the target is asked: it can refuse at once, and the viewer must know of
+        // the channel before it is told that it closed.
+        self.push(ServerMessage::ChannelOpened { channel_id }).await;
 
         // Without a reply: a channel that cannot be opened is then reported as
         // closed, which ends it here too.
@@ -1153,6 +1157,30 @@ mod tests {
                 drop(events);
                 relay(&h, event_rx).await;
                 nothing_counted(&memory).await;
+            }
+
+            /// The viewer is told of a channel before it is told that the channel closed,
+            /// also when the target's refusal is passed on as soon as the shell is
+            /// requested.
+            #[tokio::test]
+            async fn a_channel_opens_before_it_closes() {
+                let h = bound_shell(false).await;
+                let channel = h.session.open_shell_channel(80, 24).await.unwrap();
+                let (events, event_rx) = tokio::sync::mpsc::channel(1);
+                events.send(RCEvent::Close(channel)).await.unwrap();
+                drop(events);
+                relay(&h, event_rx).await;
+                let told = h.session.drain_buffer().await;
+                assert!(
+                    matches!(
+                        told[..],
+                        [
+                            ServerMessage::ChannelOpened { channel_id: opened },
+                            ServerMessage::ChannelClosed { channel_id: closed },
+                        ] if opened == channel && closed == channel
+                    ),
+                    "{told:?}"
+                );
             }
 
             /// So does one that is closed before the target is connected.
