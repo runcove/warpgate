@@ -55,11 +55,6 @@ impl Api {
         };
         let (target_host, target_port) = (target.ssh_options.host.clone(), target.ssh_options.port);
 
-        let ssh_chain = ssh_chain
-            .into_iter()
-            .map(|x| x.ssh_options)
-            .collect::<Vec<_>>();
-
         let mut handles =
             RemoteClient::create(UserSessionId(Uuid::new_v4()), admin.services().clone())?;
         // Not `Connect`: that would go on to authenticate to the target once

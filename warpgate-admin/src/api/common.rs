@@ -13,6 +13,7 @@ use warpgate_common::{
 };
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
+use warpgate_core::limited_accounts::known_host_keys_held;
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
 use warpgate_core::resources::audit::{Audited, Unaudited};
 use warpgate_db_entities::{
@@ -416,17 +417,33 @@ pub async fn limited_caller_ssh_endpoints(
     Ok(Some(endpoints))
 }
 
-/// Whether a caller limited by `http.access_role_name_prefixes` created an SSH
-/// target at `host` and `port`. A caller who is not limited gets `false`: it
-/// needs the configuration permission instead.
-pub async fn is_own_ssh_endpoint(
+/// Refuses a caller without the configuration permission a change to the known
+/// host keys of `host` and `port`, with `refusal`, unless it is limited by
+/// `http.access_role_name_prefixes` and created an SSH target there. It is
+/// refused too when the keys also matter to a target that is not its own or
+/// that has a stored credential ([`known_host_keys_held`]).
+pub async fn require_own_known_host(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    refusal: WarpgateError,
     host: &str,
     port: i32,
-) -> Result<bool, WarpgateError> {
-    Ok(limited_caller_ssh_endpoints(ctx)
+) -> Result<(), WarpgateError> {
+    let own = limited_caller_ssh_endpoints(ctx)
         .await?
-        .is_some_and(|endpoints| endpoints.contains(&(host.to_owned(), port))))
+        .is_some_and(|endpoints| endpoints.contains(&(host.to_owned(), port)));
+    if !own {
+        return Err(refusal);
+    }
+    if !known_host_keys_held(&ctx.services().db, ctx.auth.user_id(), host, port).await? {
+        return Ok(());
+    }
+    warn!(
+        username = ctx.auth.username().map_or_default(String::as_str),
+        host,
+        port,
+        "Refusing request: another user's target, or one with a stored credential, relies on the host keys of this address"
+    );
+    Err(WarpgateError::LimitedKnownHost)
 }
 
 /// The sessions a caller limited by `http.access_role_name_prefixes` may see

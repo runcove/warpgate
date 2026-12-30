@@ -73,7 +73,7 @@ async fn an_ended_channel_leaves_no_entry() {
         within("an answer", answer).await.unwrap()
     };
     let on = |id, operation| send(RCCommand::Channel(id, operation), None);
-    send(RCCommand::Connect(vec![node.target.clone()]), None);
+    send(RCCommand::Connect(node.chain()), None);
     within("the target is connected", async {
         while !matches!(
             handles.event_rx.recv().await,
@@ -136,7 +136,7 @@ async fn a_channel_that_never_opens_is_reported_closed() {
     send(RCCommand::Channel(early, ChannelOperation::OpenShell));
     send(RCCommand::Channel(early, ChannelOperation::Close));
     closed(early).await;
-    send(RCCommand::Connect(vec![node.target.clone()]));
+    send(RCCommand::Connect(node.chain()));
     send(RCCommand::Channel(refused, ChannelOperation::OpenShell));
     closed(refused).await;
 }

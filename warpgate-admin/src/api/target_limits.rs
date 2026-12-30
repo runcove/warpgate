@@ -7,79 +7,12 @@ use std::collections::HashSet;
 
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::warn;
-use warpgate_common::encryption::is_envelope;
-use warpgate_common::{
-    DatabaseTargetAuth, KubernetesTargetAuth, MaybeSecretRef, RdpTargetAuth, SSHTargetAuth,
-    SshClientKeyId, SshTargetCertificateAuth, TargetId, TargetMySqlOptions, TargetOptions,
-    TargetPostgresOptions, VncTargetAuth, WarpgateError,
-};
+use warpgate_common::{SSHTargetAuth, TargetId, TargetOptions, WarpgateError};
+use warpgate_core::limited_accounts::gateway_credential;
 use warpgate_db_entities::{SshClientKey, Target};
 
 use super::AdminContext;
 use super::common::caller_prefix;
-
-/// A credential that the request names without containing it.
-#[derive(PartialEq, Eq)]
-enum GatewayCredential<'a> {
-    /// A secret reference, or the encrypted form of a stored secret.
-    Secret(&'a MaybeSecretRef),
-    /// A stored SSH key.
-    Key(SshClientKeyId),
-    /// Certificates signed by a secret backend.
-    Certificate(&'a SshTargetCertificateAuth),
-    /// The gateway's own cloud identity.
-    CloudIdentity,
-}
-
-/// The field `field` with what `slot` holds, unless that was typed in as plain
-/// text.
-fn secret<'a>(
-    field: &'static str,
-    slot: &'a MaybeSecretRef,
-) -> Option<(&'static str, GatewayCredential<'a>)> {
-    let typed_in = matches!(slot, MaybeSecretRef::Inline(v) if !is_envelope(v.stored_value()));
-    (!typed_in).then_some((field, GatewayCredential::Secret(slot)))
-}
-
-/// The credential in `options` that comes from the gateway, with the name of
-/// its field. A value typed in as plain text, no credential at all, and the
-/// default SSH keys (no `key_id`) are none.
-fn gateway_credential(options: &TargetOptions) -> Option<(&'static str, GatewayCredential<'_>)> {
-    let cloud = Some(("auth.kind", GatewayCredential::CloudIdentity));
-    match options {
-        TargetOptions::Ssh(options) => match &options.auth {
-            SSHTargetAuth::Password(auth) => secret("auth.password", &auth.password),
-            SSHTargetAuth::PublicKey(auth) => auth
-                .key_id
-                .map(|id| ("auth.key_id", GatewayCredential::Key(id))),
-            SSHTargetAuth::Certificate(auth) => {
-                Some(("auth.backend", GatewayCredential::Certificate(auth)))
-            }
-            SSHTargetAuth::IamRole(_) => cloud,
-        },
-        TargetOptions::Http(_) => None,
-        TargetOptions::Kubernetes(options) => match &options.auth {
-            KubernetesTargetAuth::Token(auth) => secret("auth.token", &auth.token),
-            KubernetesTargetAuth::Certificate(auth) => {
-                secret("auth.private_key", &auth.private_key)
-            }
-            KubernetesTargetAuth::IamRole(_) => cloud,
-        },
-        TargetOptions::MySql(TargetMySqlOptions { auth, .. })
-        | TargetOptions::Postgres(TargetPostgresOptions { auth, .. }) => match auth {
-            DatabaseTargetAuth::Password(auth) => secret("auth.password", &auth.password),
-            DatabaseTargetAuth::IamRole(_) => cloud,
-        },
-        TargetOptions::Vnc(options) => match &options.auth {
-            VncTargetAuth::Password(auth) => secret("auth.password", &auth.password),
-            VncTargetAuth::None(_) => None,
-        },
-        TargetOptions::Rdp(options) => {
-            let RdpTargetAuth::Password(auth) = &options.auth;
-            secret("auth.password", &auth.password)
-        }
-    }
-}
 
 /// The options that say nothing about where a target connects to, how the
 /// connection is protected, what is sent over it, or whom it signs in as. Any other option counts as
@@ -246,7 +179,7 @@ pub(super) async fn require_limited_target_options(
     Ok(())
 }
 
-/// Whether an SSH target that holds a [`GatewayCredential`] connects through
+/// Whether an SSH target that holds a [`gateway_credential`] connects through
 /// the target `id`, directly or through further jump hosts.
 async fn jump_host_of_gateway_credential(
     admin: &AdminContext,
@@ -289,6 +222,7 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
     use warpgate_common::UserId;
+    use warpgate_common::encryption::is_envelope;
     use warpgate_common_http::RequestAuthorization;
     use warpgate_core::Services;
     use warpgate_core::resources::targets::TargetDataRequest;

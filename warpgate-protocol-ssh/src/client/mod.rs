@@ -143,7 +143,9 @@ impl UserFacingReason for ConnectionError {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct ResolvedSshChainHost {
+    pub id: TargetId,
     pub name: String,
     pub ssh_options: TargetSSHOptions,
 }
@@ -221,6 +223,7 @@ async fn resolve_ssh_chain(
         }
 
         jumps.push(ResolvedSshChainHost {
+            id,
             name: t.name.clone(),
             ssh_options: opts,
         });
@@ -341,13 +344,13 @@ enum ChannelOpen {
 
 #[derive(Clone, Debug)]
 pub enum RCCommand {
-    Connect(Vec<TargetSSHOptions>),
+    Connect(Vec<ResolvedSshChainHost>),
     /// Connects as far as the last hop's host key, reports it and stops before
     /// authenticating to that hop. Jump hosts before it are still
     /// authenticated, and `requested_by` names who asked in the key ID of a
     /// certificate-auth jump host.
     CheckHostKey {
-        chain: Vec<TargetSSHOptions>,
+        chain: Vec<ResolvedSshChainHost>,
         requested_by: String,
     },
     Channel(Uuid, ChannelOperation),
@@ -1056,7 +1059,7 @@ impl Connector {
     /// its host key, before anything is authenticated to it, and returns `None`.
     async fn connect_chain(
         &self,
-        chain: Vec<TargetSSHOptions>,
+        chain: Vec<ResolvedSshChainHost>,
         stop_at_last_host_key: bool,
     ) -> Result<Option<Connection>, ConnectionError> {
         let last = chain.len().saturating_sub(1);
@@ -1065,6 +1068,7 @@ impl Connector {
         }
         let mut hops = chain.into_iter().enumerate();
         let (_, first) = hops.next().ok_or(ConnectionError::Resolve)?;
+        let (target_id, first) = (first.id, first.ssh_options);
         let handshake_timeout = self
             .services
             .config
@@ -1079,6 +1083,7 @@ impl Connector {
         info!(?address, username = %first.username, "Connecting");
         let (event_tx, event_rx) = unbounded_channel();
         let handler = ClientHandler {
+            target_id,
             ssh_options: first.clone(),
             event_tx,
             services: self.services.clone(),
@@ -1101,7 +1106,8 @@ impl Connector {
             return Ok(None);
         };
 
-        for (index, ssh_options) in hops {
+        for (index, hop) in hops {
+            let (target_id, ssh_options) = (hop.id, hop.ssh_options);
             let _ = self.tx.send(RCEvent::HopConnected).await;
             info!(
                 host = %ssh_options.host,
@@ -1111,6 +1117,7 @@ impl Connector {
             let config = self.build_ssh_config(&ssh_options, index == last).await;
             let (event_tx, event_rx) = unbounded_channel();
             let handler = ClientHandler {
+                target_id,
                 ssh_options: ssh_options.clone(),
                 event_tx,
                 services: self.services.clone(),

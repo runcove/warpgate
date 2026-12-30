@@ -7,11 +7,12 @@ use warpgate_core::resources::audit;
 use warpgate_db_entities::KnownHost;
 
 use super::AdminContext;
-use super::common::is_own_ssh_endpoint;
+use super::common::require_own_known_host;
+
 pub struct Api;
 
 #[derive(ApiResponse)]
-enum DeleteSSHKnownHostResponse {
+pub(super) enum DeleteSSHKnownHostResponse {
     #[oai(status = 204)]
     Deleted,
 
@@ -26,7 +27,7 @@ impl Api {
         method = "delete",
         operation_id = "delete_ssh_known_host"
     )]
-    async fn api_ssh_delete_known_host(
+    pub(super) async fn api_ssh_delete_known_host(
         &self,
         admin: AdminContext,
         id: Path<Uuid>,
@@ -37,19 +38,14 @@ impl Api {
 
         let known_host = KnownHost::Entity::find_by_id(id.0).one(db).await?;
 
-        // A limited caller may remove only the host keys of its own SSH
-        // targets; for anything else, or an entry that does not exist, it is
-        // refused as before.
+        // A limited caller may remove only the host keys that only its own SSH
+        // targets rely on; for anything else, or an entry that does not exist,
+        // it is refused as before.
         if let Some(refusal) = refusal {
-            let own = match &known_host {
-                Some(known_host) => {
-                    is_own_ssh_endpoint(&admin, &known_host.host, known_host.port).await?
-                }
-                None => false,
-            };
-            if !own {
+            let Some(known_host) = &known_host else {
                 return Err(refusal);
-            }
+            };
+            require_own_known_host(&admin, refusal, &known_host.host, known_host.port).await?;
         }
 
         match known_host {

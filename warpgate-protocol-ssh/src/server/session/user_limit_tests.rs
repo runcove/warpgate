@@ -39,6 +39,7 @@ use crate::connection_memory::{CONNECTION_COST, USER_MEMORY_LIMIT, UserMemory};
 use crate::input_budget::Share;
 use crate::server::{MAX_CHANNELS_PER_CONNECTION, RusshConfigInit, handle_connection};
 
+mod accepted_host_keys;
 mod channel_ends;
 mod target_side;
 mod terminals;
@@ -494,6 +495,15 @@ impl Node {
             target_id: target,
             _dir: dir,
         }
+    }
+
+    /// The way to the target, straight from this node.
+    fn chain(&self) -> Vec<ResolvedSshChainHost> {
+        vec![ResolvedSshChainHost {
+            id: self.target_id,
+            name: "box".into(),
+            ssh_options: self.target.clone(),
+        }]
     }
 
     /// The user's budget, for as long as the test holds it.

@@ -116,6 +116,10 @@ pub enum WarpgateError {
     #[error("{0}")]
     LimitedTargetOption(String),
     #[error(
+        "this user can only change the known host keys of an address that none but its own targets connect to or through, and none with a stored credential"
+    )]
+    LimitedKnownHost,
+    #[error(
         "this session is also open on targets of another instance; only that instance's targets keep it"
     )]
     SessionSharedWithOtherInstance,
@@ -197,6 +201,7 @@ impl UserFacingReason for WarpgateError {
             | Self::AccessRolePrefixLimited
             | Self::TargetNotOwned
             | Self::LimitedTargetOption(_)
+            | Self::LimitedKnownHost
             | Self::SessionSharedWithOtherInstance
             | Self::UserNotOwned
             | Self::TokenOwnAccount
@@ -312,6 +317,7 @@ impl ResponseError for WarpgateError {
             | Self::AccessRolePrefixLimited
             | Self::TargetNotOwned
             | Self::LimitedTargetOption(_)
+            | Self::LimitedKnownHost
             | Self::UserNotOwned
             | Self::TokenOwnAccount => poem::http::StatusCode::FORBIDDEN,
             Self::SessionLimitReached => poem::http::StatusCode::TOO_MANY_REQUESTS,

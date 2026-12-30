@@ -127,7 +127,7 @@ async fn run_session(
             session.bind_target_session(admitted.id());
             let last_error = match resolve_approved_ssh_chain(&services, admitted).await {
                 Ok(chain) => {
-                    session.connect(chain.into_iter().map(|x| x.ssh_options).collect());
+                    session.connect(chain);
                     relay_events(&session, &mut event_rx, &services).await
                 }
                 Err(error) => Err(error.into()),

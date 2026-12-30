@@ -6,8 +6,9 @@ use russh::{Channel, ChannelOpenFailure};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::*;
-use warpgate_common::{TargetSSHOptions, UserSessionId};
+use warpgate_common::{TargetId, TargetSSHOptions, UserSessionId};
 use warpgate_core::Services;
+use warpgate_core::limited_accounts::stores_accepted_host_key;
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
 
@@ -60,6 +61,8 @@ pub enum ClientHandlerEvent {
 }
 
 pub struct ClientHandler {
+    /// The target whose host this is: of the session, or a jump host.
+    pub target_id: TargetId,
     pub ssh_options: TargetSSHOptions,
     pub event_tx: UnboundedSender<ClientHandlerEvent>,
     pub services: Services,
@@ -167,15 +170,28 @@ impl russh::client::Handler for ClientHandler {
                     .map_err(|_| ConnectionError::Internal)?;
                 let accepted = rx.await.map_err(|_| ConnectionError::Internal)?;
                 if accepted {
-                    if let Err(error) = known_hosts
-                        .trust(
-                            &self.ssh_options.host,
-                            self.ssh_options.port,
-                            &server_public_key,
-                        )
-                        .await
-                    {
-                        error!(?error, session=%self.session_id, "Failed to save host key");
+                    let (host, port) = (&self.ssh_options.host, self.ssh_options.port);
+                    let stores = stores_accepted_host_key(
+                        &self.services,
+                        self.session_id,
+                        self.target_id,
+                        host,
+                        port,
+                    );
+                    match stores.await {
+                        Ok(true) => {
+                            if let Err(error) =
+                                known_hosts.trust(host, port, &server_public_key).await
+                            {
+                                error!(?error, session=%self.session_id, "Failed to save host key");
+                            }
+                        }
+                        Ok(false) => {
+                            warn!(session=%self.session_id, host, port, "Host key accepted for this connection only: it matters to targets that are not the limited user's, or to one with a stored credential");
+                        }
+                        Err(error) => {
+                            error!(?error, session=%self.session_id, "Failed to save host key");
+                        }
                     }
                     Ok(true)
                 } else {

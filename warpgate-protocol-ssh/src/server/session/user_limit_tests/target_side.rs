@@ -211,7 +211,7 @@ async fn the_target_is_read_while_events_wait() {
             .unwrap()
             .unwrap();
     };
-    send(RCCommand::Connect(vec![node.target.clone()]), None);
+    send(RCCommand::Connect(node.chain()), None);
     // Answered only once the target is connected.
     ask(RCCommand::ForwardTCPIP("a".into(), 1)).await;
     wait_until("connected", || handles.event_rx.len() >= 2).await;
@@ -238,6 +238,7 @@ async fn the_channels_a_target_opens_are_limited() {
         let memory = Arc::new(ConnectionMemory::default());
         let (event_tx, _events) = tokio::sync::mpsc::unbounded_channel();
         let handler = TestedHandler {
+            target_id: node.target_id,
             ssh_options: node.target.clone(),
             event_tx,
             services: node.services.clone(),
