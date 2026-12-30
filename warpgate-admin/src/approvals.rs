@@ -93,6 +93,23 @@ pub enum Approver {
     TheUserThemselves,
 }
 
+/// Refuses an administrator the approval of a request of their own account,
+/// unless they hold [`AdminPermission::TargetsEdit`]: with it they could change
+/// the target instead. Denying one's own request needs no such check.
+pub async fn require_may_approve_for(
+    ctx: &AuthenticatedRequestContext,
+    requester: UserId,
+) -> Result<(), WarpgateError> {
+    // An admin API token has the nil id -> nothing is its own request
+    if requester != ctx.auth.user_id()
+        || has_admin_permission(ctx, Some(AdminPermission::TargetsEdit)).await?
+    {
+        return Ok(());
+    }
+
+    Err(WarpgateError::OwnRequestApproval)
+}
+
 async fn check_self_approval(
     ctx: &AuthenticatedRequestContext,
     approver: &Approver,
@@ -105,16 +122,7 @@ async fn check_self_approval(
         return Ok(());
     }
 
-    // An admin API token has the nil id -> there is no "own session"
-    if pending.user_id != ctx.auth.user_id()
-        || has_admin_permission(ctx, Some(AdminPermission::TargetsEdit)).await?
-    {
-        return Ok(());
-    }
-
-    Err(WarpgateError::NoAdminPermission(
-        AdminPermission::TargetsEdit,
-    ))
+    require_may_approve_for(ctx, pending.user_id).await
 }
 
 pub async fn resolve_pending_approval(
@@ -188,7 +196,7 @@ mod tests {
 
         assert!(matches!(
             check(alice.id).await,
-            Err(WarpgateError::NoAdminPermission(_))
+            Err(WarpgateError::OwnRequestApproval)
         ));
         assert!(check(UserId(Uuid::new_v4())).await.is_ok());
     }

@@ -1,5 +1,5 @@
 use poem_openapi::param::Path;
-use poem_openapi::payload::Json;
+use poem_openapi::payload::{Json, PlainText};
 use poem_openapi::{ApiResponse, Object, OpenApi};
 use sea_orm::{ColumnTrait, EntityTrait, ModelTrait, QueryFilter, QueryOrder};
 use time::OffsetDateTime;
@@ -143,6 +143,9 @@ enum GetMyTicketsResponse {
 enum ActivateTicketRequestResponse {
     #[oai(status = 200)]
     Ok(Json<ActivatedTicketModel>),
+    /// Ticket requests are switched off, for the target or altogether
+    #[oai(status = 403)]
+    SwitchedOff(PlainText<String>),
     #[oai(status = 404)]
     NotFound,
     #[oai(status = 409)]
@@ -319,6 +322,9 @@ impl Api {
                     "The target no longer exists".into(),
                 )))
             }
+            Err(ActivateTicketRequestError::SwitchedOff(off)) => Ok(
+                ActivateTicketRequestResponse::SwitchedOff(PlainText(off.to_string())),
+            ),
             Err(ActivateTicketRequestError::Internal(e)) => Err(e),
         }
     }

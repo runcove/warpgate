@@ -279,51 +279,133 @@ async fn insert_self_service_ticket(
     Ok((ticket_id, secret))
 }
 
+/// Which setting keeps a ticket request from being approved or activated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TicketRequestsOff {
+    #[error("Self-service tickets are not enabled")]
+    Everywhere,
+    #[error("Ticket requests are not allowed for this target")]
+    ForTarget,
+}
+
+/// The settings hold for a request that already exists, too: switching ticket
+/// requests off stops the ones that were waiting or approved.
+const fn require_ticket_requests_on(
+    policy: &Parameters::Model,
+    target: &Target::Model,
+) -> Result<(), TicketRequestsOff> {
+    if !policy.ticket_self_service_enabled {
+        return Err(TicketRequestsOff::Everywhere);
+    }
+    if target.ticket_requests_disabled {
+        return Err(TicketRequestsOff::ForTarget);
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveTicketRequestError {
+    #[error("ticket request not found")]
+    NotFound,
+    /// Carries the answer the request has.
+    #[error("ticket request already resolved")]
+    AlreadyResolved(TicketRequestStatus),
+    #[error(transparent)]
+    SwitchedOff(#[from] TicketRequestsOff),
+    #[error(transparent)]
+    Internal(#[from] WarpgateError),
+}
+
+impl From<sea_orm::DbErr> for ResolveTicketRequestError {
+    fn from(e: sea_orm::DbErr) -> Self {
+        Self::Internal(e.into())
+    }
+}
+
+async fn find_pending_request(
+    db: &sea_orm::DatabaseConnection,
+    request_id: Uuid,
+) -> Result<TicketRequest::Model, ResolveTicketRequestError> {
+    let request = TicketRequest::Entity::find_by_id(request_id)
+        .one(db)
+        .await?
+        .ok_or(ResolveTicketRequestError::NotFound)?;
+    if request.status != TicketRequestStatus::Pending {
+        return Err(ResolveTicketRequestError::AlreadyResolved(request.status));
+    }
+    Ok(request)
+}
+
+/// Writes the answer in `resolved` if the request is still waiting for one, so
+/// that the first answer stands.
+async fn resolve_pending_request(
+    db: &sea_orm::DatabaseConnection,
+    resolved: TicketRequest::Model,
+) -> Result<TicketRequest::Model, ResolveTicketRequestError> {
+    let update_res = TicketRequest::Entity::update_many()
+        .set(TicketRequest::ActiveModel {
+            status: Set(resolved.status.clone()),
+            resolved_by_user_id: Set(resolved.resolved_by_user_id),
+            resolved_at: Set(resolved.resolved_at),
+            deny_reason: Set(resolved.deny_reason.clone()),
+            ..Default::default()
+        })
+        .filter(TicketRequest::Column::Id.eq(resolved.id))
+        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Pending))
+        .exec(db)
+        .await?;
+    if update_res.rows_affected == 0 {
+        // Answered or gone since it was read.
+        find_pending_request(db, resolved.id).await?;
+        return Err(WarpgateError::from(anyhow!("The ticket request was not updated")).into());
+    }
+    Ok(resolved)
+}
+
+/// Whether the caller may approve this request, their own included, is for the
+/// caller of this function to check.
 pub async fn approve_ticket_request(
     db: &sea_orm::DatabaseConnection,
     request_id: Uuid,
     admin_user_id: Option<UserId>,
-) -> Result<Option<TicketRequest::Model>, WarpgateError> {
-    let db_conn = db;
-
-    let Some(request) = TicketRequest::Entity::find_by_id(request_id)
-        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Pending))
-        .one(db_conn)
-        .await?
-    else {
-        return Ok(None);
-    };
+) -> Result<TicketRequest::Model, ResolveTicketRequestError> {
+    let request = find_pending_request(db, request_id).await?;
 
     let user_exists = warpgate_db_entities::User::Entity::find_by_id(request.user_id)
-        .count(db_conn)
+        .count(db)
         .await?
         > 0;
 
     if !user_exists {
-        return Err(WarpgateError::UserNotFound(request.user_id.to_string()));
+        return Err(WarpgateError::UserNotFound(request.user_id.to_string()).into());
     }
 
-    let target_exists = Target::Entity::find_by_id(request.target_id)
-        .count(db_conn)
+    let Some(target) = Target::Entity::find_by_id(request.target_id)
+        .one(db)
         .await?
-        > 0;
+    else {
+        return Err(WarpgateError::from(anyhow!("Target no longer exists")).into());
+    };
 
-    if !target_exists {
-        return Err(WarpgateError::from(anyhow!("Target no longer exists")));
-    }
+    require_ticket_requests_on(&Parameters::Entity::get(db).await?, &target)?;
 
-    let mut active: TicketRequest::ActiveModel = request.into();
-    active.status = Set(TicketRequestStatus::Approved);
-    active.resolved_by_user_id = Set(admin_user_id);
-    active.resolved_at = Set(Some(OffsetDateTime::now_utc()));
-    let updated = active.update(db_conn).await?;
+    let updated = resolve_pending_request(
+        db,
+        TicketRequest::Model {
+            status: TicketRequestStatus::Approved,
+            resolved_by_user_id: admin_user_id,
+            resolved_at: Some(OffsetDateTime::now_utc()),
+            ..request
+        },
+    )
+    .await?;
 
     info!(
         "Admin {:?} approved ticket request {}",
         admin_user_id, request_id
     );
 
-    Ok(Some(updated))
+    Ok(updated)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -334,6 +416,8 @@ pub enum ActivateTicketRequestError {
     AlreadyActivated,
     #[error("the requested target no longer exists")]
     TargetGone,
+    #[error(transparent)]
+    SwitchedOff(#[from] TicketRequestsOff),
     #[error(transparent)]
     Internal(#[from] WarpgateError),
 }
@@ -375,6 +459,8 @@ pub async fn activate_ticket_request(
     };
 
     let policy = Parameters::Entity::get(db_conn).await?;
+    require_ticket_requests_on(&policy, &target)?;
+
     // Re-cap duration against current policy at activation time, in case
     // max duration was lowered between approval and activation
     let max_duration = target
@@ -439,21 +525,14 @@ pub async fn activate_ticket_request(
     })
 }
 
+/// Works with ticket requests switched off, so that waiting ones can be cleared.
 pub async fn deny_ticket_request(
     db: &sea_orm::DatabaseConnection,
     request_id: Uuid,
     admin_user_id: Option<UserId>,
     reason: Option<String>,
-) -> Result<Option<TicketRequest::Model>, WarpgateError> {
-    let db_conn = db;
-
-    let Some(request) = TicketRequest::Entity::find_by_id(request_id)
-        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Pending))
-        .one(db_conn)
-        .await?
-    else {
-        return Ok(None);
-    };
+) -> Result<TicketRequest::Model, ResolveTicketRequestError> {
+    let request = find_pending_request(db, request_id).await?;
 
     let reason = reason.map(|r| {
         if r.chars().count() > 2000 {
@@ -463,19 +542,24 @@ pub async fn deny_ticket_request(
         }
     });
 
-    let mut active: TicketRequest::ActiveModel = request.into();
-    active.status = Set(TicketRequestStatus::Denied);
-    active.resolved_by_user_id = Set(admin_user_id);
-    active.resolved_at = Set(Some(OffsetDateTime::now_utc()));
-    active.deny_reason = Set(reason);
-    let updated = active.update(db_conn).await?;
+    let updated = resolve_pending_request(
+        db,
+        TicketRequest::Model {
+            status: TicketRequestStatus::Denied,
+            resolved_by_user_id: admin_user_id,
+            resolved_at: Some(OffsetDateTime::now_utc()),
+            deny_reason: reason,
+            ..request
+        },
+    )
+    .await?;
 
     info!(
         "Admin {:?} denied ticket request {}",
         admin_user_id, request_id
     );
 
-    Ok(Some(updated))
+    Ok(updated)
 }
 
 pub async fn list_ticket_requests(
@@ -502,7 +586,46 @@ mod tests {
 
     use super::*;
 
-    async fn approved_request(db: &DatabaseConnection) -> (Uuid, UserId) {
+    async fn memory_db() -> DatabaseConnection {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        self_service(&db, true).await;
+        db
+    }
+
+    async fn self_service(db: &DatabaseConnection, enabled: bool) {
+        let mut parameters: Parameters::ActiveModel =
+            Parameters::Entity::get(db).await.unwrap().into();
+        parameters.ticket_self_service_enabled = Set(enabled);
+        parameters.update(db).await.unwrap();
+    }
+
+    async fn requests_disabled_for_target(
+        db: &DatabaseConnection,
+        request_id: Uuid,
+        disabled: bool,
+    ) {
+        Target::ActiveModel {
+            id: Set(stored(db, request_id).await.target_id),
+            ticket_requests_disabled: Set(disabled),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+    }
+
+    async fn stored(db: &DatabaseConnection, request_id: Uuid) -> TicketRequest::Model {
+        TicketRequest::Entity::find_by_id(request_id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A request with its answer, and the user who made it.
+    async fn request_with(db: &DatabaseConnection, status: TicketRequestStatus) -> (Uuid, UserId) {
         let user_id = UserId(Uuid::new_v4());
         User::ActiveModel {
             id: Set(user_id),
@@ -544,11 +667,11 @@ mod tests {
             target_id: Set(target_id),
             requested_duration_seconds: Set(Some(3600)),
             description: Set(String::new()),
-            status: Set(TicketRequestStatus::Approved),
+            status: Set(status),
             resolved_by_user_id: Set(None),
             ticket_id: Set(None),
             created: Set(OffsetDateTime::now_utc()),
-            resolved_at: Set(Some(OffsetDateTime::now_utc())),
+            resolved_at: Set(None),
             deny_reason: Set(None),
         }
         .insert(db)
@@ -563,12 +686,10 @@ mod tests {
     /// orders, exactly one ticket exists afterwards.
     #[tokio::test]
     async fn two_activations_of_one_request_mint_one_ticket() {
-        set_config_migration_values(ConfigMigrationValues::default());
-        let db = Database::connect("sqlite::memory:").await.unwrap();
-        migrate_database(&db).await.unwrap();
+        let db = memory_db().await;
 
         for _ in 0..2 {
-            let (request_id, user_id) = approved_request(&db).await;
+            let (request_id, user_id) = request_with(&db, TicketRequestStatus::Approved).await;
             let (first, second) = tokio::join!(
                 activate_ticket_request(&db, request_id, user_id),
                 activate_ticket_request(&db, request_id, user_id),
@@ -599,5 +720,148 @@ mod tests {
                 Err(ActivateTicketRequestError::AlreadyActivated)
             ));
         }
+    }
+
+    /// The answer a request has is not changed by a later one, which is told
+    /// what the first was.
+    #[tokio::test]
+    async fn the_first_answer_to_a_request_stands() {
+        let db = memory_db().await;
+        let approver = Some(UserId(Uuid::new_v4()));
+
+        let (denied, _) = request_with(&db, TicketRequestStatus::Pending).await;
+        let answer = deny_ticket_request(&db, denied, approver, Some("no".into()))
+            .await
+            .unwrap();
+        assert_eq!(answer, stored(&db, denied).await);
+        assert_eq!(answer.deny_reason.as_deref(), Some("no"));
+        assert!(matches!(
+            approve_ticket_request(&db, denied, None).await,
+            Err(ResolveTicketRequestError::AlreadyResolved(
+                TicketRequestStatus::Denied
+            ))
+        ));
+        assert_eq!(stored(&db, denied).await, answer);
+
+        let (approved, _) = request_with(&db, TicketRequestStatus::Pending).await;
+        let answer = approve_ticket_request(&db, approved, approver)
+            .await
+            .unwrap();
+        assert_eq!(answer, stored(&db, approved).await);
+        assert_eq!(answer.resolved_by_user_id, approver);
+        assert!(matches!(
+            deny_ticket_request(&db, approved, None, None).await,
+            Err(ResolveTicketRequestError::AlreadyResolved(
+                TicketRequestStatus::Approved
+            ))
+        ));
+        assert_eq!(stored(&db, approved).await, answer);
+
+        assert!(matches!(
+            approve_ticket_request(&db, Uuid::new_v4(), None).await,
+            Err(ResolveTicketRequestError::NotFound)
+        ));
+        assert!(matches!(
+            deny_ticket_request(&db, Uuid::new_v4(), None, None).await,
+            Err(ResolveTicketRequestError::NotFound)
+        ));
+    }
+
+    /// Two answers that both read the request while it was waiting: one is
+    /// written, and the other learns which.
+    #[tokio::test]
+    async fn two_answers_at_once_leave_one() {
+        let db = memory_db().await;
+        let one = Some(UserId(Uuid::new_v4()));
+        let two = Some(UserId(Uuid::new_v4()));
+
+        for order in 0..3 {
+            let (id, _) = request_with(&db, TicketRequestStatus::Pending).await;
+            let (first, second) = match order {
+                0 => tokio::join!(
+                    approve_ticket_request(&db, id, one),
+                    approve_ticket_request(&db, id, two)
+                ),
+                1 => tokio::join!(
+                    approve_ticket_request(&db, id, one),
+                    deny_ticket_request(&db, id, two, None)
+                ),
+                _ => tokio::join!(
+                    deny_ticket_request(&db, id, one, None),
+                    approve_ticket_request(&db, id, two)
+                ),
+            };
+            let (won, lost) = match (first, second) {
+                (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+                (first, second) => {
+                    panic!("order {order}: expected one answer, got {first:?} and {second:?}")
+                }
+            };
+            assert!(
+                matches!(&lost, ResolveTicketRequestError::AlreadyResolved(status) if *status == won.status),
+                "order {order}: {lost:?}"
+            );
+            assert_eq!(stored(&db, id).await, won);
+        }
+    }
+
+    /// Switched off for everybody or for the target, a waiting request is not
+    /// approved, but can be denied.
+    #[tokio::test]
+    async fn a_request_is_not_approved_while_requests_are_switched_off() {
+        let db = memory_db().await;
+        let (id, _) = request_with(&db, TicketRequestStatus::Pending).await;
+
+        self_service(&db, false).await;
+        let refused = approve_ticket_request(&db, id, None).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ResolveTicketRequestError::SwitchedOff(
+                    TicketRequestsOff::Everywhere
+                ))
+            ),
+            "{refused:?}"
+        );
+        self_service(&db, true).await;
+        requests_disabled_for_target(&db, id, true).await;
+        let refused = approve_ticket_request(&db, id, None).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ResolveTicketRequestError::SwitchedOff(
+                    TicketRequestsOff::ForTarget
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(stored(&db, id).await.status, TicketRequestStatus::Pending);
+
+        self_service(&db, false).await;
+        let denied = deny_ticket_request(&db, id, None, None).await.unwrap();
+        assert_eq!(denied.status, TicketRequestStatus::Denied);
+    }
+
+    /// An approved request gives no ticket while requests are switched off,
+    /// and gives one again afterwards.
+    #[tokio::test]
+    async fn a_request_is_not_activated_while_requests_are_switched_off() {
+        let db = memory_db().await;
+        let (id, user_id) = request_with(&db, TicketRequestStatus::Approved).await;
+        let off = async || match activate_ticket_request(&db, id, user_id).await {
+            Err(ActivateTicketRequestError::SwitchedOff(off)) => off,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a ticket was issued"),
+        };
+
+        self_service(&db, false).await;
+        assert_eq!(off().await, TicketRequestsOff::Everywhere);
+        self_service(&db, true).await;
+        requests_disabled_for_target(&db, id, true).await;
+        assert_eq!(off().await, TicketRequestsOff::ForTarget);
+        assert_eq!(Ticket::Entity::find().count(&db).await.unwrap(), 0);
+
+        requests_disabled_for_target(&db, id, false).await;
+        assert!(activate_ticket_request(&db, id, user_id).await.is_ok());
     }
 }

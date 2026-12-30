@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.32.0-426-g9d11e5620-modified"
+    "version": "v0.32.0-cove.2-58-gfcbd998e90-modified"
   },
   "servers": [
     {
@@ -1118,8 +1118,28 @@
               }
             }
           },
+          "403": {
+            "description": "Ticket requests are switched off, for the target or altogether",
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "404": {
             "description": ""
+          },
+          "409": {
+            "description": "The request was approved or denied before",
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1171,6 +1191,16 @@
           },
           "404": {
             "description": ""
+          },
+          "409": {
+            "description": "The request was approved or denied before",
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
