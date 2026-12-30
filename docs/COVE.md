@@ -2062,7 +2062,15 @@ a request names something that is not its own:
 ## Limited accounts: what they can put on a target
 
 Which addresses a target connects to is not limited: the account can enter any
-host the gateway reaches. This section covers what the target carries there.
+host the gateway reaches. This section covers what the target carries there. It
+also means that an account can create a target at an address that another instance
+uses. Neither of the two then changes the known host keys of that address (see
+[below](#limited-accounts-which-ssh-host-keys-they-change)); an administrator does.
+
+**Set `WARPGATE_ENCRYPTION_KEY` before you list an account.** Without it, stored
+passwords are plain text, and one that an administrator entered on the account's
+target counts as typed in by the account. Secret references, stored SSH keys,
+certificates and the cloud identity are recognised either way.
 
 For an account listed in `http.access_role_name_prefixes`, `POST /targets` and
 `PUT /targets/{id}` answer 403 in the cases below. The text starts with the name
@@ -2118,8 +2126,9 @@ same address too:
 
 A target relies on its own address and on those of the jump hosts it goes
 through. Letter case, a final dot and the ways to write an IP address make no
-difference between two addresses. A name and the IP address it stands for are two
-addresses.
+difference between two addresses here. A name and the IP address it stands for are
+two addresses. A known key itself belongs to exactly the spelling it was added for,
+letter case included, on every database.
 
 What this means for the account's own SSH targets:
 
@@ -2132,14 +2141,30 @@ What this means for the account's own SSH targets:
 `GET /ssh/known-hosts` still lists the keys of all addresses where the account has
 a target.
 
-A host key accepted while connecting follows the same rule. When a limited account
-created the target and could not add the key itself, the connection goes on but the
-key is not stored, so the question comes again the next time. This is the same for
-everybody who connects, administrators and tickets included; an administrator who
-wants the key stored adds it with `POST /ssh/known-hosts`. The
-setting for unknown host keys decides, as before, whether the connection is made at
-all. For a target of a limited account with a stored credential, add its host key
-when you store the credential.
+**Connecting to a host whose key is not known.** When a limited account created the
+target, or the jump host on the way:
+
+| The target or jump host has | What happens |
+|---|---|
+| a stored credential, as in the table above | The connection is refused before anything is sent to that host to sign in, for everybody, SSH and web terminal alike. The text says that the host key has to be added first |
+| default SSH keys, or a password stored in plain text | The setting for unknown host keys decides, as before. An accepted key is stored if the account could add it itself. If not, the question says so, the connection goes on, and the question comes again the next time |
+
+- Who connects makes no difference, administrators and tickets included. An
+  administrator who wants a key stored adds it with `POST /ssh/known-hosts`.
+- A key is not stored either when the target was deleted or moved to another
+  address before the question was answered.
+- **With the setting for unknown host keys on "Don't check host keys at all"**, none
+  of this applies, and a stored credential goes to whatever answers at the address. Choose
+  another mode before you list an account.
+
+So for a stored credential: create the target without it, add the host key, then
+set the credential.
+
+**Before you put a stored credential on a limited account's target,** check
+`GET /ssh/known-hosts` for its address and for those of its jump hosts, and remove
+every key you cannot confirm. The rules above apply to new keys: one that the
+account added or accepted earlier stays trusted. The same goes for a target of your
+own at an address where a limited account already has one.
 
 ## Limited accounts: whose credentials they read
 

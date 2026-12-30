@@ -735,7 +735,8 @@ pub struct HttpConfig {
     ///   target of somebody else and none with a stored credential connects
     ///   there or through a jump host there; the rest of the configuration
     ///   stays refused. A host key accepted while connecting to a target it
-    ///   created is stored under the same rule.
+    ///   created is stored under the same rule. A target it created that has a
+    ///   stored credential is connected to only if its host key is known.
     /// - On a target it can use a password, token or key it typed in, and the
     ///   default SSH keys while one is marked as default. A secret reference,
     ///   another stored credential, a stored SSH key, certificates from a

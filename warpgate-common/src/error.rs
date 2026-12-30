@@ -116,7 +116,7 @@ pub enum WarpgateError {
     #[error("{0}")]
     LimitedTargetOption(String),
     #[error(
-        "this user can only change the known host keys of an address that none but its own targets connect to or through, and none with a stored credential"
+        "an administrator has to change the known host keys of this address: a target that this user did not create, or one with a stored credential, relies on them"
     )]
     LimitedKnownHost,
     #[error(
