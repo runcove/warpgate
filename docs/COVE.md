@@ -1371,6 +1371,38 @@ when the role is removed.
   admin token whenever it was approved (before the rollback too), comes back
   as `role_access`.
 
+## Answering and activating ticket requests
+
+A ticket request that waits for an administrator is answered with
+`POST /ticket-requests/{id}/approve` or `/deny` in the admin API
+(`/@warpgate/admin/api`), with the permission to manage ticket requests. The user
+then activates an approved one with `POST /@warpgate/api/ticket-requests/{id}/activate`.
+
+- **Own requests.** An administrator cannot approve a request of their own
+  account, unless they also have the permission to edit targets. It is the same
+  rule as for the approval of a session. Anybody who manages ticket requests can
+  deny their own. The admin token belongs to no account, so it approves every
+  request.
+- **The first answer stands.** A request that was approved or denied keeps that
+  answer, also when two administrators answer at the same moment. The second is
+  told what the first answer was.
+- **Switching requests off counts for existing ones.** While self-service tickets
+  are off (`ticket_self_service_enabled`), or requests are off for the target
+  (`ticket_requests_disabled`), no request is approved and no approved request is
+  activated. Denying still works. A request that was waiting or approved can be
+  used again once requests are back on. Tickets already issued are not touched:
+  delete them to end them.
+
+| Status | When |
+|---|---|
+| 403 | approving one's own request without the permission to edit targets: `you cannot approve your own request: it takes another administrator, or the permission to edit targets` |
+| 403 | approving or activating while requests are off: `Self-service tickets are not enabled` or `Ticket requests are not allowed for this target` |
+| 404 | approving or denying an unknown request; activating one that is not the user's own or not approved |
+| 409 | approving or denying an answered request: `This request was already approved` or `This request was already denied`; activating a second time |
+
+An answered request got a 404 before when it was approved or denied again. The
+403 for one's own session named the permission `TargetsEdit` before.
+
 ## Approving an SSH login needs a recent sign-in
 
 With `step_up_interval.ssh` set, an approval in the browser counts for a stale
