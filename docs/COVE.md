@@ -1762,6 +1762,27 @@ new connection. If a reused connection breaks before the answer, a `GET` or
 `HEAD` without a body is sent once more on a new connection, so the target may
 see it twice; any other request is sent once and gets the `502`.
 
+## A web target that redirects
+
+- **A redirect to the target's own address** reaches the browser as a path on
+  the host the browser is on. The target's host and port are compared without
+  any credentials in the target's `url`, and a default port counts as no port:
+  `http://app` and `https://app:443` are the same address. The path starts with
+  exactly one `/`: `Location: http://app//wiki` arrives as `/wiki`.
+- **A redirect to any other address**, another port of the same host included,
+  is passed on as the target sent it.
+- **From `http` to `https` on the same host and port**, Warpgate follows the
+  redirect itself, once, when TLS is `Preferred`. It does not for a target with
+  a `path_allowlist` or with `signed_statement` on: the browser gets the
+  redirect and asks for the new path itself, so that the list is checked, and a
+  statement made, for each address.
+- **Such a target needs an `https` URL** if it only takes `https`. A redirect
+  that changes nothing but `http` to `https` would lead the browser back to the
+  address it just asked for, so it gets a `502` instead, body `This target
+  cannot be opened as it is set up. The reason is in Warpgate's log.` One log
+  line, at warning level, names the target and says that it needs an `https`
+  URL.
+
 ## One viewer per web target, and the paths it serves
 
 Three options on a web target's HTTP options, all off by default. A desktop
@@ -2060,6 +2081,11 @@ with its cookie: to shorten sessions, set both.
   read-only, and the page shows it disconnected), and WebSockets and streamed
   responses proxied to web targets, and the live views and notification
   streams of the web UI, are closed.
+- A request to a web target that is still waiting ends then too: one the target
+  has not answered, a page that gets the session menu and has not arrived
+  whole, and a WebSocket upgrade the target has not accepted. The browser gets
+  `410` with an empty body, and Warpgate closes its connection to the target. A
+  session that is closed or revoked early ends them the same way.
 - With the defaults, a session nobody uses still ends after one day, as
   before; a session in constant use now ends one day after its sign-in.
 
