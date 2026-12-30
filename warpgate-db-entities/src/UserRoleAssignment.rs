@@ -150,8 +150,8 @@ impl Entity {
         query
     }
 
-    pub async fn idempotent_grant(
-        db: &DatabaseConnection,
+    pub async fn idempotent_grant<C: ConnectionTrait>(
+        db: &C,
         user_id: UserId,
         role_id: RoleId,
         expires_at: Option<OffsetDateTime>,

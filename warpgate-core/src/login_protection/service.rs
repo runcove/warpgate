@@ -687,9 +687,19 @@ impl LoginProtectionService {
         user: User::ActiveModel,
     ) -> Result<User::Model, DbErr> {
         let txn = begin_write(db).await?;
-        let user = user.insert(&txn).await?;
-        Self::clear_name_for_new_holder(&txn, &user.username, None).await?;
+        let user = Self::insert_new_user_in(&txn, user).await?;
         txn.commit().await?;
+        Ok(user)
+    }
+
+    /// [`Self::insert_new_user`] in a transaction that also writes what the
+    /// account must not exist without.
+    pub(crate) async fn insert_new_user_in(
+        txn: &DatabaseTransaction,
+        user: User::ActiveModel,
+    ) -> Result<User::Model, DbErr> {
+        let user = user.insert(txn).await?;
+        Self::clear_name_for_new_holder(txn, &user.username, None).await?;
         Ok(user)
     }
 
