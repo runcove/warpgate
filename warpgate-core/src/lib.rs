@@ -16,6 +16,7 @@ mod listener_status;
 pub mod live_streams;
 pub mod logging;
 pub mod login_protection;
+pub mod memory_budget;
 mod parameter_cache;
 mod pending_closes;
 mod protocols;
@@ -32,6 +33,7 @@ pub mod target_refusals;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_clock;
 pub mod ticket_requests;
+pub mod user_memory;
 pub mod user_sessions;
 pub mod viewer_slots;
 pub use auth_state_store::*;

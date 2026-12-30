@@ -61,7 +61,7 @@ use super::russh_handler::{
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
 use crate::channel_audit::HeldInput;
-use crate::connection_memory::{MemoryHolder, NODE_MEMORY, SMALLEST_PACKET};
+use crate::connection_memory::{CONNECTION_COST, MemoryHolder, NODE_MEMORY, SMALLEST_PACKET};
 use crate::server::get_allowed_auth_methods;
 use crate::server::service_output::VisualConnectionChainItem;
 use crate::server::target_menu::{
@@ -4135,7 +4135,10 @@ impl ServerSession {
                 let holder = MemoryHolder::Ticket(ticket.id(), user_info.id);
                 // Asked before the ticket's use is spent: a connection that is
                 // closed for want of room must not use it up.
-                let accepted = if NODE_MEMORY.of(holder, &user_info.username).has_room() {
+                let accepted = if NODE_MEMORY
+                    .of(holder, &user_info.username)
+                    .has_room(CONNECTION_COST)
+                {
                     let Some(authorization) = ticket.spend(&self.services.db).await? else {
                         return Ok(AuthResult::Rejected);
                     };

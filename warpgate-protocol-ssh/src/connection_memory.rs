@@ -16,13 +16,11 @@
 //!   Without room for one, the terminal goes on, and its commands are not
 //!   detected, or its recording has no snapshots.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tracing::{error, warn};
-use uuid::Uuid;
-use warpgate_common::UserId;
+pub use warpgate_core::user_memory::{MemoryHolder, NODE_MEMORY, USER_MEMORY_LIMIT, UserMemory};
+use warpgate_core::user_memory::{USER_BUDGET, USER_WINDOW_POOL};
 
 use crate::client::{
     CHANNEL_OUTPUT_COST, EVENT_QUEUE_CAPACITY, JUMP_HOST_WINDOW, MAX_EXIT_TEXT, MAX_FORWARD_NAME,
@@ -38,21 +36,6 @@ use crate::server::{
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
-
-/// The most this node holds for one user.
-pub const USER_MEMORY_LIMIT: usize = 256 * MIB;
-
-/// Of what a user has, one ticket's connections get this part at most, so that
-/// whoever was given a ticket leaves room for its owner.
-const TICKET_PART: usize = 4;
-
-/// What of it is handed out. The rest pays for the messages that carry what
-/// grown windows let in, [`QUEUED_MESSAGE_COST`] for every 32 KiB.
-const USER_BUDGET: usize = 254 * MIB;
-
-/// What the windows of all the user's channels may add up to beyond their
-/// first ones, with the requests waiting for targets.
-const USER_WINDOW_POOL: usize = 128 * MIB;
 
 const _: () =
     assert!(USER_BUDGET + USER_WINDOW_POOL / (32 * KIB) * QUEUED_MESSAGE_COST <= USER_MEMORY_LIMIT);
@@ -132,162 +115,8 @@ pub const CONNECTION_COST: usize = 2 * (LARGEST_PACKET + WRITE_BUFFERS)
 /// it holds.
 const JUMP_HOST_COST: usize = LARGEST_PACKET + WRITE_BUFFERS + 2 * JUMP_HOST_WINDOW as usize;
 
-/// Everyone's on this node. One for the process, so that it holds on when the
-/// SSH listener is started anew.
-pub static NODE_MEMORY: LazyLock<NodeMemory> = LazyLock::new(NodeMemory::default);
-
-/// Whom memory is counted for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MemoryHolder {
-    User(UserId),
-    /// Whoever holds the ticket. It counts for the user the ticket stands for
-    /// too.
-    Ticket(Uuid, UserId),
-}
-
-type Holders = Mutex<HashMap<MemoryHolder, Weak<UserMemory>>>;
-
-/// The budgets of the users who have a connection to this node.
-#[derive(Default)]
-pub struct NodeMemory(Arc<Holders>);
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl NodeMemory {
-    /// The one budget for all of `holder`'s connections, made with the first
-    /// of them and gone with the last. `name` is for the log.
-    pub fn of(&self, holder: MemoryHolder, name: &str) -> Arc<UserMemory> {
-        let owner = match holder {
-            MemoryHolder::User(_) => None,
-            MemoryHolder::Ticket(_, user) => Some(self.of(MemoryHolder::User(user), name)),
-        };
-        let mut holders = lock(&self.0);
-        if let Some(memory) = holders.get(&holder).and_then(Weak::upgrade) {
-            return memory;
-        }
-        let (all, total, windows) = if let Some(owner) = &owner {
-            let limit = USER_BUDGET / TICKET_PART;
-            let all = Budget::new(limit);
-            let total = Budget::part_of(vec![all.clone(), owner.total.clone()], limit);
-            let windows = Budget::part_of(
-                vec![all.clone(), owner.windows.clone()],
-                USER_WINDOW_POOL / TICKET_PART,
-            );
-            (all, total, windows)
-        } else {
-            let total = Budget::new(USER_BUDGET);
-            let windows = Budget::part_of(vec![total.clone()], USER_WINDOW_POOL);
-            (total.clone(), total, windows)
-        };
-        let memory = Arc::new(UserMemory {
-            holder,
-            name: name.to_owned(),
-            all,
-            total,
-            windows,
-            owner,
-            refusing: AtomicBool::new(false),
-            holders: Arc::downgrade(&self.0),
-        });
-        holders.insert(holder, Arc::downgrade(&memory));
-        memory
-    }
-
-    #[cfg(test)]
-    pub fn holders(&self) -> usize {
-        lock(&self.0).len()
-    }
-}
-
-/// What one user's connections to this node hold, or those made with one
-/// ticket.
-pub struct UserMemory {
-    holder: MemoryHolder,
-    name: String,
-    /// All that is taken: [`USER_BUDGET`], or a ticket's part of it.
-    all: Arc<Budget>,
-    /// What is reserved is taken of this: for a user `all`, for a ticket a
-    /// part of its `all` and of the user's.
-    total: Arc<Budget>,
-    /// [`USER_WINDOW_POOL`], part of `all`; for a ticket also of the user's.
-    windows: Arc<Budget>,
-    /// The user a ticket stands for.
-    owner: Option<Arc<Self>>,
-    /// Opens are being refused, and it was logged.
-    refusing: AtomicBool,
-    holders: Weak<Holders>,
-}
-
-impl UserMemory {
-    /// `needed` was refused: said in the log for the ticket if that much is
-    /// not left of its part, and else for the user.
-    fn refused(&self, needed: usize) {
-        if let Some(owner) = &self.owner
-            && self.all.used().saturating_add(needed) <= self.all.limit()
-        {
-            owner.refused(needed);
-            return;
-        }
-        if !self.refusing.swap(true, Ordering::SeqCst) {
-            warn!(
-                user = %self.name,
-                limit_mib = self.all.limit().div_ceil(MIB),
-                with_ticket = self.owner.is_some(),
-                "Refusing new SSH channels: this user's connections hold as much memory as one user may on this node, or those with one ticket as much as it may"
-            );
-        }
-    }
-
-    /// An open was admitted. The next refusal is logged again only once a good
-    /// part of the budget has come back, so that a user at the limit who
-    /// closes and opens channels does not fill the log.
-    fn admitted(&self) {
-        if self.all.used() < self.all.limit() / 8 * 7 {
-            self.refusing.store(false, Ordering::SeqCst);
-        }
-        if let Some(owner) = &self.owner {
-            owner.admitted();
-        }
-    }
-
-    /// Whether another connection would be let in now. `false` is logged, as
-    /// for the connection that is then closed.
-    pub fn has_room(&self) -> bool {
-        let room = self.total.share().resize(CONNECTION_COST);
-        if !room {
-            self.refused(CONNECTION_COST);
-        }
-        room
-    }
-
-    /// What is taken in all, and of that by windows and requests.
-    #[cfg(test)]
-    pub fn used(&self) -> (usize, usize) {
-        (self.total.used(), self.windows.used())
-    }
-
-    #[cfg(test)]
-    pub fn budgets(&self) -> (Arc<Budget>, Arc<Budget>) {
-        (self.total.clone(), self.windows.clone())
-    }
-}
-
-impl Drop for UserMemory {
-    fn drop(&mut self) {
-        let Some(holders) = self.holders.upgrade() else {
-            return;
-        };
-        let mut holders = lock(&holders);
-        // Unless a connection made meanwhile has started a new one.
-        if holders
-            .get(&self.holder)
-            .is_some_and(|memory| memory.strong_count() == 0)
-        {
-            holders.remove(&self.holder);
-        }
-    }
 }
 
 /// What the connection has reserved whatever its windows grow to.
@@ -361,14 +190,14 @@ impl ConnectionMemory {
         if self.user.get().is_some_and(|now| Arc::ptr_eq(now, &user)) {
             return true;
         }
-        let joined = self.windows.join(user.windows.clone())
-            && self.outputs.join(user.windows.clone())
+        let joined = self.windows.join(user.windows().clone())
+            && self.outputs.join(user.windows().clone())
             && fixed.share.is_none();
         if !joined {
-            error!(user = %user.name, "The connection's memory is already counted for someone");
+            error!(user = %user.name(), "The connection's memory is already counted for someone");
             return true;
         }
-        let mut share = user.total.share();
+        let mut share = user.total().share();
         let cost = fixed.cost();
         let admitted = share.resize(cost);
         fixed.share = Some(share);
@@ -381,7 +210,7 @@ impl ConnectionMemory {
 
     /// The user's budget for windows and requests, if there is a user.
     pub fn user_windows(&self) -> Option<Arc<Budget>> {
-        self.user.get().map(|user| user.windows.clone())
+        self.user.get().map(|user| user.windows().clone())
     }
 
     /// A share for a screen kept of a terminal, to read its commands from or for
@@ -389,7 +218,7 @@ impl ConnectionMemory {
     pub fn screen_share(&self) -> Share {
         self.user.get().map_or_else(
             || Budget::new(usize::MAX).share(),
-            |user| user.total.share(),
+            |user| user.total().share(),
         )
     }
 
@@ -531,6 +360,10 @@ impl Drop for ChannelPlace {
 
 #[cfg(test)]
 mod tests {
+    use uuid::Uuid;
+    use warpgate_common::UserId;
+    use warpgate_core::user_memory::NodeMemory;
+
     use super::*;
 
     fn holder() -> MemoryHolder {
@@ -605,7 +438,7 @@ mod tests {
         let mut places: Vec<_> = std::iter::from_fn(|| one.input_place()).collect();
         let used = user.used().0;
         assert!(used <= USER_BUDGET && used + CONNECTION_COST > USER_BUDGET);
-        assert!(user.refusing.load(Ordering::SeqCst));
+        assert!(user.is_refusing());
 
         let late = Arc::new(ConnectionMemory::default());
         assert!(!late.count_for(user.clone()));
@@ -617,10 +450,10 @@ mod tests {
 
         places.truncate(places.len() - CONNECTION_COST / CHANNEL_INPUT_COST - 2);
         drop(late.input_place().expect("room for it and its connection"));
-        assert!(user.refusing.load(Ordering::SeqCst), "still near the limit");
+        assert!(user.is_refusing(), "still near the limit");
         places.truncate(places.len() / 2);
         drop(one.input_place().unwrap());
-        assert!(!user.refusing.load(Ordering::SeqCst), "logged anew");
+        assert!(!user.is_refusing(), "logged anew");
     }
 
     /// What a ticket's connections hold is the user's too, and at most a
@@ -646,7 +479,7 @@ mod tests {
         }
         let used = user.used().0;
         assert!(used <= USER_BUDGET / 4 && used + CONNECTION_COST > USER_BUDGET / 4);
-        let refusing = |memory: &UserMemory| memory.refusing.load(Ordering::SeqCst);
+        let refusing = |memory: &UserMemory| memory.is_refusing();
         assert!(refusing(&one) && !refusing(&user));
 
         // The user and another ticket go on, within the user's budget.
@@ -674,7 +507,7 @@ mod tests {
             assert!(memory.room_for_request(size * KIB));
             assert_eq!(user.used().0, CONNECTION_COST + 4 * more * KIB);
         }
-        let _all = user.total.take(USER_BUDGET - user.used().0).unwrap();
+        let _all = user.total().take(USER_BUDGET - user.used().0).unwrap();
         assert!(memory.room_for_request(132 * KIB));
         assert!(!memory.room_for_request(133 * KIB));
     }
@@ -688,7 +521,7 @@ mod tests {
             assert_eq!(user.used().0, CONNECTION_COST + MENU_COST);
         }
         assert_eq!(user.used().0, CONNECTION_COST);
-        let _all = user.total.take(USER_BUDGET - user.used().0).unwrap();
+        let _all = user.total().take(USER_BUDGET - user.used().0).unwrap();
         assert!(memory.menu_place().is_none());
     }
 

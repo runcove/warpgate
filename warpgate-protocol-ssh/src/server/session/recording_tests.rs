@@ -27,7 +27,7 @@ use warpgate_db_entities::Parameters::{
 use warpgate_db_migrations::migrate_database;
 
 use super::*;
-use crate::connection_memory::{CONNECTION_COST, MENU_COST, NodeMemory};
+use crate::connection_memory::{CONNECTION_COST, MENU_COST};
 
 struct NoopHandle;
 
@@ -482,7 +482,8 @@ async fn the_target_menu_ends_with_its_terminals_and_with_the_session() {
 async fn a_menu_that_does_not_start_gives_its_room_back() {
     for shown in [false, true] {
         let mut h = harness(false, false, Root::Usable).await;
-        let user = NodeMemory::default().of(MemoryHolder::User(UserId(Uuid::new_v4())), "a");
+        let user = warpgate_core::user_memory::NodeMemory::default()
+            .of(MemoryHolder::User(UserId(Uuid::new_v4())), "a");
         assert!(h.session.channel_inputs.memory().count_for(user.clone()));
         let (_, id) = h.open_session_channel(1);
         let mut expected = CONNECTION_COST;
