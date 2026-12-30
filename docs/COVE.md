@@ -1091,12 +1091,14 @@ These limits hold for each connection:
   a native VNC client a single text is limited to 8 KiB instead.
 - **Input from a native RDP client: 4,096 events.** Input beyond that is
   dropped; while the user is still signing in, the sign-in is refused instead.
+- **The desktop's size: 64 MiB at 4 bytes per pixel** (8192x2048, say), and 8,192
+  pixels per edge. A target that announces a larger one is disconnected.
 - **What a native RDP client sends while it connects or changes size: 24 MiB.** A
   client that sends more is disconnected.
 
 The 64 MiB count an image from the moment it is queued. Before that a VNC
 connection can hold up to four decoded images, about 133 MB for the largest
-desktop, and an RDP connection one image of up to 256 MiB.
+desktop, and an RDP connection one image of up to 64 MiB.
 
 ## Web targets need a hostname of their own
 

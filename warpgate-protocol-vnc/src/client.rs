@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{Receiver, UnboundedReceiver, channel, unbounded_channel};
-use tracing::{Instrument, debug, error, info_span, warn};
+use tokio::sync::mpsc::{Receiver, channel, unbounded_channel};
+use tracing::{Instrument, error, info_span, warn};
 use vnc::{
     ClientKeyEvent, PixelFormat, VncClient, VncConnector, VncEncoding, VncError, VncEvent, X11Event,
 };
@@ -12,7 +12,7 @@ use warpgate_core::{
     AdmittedTarget, DESKTOP_CONNECT_TIMEOUT, DESKTOP_EVENT_CAPACITY, DESKTOP_HANDSHAKE_TIMEOUT,
     DESKTOP_INPUT_CHANNEL_CAPACITY, DesktopClientHandles, DesktopConnectionError, DesktopEvent,
     DesktopEventSender, DesktopInput, DesktopRect, DesktopState, LogonState, check_desktop_size,
-    within_deadline,
+    until_aborted, within_deadline,
 };
 
 const fn rect_from(r: vnc::Rect) -> DesktopRect {
@@ -126,21 +126,13 @@ fn spawn_client(
 ) -> DesktopClientHandles {
     let (event_tx, event_rx) = DesktopEventSender::channel(DESKTOP_EVENT_CAPACITY);
     let (input_tx, input_rx) = channel::<DesktopInput>(DESKTOP_INPUT_CHANNEL_CAPACITY);
-    let (abort_tx, abort_rx) = unbounded_channel::<()>();
+    let (abort_tx, mut abort_rx) = unbounded_channel::<()>();
 
     let span = info_span!("VNC-client", host = %options.host, port = options.port);
     tokio::spawn(
         async move {
-            if let Err(error) = run(
-                options,
-                encodings,
-                event_tx.clone(),
-                input_rx,
-                abort_rx,
-                secrets,
-            )
-            .await
-            {
+            let session = run(options, encodings, event_tx.clone(), input_rx, secrets);
+            if let Err(error) = until_aborted(&mut abort_rx, session).await {
                 let error = Arc::new(error);
                 let _ = event_tx.send(DesktopEvent::Error(error.clone())).await;
                 error!(
@@ -169,7 +161,6 @@ async fn run(
     encodings: &'static [VncEncoding],
     event_tx: DesktopEventSender,
     mut input_rx: Receiver<DesktopInput>,
-    mut abort_rx: UnboundedReceiver<()>,
     secrets: Arc<dyn SecretResolver>,
 ) -> Result<(), DesktopConnectionError> {
     event_tx
@@ -218,7 +209,7 @@ async fn run(
         .await
         .ok();
 
-    let result = pump(&client, &event_tx, &mut input_rx, &mut abort_rx).await;
+    let result = pump(&client, &event_tx, &mut input_rx).await;
     client.close().await.ok();
     result
 }
@@ -227,7 +218,6 @@ async fn pump(
     client: &VncClient,
     event_tx: &DesktopEventSender,
     input_rx: &mut Receiver<DesktopInput>,
-    abort_rx: &mut UnboundedReceiver<()>,
 ) -> Result<(), DesktopConnectionError> {
     // Awaiting the send inline would stall input while the viewer is slow. The decoder
     // is not read while an event waits here, so backpressure still reaches the target
@@ -268,10 +258,6 @@ async fn pump(
                         return Ok(());
                     }
                 }
-            }
-            _ = abort_rx.recv() => {
-                debug!("VNC client aborted");
-                break;
             }
         }
     }
@@ -377,13 +363,12 @@ fn map_event(event: VncEvent) -> Option<DesktopEvent> {
 mod tests {
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-    use tokio::sync::mpsc::{channel, unbounded_channel};
-    use vnc::{PixelFormat, Rect, VncClient, VncConnector, VncEncoding, VncError, VncEvent};
-    use warpgate_common::UserFacingReason;
-    use warpgate_core::{DesktopConnectionError, DesktopEvent, DesktopEventSender, DesktopInput};
+    use futures::future::BoxFuture;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+    use vnc::Rect;
+    use warpgate_common::{Secret, SecretError, SecretRef, UserFacingReason};
 
-    use super::{checked_event, map_event, pump};
+    use super::*;
 
     const SCREEN: (u16, u16) = (640, 480);
 
@@ -541,7 +526,11 @@ mod tests {
     const RECTS: u16 = 8;
 
     /// The handshake of a no-auth RFB 3.8 server with a desktop of `width`x`height`
-    async fn serve_handshake(s: &mut DuplexStream, width: u16, height: u16) {
+    async fn serve_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+        s: &mut S,
+        width: u16,
+        height: u16,
+    ) {
         let mut buf = [0u8; 12];
         s.write_all(b"RFB 003.008\n").await.unwrap();
         s.read_exact(&mut buf[..12]).await.unwrap();
@@ -617,11 +606,7 @@ mod tests {
 
         let (event_tx, mut event_rx) = DesktopEventSender::channel(1);
         let (input_tx, mut input_rx) = channel(1);
-        let (_abort_tx, mut abort_rx) = unbounded_channel();
-        let session =
-            tokio::spawn(
-                async move { pump(&client, &event_tx, &mut input_rx, &mut abort_rx).await },
-            );
+        let session = tokio::spawn(async move { pump(&client, &event_tx, &mut input_rx).await });
         let viewer = tokio::spawn(async move {
             if viewer_reads {
                 while event_rx.recv().await.is_some() {}
@@ -684,10 +669,9 @@ mod tests {
         let (event_tx, mut event_rx) = DesktopEventSender::channel(1024);
         let (_input_tx, mut input_rx) = channel(1);
         let (abort_tx, mut abort_rx) = unbounded_channel();
-        let session =
-            tokio::spawn(
-                async move { pump(&client, &event_tx, &mut input_rx, &mut abort_rx).await },
-            );
+        let session = tokio::spawn(async move {
+            until_aborted(&mut abort_rx, pump(&client, &event_tx, &mut input_rx)).await
+        });
 
         // The paused clock only moves on once nothing else can
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -713,5 +697,76 @@ mod tests {
             .unwrap()
             .unwrap();
         server.abort();
+    }
+
+    struct NoSecrets;
+
+    impl SecretResolver for NoSecrets {
+        fn resolve<'a, 'b, 'r>(
+            &'a self,
+            reference: &'b SecretRef,
+        ) -> BoxFuture<'r, Result<Secret<String>, SecretError>>
+        where
+            'a: 'r,
+            'b: 'r,
+        {
+            Box::pin(async {
+                Err(SecretError::BackendNotConfigured {
+                    backend: reference.backend.clone(),
+                })
+            })
+        }
+    }
+
+    /// A client of a target on a local listener, and the target's end of the connection.
+    async fn connected_client() -> (DesktopClientHandles, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handles = spawn_client(
+            TargetVncOptions {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                auth: VncTargetAuth::None(warpgate_common::VncTargetNoneAuth {}),
+            },
+            PROXY_ENCODINGS,
+            Arc::new(NoSecrets),
+        );
+        (handles, listener.accept().await.unwrap().0)
+    }
+
+    /// Aborts the client and waits until it has closed its connection to the target.
+    async fn assert_abort_disconnects(handles: &DesktopClientHandles, mut target: TcpStream) {
+        handles.abort_tx.send(()).unwrap();
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), target.read_to_end(&mut rest));
+        assert!(closed.await.is_ok(), "the connection is still open");
+    }
+
+    #[tokio::test]
+    async fn an_abort_ends_the_wait_for_a_silent_target() {
+        let (handles, target) = connected_client().await;
+        assert_abort_disconnects(&handles, target).await;
+    }
+
+    /// The target has stopped reading, so the client waits to pass on the viewer's input.
+    #[tokio::test]
+    async fn an_abort_ends_the_wait_for_a_target_that_does_not_read() {
+        let (mut handles, mut target) = connected_client().await;
+        serve_handshake(&mut target, 16, 16).await;
+        tokio::spawn(async move { while handles.event_rx.recv().await.is_some() {} });
+        let text = "x".repeat(4096);
+        while handles
+            .input_tx
+            .send_timeout(
+                DesktopInput::Clipboard(text.clone().into()),
+                Duration::from_secs(1),
+            )
+            .await
+            .is_ok()
+        {}
+
+        handles.abort_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handles.input_tx.closed())
+            .await
+            .expect("the client ended");
     }
 }

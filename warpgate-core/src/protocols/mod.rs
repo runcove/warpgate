@@ -20,8 +20,9 @@ mod terminal_screen;
 pub use desktop::{
     DESKTOP_CONNECT_TIMEOUT, DESKTOP_HANDSHAKE_TIMEOUT, DESKTOP_INPUT_CHANNEL_CAPACITY,
     DesktopClientHandles, DesktopConnectionError, DesktopEvent, DesktopInput, DesktopRect,
-    DesktopState, LogonState, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_DIM, Scancode, check_desktop_size,
-    truncate_clipboard_contents, truncate_clipboard_contents_in_place, within_deadline,
+    DesktopState, LogonState, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_DIM, MAX_FRAME_BYTES, Scancode,
+    check_desktop_size, truncate_clipboard_contents, truncate_clipboard_contents_in_place,
+    until_aborted, within_deadline,
 };
 pub use desktop_events::{DESKTOP_EVENT_CAPACITY, DesktopEventSender};
 pub use desktop_text::{ClipboardRoom, DesktopText};

@@ -1,8 +1,7 @@
 use tracing::warn;
-pub use warpgate_core::MAX_DESKTOP_DIM;
+pub use warpgate_core::{MAX_DESKTOP_DIM, MAX_FRAME_BYTES};
 use warpgate_desktop_ui::DEFAULT_SIZE;
 
-pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MIN_DESKTOP_DIM: u16 = 200; // MS-RDPBCGR limit
 
 pub fn bound_desktop_size(width: u16, height: u16) -> (u16, u16) {
