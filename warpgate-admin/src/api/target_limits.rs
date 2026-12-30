@@ -655,6 +655,53 @@ mod tests {
         }
     }
 
+    /// A password the caller typed in itself counts once it is stored encrypted.
+    /// The target behind the jump host then has to be taken off it first.
+    #[tokio::test]
+    async fn a_jump_host_of_an_encrypted_password_moves_after_the_target_behind_it() {
+        let gateway = Gateway::new().await;
+        let jump = |host: &str| json!({"ssh": {"host": host}});
+        let behind = |jump_host: Option<TargetId>, password: &str| {
+            json!({"ssh": {"host": "h", "jump_host": jump_host,
+                "auth": {"kind": "password", "password": password}}})
+        };
+        let first = gateway
+            .create(gateway.limited(), jump("first"))
+            .await
+            .unwrap();
+        let second = gateway
+            .own_target_with(behind(Some(first), &encrypted(1)))
+            .await;
+
+        let moved = jump("moved");
+        assert_refused(
+            gateway
+                .update(gateway.limited(), first, moved.clone())
+                .await,
+            "host",
+            &moved,
+        );
+        let detached = behind(None, &encrypted(1));
+        assert_refused(
+            gateway
+                .update(gateway.limited(), second, detached.clone())
+                .await,
+            "jump_host",
+            &detached,
+        );
+
+        for (id, options) in [
+            (second, behind(None, "typed in")),
+            (first, moved),
+            (second, behind(Some(first), "typed in")),
+        ] {
+            gateway
+                .update(gateway.limited(), id, options)
+                .await
+                .unwrap();
+        }
+    }
+
     /// Without a default key every stored key is offered to a target that names
     /// none, so a limited caller cannot write such a target then.
     #[tokio::test]
