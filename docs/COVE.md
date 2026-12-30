@@ -2061,6 +2061,9 @@ a request names something that is not its own:
 
 ## Limited accounts: what they can put on a target
 
+Which addresses a target connects to is not limited: the account can enter any
+host the gateway reaches. This section covers what the target carries there.
+
 For an account listed in `http.access_role_name_prefixes`, `POST /targets` and
 `PUT /targets/{id}` answer 403 in the cases below. The text starts with the name
 of the field, as in `` `auth.password`: this user cannot use … ``.
@@ -2101,6 +2104,41 @@ one, it can leave it in place and change only `external_host`, `public`,
 Apart from the default SSH keys above, an update that sends the options as `GET`
 returned them passes these checks, whatever it changes in the target's name,
 description or limits.
+
+## Limited accounts: which SSH host keys they change
+
+An account listed in `http.access_role_name_prefixes` adds and deletes known host
+keys (`POST /ssh/known-hosts`, `DELETE /ssh/known-hosts/{id}`) for the host and
+port of an SSH target it created. It gets 403 when another target relies on the
+same address too:
+
+- a target it did not create, one without a recorded creator included;
+- one of its own targets with a stored credential, as in the table above. A
+  password the account entered counts once it is stored encrypted.
+
+A target relies on its own address and on those of the jump hosts it goes
+through. Letter case, a final dot and the ways to write an IP address make no
+difference between two addresses. A name and the IP address it stands for are two
+addresses.
+
+What this means for the account's own SSH targets:
+
+| Target | New machine at a new address | Machine rebuilt at the same address |
+|---|---|---|
+| default SSH keys, or a password stored in plain text | add the key | delete the old key, add the new one |
+| password stored encrypted | create the target without the password, add the key, then update the target with the password | delete the target if nothing else uses the address, which removes the known key, then as for a new machine; or update the target to the default SSH keys, replace the known key, enter the password again |
+| credential set by an administrator | an administrator adds the key | an administrator replaces the key |
+
+`GET /ssh/known-hosts` still lists the keys of all addresses where the account has
+a target.
+
+A host key accepted while connecting follows the same rule. When a limited account
+created the target and could not add the key itself, the connection goes on but the
+key is not stored, so the question comes again the next time. It is stored as usual
+if the person who connects may edit the configuration and is not limited. The
+setting for unknown host keys decides, as before, whether the connection is made at
+all. For a target of a limited account with a stored credential, add its host key
+when you store the credential.
 
 ## Limited accounts: what they cannot read
 

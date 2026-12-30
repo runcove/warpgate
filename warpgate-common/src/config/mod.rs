@@ -730,9 +730,19 @@ pub struct HttpConfig {
     ///   cannot close, without naming them. Closing all sessions is refused.
     ///   The sessions change stream carries no data and stays open to it.
     ///   Recordings are refused.
-    /// - It can add, list and delete SSH known host entries only for a host
-    ///   and port that match an SSH target it created; the rest of the
-    ///   configuration stays refused.
+    /// - It can list SSH known host entries only for a host and port that
+    ///   match an SSH target it created, and add and delete them only if no
+    ///   target of somebody else and none with a stored credential connects
+    ///   there or through a jump host there; the rest of the configuration
+    ///   stays refused. A host key accepted while connecting to a target it
+    ///   created is stored under the same rule.
+    /// - On a target it can use a password, token or key it typed in, and the
+    ///   default SSH keys while one is marked as default. A secret reference,
+    ///   another stored credential, a stored SSH key, certificates from a
+    ///   secret backend, the cloud identity and a Unix socket are refused,
+    ///   unless the target already has them and its connection stays the same.
+    /// - It cannot read the log, the login protection reports or the sync
+    ///   history.
     /// - It can check the SSH host key of, and name as a jump host, only a
     ///   target it created, and issue a ticket only for a target it created.
     ///   The ticket's user can be anybody. The secret backends' resolve test
@@ -752,9 +762,8 @@ pub struct HttpConfig {
     /// parameters, IP unblock), GitOps, SSH keys, admin roles, session
     /// approval, ticket requests, or the recording views.
     ///
-    /// Do not list an account yet: a listed account can still reach what it
-    /// does not own through the addresses and the secret references of its own
-    /// targets, and reads such as users, credentials, roles and logs are not
+    /// Do not list an account yet: the addresses of a listed account's targets
+    /// are not limited, and reads such as users, credentials and roles are not
     /// filtered.
     ///
     /// The rules are checked when a listed user writes. Credentials it set on
