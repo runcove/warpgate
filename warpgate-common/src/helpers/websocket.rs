@@ -127,9 +127,11 @@ pub const PUMP_STALL_LIMIT: Duration = Duration::from_secs(300);
 /// message now and then, each within [`PUMP_STALL_LIMIT`].
 pub const PUMP_FINISH_LIMIT: Duration = Duration::from_secs(3600);
 
-/// How long a WebSocket that nothing can be written to any more may stay silent
-/// before it counts as failed. One whose connection has ended says so at once.
-const PUMP_WRITE_FAILED_LIMIT: Duration = Duration::from_secs(10);
+/// How long a direction of [`pump_websockets`] whose source is ending goes on
+/// while nothing waits to be delivered: for the answer to the close frame, or for
+/// the last word of a WebSocket that nothing can be written to any more. One
+/// whose connection has ended says so at once.
+const PUMP_LAST_WAIT: Duration = Duration::from_secs(10);
 
 /// How many pings a WebSocket may send before the answers to them have to be
 /// with it. The library answers each at once, whether or not the peer takes the
@@ -209,11 +211,11 @@ impl PumpBacklog {
     /// - with an error when the sink finishes no message for
     ///   [`PUMP_STALL_LIMIT`], or messages still wait after
     ///   [`PUMP_FINISH_LIMIT`];
-    /// - without one when all is delivered and, in that time, the source did not
-    ///   hang up after its close frame or the sink's peer did not answer it;
+    /// - without one when all is delivered and, within [`PUMP_LAST_WAIT`], the
+    ///   source did not hang up after its close frame or the sink's peer did not
+    ///   answer it;
     /// - with the write's error when the source is only known to have ended
-    ///   because nothing can be written to it, and it stays silent for
-    ///   [`PUMP_WRITE_FAILED_LIMIT`].
+    ///   because nothing can be written to it, and it stays silent as long.
     async fn limit_the_end(&self, source: &PumpPeer) -> anyhow::Result<()> {
         source
             .reached(|state| state.read.is_some() || state.write_failed)
@@ -221,9 +223,8 @@ impl PumpBacklog {
         let deadline = Instant::now() + PUMP_FINISH_LIMIT;
         loop {
             let was_empty = self.is_empty();
-            let undecided = source.state.borrow().read.is_none();
-            let limit = if was_empty && undecided {
-                PUMP_WRITE_FAILED_LIMIT
+            let limit = if was_empty {
+                PUMP_LAST_WAIT
             } else {
                 PUMP_STALL_LIMIT
             };
@@ -414,7 +415,8 @@ impl PumpPeer {
 /// - When a WebSocket closes, what it sent is still delivered, its close frame
 ///   included, and that direction then ends once the other side has answered the
 ///   close frame or hung up. Until then, messages for the side that has closed
-///   are dropped. [`PUMP_STALL_LIMIT`] and [`PUMP_FINISH_LIMIT`] bound this.
+///   are dropped. [`PUMP_STALL_LIMIT`] and [`PUMP_FINISH_LIMIT`] bound this, and
+///   [`PUMP_LAST_WAIT`] once nothing waits any more.
 /// - When reading from a WebSocket fails, what it sent is still sent first,
 ///   within the same bounds, unless the other side sends something meanwhile. A
 ///   failed callback ends its direction at once.
@@ -1391,7 +1393,7 @@ mod tests {
             source.send(close_frame()).await.unwrap();
             while let Some(Ok(_)) = source.next().await {}
             drop(source);
-            tokio::time::timeout(PUMP_STALL_LIMIT / 2, &mut pumps)
+            tokio::time::timeout(PUMP_LAST_WAIT / 2, &mut pumps)
                 .await
                 .expect_err("the pumps hung up");
             assert_eq!(slow.next().await.unwrap().unwrap(), close_frame());
@@ -1449,8 +1451,9 @@ mod tests {
     }
 
     /// After the source's close, a side that takes nothing more is given up after
-    /// the stall limit, also when only the answer to the close frame is missing,
-    /// and one that takes a message now and then after the limit for all.
+    /// the stall limit, one that takes a message now and then after the limit for
+    /// all, and one that took everything and only does not answer the close frame
+    /// after a much shorter one.
     #[tokio::test(start_paused = true)]
     async fn a_side_that_vanishes_does_not_hold_the_pumps() {
         with_time_limit(async {
@@ -1477,7 +1480,7 @@ mod tests {
             let all = Some(Duration::from_millis(1));
             let (result, elapsed, taken) = to_a_side_that_vanishes(messages(), all).await;
             result.unwrap();
-            assert_eq!(elapsed.as_secs(), PUMP_STALL_LIMIT.as_secs());
+            assert_eq!(elapsed.as_secs(), PUMP_LAST_WAIT.as_secs());
             assert_eq!(taken, 101);
         })
         .await;
@@ -1503,7 +1506,7 @@ mod tests {
             .await
             .expect("held for ever");
             assert!(result.is_err());
-            assert_eq!(started.elapsed(), PUMP_WRITE_FAILED_LIMIT);
+            assert_eq!(started.elapsed(), PUMP_LAST_WAIT);
         })
         .await;
     }
