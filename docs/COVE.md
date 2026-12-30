@@ -1803,12 +1803,63 @@ Warpgate node of the cluster, in each direction on its own.
 - **A receiver that finishes no message for 300 seconds** while Warpgate waits
   for room ends the connection, and what waits is dropped. Only whole messages
   count, so a very large one has to be taken within that time. While there is
-  still room, this limit does not run.
+  still room, this limit does not run, unless the sender has closed (below).
 - **Pings and a close wait their turn too.** While a direction waits, Warpgate
   does not see that its sender has closed the connection until there is room
   again.
+- **Many pings do not hold messages back, nor pile up.** After 32 pings from a
+  side, Warpgate reads nothing more from it until the answers, and the message
+  on its way to it, are sent, for 10 seconds at most.
+- **A limit holds beside the queue.** At most 65 MiB (9 MiB for an anonymous
+  visitor of a public target) is handed over for sending to one side and not
+  sent yet. A side that takes nothing and goes over that loses the connection.
 - **The end of the user's session** still ends the WebSocket at once, also while
-  a direction waits.
+  a direction waits. One closed early while its WebSocket goes to another node:
+  see below.
+
+### When one side closes
+
+**The other side still gets everything that was sent before**, in order, and
+then the close frame with its code. For `kubectl exec` that includes the end of
+the output and the exit status.
+
+- **What the slow side sends meanwhile**, pings included, is dropped. It does
+  not end the connection.
+- **While messages still wait**, the connection ends when the slow side finishes
+  none for 300 seconds, and at the latest one hour after Warpgate has seen the
+  other side close. What still waits then is dropped.
+- **Once the last one, the close frame, is handed to the operating system**,
+  Warpgate keeps the connection until the slow side has answered or hung up, for
+  10 seconds at most.
+- **On a very slow connection the last part can be missing.** What was handed to
+  the operating system may still be on its way when those 10 seconds are over.
+  It arrives all the same, unless the receiver sends something after that, a
+  ping for example: this resets the connection.
+- **A receiver that has vanished without hanging up** holds the connection just
+  as long: up to 10 seconds when everything was handed over, up to 300 seconds
+  after the last message it took when more waits. On a target with
+  `single_websocket` it holds the one viewer slot until then. Meanwhile the same
+  user gets in at once with a new socket on a full sign-in, which takes the slot
+  over; everyone else, a ticket session included, gets the `409`. Closing the
+  session that holds the slot frees it at once.
+
+### When a session is closed and its WebSocket goes to another node
+
+In a cluster, a web terminal or desktop can be open on one node while its
+session runs on another. **Closing that session ends the WebSocket too**, also
+while messages wait. So does closing the browser session it was opened from, or
+all of the user's sessions. The live view of a recording on another node ends
+with the viewer's browser session, or all of the viewer's sessions.
+
+1. As soon as the node the browser is connected to is told of the close, nothing
+   more the user sends is passed on.
+2. For up to one second the browser still gets what the other node sends, so
+   that the message that says why, and the close frame, can arrive.
+3. Then both connections are cut.
+
+A WebSocket asked for from a browser session that is already closed gets a
+`410`, and the other node is not asked. A browser session that reaches the end
+of its own lifetime is cut at once, without that second.
 
 ## The largest WebSocket message through a web target
 
