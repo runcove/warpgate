@@ -16,8 +16,8 @@ use warpgate_db_entities::{Role, Target, User};
 use super::AdminContext;
 use super::targets::maybe_redacted_target;
 use crate::api::common::{
-    audited, case_insensitive_search, limited_caller_target_ids, require_access_role_names,
-    require_not_role_limited,
+    audited, case_insensitive_search, limited_caller_target_ids, limited_sight,
+    require_access_role_names, require_not_role_limited,
 };
 
 #[derive(ApiResponse)]
@@ -44,7 +44,8 @@ impl ListApi {
         admin: AdminContext,
         search: Query<Option<String>>,
     ) -> Result<GetRolesResponse, WarpgateError> {
-        // listing roles is allowed for any administrator
+        // listing roles is allowed for any administrator; a limited one gets
+        // the roles in its sight
         let db = &admin.services().db;
 
         let mut roles = Role::Entity::find().order_by_asc(Role::Column::Name);
@@ -53,7 +54,10 @@ impl ListApi {
             roles = roles.filter(case_insensitive_search(search, [Role::Column::Name]));
         }
 
-        let roles = roles.all(db).await?;
+        let mut roles = roles.all(db).await?;
+        if let Some(sight) = limited_sight(&admin).await? {
+            roles.retain(|role| sight.sees_role(role.id));
+        }
 
         Ok(GetRolesResponse::Ok(Json(
             roles.into_iter().map(Into::into).collect(),
@@ -131,6 +135,18 @@ enum GetRoleUsersResponse {
     NotFound,
 }
 
+/// The role `id`, unless it is out of the sight of a caller limited by
+/// `http.access_role_name_prefixes`.
+async fn role_seen(admin: &AdminContext, id: RoleId) -> Result<Option<Role::Model>, WarpgateError> {
+    let role = Role::Entity::find_by_id(id)
+        .one(&admin.services().db)
+        .await?;
+    Ok(match limited_sight(admin).await? {
+        Some(sight) => role.filter(|role| sight.sees_role(role.id)),
+        None => role,
+    })
+}
+
 pub struct DetailApi;
 
 #[OpenApi]
@@ -141,11 +157,7 @@ impl DetailApi {
         admin: AdminContext,
         id: Path<RoleId>,
     ) -> Result<GetRoleResponse, WarpgateError> {
-        let db = &admin.services().db;
-
-        let role = Role::Entity::find_by_id(id.0).one(db).await?;
-
-        Ok(match role {
+        Ok(match role_seen(&admin, id.0).await? {
             Some(role) => GetRoleResponse::Ok(Json(role.into())),
             None => GetRoleResponse::NotFound,
         })
@@ -279,7 +291,8 @@ impl DetailApi {
     ) -> Result<GetRoleUsersResponse, WarpgateError> {
         let db = &admin.services().db;
 
-        let Some(role) = Role::Entity::find_by_id(id.0).one(db).await? else {
+        // Everybody who holds a role in sight is in sight too.
+        let Some(role) = role_seen(&admin, id.0).await? else {
             return Ok(GetRoleUsersResponse::NotFound);
         };
 

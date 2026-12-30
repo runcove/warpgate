@@ -29,8 +29,8 @@ use super::{
     guard_user_role_remove,
 };
 use crate::api::common::{
-    caller_prefix, case_insensitive_search, require_access_role_names, require_may_rename_user,
-    require_not_role_limited, warn_role_outside_creator_prefix,
+    caller_prefix, case_insensitive_search, limited_sight, require_access_role_names,
+    require_may_rename_user, require_not_role_limited, warn_role_outside_creator_prefix,
 };
 
 #[derive(Object)]
@@ -64,6 +64,20 @@ enum CreateUserResponse {
     BadRequest(Json<String>),
 }
 
+/// All that a caller limited by `http.access_role_name_prefixes` learns about a
+/// user out of its sight: enough to give someone a role by name.
+fn name_only(user: User::Model) -> UserConfig {
+    UserConfig {
+        id: user.id,
+        username: user.username,
+        description: String::new(),
+        credential_policy: None,
+        rate_limit_bytes_per_second: None,
+        ldap_server_id: None,
+        allowed_ip_ranges: None,
+    }
+}
+
 pub struct ListApi;
 
 #[OpenApi]
@@ -82,12 +96,25 @@ impl ListApi {
             users = users.filter(case_insensitive_search(search, [User::Column::Username]));
         }
 
-        let users = users.all(db).await.map_err(WarpgateError::from)?;
+        let mut users = users.all(db).await.map_err(WarpgateError::from)?;
+        let mut strangers = vec![];
+        if let Some(sight) = limited_sight(&admin).await? {
+            // The exact name finds anybody: a user is looked up by name before
+            // it is given its first role.
+            if let Some(ref name) = *search {
+                strangers = User::Entity::find_by_username(db, name).await?;
+                users.retain(|user| strangers.iter().all(|named| named.id != user.id));
+                users.extend(strangers.iter().cloned());
+            }
+            users = sight.users_seen(db, users).await?;
+            strangers.retain(|named| users.iter().all(|seen| seen.id != named.id));
+        }
 
-        let users: Vec<UserConfig> = users
+        let mut users: Vec<UserConfig> = users
             .into_iter()
             .map(UserConfig::try_from)
             .collect::<Result<Vec<UserConfig>, _>>()?;
+        users.extend(strangers.into_iter().map(name_only));
 
         Ok(GetUsersResponse::Ok(Json(users)))
     }
@@ -569,6 +596,12 @@ impl DetailApi {
             return Ok(GetUserResponse::NotFound);
         };
 
+        if let Some(sight) = limited_sight(&admin).await?
+            && !sight.sees_user(db, &user).await?
+        {
+            return Ok(GetUserResponse::Ok(Json(name_only(user))));
+        }
+
         Ok(GetUserResponse::Ok(Json(user.try_into()?)))
     }
 
@@ -964,10 +997,13 @@ impl RolesApi {
             return Ok(GetUserRolesResponse::NotFound);
         };
 
-        let assignments = UserRoleAssignment::Entity::find()
+        let mut assignments = UserRoleAssignment::Entity::find()
             .filter(UserRoleAssignment::Column::UserId.eq(*id))
             .all(db)
             .await?;
+        if let Some(sight) = limited_sight(&admin).await? {
+            assignments.retain(|assignment| sight.sees_role(assignment.role_id));
+        }
 
         let mut results = Vec::new();
         for assignment in assignments {
@@ -993,6 +1029,13 @@ impl RolesApi {
         role_id: Path<RoleId>,
     ) -> Result<GetUserRoleResponse, WarpgateError> {
         let db = &admin.services().db;
+
+        if limited_sight(&admin)
+            .await?
+            .is_some_and(|sight| !sight.sees_role(*role_id))
+        {
+            return Ok(GetUserRoleResponse::NotFound);
+        }
 
         let Some(assignment) = UserRoleAssignment::Entity::find()
             .filter(UserRoleAssignment::Column::UserId.eq(id.0))

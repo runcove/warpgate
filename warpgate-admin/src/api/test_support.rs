@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, Set};
+use poem::test::TestClient;
+use poem::{Endpoint, EndpointExt};
+use poem_openapi::OpenApiService;
+use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, EntityTrait, Set};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use warpgate_common::{
@@ -13,7 +16,9 @@ use warpgate_common::{
     WarpgateConfig, WarpgateConfigStore,
 };
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
-use warpgate_common_http::{AuthenticatedRequestContext, RequestAuthorization};
+use warpgate_common_http::{
+    AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization,
+};
 use warpgate_core::cluster::Cluster;
 use warpgate_core::login_protection::LoginProtectionService;
 use warpgate_core::rate_limiting::RateLimiterRegistry;
@@ -23,7 +28,9 @@ use warpgate_core::{
     SecretBackendRegistry, Services, State,
 };
 use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
-use warpgate_db_entities::{Role, SshClientKey, Target, User, UserRoleAssignment};
+use warpgate_db_entities::{
+    AdminRole, Role, SshClientKey, Target, User, UserAdminRoleAssignment, UserRoleAssignment,
+};
 use warpgate_db_migrations::migrate_database;
 
 use super::AdminContext;
@@ -298,4 +305,36 @@ pub async fn insert_session_named(
         .unwrap();
     }
     id
+}
+
+/// Gives `user` the built-in admin role.
+pub async fn make_admin(services: &Services, user: UserId) {
+    let role = AdminRole::Entity::find().one(&services.db).await.unwrap();
+    UserAdminRoleAssignment::ActiveModel {
+        user_id: Set(user),
+        admin_role_id: Set(role.unwrap().id),
+    }
+    .insert(&services.db)
+    .await
+    .unwrap();
+}
+
+/// The admin API for the caller `auth`.
+pub async fn api(services: &Services, auth: RequestAuthorization) -> TestClient<impl Endpoint> {
+    let service = OpenApiService::new(crate::api::get(), "test", "1");
+    TestClient::new(service.data(context(services, auth).await))
+}
+
+/// A web session of `user`.
+pub fn signed_in(user: &User::Model) -> RequestAuthorization {
+    RequestAuthorization::Session(SessionAuthorization::User {
+        user_id: user.id,
+        username: user.username.clone(),
+    })
+}
+
+pub async fn grant(services: &Services, user: &User::Model, role: &Role::Model) {
+    UserRoleAssignment::Entity::idempotent_grant(&services.db, user.id, role.id, None)
+        .await
+        .unwrap();
 }

@@ -1,0 +1,337 @@
+//! What an account limited by `http.access_role_name_prefixes` finds in the
+//! lists and reads of the admin API, asked through the routes themselves, next
+//! to what an administrator who is not limited and the admin token find.
+
+use poem::Endpoint;
+use poem::http::StatusCode;
+use poem::test::TestClient;
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use warpgate_common_http::RequestAuthorization;
+use warpgate_core::Services;
+use warpgate_db_entities::{Role, Target, TargetRoleAssignment, User, UserRoleAssignment};
+
+use super::test_support::{
+    api, grant, insert_role, insert_ssh_target, insert_user, insert_user_by, make_admin, services,
+    setup_db, signed_in,
+};
+
+struct Gateway {
+    services: Services,
+    acc: User::Model,
+    root: User::Model,
+    /// Created by the limited account, without a role.
+    made: User::Model,
+    /// Holds a role inside the prefix and one outside.
+    shared: User::Model,
+    /// Holds a role that opens a target of the limited account.
+    reaches: User::Model,
+    /// Had a role inside the prefix, and holds one outside.
+    gone: User::Model,
+    stranger: User::Model,
+    inside: Role::Model,
+    opens: Role::Model,
+    outside: Role::Model,
+    own_target: Target::Model,
+}
+
+impl Gateway {
+    async fn new() -> Self {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        // The migrations bring roles of their own.
+        Role::Entity::delete_many().exec(&db).await.unwrap();
+        User::Entity::delete_many().exec(&db).await.unwrap();
+        let svc = insert_user(&db, "svc").await;
+        let root = insert_user(&db, "root").await;
+        make_admin(&services, svc.id).await;
+        make_admin(&services, root.id).await;
+        let inside = insert_role(&db, "team-a/ops").await;
+        let opens = insert_role(&db, "everyone").await;
+        let outside = insert_role(&db, "team-b/ops").await;
+        let own_target = insert_ssh_target(&db, "own", "10.0.0.1", None, Some(svc.id)).await;
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(own_target.id),
+            role_id: Set(opens.id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let made = insert_user_by(&db, "made", Some(svc.id)).await;
+        let shared = insert_user(&db, "shared").await;
+        grant(&services, &shared, &inside).await;
+        grant(&services, &shared, &outside).await;
+        let reaches = insert_user(&db, "reaches").await;
+        grant(&services, &reaches, &opens).await;
+        let gone = insert_user(&db, "gone").await;
+        grant(&services, &gone, &outside).await;
+        let mut revoked =
+            UserRoleAssignment::Entity::idempotent_grant(&db, gone.id, inside.id, None)
+                .await
+                .unwrap()
+                .into_active_model();
+        revoked.revoked_at = Set(Some(OffsetDateTime::now_utc()));
+        revoked.update(&db).await.unwrap();
+        let mut stranger = insert_user(&db, "Élise Stranger").await.into_active_model();
+        stranger.description = Set("works at night".into());
+        stranger.rate_limit_bytes_per_second = Set(Some(1000));
+        stranger.credential_policy = Set(json!({"ssh": ["publickey"]}));
+        stranger.allowed_ip_ranges = Set(json!(["10.0.0.0/8"]));
+        let stranger = stranger.update(&db).await.unwrap();
+        grant(&services, &stranger, &outside).await;
+        Self {
+            services,
+            acc: svc,
+            root,
+            made,
+            shared,
+            reaches,
+            gone,
+            stranger,
+            inside,
+            opens,
+            outside,
+            own_target,
+        }
+    }
+
+    async fn limited(&self) -> TestClient<impl Endpoint> {
+        api(&self.services, signed_in(&self.acc)).await
+    }
+
+    /// The callers that are not limited, by name.
+    async fn unlimited(&self) -> [(&'static str, TestClient<impl Endpoint>); 2] {
+        [
+            (
+                "administrator",
+                api(&self.services, signed_in(&self.root)).await,
+            ),
+            (
+                "admin token",
+                api(&self.services, RequestAuthorization::AdminToken).await,
+            ),
+        ]
+    }
+}
+
+async fn get(api: &TestClient<impl Endpoint>, path: &str) -> (StatusCode, Value) {
+    let response = api
+        .get(path)
+        .header("X-Warpgate-Token", "any")
+        .send()
+        .await
+        .0;
+    let status = response.status();
+    let body = response.into_body().into_string().await.unwrap();
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+/// The `field` of every entry of the list at `path`, sorted.
+async fn list(api: &TestClient<impl Endpoint>, path: &str, field: &str) -> Vec<String> {
+    let (status, body) = get(api, path).await;
+    assert_eq!(status, StatusCode::OK, "{path}");
+    let mut values: Vec<String> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry[field].as_str().unwrap().to_owned())
+        .collect();
+    values.sort();
+    values
+}
+
+#[tokio::test]
+async fn users_are_listed_when_in_sight() {
+    let gateway = Gateway::new().await;
+    let limited = gateway.limited().await;
+    assert_eq!(
+        list(&limited, "/users", "username").await,
+        ["made", "reaches", "shared", "svc"]
+    );
+    assert_eq!(
+        list(&limited, "/users?search=S", "username").await,
+        ["reaches", "shared", "svc"]
+    );
+    for (caller, api) in gateway.unlimited().await {
+        assert_eq!(
+            list(&api, "/users", "username").await,
+            [
+                "gone",
+                "made",
+                "reaches",
+                "root",
+                "shared",
+                "svc",
+                "Élise Stranger"
+            ],
+            "{caller}"
+        );
+        assert_eq!(
+            list(&api, "/users?search=strange", "username").await,
+            ["Élise Stranger"],
+            "{caller}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_exact_username_finds_anybody_by_id_and_name_only() {
+    let gateway = Gateway::new().await;
+    let limited = gateway.limited().await;
+    let name_only = json!({
+        "id": gateway.stranger.id,
+        "username": "Élise Stranger",
+        "description": "",
+    });
+    // `%C3%A9` is `é`: letter case makes no difference to a name.
+    for search in ["%C3%89lise%20Stranger", "%C3%A9lise%20stranger"] {
+        let (status, body) = get(&limited, &format!("/users?search={search}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(without_nulls(body), json!([name_only]), "{search}");
+    }
+    for search in ["lise%20Stranger", "Strange", "roo", "on"] {
+        assert_eq!(
+            list(&limited, &format!("/users?search={search}"), "username").await,
+            Vec::<String>::new(),
+            "{search}"
+        );
+    }
+    // A pattern matches only what is listed anyway.
+    assert_eq!(
+        list(&limited, "/users?search=%25", "username").await,
+        ["made", "reaches", "shared", "svc"]
+    );
+    assert_eq!(
+        list(&limited, "/users?search=GONE", "username").await,
+        ["gone"]
+    );
+    // A user in sight is found once, with everything.
+    let (_, body) = get(&limited, "/users?search=shared").await;
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert!(body[0]["credential_policy"].is_object());
+
+    let stranger = format!("/users/{}", gateway.stranger.id);
+    let (status, body) = get(&limited, &stranger).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(without_nulls(body), name_only);
+    for user in [
+        &gateway.acc,
+        &gateway.made,
+        &gateway.shared,
+        &gateway.reaches,
+    ] {
+        let (status, body) = get(&limited, &format!("/users/{}", user.id)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["credential_policy"].is_object(), "{}", user.username);
+    }
+
+    for (caller, api) in gateway.unlimited().await {
+        for body in [
+            get(&api, &stranger).await.1,
+            get(&api, "/users?search=lise%20stranger").await.1[0].clone(),
+        ] {
+            assert_eq!(body["description"], "works at night", "{caller}");
+            assert_eq!(body["rate_limit_bytes_per_second"], 1000, "{caller}");
+            assert_eq!(body["allowed_ip_ranges"], json!(["10.0.0.0/8"]), "{caller}");
+            assert!(body["credential_policy"].is_object(), "{caller}");
+        }
+    }
+}
+
+/// `value` without the object fields that are null.
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Array(entries) => entries.into_iter().map(without_nulls).collect(),
+        Value::Object(fields) => fields
+            .into_iter()
+            .filter(|(_, field)| !field.is_null())
+            .collect(),
+        other => other,
+    }
+}
+
+#[tokio::test]
+async fn roles_and_their_members_are_shown_when_in_sight() {
+    let gateway = Gateway::new().await;
+    let limited = gateway.limited().await;
+    assert_eq!(
+        list(&limited, "/roles", "name").await,
+        ["everyone", "team-a/ops"]
+    );
+    assert_eq!(
+        list(&limited, "/roles?search=team", "name").await,
+        ["team-a/ops"]
+    );
+    for (role, members) in [(&gateway.inside, "shared"), (&gateway.opens, "reaches")] {
+        let (status, body) = get(&limited, &format!("/role/{}", role.id)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["name"], role.name.as_str());
+        assert_eq!(
+            list(&limited, &format!("/role/{}/users", role.id), "username").await,
+            [members]
+        );
+    }
+    let outside = format!("/role/{}", gateway.outside.id);
+    assert_eq!(get(&limited, &outside).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&limited, &format!("{outside}/users")).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    for (caller, api) in gateway.unlimited().await {
+        assert_eq!(
+            list(&api, "/roles", "name").await,
+            ["everyone", "team-a/ops", "team-b/ops"],
+            "{caller}"
+        );
+        assert_eq!(get(&api, &outside).await.0, StatusCode::OK, "{caller}");
+        assert_eq!(
+            list(&api, &format!("{outside}/users"), "username").await,
+            ["gone", "shared", "Élise Stranger"],
+            "{caller}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_users_roles_are_shown_when_in_sight() {
+    let gateway = Gateway::new().await;
+    let limited = gateway.limited().await;
+    let roles_of = |user: &User::Model| format!("/users/{}/roles", user.id);
+    for (user, roles) in [
+        (&gateway.shared, vec!["team-a/ops"]),
+        (&gateway.reaches, vec!["everyone"]),
+        // The revoked role; the list has always kept those.
+        (&gateway.gone, vec!["team-a/ops"]),
+        (&gateway.stranger, vec![]),
+    ] {
+        assert_eq!(list(&limited, &roles_of(user), "name").await, roles);
+    }
+    let one = |role: &Role::Model| format!("{}/{}", roles_of(&gateway.shared), role.id);
+    assert_eq!(get(&limited, &one(&gateway.inside)).await.0, StatusCode::OK);
+    assert_eq!(
+        get(&limited, &one(&gateway.outside)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // Who administers the gateway stays an answer: a caller that keeps a user
+    // has to be able to warn about it.
+    let admin_roles = format!("/users/{}/admin-roles", gateway.root.id);
+    let builtin = list(&limited, &admin_roles, "name").await;
+    assert_eq!(builtin.len(), 1);
+
+    for (caller, api) in gateway.unlimited().await {
+        assert_eq!(
+            list(&api, &roles_of(&gateway.shared), "name").await,
+            ["team-a/ops", "team-b/ops"],
+            "{caller}"
+        );
+        assert_eq!(
+            get(&api, &one(&gateway.outside)).await.0,
+            StatusCode::OK,
+            "{caller}"
+        );
+        assert_eq!(list(&api, &admin_roles, "name").await, builtin, "{caller}");
+    }
+}

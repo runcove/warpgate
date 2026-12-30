@@ -22,6 +22,8 @@ mod known_hosts_detail;
 mod known_hosts_list;
 mod ldap_servers;
 mod limited_json;
+#[cfg(test)]
+mod limited_lists_tests;
 mod login_protection;
 mod logs;
 mod network_status;

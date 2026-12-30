@@ -8,8 +8,8 @@ use sea_orm::{
 use tracing::warn;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
-    AdminPermission, AdminPermissionSet, RoleId, TargetGroupId, TargetId, TargetOptions, UserId,
-    WarpgateError,
+    AdminPermission, AdminPermissionSet, RoleId, TargetGroupId, TargetId,
+    TargetOptions, UserId, WarpgateError,
 };
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
@@ -842,27 +842,13 @@ pub async fn require_may_read_public_keys(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
     user_id: UserId,
 ) -> Result<(), WarpgateError> {
-    let Some(mut scope) = limited_session_scope(ctx).await? else {
+    let Some(sight) = limited_sight(ctx).await? else {
         return Ok(());
     };
-    if ctx.auth.user_id() == user_id {
-        return Ok(());
-    }
     let db = &ctx.services().db;
-    let user = User::Entity::find_by_id(user_id).one(db).await?;
-    if user.is_some_and(|user| owned_by(scope.user_id, user.creator_user_id)) {
-        return Ok(());
-    }
-    let on_own_targets = TargetRoleAssignment::Entity::find()
-        .filter(TargetRoleAssignment::Column::TargetId.is_in(scope.own_target_ids.clone()))
-        .all(db)
-        .await?;
-    scope.prefix_role_ids.extend(
-        on_own_targets
-            .into_iter()
-            .map(|assignment| assignment.role_id),
-    );
-    if scope.binds_user(db, Some(user_id)).await? {
+    if let Some(user) = User::Entity::find_by_id(user_id).one(db).await?
+        && sight.sees_user(db, &user).await?
+    {
         return Ok(());
     }
     warn!(
@@ -870,6 +856,86 @@ pub async fn require_may_read_public_keys(
         "Refusing request: the user was not created by this caller and holds no access role of its own"
     );
     Err(WarpgateError::AccessRolePrefixLimited)
+}
+
+/// The access roles and users a caller limited by
+/// `http.access_role_name_prefixes` finds in lists.
+pub struct LimitedSight {
+    user_id: UserId,
+    role_ids: HashSet<RoleId>,
+}
+
+impl LimitedSight {
+    /// A role whose name starts with the caller's prefix, or one that opens a
+    /// target the caller created.
+    pub fn sees_role(&self, role_id: RoleId) -> bool {
+        self.role_ids.contains(&role_id)
+    }
+
+    /// The users among `users` that are the caller itself, were created by it,
+    /// or hold a role it sees. An assignment counts until it is revoked,
+    /// expired or not.
+    pub async fn users_seen(
+        &self,
+        db: &sea_orm::DatabaseConnection,
+        users: Vec<User::Model>,
+    ) -> Result<Vec<User::Model>, WarpgateError> {
+        let held = UserRoleAssignment::Column::RoleId.is_in(self.role_ids.iter().copied());
+        let mut holders = UserRoleAssignment::Entity::find()
+            .filter(held)
+            .filter(UserRoleAssignment::Column::RevokedAt.is_null());
+        if let [user] = users.as_slice() {
+            holders = holders.filter(UserRoleAssignment::Column::UserId.eq(user.id));
+        }
+        let holders: HashSet<UserId> = holders
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|assignment| assignment.user_id)
+            .collect();
+        Ok(users
+            .into_iter()
+            .filter(|user| {
+                owned_by(self.user_id, Some(user.id))
+                    || owned_by(self.user_id, user.creator_user_id)
+                    || holders.contains(&user.id)
+            })
+            .collect())
+    }
+
+    pub async fn sees_user(
+        &self,
+        db: &sea_orm::DatabaseConnection,
+        user: &User::Model,
+    ) -> Result<bool, WarpgateError> {
+        Ok(!self.users_seen(db, vec![user.clone()]).await?.is_empty())
+    }
+}
+
+/// What the request's caller sees of roles and users, or `None` when it is not
+/// limited by `http.access_role_name_prefixes` and sees everything.
+pub async fn limited_sight(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Result<Option<LimitedSight>, WarpgateError> {
+    let Some(scope) = limited_session_scope(ctx).await? else {
+        return Ok(None);
+    };
+    let on_own_targets = TargetRoleAssignment::Entity::find()
+        .filter(TargetRoleAssignment::Column::TargetId.is_in(scope.own_target_ids))
+        .all(&ctx.services().db)
+        .await?;
+    Ok(Some(LimitedSight {
+        user_id: scope.user_id,
+        role_ids: scope
+            .prefix_role_ids
+            .into_iter()
+            .chain(
+                on_own_targets
+                    .into_iter()
+                    .map(|assignment| assignment.role_id),
+            )
+            .collect(),
+    }))
 }
 
 pub async fn user_admin_permission_set(
@@ -1652,40 +1718,20 @@ mod target_owner_tests {
 /// Reading credentials, through the routes as they are served.
 #[cfg(test)]
 mod read_credentials_tests {
+    use poem::Endpoint;
     use poem::http::StatusCode;
     use poem::test::TestClient;
-    use poem::{Endpoint, EndpointExt};
-    use poem_openapi::OpenApiService;
-    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    use sea_orm::{ActiveModelTrait, Set};
     use uuid::Uuid;
     use warpgate_common::UserId;
-    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_common_http::RequestAuthorization;
     use warpgate_core::Services;
-    use warpgate_db_entities::{
-        AdminRole, PublicKeyCredential, Role, TargetRoleAssignment, User, UserAdminRoleAssignment,
-        UserRoleAssignment,
-    };
+    use warpgate_db_entities::{PublicKeyCredential, TargetRoleAssignment};
 
     use crate::api::test_support::{
-        context, insert_role, insert_ssh_target, insert_user, insert_user_by, services, setup_db,
+        api, grant, insert_role, insert_ssh_target, insert_user, insert_user_by, make_admin,
+        services, setup_db, signed_in,
     };
-
-    async fn make_admin(services: &Services, user: UserId) {
-        let role = AdminRole::Entity::find().one(&services.db).await.unwrap();
-        UserAdminRoleAssignment::ActiveModel {
-            user_id: Set(user),
-            admin_role_id: Set(role.unwrap().id),
-        }
-        .insert(&services.db)
-        .await
-        .unwrap();
-    }
-
-    async fn grant(services: &Services, user: &User::Model, role: &Role::Model) {
-        UserRoleAssignment::Entity::idempotent_grant(&services.db, user.id, role.id, None)
-            .await
-            .unwrap();
-    }
 
     async fn add_key(services: &Services, user: UserId) {
         PublicKeyCredential::ActiveModel {
@@ -1702,12 +1748,6 @@ mod read_credentials_tests {
         .unwrap();
     }
 
-    /// The admin API for the caller `auth`.
-    async fn api(services: &Services, auth: RequestAuthorization) -> TestClient<impl Endpoint> {
-        let service = OpenApiService::new(crate::api::get(), "test", "1");
-        TestClient::new(service.data(context(services, auth).await))
-    }
-
     async fn status(api: &TestClient<impl Endpoint>, user: UserId, list: &str) -> StatusCode {
         api.get(format!("/users/{user}/credentials/{list}"))
             .header("X-Warpgate-Token", "any")
@@ -1715,13 +1755,6 @@ mod read_credentials_tests {
             .await
             .0
             .status()
-    }
-
-    fn signed_in(user: &User::Model) -> RequestAuthorization {
-        RequestAuthorization::Session(SessionAuthorization::User {
-            user_id: user.id,
-            username: user.username.clone(),
-        })
     }
 
     const OTHER_LISTS: [&str; 4] = ["passwords", "otp", "sso", "certificates"];
