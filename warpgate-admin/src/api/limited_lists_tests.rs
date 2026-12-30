@@ -9,10 +9,12 @@ use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
 use warpgate_common_http::RequestAuthorization;
 use warpgate_core::Services;
 use warpgate_db_entities::{
-    AdminRole, Role, SshClientKey, Target, TargetRoleAssignment, User, UserRoleAssignment,
+    AdminRole, KnownHost, Role, SshClientKey, Target, TargetRoleAssignment, User,
+    UserRoleAssignment,
 };
 
 use super::test_support::{
@@ -544,5 +546,62 @@ async fn a_role_is_given_with_an_expiry_ahead() {
         assert_eq!(status, StatusCode::OK, "{caller}");
         let status = give(&api, Method::POST, &path, ended).await;
         assert_eq!(status, StatusCode::CREATED, "{caller}");
+    }
+}
+
+#[tokio::test]
+async fn a_target_that_moves_takes_its_known_host_keys_along() {
+    // Who moves the target, whether another target stays at the old address
+    // (in another spelling), what changes, and whether the key is still known.
+    for (limited, sibling, host, port, known) in [
+        (true, false, "10.0.0.9", 22, false),
+        (true, false, "vm-1", 2222, false),
+        (true, false, "vm-1", 22, true),
+        (true, true, "10.0.0.9", 22, true),
+        (false, false, "10.0.0.9", 22, true),
+    ] {
+        let gateway = Gateway::new().await;
+        let db = &gateway.services.db;
+        insert_ssh_key(db, "default", true).await;
+        let moving = insert_ssh_target(db, "moving", "vm-1", None, Some(gateway.acc.id)).await;
+        if sibling {
+            insert_ssh_target(db, "sibling", "VM-1.", None, None).await;
+        }
+        KnownHost::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            host: Set("vm-1".into()),
+            port: Set(22),
+            key_type: Set("ssh-ed25519".into()),
+            key_base64: Set("AAAA".into()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        let caller = if limited { &gateway.acc } else { &gateway.root };
+        let response = api(&gateway.services, signed_in(caller))
+            .await
+            .put(format!("/targets/{}", moving.id))
+            .header("X-Warpgate-Token", "any")
+            .body_json(&json!({
+                "name": "renamed",
+                "options": {"kind": "Ssh", "host": host, "port": port, "username": "root",
+                    "auth": {"kind": "PublicKey"}},
+                "ticket_requests_disabled": false,
+                "ticket_require_approval": false,
+                "require_approval": false,
+            }))
+            .send()
+            .await
+            .0;
+        let status = response.status();
+        let text = response.into_body().into_string().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let left = KnownHost::Entity::find().all(db).await.unwrap().len();
+        assert_eq!(
+            left == 1,
+            known,
+            "limited: {limited}, sibling: {sibling}, to {host}:{port}"
+        );
     }
 }

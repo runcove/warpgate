@@ -17,9 +17,9 @@ use warpgate_db_entities::{KnownHost, Role, Target, TargetGroup};
 
 use super::AdminContext;
 use crate::api::common::{
-    audited, limited_caller_target_ids, limited_caller_target_names, require_access_role_names,
-    require_jump_host_owned, require_target_group_id, require_target_owned,
-    target_hidden_from_caller,
+    audited, caller_prefix, limited_caller_target_ids, limited_caller_target_names,
+    require_access_role_names, require_jump_host_owned, require_target_group_id,
+    require_target_owned, target_hidden_from_caller,
 };
 use crate::api::target_limits::require_limited_target_options;
 
@@ -336,7 +336,12 @@ impl DetailApi {
         if let Some(reason) = host_binding_refusal(&admin, &body.options, Some(*id)).await? {
             return Ok(UpdateTargetResponse::Conflict(Json(reason)));
         }
-        let target = match store::update(&services.db, Actor::Admin, id.0, &body).await {
+        let updated = if caller_prefix(&admin).await.is_some() {
+            store::update_limited(&services.db, Actor::Admin, id.0, &body).await
+        } else {
+            store::update(&services.db, Actor::Admin, id.0, &body).await
+        };
+        let target = match updated {
             Ok(target) => audited(&admin, target).await,
             Err(ResourceError::EmptyName) => {
                 return Ok(UpdateTargetResponse::BadRequest(invalid_field(

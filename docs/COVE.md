@@ -2143,6 +2143,11 @@ What this means for the account's own SSH targets:
 `GET /ssh/known-hosts` still lists the keys of all addresses where the account has
 a target.
 
+When the account changes the `host` or `port` of its target, the known host keys of
+the old address are deleted, unless another target uses that address. The same
+happens when a target is deleted, by anybody. When an administrator who is not
+listed changes the address, the keys stay.
+
 **Connecting to a host whose key is not known.** When a limited account created the
 target, or the jump host on the way:
 
@@ -2162,11 +2167,11 @@ target, or the jump host on the way:
 So for a stored credential: create the target without it, add the host key, then
 set the credential.
 
-**Before you put a stored credential on a limited account's target,** check
+**Before you put a stored credential on any SSH target,** your own included, check
 `GET /ssh/known-hosts` for its address and for those of its jump hosts, and remove
-every key you cannot confirm. The rules above apply to new keys: one that the
-account added or accepted earlier stays trusted. The same goes for a target of your
-own at an address where a limited account already has one.
+every key you cannot confirm, whoever had a target there before. The rules above
+apply to new keys: one from before the account was listed, or one it added or
+accepted earlier, stays trusted.
 
 ## Limited accounts: whose credentials they read
 
