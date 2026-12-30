@@ -1,6 +1,7 @@
 use std::fmt::Write;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use cookie::Cookie;
@@ -1008,13 +1009,14 @@ async fn proxy_normal_inner(
     }
 
     let client_request = client_request.build().context("Could not build request")?;
+    let ends_at = keepalive_guard
+        .as_ref()
+        .and_then(SessionKeepaliveGuard::ends_at);
     let client_response = tokio::select! {
         result = execute(client, options, client_request) => {
             result.map_err(upstream_request_failed)?
         }
-        _ = close_rx.recv() => {
-            return Err(poem::Error::from_status(StatusCode::GONE));
-        }
+        () = session_over(&mut close_rx, ends_at) => return Err(session_over_error()),
     };
     let status = client_response.status();
 
@@ -1118,38 +1120,56 @@ fn page_takes_session_ui(options: &TargetHTTPOptions, response: &Response) -> bo
             .is_some_and(|content_type| content_type.starts_with("text/html"))
 }
 
+/// Resolves when the browser session a request runs on is over: revoked, or at
+/// its end, a fixed time after its sign-in.
+async fn session_over(close_rx: &mut broadcast::Receiver<()>, ends_at: Option<SystemTime>) {
+    tokio::select! {
+        _ = close_rx.recv() => {}
+        () = warpgate_common_http::session_ended_at(ends_at) => {}
+    }
+}
+
+/// The answer to a request whose session was over before the browser got any
+/// of the target's answer.
+fn session_over_error() -> poem::Error {
+    poem::Error::from_status(StatusCode::GONE)
+}
+
 async fn copy_client_body(
     client_response: reqwest::Response,
     response: &mut Response,
     embed_ui: bool,
-    close_rx: broadcast::Receiver<()>,
+    mut close_rx: broadcast::Receiver<()>,
     keepalive_guard: Option<SessionKeepaliveGuard>,
-) -> Result<()> {
+) -> poem::Result<()> {
+    let ends_at = keepalive_guard
+        .as_ref()
+        .and_then(SessionKeepaliveGuard::ends_at);
     let body = if embed_ui {
-        buffer_response(client_response, MAX_EMBED_PAGE_BYTES).await?
+        tokio::select! {
+            body = buffer_response(client_response, MAX_EMBED_PAGE_BYTES) => {
+                body.map_err(anyhow::Error::from)?
+            }
+            () = session_over(&mut close_rx, ends_at) => return Err(session_over_error()),
+        }
     } else {
         UpstreamBody::Streamed(client_response.bytes_stream().boxed())
     };
     let body = match body {
-        UpstreamBody::Buffered(page) => return embed_ui_into_page(&page, response),
+        UpstreamBody::Buffered(page) => return Ok(embed_ui_into_page(&page, response)?),
         UpstreamBody::Streamed(body) => {
             body.map_err(|error| std::io::Error::other(error.without_url()))
         }
     };
     let guarded = futures::stream::unfold(
         (body, close_rx, keepalive_guard),
-        |(mut body, mut close_rx, keepalive_guard)| async move {
-            // The browser session ends a fixed time after its sign-in: a
-            // response still streaming then is cut.
-            let ends_at = keepalive_guard
-                .as_ref()
-                .and_then(SessionKeepaliveGuard::ends_at);
+        move |(mut body, mut close_rx, keepalive_guard)| async move {
+            // A response still streaming when the session is over is cut.
             tokio::select! {
                 item = body.next() => item.map(|item| {
                     (item, (body, close_rx, keepalive_guard))
                 }),
-                _ = close_rx.recv() => None,
-                () = warpgate_common_http::session_ended_at(ends_at) => None,
+                () = session_over(&mut close_rx, ends_at) => None,
             }
         },
     );
@@ -1330,8 +1350,8 @@ async fn proxy_ws_inner(
     );
     let (client, client_response) = tokio::select! {
         result = connect => result?,
-        _ = close_rx.recv() => {
-            return Err(poem::Error::from_status(StatusCode::GONE));
+        () = session_over(&mut close_rx, keepalive_guard.ends_at()) => {
+            return Err(session_over_error());
         }
         () = viewer_taken_over(viewer.as_ref()) => {
             return Err(poem::Error::from_status(StatusCode::GONE));
@@ -4094,13 +4114,13 @@ mod session_lifetime_tests {
     use futures::SinkExt;
     use poem::web::Data;
     use poem::{EndpointExt, handler};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
-    use warpgate_common_http::auth::UnauthenticatedRequestContext;
-    use warpgate_common_http::{RequestAuthorization, SessionKeepalive};
+    use warpgate_common_http::SessionKeepalive;
 
+    use super::redirect_tests::{client, proxied_on_session, signed_in_context};
     use super::*;
-    use crate::test_db::{memory_db, services};
 
     const LIFETIME: Duration = Duration::from_secs(2);
 
@@ -4172,26 +4192,8 @@ mod session_lifetime_tests {
         (url, closed)
     }
 
-    /// With a browser sending a message every 50 ms and the target echoing
-    /// each, the proxied WebSocket stays open until the browser session's
-    /// end, then closes on both sides: the browser's socket and the
-    /// connection to the target.
-    #[tokio::test]
-    async fn a_busy_proxied_websocket_closes_when_the_session_ends() {
-        let (target_url, target_closed) = echo_target().await;
-        let ctx = UnauthenticatedRequestContext::new(services(memory_db().await).await)
-            .await
-            .to_authenticated(RequestAuthorization::Session(SessionAuthorization::User {
-                user_id: warpgate_common::UserId(uuid::Uuid::new_v4()),
-                username: "alice".into(),
-            }));
-        let (close_tx, _) = broadcast::channel(1);
-        let opened = Instant::now();
-        let upstream = Upstream {
-            url: target_url,
-            ends_at: SystemTime::now() + LIFETIME,
-            close_tx,
-        };
+    /// Serves [`proxied`] to `upstream` and returns its address.
+    async fn gateway(ctx: AuthenticatedRequestContext, upstream: Upstream) -> std::net::SocketAddr {
         let app = proxied
             .before(|mut req: Request| async move {
                 req.extensions_mut().insert(Session::default());
@@ -4207,6 +4209,25 @@ mod session_lifetime_tests {
             )
             .run(app),
         );
+        addr
+    }
+
+    /// With a browser sending a message every 50 ms and the target echoing
+    /// each, the proxied WebSocket stays open until the browser session's
+    /// end, then closes on both sides: the browser's socket and the
+    /// connection to the target.
+    #[tokio::test]
+    async fn a_busy_proxied_websocket_closes_when_the_session_ends() {
+        let (target_url, target_closed) = echo_target().await;
+        let ctx = signed_in_context().await;
+        let (close_tx, _) = broadcast::channel(1);
+        let opened = Instant::now();
+        let upstream = Upstream {
+            url: target_url,
+            ends_at: SystemTime::now() + LIFETIME,
+            close_tx,
+        };
+        let addr = gateway(ctx, upstream).await;
 
         let (mut browser, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
             .await
@@ -4238,6 +4259,153 @@ mod session_lifetime_tests {
             ),
             "the connection to the target stayed open"
         );
+    }
+
+    /// How the session of a request that is waiting for the target ends.
+    #[derive(Clone, Copy, Debug)]
+    enum Ending {
+        Time,
+        Revoke,
+    }
+
+    const ENDS_AFTER: Duration = Duration::from_millis(800);
+
+    /// A session that ends as `ending` says, [`ENDS_AFTER`] from now.
+    fn ending_session(ending: Ending) -> (broadcast::Sender<()>, SystemTime) {
+        let (close_tx, _) = broadcast::channel(1);
+        match ending {
+            Ending::Time => (close_tx, SystemTime::now() + ENDS_AFTER),
+            Ending::Revoke => {
+                let revoke = close_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ENDS_AFTER).await;
+                    let _ = revoke.send(());
+                });
+                (close_tx, SystemTime::now() + Duration::from_secs(3600))
+            }
+        }
+    }
+
+    /// A target that takes one request, sends `start` and then nothing more.
+    /// `closed` resolves once the connection to it has ended.
+    async fn stalling_target(start: &'static str) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (closed_tx, closed) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            stream.write_all(start.as_bytes()).await.unwrap();
+            while matches!(stream.read(&mut buffer).await, Ok(read) if read > 0) {}
+            let _ = closed_tx.send(());
+        });
+        (addr, closed)
+    }
+
+    /// The request to a target that stalls after `start` gets a 410 when the
+    /// session ends, not before, and the connection to the target is closed.
+    async fn a_stalled_request_ends(start: &'static str, ending: Ending) {
+        let (addr, target_closed) = stalling_target(start).await;
+        let options = make_options(&format!("http://{addr}"));
+        let ctx = signed_in_context().await;
+        let client = client(&options);
+        // The session starts only now: what is above can take a while.
+        let opened = Instant::now();
+        let (close_tx, ends_at) = ending_session(ending);
+        let keepalive = SessionKeepalive::new(Arc::new(()))
+            .ending_at(Some(ends_at))
+            .guard();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxied_on_session(
+                &ctx,
+                &client,
+                "/",
+                &options,
+                close_tx.subscribe(),
+                Some(keepalive),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{ending:?}: the request outlived the session"));
+
+        let answer = answer.unwrap_err().into_response();
+        assert_eq!(answer.status(), StatusCode::GONE, "{ending:?}");
+        assert_eq!(answer.into_body().into_string().await.unwrap(), "");
+        assert!(
+            opened.elapsed() >= ENDS_AFTER.saturating_sub(Duration::from_millis(50)),
+            "{ending:?}: answered before the session ended"
+        );
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(3), target_closed).await,
+                Ok(Ok(()))
+            ),
+            "{ending:?}: the connection to the target stayed open"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_the_target_never_answers_ends_with_the_session() {
+        a_stalled_request_ends("", Ending::Time).await;
+        a_stalled_request_ends("", Ending::Revoke).await;
+    }
+
+    /// The page is one that gets the session menu, so it is read whole before
+    /// the browser gets any of it.
+    const HALF_A_PAGE: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000\r\n\r\n<html><head>";
+
+    #[tokio::test]
+    async fn a_page_that_stalls_half_way_ends_at_the_sessions_end() {
+        a_stalled_request_ends(HALF_A_PAGE, Ending::Time).await;
+    }
+
+    #[tokio::test]
+    async fn a_page_that_stalls_half_way_ends_at_a_revoke() {
+        a_stalled_request_ends(HALF_A_PAGE, Ending::Revoke).await;
+    }
+
+    #[tokio::test]
+    async fn a_websocket_upgrade_the_target_never_answers_ends_with_the_session() {
+        for ending in [Ending::Time, Ending::Revoke] {
+            let (target, target_closed) = stalling_target("").await;
+            let ctx = signed_in_context().await;
+            let opened = Instant::now();
+            let (close_tx, ends_at) = ending_session(ending);
+            let addr = gateway(
+                ctx,
+                Upstream {
+                    url: format!("ws://{target}/"),
+                    ends_at,
+                    close_tx,
+                },
+            )
+            .await;
+            let answer = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio_tungstenite::connect_async(format!("ws://{addr}/")),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{ending:?}: the upgrade outlived the session"));
+
+            let Err(tungstenite::Error::Http(answer)) = answer else {
+                panic!("{ending:?}: not refused: {answer:?}");
+            };
+            assert_eq!(answer.status(), StatusCode::GONE, "{ending:?}");
+            assert!(
+                opened.elapsed() >= ENDS_AFTER.saturating_sub(Duration::from_millis(50)),
+                "{ending:?}: answered before the session ended"
+            );
+            assert!(
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(3), target_closed).await,
+                    Ok(Ok(()))
+                ),
+                "{ending:?}: the connection to the target stayed open"
+            );
+        }
     }
 }
 
@@ -4277,30 +4445,51 @@ mod redirect_tests {
     }
 
     async fn proxied(path: &'static str, options: &TargetHTTPOptions) -> poem::Result<Response> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let ctx = UnauthenticatedRequestContext::new(services(memory_db().await).await)
-            .await
-            .to_authenticated(RequestAuthorization::Session(SessionAuthorization::User {
-                user_id: warpgate_common::UserId(uuid::Uuid::new_v4()),
-                username: "alice".into(),
-            }));
+        let (_close_tx, close_rx) = broadcast::channel(1);
+        let ctx = signed_in_context().await;
+        proxied_on_session(&ctx, &client(options), path, options, close_rx, None).await
+    }
+
+    /// A request of a signed-in user for `path`, on a session that `close_rx`
+    /// revokes and that ends with `keepalive_guard`.
+    pub(super) async fn proxied_on_session(
+        ctx: &AuthenticatedRequestContext,
+        client: &reqwest::Client,
+        path: &'static str,
+        options: &TargetHTTPOptions,
+        close_rx: broadcast::Receiver<()>,
+        keepalive_guard: Option<SessionKeepaliveGuard>,
+    ) -> poem::Result<Response> {
         let req = Request::builder()
             .uri(Uri::from_static(path))
             .extension(Session::default())
             .finish();
-        let (_close_tx, close_rx) = broadcast::channel(1);
         proxy_normal_inner(
             &req,
-            &ctx,
+            ctx,
             Body::empty(),
-            &build_client(options).unwrap(),
+            client,
             TargetId(uuid::Uuid::from_u128(1)),
             "wiki",
             options,
             close_rx,
-            None,
+            keepalive_guard,
         )
         .await
+    }
+
+    pub(super) fn client(options: &TargetHTTPOptions) -> reqwest::Client {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        build_client(options).unwrap()
+    }
+
+    pub(super) async fn signed_in_context() -> AuthenticatedRequestContext {
+        UnauthenticatedRequestContext::new(services(memory_db().await).await)
+            .await
+            .to_authenticated(RequestAuthorization::Session(SessionAuthorization::User {
+                user_id: warpgate_common::UserId(uuid::Uuid::new_v4()),
+                username: "alice".into(),
+            }))
     }
 
     fn options(url: String) -> TargetHTTPOptions {
