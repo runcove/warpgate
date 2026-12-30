@@ -381,6 +381,8 @@ async fn active_loop(
             }
             request_full_redraw(&mut framed, &mut active_stage, size, redraw).await?;
         }
+
+        limits.take_turns().await;
     }
 }
 
@@ -401,11 +403,13 @@ fn process_pdu(
         .process(image, action, frame, received_at)
         .context("processing PDU")?;
     if let Some(mut graphics) = active_stage.get_dvc_mut::<LimitedGraphics>() {
-        graphics
-            .processor_mut()
+        let graphics = graphics.processor_mut();
+        limits.repaint.0 |= graphics
             .composite(image, &mut outputs)
             .context("drawing graphics")?;
+        limits.pixels = limits.pixels.saturating_add(graphics.take_pixels());
     }
+    limits.repaint.widen(image, &mut outputs);
     limits.pointers.check(&outputs)?;
     Ok(outputs)
 }
