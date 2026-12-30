@@ -470,8 +470,11 @@ struct RedrawSupport {
 /// Virtual channel frames received during a reactivation, with their arrival times
 type DeferredFrames = VecDeque<(Bytes, Option<MonotonicInstant>)>;
 
-/// A target can send virtual channel data indefinitely without completing the reactivation
-const MAX_DEFERRED_BYTES: usize = 16 * 1024 * 1024;
+/// A target can send virtual channel data indefinitely without completing the reactivation.
+/// A clipboard text of `MAX_CLIPBOARD_BYTES` (10 MiB) under way takes 20 MiB as UTF-16, and
+/// about a twentieth more for its chunks. The server side has the same limit for a client,
+/// `FINALIZE_MAX_BYTES`.
+const MAX_DEFERRED_BYTES: usize = 24 * 1024 * 1024;
 
 fn is_virtual_channel_pdu(frame: &[u8], io_channel_id: u16) -> bool {
     ironrdp_pdu::mcs::decode_send_data_indication(frame)
