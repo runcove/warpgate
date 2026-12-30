@@ -6,7 +6,7 @@ use poem::web::websocket::WebSocket;
 use poem::{Endpoint, EndpointExt, FromRequest, IntoResponse, Request, Response};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
 use warpgate_admin::api::cluster_proxy::{Owner, forward_websocket};
@@ -190,7 +190,9 @@ pub async fn logout(
 /// closing it tries once more.
 ///
 /// The result says whether the login has ended in the database. A node that
-/// cannot be reached is only logged (`Cluster::for_each_peer`).
+/// cannot be reached is only logged (`Cluster::for_each_peer`), and so is a
+/// connection of this node that is too busy to close: the pass over the
+/// sessions ended in the database closes it later.
 pub async fn end_login_everywhere(
     session: &Session,
     session_middleware: &Mutex<SessionStore>,
@@ -201,11 +203,27 @@ pub async fn end_login_everywhere(
     let Some(id) = id else {
         return Ok(());
     };
-    let closed = services
-        .close_sessions(SessionsFilter::Sessions { ids: vec![id] })
+    let closed = close_logins(services, vec![id])
         .await
         .inspect_err(|error| error!(%error, %id, "Could not close the user session at logout"));
     if ended { Ok(()) } else { closed }
+}
+
+/// Ends these logins in the database and closes what is open under them on
+/// every node. An error means that they may not have ended. A connection of
+/// this node that is too busy to close is only logged: the pass over the
+/// sessions ended in the database closes it later.
+pub async fn close_logins(
+    services: &Services,
+    ids: Vec<UserSessionId>,
+) -> Result<(), WarpgateError> {
+    let busy = services
+        .close_sessions_not_busy(&SessionsFilter::Sessions { ids })
+        .await?;
+    if !busy.is_empty() {
+        warn!(sessions = ?busy, "The logins have ended, but some live sessions on this node were too busy to close; closing them later");
+    }
+    Ok(())
 }
 
 /// Ends the browser session's login and detaches it from this node, leaving

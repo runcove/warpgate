@@ -6,9 +6,10 @@ use serde::Deserialize;
 use tracing::{info, warn};
 use warpgate_common::{PostQuantumService, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
-use warpgate_core::SessionsFilter;
 use warpgate_db_entities::HttpSession;
 use warpgate_sso::SsoClient;
+
+use crate::api::common::close_logins;
 
 pub struct Api;
 
@@ -99,9 +100,7 @@ impl Api {
         );
         let ids: Vec<UserSessionId> = session_ids.into_iter().flatten().collect();
         if !ids.is_empty() {
-            services
-                .close_sessions(SessionsFilter::Sessions { ids })
-                .await?;
+            close_logins(services, ids).await?;
         }
         Ok(BackchannelLogoutResponse::Ok)
     }

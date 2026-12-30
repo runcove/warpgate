@@ -101,21 +101,50 @@ async fn sweep_step<T>(name: &str, limit: Duration, step: impl Future<Output = T
     done
 }
 
+/// The error of a close that `count` live sessions were too busy for.
+pub fn sessions_busy(count: usize) -> WarpgateError {
+    anyhow::anyhow!("{count} live session(s) too busy to close").into()
+}
+
 impl Services {
     /// Ends the sessions in the database and closes their live handles on
     /// every node. The handles are closed even if the database could not be
     /// written, so that nobody goes on using a session that was to end; the
-    /// error is returned all the same, for the caller to retry.
+    /// error is returned all the same, for the caller to retry. So is one if a
+    /// live session of this node was too busy to close
+    /// ([`State::close_local_sessions`]). If its row is ended,
+    /// [`State::close_local_sessions_ended_in_db`] tries it again too.
     pub async fn close_sessions(&self, scope: SessionsFilter) -> Result<(), WarpgateError> {
+        let busy = self.close_sessions_not_busy(&scope).await?;
+        if busy.is_empty() {
+            Ok(())
+        } else {
+            Err(sessions_busy(busy.len()))
+        }
+    }
+
+    /// As [`Self::close_sessions`], for a caller that goes on when only live
+    /// sessions are busy. An error means that the database failed. Otherwise
+    /// every session in `scope` has ended there, and the ids returned are the
+    /// live sessions of this node that were too busy to close. The caller sees
+    /// to it that a later sweep tries those again: it does so by itself for
+    /// one whose row is ended, and for a user's while their
+    /// [`warpgate_db_entities::PendingUserClose`] row exists.
+    pub async fn close_sessions_not_busy(
+        &self,
+        scope: &SessionsFilter,
+    ) -> Result<Vec<UserSessionId>, WarpgateError> {
         let revoked = scope.revoke(&self.db).await;
-        self.close_everywhere(&scope).await;
-        revoked
+        let busy = self.close_everywhere(scope).await;
+        revoked.map(|()| busy)
     }
 
     /// Closes the live handles of the sessions in `scope` on every node.
-    async fn close_everywhere(&self, scope: &SessionsFilter) {
-        State::close_local_sessions(&self.state, scope).await;
+    /// Returns those of this node that were too busy.
+    async fn close_everywhere(&self, scope: &SessionsFilter) -> Vec<UserSessionId> {
+        let busy = State::close_local_sessions(&self.state, scope).await;
         self.cluster.close_sessions_on_peers(scope).await;
+        busy
     }
 
     /// Joins the cluster and starts the reaper.
@@ -663,10 +692,13 @@ mod tests {
     use sea_orm::ActiveValue::Set;
     use sea_orm::{ActiveModelTrait, ConnectionTrait};
     use warpgate_common::TargetSessionId;
+    use warpgate_common::auth::AuthStateUserInfo;
+    use warpgate_db_entities::PendingUserClose;
 
     use super::*;
     use crate::approvals::tests::delivery::test_services;
     use crate::approvals::tests::seed_ticket;
+    use crate::test_clock::run_on_paused_clock;
     use crate::{SessionHandle, UserSessionStateInit, WarpgateServerHandle};
 
     async fn migrated_db() -> DatabaseConnection {
@@ -798,5 +830,196 @@ mod tests {
             .await;
         assert_eq!(closed.load(Ordering::SeqCst), 1);
         assert!(services.pending_closes.is_empty());
+    }
+
+    /// A session of a new user, live on this node, and that user's recorded
+    /// close, old enough for one sweep to settle it.
+    async fn live_session_to_close(
+        services: &Services,
+    ) -> (
+        Arc<Mutex<WarpgateServerHandle>>,
+        UserId,
+        UserSessionId,
+        Arc<AtomicUsize>,
+    ) {
+        let user_id = UserId(Uuid::new_v4());
+        let username = format!("user-{user_id}");
+        warpgate_db_entities::User::ActiveModel {
+            id: Set(user_id),
+            username: Set(username.clone()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::Value::Null),
+            allowed_ip_ranges: Set(serde_json::Value::Null),
+            ..Default::default()
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+        let (handle, id, closed) = live_session(services).await;
+        handle
+            .lock()
+            .await
+            .set_user_info(AuthStateUserInfo {
+                id: user_id,
+                username,
+            })
+            .await
+            .unwrap();
+        PendingUserClose::mark_at(
+            &services.db,
+            user_id,
+            OffsetDateTime::now_utc() - Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        (handle, user_id, id, closed)
+    }
+
+    async fn sweep(services: &Services) {
+        let sweeping = services.clone();
+        run_on_paused_clock(&services.db, async move {
+            sweeping.sweep_expired(SWEEP_STEP_LIMIT, &mut None).await;
+        })
+        .await;
+    }
+
+    /// A session whose lock is never free holds up neither the other users'
+    /// closes, however many, nor the next sweep. Its own close stays pending
+    /// until the lock is free.
+    #[tokio::test]
+    async fn a_session_that_stays_busy_holds_up_no_sweep() {
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        let (stuck_handle, stuck_user, stuck, stuck_closed) =
+            live_session_to_close(&services).await;
+        let mut others = vec![];
+        for _ in 0..30 {
+            others.push(live_session_to_close(&services).await);
+        }
+        let state = stuck_handle.lock().await.user_session_state().clone();
+        let busy = state.lock().await;
+
+        sweep(&services).await;
+        for (n, (_, _, id, closed)) in others.iter().enumerate() {
+            assert_eq!(
+                closed.load(Ordering::SeqCst),
+                1,
+                "session {n} was not closed"
+            );
+            assert!(ended(&db, *id).await);
+        }
+        assert_eq!(stuck_closed.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            PendingUserClose::pending(&db).await.unwrap(),
+            [stuck_user],
+            "only the busy session's user is still to be done"
+        );
+
+        let (_later_handle, _, _, later_closed) = live_session_to_close(&services).await;
+        sweep(&services).await;
+        assert_eq!(later_closed.load(Ordering::SeqCst), 1);
+        assert_eq!(stuck_closed.load(Ordering::SeqCst), 0);
+        assert_eq!(PendingUserClose::pending(&db).await.unwrap(), [stuck_user]);
+
+        drop(busy);
+        sweep(&services).await;
+        assert_eq!(stuck_closed.load(Ordering::SeqCst), 1);
+        assert!(ended(&db, stuck).await);
+        assert!(PendingUserClose::pending(&db).await.unwrap().is_empty());
+    }
+
+    /// The same for the queued session closes. They run side by side: two busy
+    /// sessions in two chunks take the time of one.
+    #[tokio::test]
+    async fn sessions_that_stay_busy_hold_up_no_close_retry() {
+        async fn retry(
+            services: &Services,
+        ) -> (crate::pending_closes::CloseRetryOutcome, Duration) {
+            let retrying = services.clone();
+            run_on_paused_clock(&services.db, async move {
+                let started = tokio::time::Instant::now();
+                let outcome = retrying.retry_pending_session_closes().await;
+                (outcome, started.elapsed())
+            })
+            .await
+        }
+
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        let mut sessions = vec![];
+        for _ in 0..4 {
+            sessions.push(live_session(&services).await);
+        }
+        // The queue is taken in the order of the ids. Enough of them after the
+        // first session put it and the last one into different chunks.
+        sessions.sort_by_key(|(_, id, _)| *id);
+        let first = sessions[0].1.0.as_u128();
+        let ids: Vec<UserSessionId> = sessions.iter().map(|(_, id, _)| *id).collect();
+        let fillers = (1..=150).map(|n| UserSessionId(Uuid::from_u128(first + n)));
+        services
+            .pending_closes
+            .push(ids.iter().copied().chain(fillers));
+        PendingSessionClose::mark(&db, &ids).await.unwrap();
+        let closed = |n: usize| sessions[n].2.load(Ordering::SeqCst);
+
+        let first_state = sessions[0].0.lock().await.user_session_state().clone();
+        let last_state = sessions[3].0.lock().await.user_session_state().clone();
+        let first_busy = first_state.lock().await;
+        let last_busy = last_state.lock().await;
+
+        let (outcome, took) = retry(&services).await;
+        assert_eq!([closed(0), closed(1), closed(2), closed(3)], [0, 1, 1, 0]);
+        assert_eq!((outcome.failed_count, outcome.queued), (2, 2));
+        assert!(
+            took < 2 * crate::state::SESSION_CLOSE_LIMIT,
+            "one after the other: {took:?}"
+        );
+        let mut recorded = PendingSessionClose::pending(&db).await.unwrap();
+        recorded.sort();
+        assert_eq!(recorded, [ids[0], ids[3]]);
+
+        let (_later_handle, later, later_closed) = live_session(&services).await;
+        services.pending_closes.push([later]);
+        let (outcome, _) = retry(&services).await;
+        assert_eq!(later_closed.load(Ordering::SeqCst), 1);
+        assert_eq!((outcome.retried, outcome.queued), (3, 2));
+
+        drop((first_busy, last_busy));
+        let (outcome, _) = retry(&services).await;
+        assert_eq!([closed(0), closed(3)], [1, 1]);
+        assert_eq!((outcome.failed_count, outcome.queued), (0, 0));
+        assert!(PendingSessionClose::pending(&db).await.unwrap().is_empty());
+    }
+
+    /// The pass over the sessions ended in the database goes on without one
+    /// that stays busy, does not report it as closed, and closes it later.
+    #[tokio::test]
+    async fn a_busy_session_ended_in_the_database_is_closed_later() {
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        let (stuck_handle, stuck, stuck_closed) = live_session(&services).await;
+        let (_handle, other, closed) = live_session(&services).await;
+        crate::user_sessions::revoke_open_matching(&db, sea_orm::Condition::all())
+            .await
+            .unwrap();
+        let state = stuck_handle.lock().await.user_session_state().clone();
+        let busy = state.lock().await;
+
+        let live = services.state.clone();
+        let done = run_on_paused_clock(&db, async move {
+            State::close_local_sessions_ended_in_db(&live)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(done, [other]);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        drop(busy);
+        let done = State::close_local_sessions_ended_in_db(&services.state)
+            .await
+            .unwrap();
+        assert!(done.contains(&stuck));
+        assert_eq!(stuck_closed.load(Ordering::SeqCst), 1);
     }
 }

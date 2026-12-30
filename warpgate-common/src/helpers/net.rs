@@ -690,7 +690,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
 
-        let client = tokio::spawn(async move {
+        let mut client = tokio::spawn(async move {
             let mut stream = TcpStream::connect(address).await.unwrap();
             stream.write_all(payload).await.unwrap();
             stream.flush().await.unwrap();
@@ -700,6 +700,10 @@ mod tests {
         });
 
         let (mut stream, _) = listener.accept().await.unwrap();
+        if !keep_open {
+            // The close has to be there before the check that looks for it.
+            (&mut client).await.unwrap();
+        }
         let result = accept_client(&mut stream, true, FirstSpeaker::Client).await;
         client.abort();
         result
@@ -750,13 +754,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
 
-        let client = tokio::spawn(async move {
+        let mut client = tokio::spawn(async move {
             let stream = TcpStream::connect(address).await.unwrap();
             tokio::time::sleep(close_after.unwrap_or(Duration::from_secs(5))).await;
             drop(stream);
         });
 
         let (mut stream, _) = listener.accept().await.unwrap();
+        if close_after == Some(Duration::ZERO) {
+            // "At once" means before the check starts: on a busy machine the
+            // client may need longer than the check waits.
+            (&mut client).await.unwrap();
+        }
         let started = std::time::Instant::now();
         let result = accept_client(&mut stream, false, first_speaker).await;
         let took = started.elapsed();

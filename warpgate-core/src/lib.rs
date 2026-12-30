@@ -29,6 +29,8 @@ pub mod session_statement;
 mod state;
 pub mod statement_keys;
 pub mod target_refusals;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_clock;
 pub mod ticket_requests;
 pub mod user_sessions;
 pub mod viewer_slots;
