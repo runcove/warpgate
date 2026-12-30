@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use tracing::*;
 use warpgate_common::{TargetId, TargetSSHOptions, UserId, UserSessionId};
 use warpgate_core::Services;
-use warpgate_core::limited_accounts::stores_accepted_host_key;
+use warpgate_core::limited_accounts::{needs_known_host_key, stores_accepted_host_key};
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
 
@@ -161,6 +161,14 @@ impl russh::client::Handler for ClientHandler {
                 })
             }
             Ok(KnownHostValidationResult::Unknown) => {
+                let (host, port) = (&self.ssh_options.host, self.ssh_options.port);
+                if needs_known_host_key(self.limited_creator, &self.ssh_options.auth) {
+                    warn!(session=%self.session_id, host, port, "Refusing the connection: the host key is unknown, and a limited user's target has a stored credential");
+                    return Err(ConnectionError::HostKeyNotAdded {
+                        host: host.clone(),
+                        port,
+                    });
+                }
                 warn!(session=%self.session_id, "Host key is unknown");
 
                 let (tx, rx) = oneshot::channel();
@@ -172,7 +180,6 @@ impl russh::client::Handler for ClientHandler {
                     .map_err(|_| ConnectionError::Internal)?;
                 let accepted = rx.await.map_err(|_| ConnectionError::Internal)?;
                 if accepted {
-                    let (host, port) = (&self.ssh_options.host, self.ssh_options.port);
                     let stores = stores_accepted_host_key(
                         &self.services.db,
                         self.limited_creator,
@@ -189,7 +196,7 @@ impl russh::client::Handler for ClientHandler {
                             }
                         }
                         Ok(false) => {
-                            warn!(session=%self.session_id, host, port, "Host key accepted for this connection only: it matters to targets that are not the limited user's, or to one with a stored credential");
+                            warn!(session=%self.session_id, host, port, "Host key accepted for this connection only: other targets rely on it, or the limited user's target is no longer there");
                         }
                         Err(error) => {
                             error!(?error, session=%self.session_id, "Failed to save host key");

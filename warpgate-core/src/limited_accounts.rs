@@ -47,16 +47,7 @@ pub fn gateway_credential(
 ) -> Option<(&'static str, GatewayCredential<'_>)> {
     let cloud = Some(("auth.kind", GatewayCredential::CloudIdentity));
     match options {
-        TargetOptions::Ssh(options) => match &options.auth {
-            SSHTargetAuth::Password(auth) => secret("auth.password", &auth.password),
-            SSHTargetAuth::PublicKey(auth) => auth
-                .key_id
-                .map(|id| ("auth.key_id", GatewayCredential::Key(id))),
-            SSHTargetAuth::Certificate(auth) => {
-                Some(("auth.backend", GatewayCredential::Certificate(auth)))
-            }
-            SSHTargetAuth::IamRole(_) => cloud,
-        },
+        TargetOptions::Ssh(options) => ssh_gateway_credential(&options.auth),
         TargetOptions::Http(_) => None,
         TargetOptions::Kubernetes(options) => match &options.auth {
             KubernetesTargetAuth::Token(auth) => secret("auth.token", &auth.token),
@@ -79,6 +70,27 @@ pub fn gateway_credential(
             secret("auth.password", &auth.password)
         }
     }
+}
+
+/// [`gateway_credential`] of an SSH target that signs in with `auth`.
+fn ssh_gateway_credential(auth: &SSHTargetAuth) -> Option<(&'static str, GatewayCredential<'_>)> {
+    match auth {
+        SSHTargetAuth::Password(auth) => secret("auth.password", &auth.password),
+        SSHTargetAuth::PublicKey(auth) => auth
+            .key_id
+            .map(|id| ("auth.key_id", GatewayCredential::Key(id))),
+        SSHTargetAuth::Certificate(auth) => {
+            Some(("auth.backend", GatewayCredential::Certificate(auth)))
+        }
+        SSHTargetAuth::IamRole(_) => Some(("auth.kind", GatewayCredential::CloudIdentity)),
+    }
+}
+
+/// Whether a target that signs in with `auth` is reached only once its host key
+/// is known, so that nobody is asked to accept it: a limited account created
+/// the target, and it has a [`gateway_credential`].
+pub fn needs_known_host_key(limited_creator: Option<UserId>, auth: &SSHTargetAuth) -> bool {
+    limited_creator.is_some() && ssh_gateway_credential(auth).is_some()
 }
 
 /// `host` in one spelling: letter case, a final dot, brackets and the ways to

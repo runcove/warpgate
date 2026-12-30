@@ -1,9 +1,11 @@
 //! Which host keys are stored once they were accepted while connecting, when a
-//! limited account created the target.
+//! limited account created the target, and which connections are refused
+//! before that.
 
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use warpgate_common::{SshClientKeyId, SshTargetPublicKeyAuth};
 use warpgate_core::resources::{Actor, targets};
-use warpgate_db_entities::{AdminRole, KnownHost, UserAdminRoleAssignment};
+use warpgate_db_entities::{AdminRole, KnownHost, SshClientKey, UserAdminRoleAssignment};
 
 use super::*;
 
@@ -155,5 +157,154 @@ async fn a_host_key_accepted_after_the_target_has_gone_is_not_stored() {
         wait_until("the shell started", || node.world.typed().is_some()).await;
         let stored = KnownHost::Entity::find().count(db).await.unwrap();
         assert_eq!(stored, 0, "deleted: {deleted}");
+    }
+}
+
+/// Stores an SSH client key, one of the default ones or not.
+async fn client_key(node: &Node, is_default: bool) -> SshClientKeyId {
+    let id = SshClientKeyId(Uuid::new_v4());
+    let key = random_key();
+    let pem = key.to_openssh(russh::keys::ssh_key::LineEnding::LF);
+    SshClientKey::ActiveModel {
+        id: Set(id),
+        label: Set(id.to_string()),
+        secret_key: Set(pem.unwrap().parse().unwrap()),
+        public_key: Set(key.public_key().to_openssh().unwrap()),
+        is_default: Set(is_default),
+        provider: Set(None),
+    }
+    .insert(&node.services.db)
+    .await
+    .unwrap();
+    id
+}
+
+/// Lets the target `id` be `options`.
+async fn set_options(node: &Node, id: TargetId, options: TargetSSHOptions) {
+    Target::ActiveModel {
+        id: Set(id),
+        options: Set(serde_json::to_value(TargetOptions::Ssh(options)).unwrap()),
+        ..Default::default()
+    }
+    .update(&node.services.db)
+    .await
+    .unwrap();
+}
+
+fn with_key(options: &TargetSSHOptions, key_id: Option<SshClientKeyId>) -> TargetSSHOptions {
+    TargetSSHOptions {
+        auth: SSHTargetAuth::PublicKey(SshTargetPublicKeyAuth { key_id }),
+        ..options.clone()
+    }
+}
+
+const NOT_ADDED: &str = "its host key has to be added";
+
+#[tokio::test]
+async fn a_stored_credential_waits_for_a_known_host_key() {
+    for mode in [
+        SshHostKeyVerificationMode::Prompt,
+        SshHostKeyVerificationMode::AutoAccept,
+    ] {
+        // Whoever connects: a user of the target or the account itself.
+        for user in [0, 1] {
+            let node = node_with(mode, true, false).await;
+            let key = client_key(&node, false).await;
+            set_options(&node, node.target_id, with_key(&node.target, Some(key))).await;
+            let client = node.connect(user).await;
+            let mut terminal = client.terminal().await;
+            shown(&mut terminal, NOT_ADDED).await;
+            assert_eq!(node.world.logins.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stored_credential_is_used_once_the_host_key_is_known() {
+    let node = node(true, false).await;
+    // Learned while the target still used the default keys.
+    client_key(&node, true).await;
+    set_options(&node, node.target_id, with_key(&node.target, None)).await;
+    assert_eq!(stored_after_connecting(&node, 0).await, 1);
+    let key = client_key(&node, false).await;
+    set_options(&node, node.target_id, with_key(&node.target, Some(key))).await;
+    *node.world.typed.lock().unwrap() = None;
+    assert_eq!(stored_after_connecting(&node, 0).await, 1);
+    assert_eq!(node.world.logins.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_new_machine_with_the_default_keys_connects_as_before() {
+    let node = node_with(SshHostKeyVerificationMode::Prompt, true, false).await;
+    client_key(&node, true).await;
+    set_options(&node, node.target_id, with_key(&node.target, None)).await;
+    let client = node.connect(0).await;
+    let mut terminal = client.terminal().await;
+    shown(&mut terminal, "Trust this key?").await;
+    terminal.data(&b"y"[..]).await.unwrap();
+    wait_until("the shell started", || node.world.typed().is_some()).await;
+    let known = KnownHost::Entity::find().count(&node.services.db).await;
+    assert_eq!(known.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_stored_credential_of_anybody_else_connects_as_before() {
+    // No account is listed, or the listed one did not create the target.
+    for listed in [false, true] {
+        let node = node(listed, false).await;
+        if listed {
+            Target::ActiveModel {
+                id: Set(node.target_id),
+                creator_user_id: Set(Some(node.users[0].1)),
+                ..Default::default()
+            }
+            .update(&node.services.db)
+            .await
+            .unwrap();
+        }
+        let key = client_key(&node, false).await;
+        set_options(&node, node.target_id, with_key(&node.target, Some(key))).await;
+        assert_eq!(stored_after_connecting(&node, 0).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_jump_host_with_a_stored_credential_waits_for_a_known_host_key() {
+    // Which of the two hops has the credential.
+    for on_jump_host in [true, false] {
+        let node = node(true, false).await;
+        client_key(&node, true).await;
+        let key = client_key(&node, false).await;
+        let far = World::new();
+        let far_port = start_target(far.clone()).await;
+        let jump_host = TargetId(Uuid::new_v4());
+        Target::ActiveModel {
+            id: Set(jump_host),
+            name: Set("jump".into()),
+            description: Set(String::new()),
+            kind: Set(TargetKind::Ssh),
+            options: Set(serde_json::Value::Null),
+            creator_user_id: Set(Some(node.users[1].1)),
+            ..Default::default()
+        }
+        .insert(&node.services.db)
+        .await
+        .unwrap();
+        let near = with_key(&node.target, on_jump_host.then_some(key));
+        set_options(&node, jump_host, near).await;
+        let behind = with_key(&node.target, (!on_jump_host).then_some(key));
+        let behind = TargetSSHOptions {
+            port: far_port,
+            jump_host: Some(jump_host),
+            ..behind
+        };
+        set_options(&node, node.target_id, behind).await;
+
+        let client = node.connect(0).await;
+        let mut terminal = client.terminal().await;
+        shown(&mut terminal, NOT_ADDED).await;
+
+        let logins = [&node.world, &far].map(|world| world.logins.load(Ordering::SeqCst));
+        assert_eq!(logins, [usize::from(!on_jump_host), 0]);
     }
 }

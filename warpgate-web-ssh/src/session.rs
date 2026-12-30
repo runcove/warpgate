@@ -962,6 +962,156 @@ mod tests {
             }
         }
 
+        /// The target's host key, when a limited account created the target.
+        mod host_keys {
+            use std::sync::atomic::Ordering;
+
+            use russh::keys::{Algorithm, PrivateKey};
+            use russh::server::Auth;
+            use sea_orm::EntityTrait;
+            use warpgate_common::helpers::rng::get_crypto_rng;
+            use warpgate_common::{
+                SSHTargetAuth, SshClientKeyId, SshCryptoLevel, SshTargetPublicKeyAuth,
+                TargetOptions, TargetSSHOptions,
+            };
+            use warpgate_core::Services;
+            use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
+            use warpgate_db_entities::{Target, User};
+            use warpgate_protocol_ssh::{RemoteClient, resolve_ssh_chain_for_admin};
+
+            use super::*;
+            use crate::manager::relay_events;
+
+            /// A target that counts who tries to sign in.
+            #[derive(Clone, Default)]
+            struct TargetServer(Arc<AtomicUsize>);
+
+            impl russh::server::Handler for TargetServer {
+                type Error = russh::Error;
+
+                async fn auth_publickey_offered(
+                    &mut self,
+                    _: &str,
+                    _: russh::server::PublicKeyOffer<'_>,
+                ) -> Result<Auth, Self::Error> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(Auth::reject())
+                }
+            }
+
+            impl TargetServer {
+                async fn start(&self) -> u16 {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let key = PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519);
+                    let mut config = russh::server::Config::default();
+                    config.keys = vec![key.unwrap()];
+                    let (config, server) = (Arc::new(config), self.clone());
+                    tokio::spawn(async move {
+                        while let Ok((stream, _)) = listener.accept().await {
+                            let running =
+                                russh::server::run_stream(config.clone(), stream, server.clone());
+                            tokio::spawn(async move { running.await?.await });
+                        }
+                    });
+                    port
+                }
+            }
+
+            /// An SSH target of the user `svc`, who is limited.
+            async fn limited_target(
+                services: &Services,
+                port: u16,
+                key_id: Option<SshClientKeyId>,
+            ) -> TargetId {
+                let db = &services.db;
+                let svc = User::Entity::find().one(db).await.unwrap();
+                let svc = if let Some(svc) = svc {
+                    svc
+                } else {
+                    User::ActiveModel {
+                        id: Set(UserId(Uuid::new_v4())),
+                        username: Set("svc".into()),
+                        description: Set(String::new()),
+                        credential_policy: Set(serde_json::json!({})),
+                        allowed_ip_ranges: Set(serde_json::Value::Null),
+                        ..Default::default()
+                    }
+                    .insert(db)
+                    .await
+                    .unwrap()
+                };
+                let mut config = services.config.lock().await;
+                let prefixes = &mut config.store.http.access_role_name_prefixes;
+                prefixes.insert(svc.username, "team-a/".into());
+                drop(config);
+                let options = TargetOptions::Ssh(TargetSSHOptions {
+                    host: "127.0.0.1".into(),
+                    port,
+                    username: "root".into(),
+                    crypto_level: SshCryptoLevel::Modern,
+                    auth: SSHTargetAuth::PublicKey(SshTargetPublicKeyAuth { key_id }),
+                    jump_host: None,
+                    env: None,
+                });
+                let id = TargetId(Uuid::new_v4());
+                Target::ActiveModel {
+                    id: Set(id),
+                    name: Set(id.to_string()),
+                    description: Set(String::new()),
+                    kind: Set(Target::TargetKind::Ssh),
+                    options: Set(serde_json::to_value(options).unwrap()),
+                    creator_user_id: Set(Some(svc.id)),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .unwrap();
+                id
+            }
+
+            async fn verify(services: &Services, mode: SshHostKeyVerificationMode) {
+                let parameters = Parameters::Entity::get(&services.db).await.unwrap();
+                let mut parameters = parameters.into_active_model();
+                parameters.ssh_host_key_verification = Set(mode);
+                parameters.update(&services.db).await.unwrap();
+            }
+
+            #[tokio::test]
+            async fn a_stored_credential_waits_for_a_known_host_key() {
+                let h = bound_shell(false).await;
+                let services = screens::services(&h).await;
+                let server = TargetServer::default();
+                let port = server.start().await;
+                let key = Some(SshClientKeyId(Uuid::new_v4()));
+                let target = limited_target(&services, port, key).await;
+                for mode in [
+                    SshHostKeyVerificationMode::Prompt,
+                    SshHostKeyVerificationMode::AutoAccept,
+                ] {
+                    verify(&services, mode).await;
+                    let chain = resolve_ssh_chain_for_admin(&services, target, None).await;
+                    let mut client =
+                        RemoteClient::create(h.session.id(), services.clone()).unwrap();
+                    let connect = RCCommand::Connect(chain.unwrap());
+                    client.command_tx.send((connect, None)).unwrap();
+                    let relayed = relay_events(&h.session, &mut client.event_rx, &services);
+                    let relayed = tokio::time::timeout(Duration::from_secs(20), relayed).await;
+                    assert!(relayed.expect("nobody is asked").is_err());
+                    let told = h.session.drain_buffer().await;
+                    assert!(
+                        told.iter().any(|message| matches!(
+                            message,
+                            ServerMessage::Error { message }
+                                if message.contains("its host key has to be added")
+                        )),
+                        "{told:?}"
+                    );
+                    assert_eq!(server.0.load(Ordering::SeqCst), 0);
+                }
+            }
+        }
+
         /// The screens kept of a terminal, to read its commands from and for its
         /// recording, count for its user.
         mod screens {
@@ -1105,7 +1255,7 @@ mod tests {
                 nothing_counted(&memory).await;
             }
 
-            async fn services(h: &Harness) -> Services {
+            pub(super) async fn services(h: &Harness) -> Services {
                 let store = WarpgateConfigStore {
                     database_url: Secret::new("sqlite::memory:".into()),
                     ..Default::default()

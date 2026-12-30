@@ -81,6 +81,13 @@ pub enum ConnectionError {
         known_key_base64: String,
     },
 
+    /// The target may not be offered to anybody for accepting its key. See
+    /// [`warpgate_core::limited_accounts::needs_known_host_key`].
+    #[error(
+        "The host key of {host}:{port} is not known. This target has a stored credential, so its host key has to be added to the known hosts before anybody can connect"
+    )]
+    HostKeyNotAdded { host: String, port: u16 },
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
@@ -128,6 +135,7 @@ impl UserFacingReason for ConnectionError {
     fn user_facing_reason(&self) -> String {
         match self {
             Self::HostKeyMismatch { .. }
+            | Self::HostKeyNotAdded { .. }
             | Self::Resolve
             | Self::Internal
             | Self::Aborted
