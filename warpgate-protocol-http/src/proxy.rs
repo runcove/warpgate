@@ -558,8 +558,7 @@ fn same_host_and_port(a: &Url, b: &Url) -> bool {
 /// Whether the target answered a request for `uri` with a redirect to the same
 /// address, over https in place of http. Rewritten to the browser's address it
 /// is the address the browser has just asked for, so it would go round. A
-/// status that turns another method into a GET does not repeat the request, and
-/// an answer that sets a cookie may get another answer the next time.
+/// status that turns another method into a GET does not repeat the request.
 fn only_redirects_to_https(method: &Method, uri: &Uri, response: &Response) -> bool {
     let repeats = match response.status() {
         StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => true,
@@ -568,10 +567,7 @@ fn only_redirects_to_https(method: &Method, uri: &Uri, response: &Response) -> b
         }
         _ => false,
     };
-    if !repeats
-        || uri.scheme() != Some(&Scheme::HTTP)
-        || response.headers().contains_key(http::header::SET_COOKIE)
-    {
+    if !repeats || uri.scheme() != Some(&Scheme::HTTP) {
         return false;
     }
     let Ok(asked) = Url::parse(&uri.to_string()) else {
@@ -1033,7 +1029,16 @@ async fn proxy_normal_inner(
 
     copy_client_response(&client_response, &mut response);
 
-    if !client_may_follow(options) && only_redirects_to_https(req.method(), &uri, &response) {
+    let repeats =
+        !client_may_follow(options) && only_redirects_to_https(req.method(), &uri, &response);
+    if repeats && response.headers().contains_key(http::header::SET_COOKIE) {
+        // With the cookie the next answer may be another one, so the browser
+        // has to ask again and not take a stored redirect.
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    } else if repeats {
         warn!(
             target_name,
             "The target redirects each request to the same address over https, which Warpgate does \
@@ -4716,7 +4721,8 @@ mod websocket_limit_tests {
 mod redirect_tests {
     use std::sync::Mutex;
 
-    use poem::handler;
+    use poem::web::Data;
+    use poem::{EndpointExt, handler};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use warpgate_common_http::RequestAuthorization;
@@ -4854,26 +4860,36 @@ mod redirect_tests {
 
     /// A target that sets a cookie with a redirect to the same address over
     /// https, and serves the page once the cookie comes back: the browser gets
-    /// both, and its second request gets the page.
+    /// both, and its second request gets the page. The browser may not store
+    /// the redirect, or it would not ask again.
     #[tokio::test]
     async fn a_redirect_to_https_that_sets_a_cookie_reaches_the_browser() {
         #[handler]
-        fn app(req: &Request) -> Response {
+        fn app(req: &Request, status: Data<&StatusCode>) -> Response {
             if req.header(http::header::COOKIE) == Some("seen=1") {
                 return "the page".into_response();
             }
             let host = req.header(http::header::HOST).unwrap();
             Response::builder()
-                .status(StatusCode::FOUND)
+                .status(**status)
                 .header(http::header::LOCATION, format!("https://{host}/x"))
                 .header(http::header::SET_COOKIE, "seen=1; Path=/")
+                .header(http::header::CACHE_CONTROL, "max-age=3600")
                 .finish()
         }
-        for with_option in [with_allowlist, with_statement] {
+        for (with_option, status) in [
+            (
+                with_allowlist as fn(String) -> TargetHTTPOptions,
+                StatusCode::MOVED_PERMANENTLY,
+            ),
+            (with_allowlist, StatusCode::FOUND),
+            (with_allowlist, StatusCode::PERMANENT_REDIRECT),
+            (with_statement, StatusCode::FOUND),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let acceptor = poem::listener::TcpAcceptor::from_tokio(listener).unwrap();
-            tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(app));
+            tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(app.data(status)));
             let options = with_option(url);
             let ctx = signed_in_context().await;
             let client = client(&options);
@@ -4891,14 +4907,21 @@ mod redirect_tests {
             };
 
             let first = ask(None).await;
-            assert_eq!(first.status(), StatusCode::FOUND);
+            assert_eq!(first.status(), status);
             assert_eq!(first.header(http::header::LOCATION), Some("/x"));
+            let stored: Vec<_> = first
+                .headers()
+                .get_all(http::header::CACHE_CONTROL)
+                .iter()
+                .collect();
+            assert_eq!(stored, ["no-store"], "{status}");
             let cookie = first.header(http::header::SET_COOKIE).unwrap();
             assert!(cookie.starts_with("seen=1"), "{cookie}");
 
             let cookie = cookie.split(';').next().unwrap().to_owned();
             let second = ask(Some(cookie)).await;
             assert_eq!(second.status(), StatusCode::OK);
+            assert_eq!(second.header(http::header::CACHE_CONTROL), None, "{status}");
             assert_eq!(second.into_body().into_string().await.unwrap(), "the page");
         }
     }

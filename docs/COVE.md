@@ -1782,7 +1782,9 @@ see it twice; any other request is sent once and gets the `502`.
   cannot be opened as it is set up. The reason is in Warpgate's log.` One log
   line, at warning level, names the target and says that it needs an `https`
   URL. A redirect that also sets a cookie reaches the browser, as the target may
-  answer the next request with the page; if it does not, the browser stops.
+  answer the next request with the page; if it does not, the browser stops. It
+  carries `Cache-Control: no-store`, in place of the target's own value, so the
+  browser asks again.
 
 ## One viewer per web target, and the paths it serves
 
