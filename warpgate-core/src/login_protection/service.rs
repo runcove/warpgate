@@ -386,8 +386,8 @@ impl LoginProtectionService {
         }
     }
 
-    /// Counts a failed login toward the IP block and the user lockout. An
-    /// error is logged and not returned. The caller denies the login either way
+    /// [`Self::count_failed_login`] for a caller that denies the login the same
+    /// way whether or not the attempt could be counted.
     pub async fn note_failed_login(
         &self,
         remote_ip: IpAddr,
@@ -395,13 +395,28 @@ impl LoginProtectionService {
         protocol: Protocol,
         credential_type: &str,
     ) {
+        let _ = self
+            .count_failed_login(remote_ip, username, protocol, credential_type)
+            .await;
+    }
+
+    /// Counts a failed login toward the IP block and the user lockout. An
+    /// error is logged here and returned, for the caller to end the sign-in.
+    pub async fn count_failed_login(
+        &self,
+        remote_ip: IpAddr,
+        username: &str,
+        protocol: Protocol,
+        credential_type: &str,
+    ) -> Result<(), WarpgateError> {
         let attempt = FailedAttemptInfo {
             username: username.to_owned(),
             remote_ip,
             protocol,
             credential_type: credential_type.to_owned(),
         };
-        if let Err(error) = self.record_failed_attempt(attempt).await {
+        let result = self.record_failed_attempt(attempt).await;
+        if let Err(error) = &result {
             // The only trace of an attempt that counts toward no block or lockout.
             warn!(
                 %error,
@@ -412,6 +427,7 @@ impl LoginProtectionService {
                 "Could not record a failed login"
             );
         }
+        result
     }
 
     /// Record a failed login attempt; may trigger an IP block or user lockout.
@@ -687,9 +703,19 @@ impl LoginProtectionService {
         user: User::ActiveModel,
     ) -> Result<User::Model, DbErr> {
         let txn = begin_write(db).await?;
-        let user = user.insert(&txn).await?;
-        Self::clear_name_for_new_holder(&txn, &user.username, None).await?;
+        let user = Self::insert_new_user_in(&txn, user).await?;
         txn.commit().await?;
+        Ok(user)
+    }
+
+    /// [`Self::insert_new_user`] in a transaction that also writes what the
+    /// account must not exist without.
+    pub(crate) async fn insert_new_user_in(
+        txn: &DatabaseTransaction,
+        user: User::ActiveModel,
+    ) -> Result<User::Model, DbErr> {
+        let user = user.insert(txn).await?;
+        Self::clear_name_for_new_holder(txn, &user.username, None).await?;
         Ok(user)
     }
 

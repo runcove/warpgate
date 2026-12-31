@@ -98,6 +98,10 @@ pub enum WarpgateError {
     NoAdminAccess,
     #[error("admin permission required: {0:?}")]
     NoAdminPermission(AdminPermission),
+    #[error(
+        "you cannot approve your own request: it takes another administrator, or the permission to edit targets"
+    )]
+    OwnRequestApproval,
     #[error("cannot modify a user with admin permissions you do not hold")]
     TargetUserOutranksAdmin,
     #[error("this user can only manage access roles whose names start with {0:?}")]
@@ -183,6 +187,7 @@ impl UserFacingReason for WarpgateError {
             | Self::UserNoLongerAdmitted
             | Self::NoAdminAccess
             | Self::NoAdminPermission(_)
+            | Self::OwnRequestApproval
             | Self::TargetUserOutranksAdmin
             | Self::AccessRoleOutsidePrefix(_)
             | Self::TargetGroupOutsidePrefix(_)
@@ -296,6 +301,7 @@ impl ResponseError for WarpgateError {
             Self::RequestBodyTimeout => poem::http::StatusCode::REQUEST_TIMEOUT,
             Self::NoAdminAccess
             | Self::NoAdminPermission(_)
+            | Self::OwnRequestApproval
             | Self::TargetUserOutranksAdmin
             | Self::AccessRoleOutsidePrefix(_)
             | Self::TargetGroupOutsidePrefix(_)

@@ -1,5 +1,5 @@
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::ForeignKeyAction;
+use sea_orm::sea_query::{ExprTrait, ForeignKeyAction, Func, LikeExpr};
 use sea_orm::{Condition, Set};
 use serde::Serialize;
 use uuid::Uuid;
@@ -69,17 +69,48 @@ impl From<UserSsoCredential> for ActiveModel {
     }
 }
 
+const LIKE_ESCAPE: char = '!';
+
+/// A `LIKE` pattern that fits the database's `LOWER()` of every e-mail equal to
+/// `email` but for the case of ASCII letters, in any locale. Such an e-mail has
+/// the same characters in the same places, and `LOWER()` turns each into what
+/// the pattern has there: an ASCII letter into its lower case, except that `I`
+/// can become a dotless `ı` (Turkish), hence `_`; a non-ASCII character into
+/// whatever the database makes of it, of any length, hence `%`, which also takes
+/// a dot that Lithuanian rules put between `i` or `j` and an accent after it.
+/// Everything else stays as it is.
+fn lower_case_pattern(email: &str) -> String {
+    let mut pattern = String::with_capacity(email.len());
+    for c in email.chars() {
+        match c {
+            'i' | 'I' => pattern.push('_'),
+            '%' | '_' | LIKE_ESCAPE => pattern.extend([LIKE_ESCAPE, c]),
+            ' '..='~' => pattern.push(c.to_ascii_lowercase()),
+            // Control characters too: not every database takes them in a text
+            _ => pattern.push('%'),
+        }
+    }
+    pattern
+}
+
 impl Entity {
-    /// The credentials a verified login matches. `Model::as_fingerprintable_bytes`
-    /// must cover the same columns
-    pub fn matching(provider: &str, identity: &SsoIdentity) -> Condition {
+    /// The rows a verified login may match, for [`Model::holds_identity`] to
+    /// choose from: how a database compares text depends on its collation, so
+    /// this may find more than the login matches, never less.
+    /// `Model::as_fingerprintable_bytes` must cover the same columns
+    pub fn candidates(provider: &str, identity: &SsoIdentity) -> Condition {
         match identity {
             // A credential without a provider matches the e-mail at any provider
-            SsoIdentity::Email { email, .. } => Condition::all().add(Column::Email.eq(email)).add(
-                Condition::any()
-                    .add(Column::Provider.eq(provider))
-                    .add(Column::Provider.is_null()),
-            ),
+            SsoIdentity::Email { email, .. } => Condition::all()
+                .add(
+                    Expr::expr(Func::lower(Expr::col((Entity, Column::Email))))
+                        .like(LikeExpr::new(lower_case_pattern(email)).escape(LIKE_ESCAPE)),
+                )
+                .add(
+                    Condition::any()
+                        .add(Column::Provider.eq(provider))
+                        .add(Column::Provider.is_null()),
+                ),
             // A `sub` is unique per issuer only, so a credential without a provider
             // never matches
             SsoIdentity::Subject { subject, .. } => Condition::all()
@@ -90,13 +121,19 @@ impl Entity {
 }
 
 impl Model {
-    /// Whether a row [`Entity::matching`] found holds exactly the login's
-    /// `sub`. The database may compare text without regard to case (MySQL does
-    /// by default), and a provider's subjects may differ only in case. An
-    /// e-mail match is left to the database's comparison
+    /// Whether a row [`Entity::candidates`] found matches the login. A `sub`
+    /// is compared exactly: a provider's subjects may differ only in case. An
+    /// e-mail is compared without regard to the case of ASCII letters, and
+    /// nothing else: an accented letter is another letter
     pub fn holds_identity(&self, provider: &str, identity: &SsoIdentity) -> bool {
         match identity {
-            SsoIdentity::Email { .. } => true,
+            SsoIdentity::Email { email, .. } => {
+                self.provider.as_deref().is_none_or(|own| own == provider)
+                    && self
+                        .email
+                        .as_deref()
+                        .is_some_and(|own| own.eq_ignore_ascii_case(email))
+            }
             SsoIdentity::Subject { subject, .. } => {
                 self.provider.as_deref() == Some(provider)
                     && self.subject.as_deref() == Some(subject.as_str())
@@ -132,7 +169,7 @@ mod tests {
     use warpgate_common::UserId;
     use warpgate_common::auth::SsoIdentity;
 
-    use super::Model;
+    use super::{Model, lower_case_pattern};
 
     /// SQLite compares with regard to case, so the row another database would
     /// have found is made here.
@@ -159,6 +196,57 @@ mod tests {
                 subject: "sub-alice".into(),
             }
         ));
+    }
+
+    #[test]
+    fn the_e_mail_pattern_leaves_open_what_databases_lower_differently() {
+        for (email, pattern) in [
+            ("Alice@Example.test", "al_ce@example.test"),
+            ("IRIS@example.test", "_r_s@example.test"),
+            ("\u{c9}mile@example.test", "%m_le@example.test"),
+            ("50%_a!b\\c@example.test", "50!%!_a!!b\\c@example.test"),
+            ("%\u{e9}@example.test", "!%%@example.test"),
+            ("a\0b@example.test", "a%b@example.test"),
+        ] {
+            assert_eq!(lower_case_pattern(email), pattern, "{email:?}");
+        }
+    }
+
+    #[test]
+    fn an_e_mail_is_compared_without_ascii_case_only() {
+        let row = |provider: Option<&str>, email: &str| Model {
+            id: Uuid::nil(),
+            user_id: UserId(Uuid::nil()),
+            provider: provider.map(str::to_owned),
+            email: Some(email.into()),
+            subject: None,
+        };
+        let login = |email: &str| SsoIdentity::Email {
+            email: email.into(),
+            subject: "1".into(),
+        };
+        for (stored, sent, same) in [
+            ("alice@example.test", "alice@example.test", true),
+            ("Alice@Example.test", "aLICE@example.TEST", true),
+            ("alice@example.test", "alicé@example.test", false),
+            ("Émile@example.test", "émile@example.test", false),
+            ("strasse@example.test", "straße@example.test", false),
+            // Kelvin sign: its lower case is an ASCII `k`
+            ("kim@example.test", "\u{212a}im@example.test", false),
+            ("alice@example.test", "alice@example.test ", false),
+        ] {
+            for provider in [Some("idp"), None] {
+                assert_eq!(
+                    row(provider, stored).holds_identity("idp", &login(sent)),
+                    same,
+                    "{stored:?} and {sent:?}"
+                );
+            }
+        }
+        assert!(
+            !row(Some("other"), "alice@example.test")
+                .holds_identity("idp", &login("alice@example.test"))
+        );
     }
 
     #[test]

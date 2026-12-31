@@ -112,7 +112,8 @@
     )
 
     // A 404 means someone else already resolved it, or the held session gave
-    // up waiting — the entry is simply gone. It answers with no body, so it
+    // up waiting — the entry is simply gone. (A ticket request that was
+    // answered says so itself, with a 409.) A 404 has no body, so it
     // needs saying here; a shared queue produces it routinely and "API error:"
     // with nothing after it explains nothing.
     async function describeFailure(err: unknown): Promise<string> {

@@ -2353,10 +2353,11 @@ mod login_protection_refusals {
 /// The step-up check of an open connection, and the `exempt_users` decision at
 /// a real key sign-in.
 mod step_up_window {
-    use russh::keys::{Algorithm, PrivateKey};
-    use sea_orm::ConnectionTrait;
+    use russh::keys::{Algorithm, HashAlg, PrivateKey};
+    use sea_orm::{ConnectionTrait, EntityTrait};
     use warpgate_common::helpers::rng::get_crypto_rng;
     use warpgate_common::{StepUpExemptUser, StepUpIntervalConfig};
+    use warpgate_core::auth::step_up::AuthenticatedKey;
     use warpgate_db_entities as entities;
 
     use super::*;
@@ -2426,12 +2427,33 @@ mod step_up_window {
         key_id
     }
 
+    /// Tracks the connection by these rows, signed in with the keys they hold.
+    async fn track_keys(h: &mut Harness, rows: &[Uuid]) {
+        h.session.step_up.authenticated_pubkeys.clear();
+        for row_id in rows {
+            let row = entities::PublicKeyCredential::Entity::find_by_id(*row_id)
+                .one(&h.session.services.db)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = PublicKey::from_openssh(&row.openssh_public_key).unwrap();
+            h.session
+                .step_up
+                .authenticated_pubkeys
+                .push(AuthenticatedKey {
+                    row_id: *row_id,
+                    fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+                });
+        }
+        h.session.step_up.track_keys(rows);
+    }
+
     /// An open connection signed in with a key whose last SSO was `ago`.
     async fn signed_in(ago: Duration) -> Harness {
         let mut h = harness(false, false, Root::Usable).await;
         let stamp = OffsetDateTime::now_utc() - ago;
         let key_id = key_user(&h, "alice", &new_key(), Some(stamp)).await;
-        h.session.step_up.track_keys(vec![key_id]);
+        track_keys(&mut h, &[key_id]).await;
         h
     }
 
@@ -2471,9 +2493,31 @@ mod step_up_window {
         let now = OffsetDateTime::now_utc();
         let fresh = key_user(&h, "bob", &new_key(), Some(now)).await;
         let never = key_user(&h, "carol", &new_key(), None).await;
-        h.session.step_up.track_keys(vec![fresh]);
+        track_keys(&mut h, &[fresh]).await;
         assert!(!h.session.enforce_step_up_window().await);
-        h.session.step_up.track_keys(vec![fresh, never]);
+        track_keys(&mut h, &[fresh, never]).await;
+        assert!(h.session.enforce_step_up_window().await);
+        assert!(h.closed());
+    }
+
+    /// The stamp of the key that is in the row now says nothing about the key
+    /// the connection was opened with.
+    #[tokio::test]
+    async fn a_connection_closes_when_its_key_is_replaced_by_a_fresh_one() {
+        let mut h = signed_in(Duration::ZERO).await;
+        set_step_up(&h, interval(HOUR)).await;
+        assert!(!h.session.enforce_step_up_window().await);
+
+        let other = new_key();
+        entities::PublicKeyCredential::Entity::update_many()
+            .set(entities::PublicKeyCredential::ActiveModel {
+                openssh_public_key: Set(other.to_openssh().unwrap()),
+                last_sso_at: Set(Some(OffsetDateTime::now_utc())),
+                ..Default::default()
+            })
+            .exec(&h.session.services.db)
+            .await
+            .unwrap();
         assert!(h.session.enforce_step_up_window().await);
         assert!(h.closed());
     }

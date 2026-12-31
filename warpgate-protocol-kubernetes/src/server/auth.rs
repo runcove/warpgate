@@ -11,7 +11,9 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 use warpgate_aws::EksClusterInfo;
 use warpgate_ca::{deserialize_certificate, serialize_certificate_serial};
-use warpgate_common::auth::{AuthResult, AuthState, AuthStateUserInfo, CredentialKind};
+use warpgate_common::auth::{
+    AuthCredential, AuthResult, AuthState, AuthStateUserInfo, CredentialKind,
+};
 use warpgate_common::{
     PostQuantumService, Protocol, Secret, Target, TargetKubernetesOptions, TargetOptions, User,
     UserSessionId, WarpgateError,
@@ -140,6 +142,7 @@ pub async fn authenticate_kubernetes_user(
     let credential_kind = presented_credential_kind(req);
 
     let ticket_secret = authorization_token(req, "Bearer").and_then(|v| v.strip_prefix("ticket-"));
+    let mut sso_login = None;
     let identity = if let Some(secret) = ticket_secret {
         validate_ticket(
             &services.db,
@@ -152,7 +155,10 @@ pub async fn authenticate_kubernetes_user(
         .await?
         .map(KubernetesIdentity::Ticket)
     } else {
-        authenticate(req, services).await?
+        authenticate(req, services).await?.map(|(identity, login)| {
+            sso_login = login;
+            identity
+        })
     };
 
     let Some(identity) = identity else {
@@ -169,10 +175,9 @@ pub async fn authenticate_kubernetes_user(
         return Err(unauthorized());
     };
 
-    // Account lockout and the user's IP allow-list, both fail-closed. A ticket's
-    // bearer is vetted the same way inside `validate_ticket`.
+    // A ticket's bearer is vetted the same way inside `validate_ticket`.
     if let KubernetesIdentity::User { user, .. } = &identity
-        && !vet_credential_bearer(&services.login_protection, user, client_ip).await?
+        && !admit_user(services, user, sso_login.as_ref(), client_ip).await?
     {
         return Err(unauthorized());
     }
@@ -186,6 +191,23 @@ pub async fn authenticate_kubernetes_user(
     }
 
     Ok(identity)
+}
+
+/// Account lockout and the user's IP allow-list, both fail-closed. Only an
+/// OIDC login that passes both is an accepted one, whose subject is kept.
+async fn admit_user(
+    services: &Services,
+    user: &User,
+    sso_login: Option<&AuthCredential>,
+    client_ip: Option<IpAddr>,
+) -> Result<bool, WarpgateError> {
+    if !vet_credential_bearer(&services.login_protection, user, client_ip).await? {
+        return Ok(false);
+    }
+    if let Some(login) = sso_login {
+        services.record_accepted_sso_login(user.id, login).await;
+    }
+    Ok(true)
 }
 
 /// Authorize an already-authenticated user for a Kubernetes target, applying the
@@ -356,20 +378,21 @@ async fn await_kubernetes_web_approval(
 /// token, OIDC bearer token, or client certificate). Each is verified here and
 /// establishes *who* the caller is; that transport auth is the identity, so the
 /// caller doesn't re-validate it against a credential policy (a policy only layers
-/// web approval on top). Returns `None` if no presented credential validated;
+/// web approval on top). An OIDC token's login comes with it. Returns `None` if no presented credential validated;
 /// genuine lookup/verification errors propagate rather than being treated as a
 /// failure.
 async fn authenticate(
     req: &Request,
     services: &Services,
-) -> poem::Result<Option<KubernetesIdentity>> {
+) -> poem::Result<Option<(KubernetesIdentity, Option<AuthCredential>)>> {
     // Bearer token authentication (API tokens, then OIDC ID tokens).
     if let Some(token) = authorization_token(req, "Bearer") {
         if let Ok(Some(token)) = services.config_provider.validate_api_token(token).await {
-            return Ok(Some(KubernetesIdentity::User {
+            let identity = KubernetesIdentity::User {
                 user: token.user,
                 credential: TransportCredential::ApiToken(token.id),
-            }));
+            };
+            return Ok(Some((identity, None)));
         }
 
         // API token did not match — try OIDC ID token validation against any SSO
@@ -414,7 +437,7 @@ async fn authenticate(
                 }
             };
 
-            let Some(user) = services
+            let Some((user, login)) = services
                 .resolve_and_map_sso_user(provider_config, &response)
                 .await
                 .map_err(|e| {
@@ -431,13 +454,14 @@ async fn authenticate(
             // the stored-SSO-linkage `validate_credential` arm, which would deny
             // legitimately-authenticated users resolved via preferred-username or
             // role mapping.
-            return Ok(Some(KubernetesIdentity::User {
+            let identity = KubernetesIdentity::User {
                 user: load_user(services, &user).await?,
                 credential: TransportCredential::OidcToken {
                     provider: provider_config.name.clone(),
                     subject: response.subject,
                 },
-            }));
+            };
+            return Ok(Some((identity, Some(login))));
         }
     }
 
@@ -447,7 +471,7 @@ async fn authenticate(
         debug!("Found client certificate from middleware, validating against database");
 
         match validate_client_certificate(&client_cert.der_bytes, services).await {
-            Ok(Some(identity)) => return Ok(Some(identity)),
+            Ok(Some(identity)) => return Ok(Some((identity, None))),
             Ok(None) => debug!("Client certificate provided but not found in database"),
             // A rejected certificate returns `Ok(None)`; an `Err` is a fault in the
             // certificate store (DB) or an unparseable cert, not a credential
@@ -797,10 +821,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use uuid::Uuid;
+    use warpgate_common::auth::{AuthCredential, SsoIdentity};
+    use warpgate_common::{
+        GlobalParams, Secret, User, UserId, WarpgateConfig, WarpgateConfigStore,
+    };
+    use warpgate_core::Services;
+    use warpgate_db_entities as entities;
 
-    use super::{error_for_log, upstream_client_builder, upstream_retry_policy, url_for_log};
+    use super::{
+        admit_user, error_for_log, upstream_client_builder, upstream_retry_policy, url_for_log,
+    };
 
     /// A request error logged before a resend shows why it failed, and not
     /// the URL it was for.
@@ -991,5 +1025,75 @@ mod tests {
 
         assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
+    }
+    /// A user's OIDC sign-in from an address outside their allowed ranges is
+    /// refused and leaves the credential as it was; one from inside them is
+    /// accepted and stores the provider's subject.
+    #[tokio::test]
+    async fn only_an_admitted_oidc_sign_in_stores_the_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = Services::new(
+            WarpgateConfig {
+                store: WarpgateConfigStore {
+                    database_url: Secret::new(format!(
+                        "sqlite:{}",
+                        dir.path().join("db").display()
+                    )),
+                    ..Default::default()
+                },
+            },
+            None,
+            GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap(),
+        )
+        .await
+        .unwrap();
+        let user = entities::User::ActiveModel {
+            id: Set(UserId(Uuid::new_v4())),
+            username: Set("alice".into()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({})),
+            allowed_ip_ranges: Set(serde_json::json!(["192.0.2.0/24"])),
+            ..Default::default()
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+        let user = User::try_from(user).unwrap();
+        entities::SsoCredential::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(user.id),
+            provider: Set(Some("idp".into())),
+            email: Set(Some("alice@example.com".into())),
+            subject: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+        let login = AuthCredential::Sso {
+            provider: "idp".into(),
+            identity: SsoIdentity::Email {
+                email: "alice@example.com".into(),
+                subject: "subject-1".into(),
+            },
+        };
+
+        for (ip, admitted, subject) in [
+            ("198.51.100.7", false, None),
+            ("192.0.2.7", true, Some("subject-1")),
+        ] {
+            assert_eq!(
+                admit_user(&services, &user, Some(&login), Some(ip.parse().unwrap()))
+                    .await
+                    .unwrap(),
+                admitted,
+                "{ip}"
+            );
+            let stored = entities::SsoCredential::Entity::find()
+                .one(&services.db)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.subject.as_deref(), subject, "{ip}");
+        }
     }
 }

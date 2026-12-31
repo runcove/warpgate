@@ -103,11 +103,12 @@ fn upstream_impersonation_headers(
     Ok(headers)
 }
 
-/// A target that is sent the user's name ([`KubernetesImpersonation::WarpgateUsername`])
+/// A target that is sent the user's name ([`TargetOptions::acts_as_the_user`])
 /// acts for that user, so a ticket opens it only while the user it stands for may
 /// use the target by a role of their own. Asked on every request, twice: before
 /// the ticket's use is spent or a session is opened, and again once the session is
-/// admitted, which can take as long as an administrator takes to approve it.
+/// admitted, which can take as long as an administrator takes to approve it. What
+/// runs already is ended by `Services::close_sessions_no_longer_authorised`.
 /// `ticket` is `None` for a request made without one.
 async fn check_ticket_may_use_name(
     ticket: Option<(Uuid, &AuthStateUserInfo)>,
@@ -117,10 +118,7 @@ async fn check_ticket_may_use_name(
     let Some((ticket_id, user)) = ticket else {
         return Ok(());
     };
-    let TargetOptions::Kubernetes(options) = &target.options else {
-        return Ok(());
-    };
-    if options.impersonation != KubernetesImpersonation::WarpgateUsername {
+    if !target.options.acts_as_the_user() {
         return Ok(());
     }
     if services
@@ -2846,7 +2844,9 @@ mod tests {
             }
             assert_eq!(f.uses_left().await, Some(1), "one use, for the session");
 
-            // The session stays open: with a role again, it is used as it is.
+            // The session stays open until the next sweep closes it
+            // (`Services::close_sessions_without_role_access`), and none runs in
+            // this test: with a role again, it is used as it is.
             f.give_role().await;
             let (status, sent) = f.request().await;
             assert_eq!(status, http::StatusCode::OK, "{sent}");

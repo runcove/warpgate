@@ -352,12 +352,17 @@ async fn rewrite_all(db: &DatabaseConnection) -> Result<usize, WarpgateError> {
         }
     }
 
-    for backend in SecretBackend::Entity::find().all(db).await? {
+    for id in row_ids::<SecretBackend::Entity>(db, SecretBackend::Column::Id).await? {
+        let Some((txn, backend)) = lock_row::<SecretBackend::Entity>(db, id).await? else {
+            continue;
+        };
         let mut auth = backend.auth.clone();
         if matches!(auth.reencrypt_all(), Ok(true)) {
             let mut model: SecretBackend::ActiveModel = backend.into();
             model.auth = Set(auth);
-            rewritten += update_unless_deleted(model.update(db).await)?;
+            model.update(&txn).await?;
+            txn.commit().await?;
+            rewritten += 1;
         }
     }
 
@@ -375,7 +380,10 @@ async fn rewrite_all(db: &DatabaseConnection) -> Result<usize, WarpgateError> {
         }
     }
 
-    let parameters = Parameters::Entity::get(db).await?;
+    let id = Parameters::Entity::get(db).await?.id;
+    let Some((txn, parameters)) = lock_row::<Parameters::Entity>(db, id).await? else {
+        return Ok(rewritten);
+    };
     let mut model = Parameters::ActiveModel {
         id: Set(parameters.id),
         ..Default::default()
@@ -407,18 +415,12 @@ async fn rewrite_all(db: &DatabaseConnection) -> Result<usize, WarpgateError> {
         changed = true;
     }
     if changed {
-        rewritten += update_unless_deleted(model.update(db).await)?;
+        model.update(&txn).await?;
+        txn.commit().await?;
+        rewritten += 1;
     }
 
     Ok(rewritten)
-}
-
-fn update_unless_deleted<M>(result: Result<M, DbErr>) -> Result<usize, WarpgateError> {
-    match result {
-        Ok(_) => Ok(1),
-        Err(DbErr::RecordNotUpdated) => Ok(0),
-        Err(e) => Err(e.into()),
-    }
 }
 
 #[cfg(test)]
@@ -471,5 +473,147 @@ mod statement_key_tests {
         rewrite_all(&db).await.unwrap();
         let rows = StatementKey::Entity::find().all(&db).await.unwrap();
         assert_eq!(rows.len(), 2);
+    }
+}
+
+/// An edit made while the rewrite pass runs is kept.
+#[cfg(all(test, feature = "sqlite"))]
+mod concurrent_edit_tests {
+    use std::process::Command;
+    use std::time::Duration;
+
+    use sea_orm::SqlxSqliteConnector;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use uuid::Uuid;
+    use warpgate_common::{BackendType, StoredSecret, VaultAuthConfig, VaultTokenAuth};
+
+    use super::*;
+
+    const KEY_VAR: &str = "WARPGATE_ENCRYPTION_KEY";
+
+    /// The key is read from the environment once per process, so each test
+    /// runs its body in a process of its own that has one. `true` in that one.
+    fn with_a_key(test: &str) -> bool {
+        if std::env::var_os(KEY_VAR).is_some() {
+            return true;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!(
+                "credential_encryption::concurrent_edit_tests::{test}"
+            ))
+            .env(KEY_VAR, data_encoding::BASE64.encode(&[7; 32]))
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{out}{err}");
+        assert!(out.contains("1 passed"), "{out}");
+        false
+    }
+
+    /// On disk and in WAL mode, as in production: a reader is not held up by a
+    /// writer, and a second writer waits.
+    async fn file_db(dir: &tempfile::TempDir) -> DatabaseConnection {
+        Parameters::set_config_migration_values(Parameters::ConfigMigrationValues::default());
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("db.sqlite3"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(30));
+        let pool = SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap();
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+        warpgate_db_migrations::migrate_database(&db).await.unwrap();
+        db
+    }
+
+    /// Runs the pass while `edit` is made but not yet committed.
+    async fn rewrite_during(db: &DatabaseConnection, edit: impl AsyncFnOnce(&DatabaseTransaction)) {
+        let txn = begin_write(db).await.unwrap();
+        edit(&txn).await;
+        let commit = async {
+            // Long enough for the pass to reach the row.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            txn.commit().await.unwrap();
+        };
+        let (rewritten, ()) = tokio::join!(rewrite_all(db), commit);
+        assert!(rewritten.unwrap() > 0);
+    }
+
+    fn assert_encrypted(secret: &StoredSecret, value: &str) {
+        assert!(secret.stored_value().starts_with("wgenc:"));
+        assert_eq!(secret.reveal().unwrap().expose_secret(), value);
+    }
+
+    fn token(value: &str) -> VaultAuthConfig {
+        VaultAuthConfig::Token(VaultTokenAuth {
+            token: StoredSecret::from(value.to_owned()),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_edited_secret_backend_keeps_its_new_token() {
+        if !with_a_key("an_edited_secret_backend_keeps_its_new_token") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_db(&dir).await;
+        let id = Uuid::new_v4();
+        SecretBackend::ActiveModel {
+            id: Set(id),
+            name: Set("vault".into()),
+            backend_type: Set(BackendType::Vault),
+            address: Set("https://vault".into()),
+            namespace: Set(None),
+            auth: Set(token("before")),
+            tls_skip_verify: Set(false),
+            allowed_paths: Set(String::new()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        rewrite_during(&db, async |txn| {
+            let edit = SecretBackend::ActiveModel {
+                id: Set(id),
+                auth: Set(token("after")),
+                ..Default::default()
+            };
+            edit.update(txn).await.unwrap();
+        })
+        .await;
+
+        let stored = SecretBackend::Entity::find_by_id(id).one(&db).await;
+        let auth = stored.unwrap().unwrap().auth;
+        assert_encrypted(auth.secret().unwrap(), "after");
+    }
+
+    #[tokio::test]
+    async fn an_edited_parameter_keeps_its_new_value() {
+        if !with_a_key("an_edited_parameter_keeps_its_new_value") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_db(&dir).await;
+        let id = Parameters::Entity::get(&db).await.unwrap().id;
+        let set = async |db: &DatabaseTransaction, value: &str| {
+            let edit = Parameters::ActiveModel {
+                id: Set(id),
+                gitops_webhook_secret: Set(Some(StoredSecret::from(value.to_owned()))),
+                ..Default::default()
+            };
+            edit.update(db).await.unwrap();
+        };
+        let txn = begin_write(&db).await.unwrap();
+        set(&txn, "before").await;
+        txn.commit().await.unwrap();
+
+        rewrite_during(&db, async |txn| set(txn, "after").await).await;
+
+        let stored = Parameters::Entity::get(&db).await.unwrap();
+        assert_encrypted(&stored.gitops_webhook_secret.unwrap(), "after");
     }
 }
