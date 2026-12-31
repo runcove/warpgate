@@ -1508,6 +1508,56 @@ mod tests {
         }
     }
 
+    /// A close that this node is told of just before the watch begins is not
+    /// among those it watches, but the rows show it, as they are read after that.
+    #[tokio::test]
+    async fn a_close_just_before_the_watch_begins_is_seen_in_the_rows() {
+        use std::pin::pin;
+        use std::time::Duration;
+
+        use poem::Request;
+        use poem::session::Session;
+        use warpgate_core::{SessionsFilter, State};
+        use warpgate_db_entities::HttpSession;
+
+        use crate::api::test_support::{insert_session_of, services, setup_db};
+
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let user_id = UserId(Uuid::new_v4());
+        let browser_session = insert_session_of(&db, user_id, &[]).await;
+        let session = Session::default();
+        session.set(HttpSession::SESSION_ID_DATA_KEY, browser_session);
+        let mut req = Request::default();
+        req.extensions_mut().insert(session);
+
+        // The close and then the watch wait for the state, in this order.
+        let state = services.state.lock().await;
+        let scope = SessionsFilter::Sessions {
+            ids: vec![browser_session],
+        };
+        let mut close = pin!(State::close_local_sessions(&services.state, &scope));
+        assert!(futures::poll!(&mut close).is_pending());
+        let mut start = pin!(super::SessionWatch::start(
+            &services,
+            &req,
+            None,
+            Some(user_id)
+        ));
+        // Long enough to read the rows, if that came first.
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut start).await;
+        assert!(early.is_err(), "began without the state");
+        // As for every close, the row ends before anyone is told.
+        end_in_db(&db, browser_session).await;
+        drop(state);
+        close.await;
+
+        let Err(error) = start.await else {
+            panic!("the close was not seen");
+        };
+        assert_eq!(error.into_response().status(), 410);
+    }
+
     /// A browser that reads nothing, and a peer whose messages fill all there is
     /// between them: a close of the session, told to this node by its scope,
     /// ends both connections within the grace, and one of another session does
