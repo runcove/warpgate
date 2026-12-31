@@ -114,6 +114,12 @@ ADMIN_API_TEST_CASES: list[AdminApiTestCase] = [
         expected_statuses={200},
     ),
     AdminApiTestCase(
+        id="get_hidden_sessions",
+        permission="sessions_terminate",
+        call=lambda api, r: api.get_hidden_sessions_with_http_info(username="admin"),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
         id="close_session",
         permission="sessions_terminate",
         call=lambda api, r: api.close_session_with_http_info(r["session_id"]),
