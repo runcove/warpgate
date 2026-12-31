@@ -23,7 +23,7 @@ use warpgate_core::{
 };
 use warpgate_db_entities::Ticket;
 
-use crate::api::common::end_login;
+use crate::api::common::end_login_everywhere;
 use crate::catchall::ticket_target_served_on_host;
 use crate::common::{SessionExt, SessionRotation, get_auth_state_for_request, storage_session_id};
 use crate::session::SessionStore;
@@ -288,11 +288,12 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
                 let session_store =
                     Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(&req).await?;
                 let keep = storage_session_id(<&CookieJar>::from_request_without_body(&req).await?);
-                end_login(
+                // An error is logged there.
+                let _ = end_login_everywhere(
                     &session,
                     keep.as_deref(),
                     session_store.0,
-                    &ctx.services().db,
+                    ctx.services(),
                 )
                 .await;
                 session.clear();

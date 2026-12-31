@@ -546,8 +546,8 @@ pub async fn end_session_if_step_up_stale(
 }
 
 /// The control plane's forced re-login when its session's SSO stamp is
-/// stale: ends the login, then clears the browser session for the login flow
-/// the caller sends it to.
+/// stale: ends the login and what was opened from it on every node, then
+/// clears the browser session for the login flow the caller sends it to.
 ///
 /// A full logout rather than dropping only the auth claim: on 0.29.1 the
 /// browser session's server handle stays attributed to this user, and a
@@ -565,11 +565,12 @@ pub(crate) async fn force_step_up(req: &Request, session: &Session) -> poem::Res
     let session_middleware =
         Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(req).await?;
     let keep = storage_session_id(<&CookieJar>::from_request_without_body(req).await?);
-    crate::api::common::end_login(
+    // An error is logged there.
+    let _ = crate::api::common::end_login_everywhere(
         session,
         keep.as_deref(),
         session_middleware.0,
-        &ctx.services().db,
+        ctx.services(),
     )
     .await;
     session.clear();

@@ -195,6 +195,7 @@ mod tests {
     use futures::StreamExt;
     use poem::http::Method;
     use poem::middleware::AddData;
+    use poem::session::ServerSession;
     use poem::test::{TestClient, TestResponse};
     use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Route};
     use poem_openapi::OpenApiService;
@@ -231,7 +232,7 @@ mod tests {
 
     use super::*;
     use crate::api::common::{close_logins, forward_ws_to_session_owner};
-    use crate::common::SessionExt;
+    use crate::common::{SessionExt, session_cookie_config};
     use crate::session::{SESSION_ID_SESSION_KEY, SessionStore};
     use crate::session_storage::SharedSessionStorage;
     use crate::test_db::{
@@ -890,6 +891,122 @@ mod tests {
     async fn a_page_of_a_desktop_ends_with_its_own_sign_in() {
         let rig = rig().await;
         page_ends_with_its_sign_in(&rig, "web-desktop", &rig.desktop).await;
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EndedBy {
+        StepUp,
+        Recheck,
+    }
+
+    /// A request that ends its own sign-in, and goes on in the same browser session: what
+    /// was opened from the sign-in ends, a page is told, and what the request writes is
+    /// stored.
+    async fn ends_by_a_request(by: EndedBy) {
+        #[poem::handler]
+        async fn step_up(req: &Request, session: &Session) -> poem::Result<()> {
+            crate::common::force_step_up(req, session).await?;
+            session.set("after", true);
+            Ok(())
+        }
+        #[poem::handler]
+        fn go_on(session: &Session) {
+            session.set("after", true);
+        }
+
+        let rig = rig().await;
+        rig.services.config.lock().await.store.http.client_ip_header =
+            Some("x-test-client-ip".into());
+        let db = &rig.services.db;
+        let (browser_session, user_id) = (rig.browser_session, rig.user_id);
+        let seed = poem::endpoint::make_sync(move |req| {
+            let session = req.extensions().get::<Session>().unwrap();
+            session.set(SESSION_ID_SESSION_KEY, browser_session);
+            session.set_auth(SessionAuthorization::User {
+                user_id,
+                username: "alice".into(),
+            });
+        });
+        let client = TestClient::new(
+            Route::new()
+                .at("/seed", seed)
+                .at("/step-up", poem::get(step_up))
+                .at(
+                    "/recheck",
+                    poem::get(go_on).with(crate::middleware::TicketMiddleware::new()),
+                )
+                .data(SessionStore::new())
+                .data(UnauthenticatedRequestContext::new(rig.services.clone()).await)
+                .with(ServerSession::new(
+                    session_cookie_config(),
+                    SharedSessionStorage::new(db.clone()),
+                )),
+        );
+        let seeded = client.get("/seed").send().await;
+        seeded.assert_status_is_ok();
+        let cookie = seeded.0.headers()["set-cookie"].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let stored = async || {
+            let mut rows = HttpSession::Entity::find().all(db).await.unwrap();
+            assert_eq!(rows.len(), 1, "{by:?}: the stored browser session");
+            rows.remove(0)
+        };
+        let before = stored().await;
+        assert_eq!(before.user_session_id, Some(browser_session));
+
+        let id = rig.waiting("web-ssh", rig.cookie()).await;
+        let mut page = rig.page("web-ssh", id, browser_session).await.unwrap();
+        assert!(!received(&mut page).await.is_empty());
+
+        let path = match by {
+            EndedBy::StepUp => "/step-up",
+            EndedBy::Recheck => {
+                User::ActiveModel {
+                    id: Set(user_id),
+                    allowed_ip_ranges: Set(serde_json::json!(["203.0.113.0/24"])),
+                    ..Default::default()
+                }
+                .update(db)
+                .await
+                .unwrap();
+                "/recheck"
+            }
+        };
+        let resp = client
+            .get(path)
+            .header("cookie", cookie)
+            .header("x-test-client-ip", "198.51.100.7")
+            .send()
+            .await;
+        resp.assert_status_is_ok();
+
+        assert!(!user_session_open(db, browser_session).await);
+        assert!(!user_session_open(db, id).await);
+        let last = received(&mut page).await;
+        assert!(
+            last.iter().any(|text| text.contains(LOGIN_ENDED)),
+            "{by:?}: the page got {last:?}"
+        );
+        let user = rig.user().await;
+        until(async || rig.ssh.lookup_user_session(id, &user).await.is_none()).await;
+        // The store hears of the close as well, and leaves what the request wrote.
+        let after = stored().await;
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.user_session_id, None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&after.data).unwrap(),
+            serde_json::json!({"after": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_ends_with_a_forced_step_up() {
+        ends_by_a_request(EndedBy::StepUp).await;
+    }
+
+    #[tokio::test]
+    async fn a_terminal_ends_with_a_sign_in_that_is_no_longer_admitted() {
+        ends_by_a_request(EndedBy::Recheck).await;
     }
 
     /// Also at the fixed end of the sign-in. The cookie sent along with an API token is

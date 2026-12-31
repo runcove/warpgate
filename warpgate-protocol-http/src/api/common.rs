@@ -182,14 +182,16 @@ pub async fn logout(
     services: &Services,
 ) {
     // An error is logged there.
-    let _ = end_login_everywhere(session, session_middleware, services).await;
+    let _ = end_login_everywhere(session, None, session_middleware, services).await;
     session.purge();
     info!("Logout requested");
 }
 
 /// Ends the browser session's login and closes what is still open under it on
-/// every node, as an administrator's close does. If ending the login fails,
-/// closing it tries once more.
+/// every node, as an administrator's close does. `keep` is the storage id of
+/// the browser session when the caller goes on to write it ([`end_login`]).
+/// Without one, closing the login tries once more if ending it fails; with
+/// one it does not, as that would delete the stored browser session.
 ///
 /// The result says whether the login has ended in the database. A node that
 /// cannot be reached is only logged (`Cluster::for_each_peer`), and so is a
@@ -197,18 +199,22 @@ pub async fn logout(
 /// sessions ended in the database closes it later.
 pub async fn end_login_everywhere(
     session: &Session,
+    keep: Option<&str>,
     session_middleware: &Mutex<SessionStore>,
     services: &Services,
 ) -> Result<(), WarpgateError> {
     let id = session.get_session_id();
-    let ended = end_login(session, None, session_middleware, &services.db).await;
+    let ended = end_login(session, keep, session_middleware, &services.db).await;
+    if keep.is_some() && ended.is_err() {
+        return ended;
+    }
     let Some(id) = id else {
         return Ok(());
     };
     let closed = close_logins(services, vec![id])
         .await
         .inspect_err(|error| error!(%error, %id, "Could not close the user session at logout"));
-    if ended { Ok(()) } else { closed }
+    ended.or(closed)
 }
 
 /// Ends these logins in the database and closes what is open under them on
@@ -242,18 +248,17 @@ pub async fn close_logins(
 /// database.
 ///
 /// The result says whether the login has ended in the database.
-pub async fn end_login(
+async fn end_login(
     session: &Session,
     keep: Option<&str>,
     session_middleware: &Mutex<SessionStore>,
     db: &DatabaseConnection,
-) -> bool {
+) -> Result<(), WarpgateError> {
     let ended = match session.get_session_id() {
         Some(id) => warpgate_core::user_sessions::revoke_keeping(db, id, keep)
             .await
-            .inspect_err(|error| error!(%error, %id, "Could not end the user session at logout"))
-            .is_ok(),
-        None => true,
+            .inspect_err(|error| error!(%error, %id, "Could not end the user session at logout")),
+        None => Ok(()),
     };
     session_middleware.lock().await.remove_session(session);
     ended

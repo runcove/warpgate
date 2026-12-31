@@ -209,7 +209,9 @@ impl Api {
 
         // An error leaves the browser its session, so it can try again. It is
         // logged there.
-        if let Err(error) = end_login_everywhere(session, session_middleware.0, services).await {
+        if let Err(error) =
+            end_login_everywhere(session, None, session_middleware.0, services).await
+        {
             if let Some((cookie, _)) = &second_press {
                 session_middleware.lock().await.sign_outs.forget(cookie);
             }
