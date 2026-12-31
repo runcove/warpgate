@@ -2694,6 +2694,14 @@ end of `http.session_lifetime`; one with a page ends on time.
   the last page has left. Until then a page that comes back finds it as it was. A
   question about an unknown SSH host key also waits until the last page has left,
   and is then answered with no.
+- **During a rolling upgrade** all of this holds only once every node runs this
+  release. A terminal or desktop opened on a node that still runs an earlier one is
+  recorded without its sign-in and keeps to that release's rules until it is closed
+  or that node restarts: a page attached there goes on after a sign-out, and the
+  terminal ends at the fixed end of the page's sign-in. Through such a node, the
+  user's other sign-ins and API tokens can also use a terminal opened on a newer one.
+  Until every node runs this release, restart the older ones soon, or close open
+  terminals and desktops by hand.
 
 What keeps a sign-in in use:
 
