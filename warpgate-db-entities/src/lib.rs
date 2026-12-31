@@ -55,7 +55,7 @@ macro_rules! declare_modules {
 with_every_entity!(declare_modules);
 
 mod secret_gate;
-pub use secret_gate::{begin_secret_write, may_store_new_secrets};
+pub use secret_gate::{begin_secret_write, lock_known_hosts, may_store_new_secrets};
 
 /// SQLite fails a read transaction's first write without waiting for the busy
 /// timeout if another connection has written since. `BEGIN IMMEDIATE` takes

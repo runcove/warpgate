@@ -78,7 +78,8 @@ pub struct ClientHandler {
 }
 
 impl ClientHandler {
-    /// Whether the host's key is stored if somebody accepts it now.
+    /// Whether the host's key is stored if somebody accepts it now, for the
+    /// question. [`KnownHosts::trust_accepted`] decides once it is answered.
     async fn stores_accepted_key(&self) -> bool {
         stores_accepted_host_key(
             &self.services.db,
@@ -196,13 +197,23 @@ impl russh::client::Handler for ClientHandler {
                     .map_err(|_| ConnectionError::Internal)?;
                 let accepted = rx.await.map_err(|_| ConnectionError::Internal)?;
                 if accepted {
-                    // Asked again: the answer may have taken a while.
-                    if !self.stores_accepted_key().await {
-                        warn!(session=%self.session_id, host, port, "Host key accepted for this connection only: other targets rely on it, or the limited user's target is no longer there");
-                    } else if let Err(error) =
-                        known_hosts.trust(host, port, &server_public_key).await
-                    {
-                        error!(?error, session=%self.session_id, "Failed to save host key");
+                    let stored = known_hosts
+                        .trust_accepted(
+                            self.limited_creator,
+                            self.target_id,
+                            host,
+                            port,
+                            &server_public_key,
+                        )
+                        .await;
+                    match stored {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            warn!(session=%self.session_id, host, port, "Host key accepted for this connection only: other targets rely on it, or the limited user's target is no longer there");
+                        }
+                        Err(error) => {
+                            error!(?error, session=%self.session_id, "Failed to save host key");
+                        }
                     }
                     Ok(true)
                 } else {

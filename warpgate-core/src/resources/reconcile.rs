@@ -10,7 +10,7 @@ use warpgate_common::{
     Target as TargetConfig, TargetGroupId, TargetId, TargetOptions, WarpgateError,
 };
 use warpgate_db_entities::{
-    Role, SshClientKey, Target, TargetGroup, TargetRoleAssignment, begin_write,
+    Role, SshClientKey, Target, TargetGroup, TargetRoleAssignment, begin_write, lock_known_hosts,
 };
 use warpgate_gitops::plan::{Change, Current, Plan, References, plan};
 use warpgate_gitops::types::{Manifest, Resource};
@@ -118,7 +118,35 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
     if confirmed.has_errors() {
         return Err(ApplyError::PlanHasErrors);
     }
+    // Before the transaction, as a secret backend may take a while to answer
+    let mut materials = HashMap::new();
+    for change in &confirmed.changes {
+        let (Change::Create(desired)
+        | Change::Update { desired, .. }
+        | Change::Adopt { desired, .. }) = change
+        else {
+            continue;
+        };
+        if let Resource::SshClientKey(manifest) = desired {
+            let material = KeyMaterial::resolve(&manifest.spec.private_key, secrets)
+                .await
+                .map_err(|err| ApplyError::Resource {
+                    kind: change.kind(),
+                    name: change.name().to_owned(),
+                    source: err.into(),
+                })?;
+            materials.insert(change.name(), material);
+        }
+    }
+
     let txn = begin_write(db).await?;
+    let target = ResourceKind::Target;
+    let deletes_target =
+        |change: &Change| matches!(change, Change::Delete { kind, .. } if *kind == target);
+    if confirmed.changes.iter().any(deletes_target) {
+        // `targets::delete` takes it too, but this comes before the first read
+        lock_known_hosts(&txn).await?;
+    }
     let current = load_current(&txn).await?;
     let fresh = plan(provider, desired, &current, confirmed.prune);
     if fresh != *confirmed {
@@ -166,11 +194,10 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
         let result = match desired {
             Resource::TargetGroup(manifest) => write.group(manifest).await.map(untyped),
             Resource::Role(manifest) => write.role(manifest).await.map(untyped),
-            // ponytail: resolves a reference while the transaction is open;
-            // resolve before it if backend latency starts holding locks too long
-            Resource::SshClientKey(manifest) => {
-                write.client_key(manifest, secrets).await.map(untyped)
-            }
+            Resource::SshClientKey(manifest) => match materials.remove(change.name()) {
+                Some(material) => write.client_key(manifest, material).await.map(untyped),
+                None => Err(ResourceError::NotFound),
+            },
             Resource::Target(manifest) => write
                 .target(manifest, &ids, &mut role_assignments)
                 .await
@@ -389,16 +416,11 @@ impl<C: ConnectionTrait> Write<'_, C> {
     async fn client_key(
         &self,
         manifest: &Manifest<SshClientKeySpec>,
-        secrets: &dyn SecretResolver,
+        material: KeyMaterial,
     ) -> Result<(SshClientKeyId, Entry), ResourceError> {
-        let SshClientKeySpec {
-            private_key,
-            is_default,
-        } = &manifest.spec;
-        let material = KeyMaterial::resolve(private_key, secrets).await?;
         let data = SshClientKeyDataRequest {
             label: manifest.metadata.name.clone(),
-            is_default: *is_default,
+            is_default: manifest.spec.is_default,
         };
         self.save::<SshClientKeySpec>((data, material)).await
     }
@@ -862,6 +884,32 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A secret backend that uses the database while it is asked.
+    struct SlowKeys(sea_orm::DatabaseConnection);
+
+    #[async_trait::async_trait]
+    impl SecretResolver for SlowKeys {
+        async fn resolve(&self, reference: &SecretRef) -> Result<Secret<String>, SecretError> {
+            // The database has one connection, which an open transaction holds.
+            let free = std::time::Duration::from_millis(500);
+            let read = tokio::time::timeout(free, Role::Entity::find().all(&self.0));
+            read.await.expect("a transaction is open").unwrap();
+            Keys.resolve(reference).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_key_is_resolved_before_the_transaction() {
+        let db = db().await;
+        let desired = resources(
+            "apiVersion: warpgate/v1\nkind: SshClientKey\nmetadata: {name: deploy}\n\
+             spec: {private_key: \"secret://vault/kv/ssh#key\"}\n",
+        );
+        let plan = plan_against(&db, &desired).await;
+        let applied = apply(&db, GITOPS, &desired, &plan, &SlowKeys(db.clone())).await;
+        assert_eq!(applied.unwrap().entries.len(), 1);
     }
 
     #[tokio::test]

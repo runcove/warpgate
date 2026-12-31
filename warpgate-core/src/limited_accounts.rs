@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use warpgate_common::encryption::is_envelope;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
@@ -95,7 +95,7 @@ pub fn needs_known_host_key(limited_creator: Option<UserId>, auth: &SSHTargetAut
 
 /// `host` in one spelling: letter case, a final dot, brackets and the ways to
 /// write an IP address do not tell two hosts apart. No name is looked up.
-pub(crate) fn one_spelling(host: &str) -> String {
+fn one_spelling(host: &str) -> String {
     let host = host.trim();
     let host = host
         .strip_prefix('[')
@@ -141,8 +141,8 @@ impl SshHop {
 /// limited account `account`: a target that it did not create, or one with a
 /// [`gateway_credential`], connects to that address or through a jump host
 /// there.
-pub async fn known_host_keys_held(
-    db: &DatabaseConnection,
+pub async fn known_host_keys_held<C: ConnectionTrait>(
+    db: &C,
     account: UserId,
     host: &str,
     port: i32,
@@ -215,8 +215,8 @@ pub async fn limited_creator(
 /// account could add it itself: the target is still at that address, and the
 /// keys there are not out of its reach ([`known_host_keys_held`]). Who
 /// connects makes no difference.
-pub async fn stores_accepted_host_key(
-    db: &DatabaseConnection,
+pub async fn stores_accepted_host_key<C: ConnectionTrait>(
+    db: &C,
     limited_creator: Option<UserId>,
     target_id: TargetId,
     host: &str,

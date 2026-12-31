@@ -45,6 +45,7 @@ warpgate-version = { path = "../warpgate-version" }
 
 [dev-dependencies]
 poem = { workspace = true, features = ["test"] }
+tempfile = "3"
 warpgate-common-http = { path = "../warpgate-common-http", features = ["test-util"] }
 warpgate-core = { path = "../warpgate-core", features = ["test-support", "test-util"] }
 warpgate-db-migrations = { path = "../warpgate-db-migrations", features = ["sqlite"] }

@@ -8,7 +8,10 @@ use std::sync::Arc;
 use poem::test::TestClient;
 use poem::{Endpoint, EndpointExt};
 use poem_openapi::OpenApiService;
-use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{
+    ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, EntityTrait,
+    Set,
+};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use warpgate_common::{
@@ -40,6 +43,22 @@ pub async fn setup_db() -> DatabaseConnection {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     migrate_database(&db).await.unwrap();
     db
+}
+
+/// [`setup_db`] on disk in WAL mode, as in production, where a read goes on
+/// while another connection writes. The folder is removed on drop.
+pub async fn setup_file_db() -> (DatabaseConnection, tempfile::TempDir) {
+    set_config_migration_values(ConfigMigrationValues::default());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite3");
+    let mut options = ConnectOptions::new(format!("sqlite://{}?mode=rwc", path.display()));
+    options.max_connections(5);
+    let db = Database::connect(options).await.unwrap();
+    db.execute_unprepared("PRAGMA journal_mode = WAL")
+        .await
+        .unwrap();
+    migrate_database(&db).await.unwrap();
+    (db, dir)
 }
 
 /// The services a node runs with, over `db`, with `prefixes` as

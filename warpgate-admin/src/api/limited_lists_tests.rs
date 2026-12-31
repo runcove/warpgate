@@ -551,21 +551,22 @@ async fn a_role_is_given_with_an_expiry_ahead() {
 
 #[tokio::test]
 async fn a_target_that_moves_takes_its_known_host_keys_along() {
-    // Who moves the target, whether another target stays at the old address
-    // (in another spelling), what changes, and whether the key is still known.
+    // Who moves the target, the host of another target that stays, what
+    // changes, and whether the key is still known.
     for (limited, sibling, host, port, known) in [
-        (true, false, "10.0.0.9", 22, false),
-        (true, false, "vm-1", 2222, false),
-        (true, false, "vm-1", 22, true),
-        (true, true, "10.0.0.9", 22, true),
-        (false, false, "10.0.0.9", 22, true),
+        (true, None, "10.0.0.9", 22, false),
+        (true, None, "vm-1", 2222, false),
+        (true, None, "vm-1", 22, true),
+        (true, Some("vm-1"), "10.0.0.9", 22, true),
+        (true, Some("VM-1."), "10.0.0.9", 22, false),
+        (false, None, "10.0.0.9", 22, true),
     ] {
         let gateway = Gateway::new().await;
         let db = &gateway.services.db;
         insert_ssh_key(db, "default", true).await;
         let moving = insert_ssh_target(db, "moving", "vm-1", None, Some(gateway.acc.id)).await;
-        if sibling {
-            insert_ssh_target(db, "sibling", "VM-1.", None, None).await;
+        if let Some(sibling) = sibling {
+            insert_ssh_target(db, "sibling", sibling, None, None).await;
         }
         KnownHost::ActiveModel {
             id: Set(Uuid::new_v4()),
@@ -601,7 +602,7 @@ async fn a_target_that_moves_takes_its_known_host_keys_along() {
         assert_eq!(
             left == 1,
             known,
-            "limited: {limited}, sibling: {sibling}, to {host}:{port}"
+            "limited: {limited}, sibling: {sibling:?}, to {host}:{port}"
         );
     }
 }

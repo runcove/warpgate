@@ -7,7 +7,7 @@ use warpgate_core::resources::audit;
 use warpgate_db_entities::KnownHost;
 
 use super::AdminContext;
-use super::common::require_own_known_host;
+use super::common::begin_own_known_host_write;
 
 pub struct Api;
 
@@ -41,16 +41,22 @@ impl Api {
         // A limited caller may remove only the host keys that only its own SSH
         // targets rely on; for anything else, or an entry that does not exist,
         // it is refused as before.
-        if let Some(refusal) = refusal {
-            let Some(known_host) = &known_host else {
-                return Err(refusal);
-            };
-            require_own_known_host(&admin, refusal, &known_host.host, known_host.port).await?;
-        }
+        let own = match (refusal, &known_host) {
+            (None, _) => None,
+            (Some(refusal), None) => return Err(refusal),
+            (Some(refusal), Some(known)) => {
+                Some(begin_own_known_host_write(&admin, refusal, &known.host, known.port).await?)
+            }
+        };
 
         match known_host {
             Some(known_host) => {
-                known_host.clone().delete(db).await?;
+                if let Some(txn) = own {
+                    known_host.clone().delete(&txn).await?;
+                    txn.commit().await?;
+                } else {
+                    known_host.clone().delete(db).await?;
+                }
                 audit::deleted(admin.changed_by(), &known_host);
                 Ok(DeleteSSHKnownHostResponse::Deleted)
             }

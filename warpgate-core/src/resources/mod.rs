@@ -345,8 +345,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_an_ssh_target_keeps_the_host_key_of_a_sibling_spelled_differently() {
-        assert!(host_key_survives_with_sibling_at("Shared.Example.", 22).await);
+    async fn deleting_an_ssh_target_drops_the_host_key_beside_another_spelling() {
+        // The sibling does not use this key: a key belongs to one spelling.
+        assert!(!host_key_survives_with_sibling_at("Shared.Example.", 22).await);
+    }
+
+    #[tokio::test]
+    async fn deleting_the_ssh_targets_of_every_spelling_leaves_no_host_key() {
+        let db = db().await;
+        let mut ids = vec![];
+        for host in ["vm-1", "VM-1"] {
+            let request = target(host, json!({"ssh": {"host": host, "port": 22}}));
+            let created = targets::create(&db, Actor::Admin, &request).await.unwrap();
+            ids.push(created.skip_audit().id);
+        }
+        KnownHost::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            host: Set("vm-1".into()),
+            port: Set(22),
+            key_type: Set("ssh-ed25519".into()),
+            key_base64: Set("AAAA".into()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        for id in ids {
+            let _ = targets::delete(&db, Actor::Admin, id).await.unwrap();
+        }
+
+        assert!(KnownHost::Entity::find().all(&db).await.unwrap().is_empty());
     }
 
     #[tokio::test]

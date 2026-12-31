@@ -11,7 +11,7 @@ use warpgate_core::resources::audit;
 use warpgate_db_entities::KnownHost;
 
 use super::AdminContext;
-use super::common::{limited_caller_ssh_endpoints, require_own_known_host};
+use super::common::{begin_own_known_host_write, limited_caller_ssh_endpoints};
 
 pub struct Api;
 
@@ -50,9 +50,12 @@ impl Api {
     ) -> Result<AddSshKnownHostResponse, WarpgateError> {
         // A limited caller may register the host keys that only its own SSH
         // targets rely on, and nothing else in the configuration.
-        if let Err(refusal) = admin.require(AdminPermission::ConfigEdit) {
-            require_own_known_host(&admin, refusal, &body.host, body.port).await?;
-        }
+        let own = match admin.require(AdminPermission::ConfigEdit) {
+            Ok(()) => None,
+            Err(refusal) => {
+                Some(begin_own_known_host_write(&admin, refusal, &body.host, body.port).await?)
+            }
+        };
 
         // Validate
         Algorithm::from_str(&body.key_type).context("parsing key type")?;
@@ -66,9 +69,14 @@ impl Api {
             port: Set(body.port),
             key_type: Set(body.key_type.clone()),
             key_base64: Set(body.key_base64.clone()),
-        }
-        .insert(db)
-        .await?;
+        };
+        let model = if let Some(txn) = own {
+            let model = model.insert(&txn).await?;
+            txn.commit().await?;
+            model
+        } else {
+            model.insert(db).await?
+        };
         audit::created(db, admin.changed_by(), &model).await;
         Ok(AddSshKnownHostResponse::Ok(Json(model)))
     }
@@ -102,17 +110,21 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use poem_openapi::param::Path;
-    use sea_orm::IntoActiveModel;
+    use sea_orm::{DatabaseConnection, IntoActiveModel};
     use serde_json::{Value, json};
     use uuid::Uuid;
     use warpgate_common::{AdminPermissionSet, TargetId, UserId};
     use warpgate_common_http::RequestAuthorization;
     use warpgate_core::Services;
+    use warpgate_core::resources::{Actor, targets};
+    use warpgate_db_entities::{Target, begin_write};
 
     use super::*;
     use crate::api::test_support::{
-        admin_as, admin_with, insert_ssh_target, services, setup_db, user_token_for,
+        admin_as, admin_with, insert_ssh_target, services, setup_db, setup_file_db, user_token_for,
     };
 
     const KEY_TYPE: &str = "ssh-ed25519";
@@ -206,7 +218,10 @@ mod tests {
 
     impl Gateway {
         async fn new() -> Self {
-            let db = setup_db().await;
+            Self::over(setup_db().await).await
+        }
+
+        async fn over(db: DatabaseConnection) -> Self {
             Self {
                 services: services(&db, &[("svc", "team-a/")]).await,
                 acc: UserId(Uuid::new_v4()),
@@ -283,6 +298,80 @@ mod tests {
             let new = self.add(self.limited().await, host).await.expect(why);
             self.delete(self.limited().await, new).await.expect(why);
         }
+    }
+
+    #[tokio::test]
+    async fn a_host_key_is_not_added_once_the_target_has_left_the_address() {
+        // Deleted, or moved, by a request that is under way when the key comes.
+        for deleted in [true, false] {
+            let (db, _dir) = setup_file_db().await;
+            let gateway = Gateway::over(db.clone()).await;
+            let id = gateway.target(Some(gateway.acc), "vm", json!({})).await;
+            let limited = gateway.limited().await;
+
+            let leaving = begin_write(&db).await.unwrap();
+            if deleted {
+                let _ = targets::delete(&leaving, Actor::Admin, id).await.unwrap();
+            } else {
+                let options = json!({"ssh": {"host": "elsewhere"}});
+                let moved = targets::TargetDataRequest {
+                    name: "vm".into(),
+                    description: None,
+                    options: serde_json::from_value(options).unwrap(),
+                    rate_limit_bytes_per_second: None,
+                    group_id: None,
+                    ticket_max_duration_seconds: None,
+                    ticket_requests_disabled: false,
+                    ticket_require_approval: false,
+                    require_approval: false,
+                    ticket_max_uses: None,
+                };
+                targets::update_limited(&leaving, Actor::Admin, id, &moved)
+                    .await
+                    .unwrap()
+                    .skip_audit();
+            }
+            let (added, ()) = tokio::join!(gateway.add(limited, "vm"), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                leaving.commit().await.unwrap();
+            });
+
+            assert!(refused(&added), "deleted: {deleted}: {added:?}");
+            let stored = KnownHost::Entity::find().all(&db).await.unwrap();
+            assert!(stored.is_empty(), "deleted: {deleted}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_key_is_not_deleted_once_a_target_of_others_uses_it() {
+        let (db, _dir) = setup_file_db().await;
+        let gateway = Gateway::over(db.clone()).await;
+        let own = gateway.target(Some(gateway.acc), "vm", json!({})).await;
+        let known = gateway.add(gateway.limited().await, "vm").await.unwrap();
+        let limited = gateway.limited().await;
+
+        let arriving = begin_write(&db).await.unwrap();
+        let mut other = Target::Entity::find_by_id(own)
+            .one(&arriving)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        other.id = Set(TargetId(Uuid::new_v4()));
+        other.name = Set("other".into());
+        other.creator_user_id = Set(None);
+        other.insert(&arriving).await.unwrap();
+        let (deleted, ()) = tokio::join!(gateway.delete(limited, known), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            arriving.commit().await.unwrap();
+        });
+
+        assert!(
+            matches!(deleted, Err(WarpgateError::LimitedKnownHost)),
+            "{deleted:?}"
+        );
+        let stored = KnownHost::Entity::find().all(&db).await.unwrap();
+        assert_eq!(stored.len(), 1);
     }
 
     fn password(password: &str) -> Value {

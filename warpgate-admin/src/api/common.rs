@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use sea_orm::prelude::Expr;
 use sea_orm::sea_query::{Alias, ExprTrait, Func, IntoCondition, SimpleExpr};
 use sea_orm::{
-    ColumnTrait, Condition, DbBackend, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    ModelTrait, PaginatorTrait, QueryFilter,
 };
 use time::OffsetDateTime;
 use tracing::warn;
@@ -19,7 +20,7 @@ use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia}
 use warpgate_core::resources::audit::{Audited, Unaudited};
 use warpgate_db_entities::{
     AdminRole, Role, Target, TargetGroup, TargetRoleAssignment, TargetSession, User,
-    UserAdminRoleAssignment, UserRoleAssignment,
+    UserAdminRoleAssignment, UserRoleAssignment, begin_write, lock_known_hosts,
 };
 
 use super::AdminContext;
@@ -396,14 +397,22 @@ pub async fn limited_caller_ssh_endpoints(
     if caller_role_prefix(ctx).await.is_none() {
         return Ok(None);
     }
-    let user_id = ctx.auth.user_id();
+    let endpoints = ssh_endpoints_of(&ctx.services().db, ctx.auth.user_id()).await?;
+    Ok(Some(endpoints))
+}
+
+/// The host and port pairs of the SSH targets that the user `user_id` created.
+async fn ssh_endpoints_of<C: ConnectionTrait>(
+    db: &C,
+    user_id: UserId,
+) -> Result<HashSet<(String, i32)>, WarpgateError> {
     if user_id.0.is_nil() {
-        return Ok(Some(HashSet::new()));
+        return Ok(HashSet::new());
     }
     let endpoints = Target::Entity::find()
         .filter(Target::Column::CreatorUserId.eq(user_id))
         .filter(Target::Column::Kind.eq(Target::TargetKind::Ssh))
-        .all(&ctx.services().db)
+        .all(db)
         .await?
         .into_iter()
         .filter_map(|target| {
@@ -415,7 +424,7 @@ pub async fn limited_caller_ssh_endpoints(
             Some((host, i32::try_from(port).ok()?))
         })
         .collect();
-    Ok(Some(endpoints))
+    Ok(endpoints)
 }
 
 /// The stored SSH keys that the targets a caller limited by
@@ -440,25 +449,31 @@ pub async fn limited_caller_ssh_key_ids(
     Ok(Some(keys))
 }
 
-/// Refuses a caller without the configuration permission a change to the known
-/// host keys of `host` and `port`, with `refusal`, unless it is limited by
+/// Begins the transaction in which a caller without the configuration
+/// permission changes the known host keys of `host` and `port`. No target
+/// leaves an address between the check and the commit. The caller is refused
+/// with `refusal` unless it is limited by
 /// `http.access_role_name_prefixes` and created an SSH target there. It is
 /// refused too when the keys also matter to a target that is not its own or
 /// that has a stored credential ([`known_host_keys_held`]).
-pub async fn require_own_known_host(
+pub async fn begin_own_known_host_write(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
     refusal: WarpgateError,
     host: &str,
     port: i32,
-) -> Result<(), WarpgateError> {
-    let own = limited_caller_ssh_endpoints(ctx)
-        .await?
-        .is_some_and(|endpoints| endpoints.contains(&(host.to_owned(), port)));
-    if !own {
+) -> Result<DatabaseTransaction, WarpgateError> {
+    if caller_role_prefix(ctx).await.is_none() {
         return Err(refusal);
     }
-    if !known_host_keys_held(&ctx.services().db, ctx.auth.user_id(), host, port).await? {
-        return Ok(());
+    let user_id = ctx.auth.user_id();
+    let txn = begin_write(&ctx.services().db).await?;
+    lock_known_hosts(&txn).await?;
+    let own = ssh_endpoints_of(&txn, user_id).await?;
+    if !own.contains(&(host.to_owned(), port)) {
+        return Err(refusal);
+    }
+    if !known_host_keys_held(&txn, user_id, host, port).await? {
+        return Ok(txn);
     }
     warn!(
         username = ctx.auth.username().map_or_default(String::as_str),
