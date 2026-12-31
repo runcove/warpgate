@@ -189,6 +189,7 @@ impl ReparseForwardedResponse for DeleteWebClientSessionResponse {
 /// nothing is ever dialled.
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
@@ -218,6 +219,7 @@ mod tests {
         ClusterPeer, LoginWatch, RequestAuthorization, SessionAuthorization, SessionKeepalive,
     };
     use warpgate_core::cluster::REAP_INTERVAL;
+    use warpgate_core::recordings::test_support::log_events;
     use warpgate_core::recordings::{RecordingOwner, TerminalRecorder};
     use warpgate_core::test_clock::run_on_paused_clock;
     use warpgate_core::user_sessions::{is_closed, revoke};
@@ -236,7 +238,7 @@ mod tests {
     use super::*;
     use crate::api::common::{close_logins, forward_ws_to_session_owner};
     use crate::common::{SessionExt, session_cookie_config};
-    use crate::session::{SESSION_ID_SESSION_KEY, SessionStore};
+    use crate::session::{SESSION_ID_SESSION_KEY, SessionStore, UserBoundHandle};
     use crate::session_storage::SharedSessionStorage;
     use crate::test_db::{
         insert_bound_target, insert_open_user_session, insert_user, memory_db, services,
@@ -995,7 +997,8 @@ mod tests {
         if matches!(by, EndedBy::OtherUser) {
             insert_user(db, signs_in.id, &signs_in.username).await;
         }
-        let storage = SharedSessionStorage::new(db.clone());
+        let sign_ins = SignIns::new(&rig);
+        let storage = sign_ins.storage.clone();
         let client = TestClient::new(
             Route::new()
                 .at("/seed", seed)
@@ -1005,7 +1008,7 @@ mod tests {
                     "/recheck",
                     poem::get(go_on).with(crate::middleware::TicketMiddleware::new()),
                 )
-                .data(SessionStore::new())
+                .data(sign_ins.store.clone())
                 .data(UnauthenticatedRequestContext::new(rig.services.clone()).await)
                 .data(storage.clone())
                 .with(ServerSession::new(session_cookie_config(), storage)),
@@ -1021,6 +1024,15 @@ mod tests {
         };
         let before = stored().await;
         assert_eq!(before.user_session_id, Some(browser_session));
+
+        // Known here from an earlier request, and in use, so that this node closes it too.
+        let known = Session::default();
+        known.set(SESSION_ID_SESSION_KEY, browser_session);
+        known.set_auth(SessionAuthorization::User {
+            user_id,
+            username: "alice".into(),
+        });
+        let _in_use = sign_ins.earlier_request(&rig, &known).await;
 
         let id = rig.waiting("web-ssh", rig.cookie()).await;
         let mut page = rig.page("web-ssh", id, browser_session).await.unwrap();
@@ -1090,6 +1102,13 @@ mod tests {
         let user = rig.user().await;
         until(async || rig.ssh.lookup_user_session(id, &user).await.is_none()).await;
         // The store hears of the close as well, and leaves what the request wrote.
+        let closed = |values: &HashMap<&'static str, String>| {
+            values
+                .get("message")
+                .is_some_and(|text| text == "Removed HTTP session")
+                && values.get("id") == Some(&browser_session.to_string())
+        };
+        until(async || log_events().lock().unwrap().iter().any(closed)).await;
         let after = stored().await;
         if matches!(by, EndedBy::OtherUser) {
             let new = after.user_session_id.unwrap();
@@ -1388,14 +1407,14 @@ mod tests {
 
         /// An earlier request that makes `session` known here: a sign-in, or one to a web
         /// target. Those of the web UI do not.
-        async fn earlier_request(&self, rig: &Rig, session: &Session) {
+        async fn earlier_request(&self, rig: &Rig, session: &Session) -> UserBoundHandle {
             let mut earlier = Request::builder()
                 .header("cookie", "warpgate-http-session=x")
                 .finish();
             earlier.extensions_mut().insert(session.clone());
             let ctx = UnauthenticatedRequestContext::new(rig.services.clone()).await;
             let mut store = self.store.lock().await;
-            drop(store.handle_for_request(&earlier, &ctx).await.unwrap());
+            store.handle_for_request(&earlier, &ctx).await.unwrap()
         }
 
         /// The address of a server with `app` for requests in `session`, which count as
@@ -1449,7 +1468,7 @@ mod tests {
         let sign_ins = SignIns::new(&rig);
         let session = sign_ins.insert(&rig, rig.browser_session).await;
         if known_here {
-            sign_ins.earlier_request(&rig, &session).await;
+            drop(sign_ins.earlier_request(&rig, &session).await);
         }
         let ctx = rig.context(rig.cookie()).await;
         let app = rig.streams(ctx, session.clone());
@@ -1580,7 +1599,7 @@ mod tests {
         ] {
             let id = insert_open_user_session(db, rig.user_id).await;
             let session = sign_ins.insert(&rig, id).await;
-            sign_ins.earlier_request(&rig, &session).await;
+            drop(sign_ins.earlier_request(&rig, &session).await);
             let app = Route::new()
                 .at(
                     "/sign-ins",
