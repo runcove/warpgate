@@ -59,7 +59,7 @@ impl WebDesktopClientManager {
             _ => return Err(WarpgateError::InvalidTarget),
         };
 
-        let end = SessionEnd::default();
+        let end = SessionEnd::new(opened_from);
         let server_handle = register_web_client_session(
             services,
             opened_from,

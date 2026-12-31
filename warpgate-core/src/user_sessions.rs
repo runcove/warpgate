@@ -58,6 +58,13 @@ fn emit_ended_audit_event(session: &TargetSession::Model, user_id: UserId, usern
     .emit();
 }
 
+/// Whether the session has not ended, by its row, which is ended before anyone is told
+/// of the close.
+pub async fn is_open(db: &DatabaseConnection, id: UserSessionId) -> Result<bool, WarpgateError> {
+    let session = UserSession::Entity::find_by_id(id).one(db).await?;
+    Ok(session.is_some_and(|session| session.ended.is_none()))
+}
+
 pub async fn mark_ended_including_target_sessions(
     db: &DatabaseConnection,
     id: UserSessionId,

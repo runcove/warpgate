@@ -3,11 +3,11 @@ use std::sync::Arc;
 use poem::http::StatusCode;
 use poem::web::websocket::{Message, WebSocket};
 use poem::web::{Data, Path};
-use poem::{IntoResponse, handler};
+use poem::{IntoResponse, Request, handler};
 use tracing::{Instrument, info_span};
 use uuid::Uuid;
 use warpgate_common::UserSessionId;
-use warpgate_common_http::SessionKeepalive;
+use warpgate_common_http::LoginWatch;
 use warpgate_common_http::auth::AuthenticatedRequestContext;
 use warpgate_web_clients_common::{ClientManager, run_stream_loop};
 
@@ -20,7 +20,7 @@ pub async fn ws_handler(
     Path(session_id): Path<Uuid>,
     ctx: Data<&AuthenticatedRequestContext>,
     manager: Data<&Arc<WebSshClientManager>>,
-    session_keepalive: Option<Data<&SessionKeepalive>>,
+    req: &Request,
     ws: WebSocket,
 ) -> poem::Result<impl IntoResponse> {
     let session = match ctx.auth.as_full_user() {
@@ -39,8 +39,7 @@ pub async fn ws_handler(
     };
 
     let registry = ClientManager::clone(&manager);
-    let session_keepalive = session_keepalive.map(|x| x.guard());
-    let session_ends_at = session_keepalive.as_ref().and_then(|x| x.ends_at());
+    let mut login = LoginWatch::start(req, &ctx).await?;
 
     Ok(ws.on_upgrade(move |socket| async move {
         session.replay_phase().await;
@@ -50,7 +49,7 @@ pub async fn ws_handler(
             &session,
             registry,
             socket,
-            session_ends_at,
+            login.ended(),
             |msg| Message::Text(serde_json::to_string(msg).unwrap_or_default()),
             move |text| {
                 let session = input_session.clone();
@@ -67,8 +66,6 @@ pub async fn ws_handler(
         if let Some(pending) = session.take_pending_host_key().await {
             let _ = pending.reply.send(false);
         }
-
-        drop(session_keepalive);
     }))
 }
 

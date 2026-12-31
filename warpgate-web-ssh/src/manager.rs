@@ -51,7 +51,7 @@ impl WebSshClientManager {
         let target_name = authorization.target().name.clone();
         let target_kind = TargetKind::from(&authorization.target().options);
 
-        let end = SessionEnd::default();
+        let end = SessionEnd::new(opened_from);
         let server_handle = register_web_client_session(
             services,
             opened_from,

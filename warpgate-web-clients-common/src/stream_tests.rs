@@ -146,6 +146,11 @@ async fn test_db() -> DatabaseConnection {
 
 /// A connected terminal opened from a browser session. The clock is paused from here on.
 async fn rig() -> Rig {
+    rig_with(true).await
+}
+
+/// The same, opened with an API token unless `from_browser`.
+async fn rig_with(from_browser: bool) -> Rig {
     let db = test_db().await;
     let user = AuthStateUserInfo {
         id: UserId(Uuid::new_v4()),
@@ -180,10 +185,11 @@ async fn rig() -> Rig {
             .unwrap();
     let browser_session = browser_handle.lock().await.user_session_id();
 
-    let end = SessionEnd::default();
+    let opened_from = from_browser.then_some(browser_session);
+    let end = SessionEnd::new(opened_from);
     let server_handle = State::register_web_client_session(
         &state,
-        Some(browser_session),
+        opened_from,
         user.clone(),
         Protocol::Ssh,
         init(&end),
@@ -231,7 +237,7 @@ impl Rig {
                     from_browser,
                     to_browser,
                 },
-                session_ends_at,
+                warpgate_common_http::session_ended_at(session_ends_at),
                 |sent| {
                     Message::Text(match sent {
                         Sent::Phase(phase) => serde_json::to_string(phase).unwrap(),
@@ -461,4 +467,22 @@ async fn attaching_again_stops_the_timer() {
     drop(page.input);
     page.stream.await.unwrap();
     assert!(!rig.is_kept().await);
+}
+
+/// A terminal opened with an API token belongs to no sign-in. When that of an attached page
+/// ends, the page is told and its WebSocket closed; the terminal goes on, with its output
+/// for the others.
+#[tokio::test]
+async fn only_the_page_ends_with_a_sign_in_the_terminal_was_not_opened_from() {
+    let rig = rig_with(false).await;
+    let mut page = rig.open(16, Some(SystemTime::now() + Duration::from_secs(5)));
+    assert_eq!(page.next().await.as_deref(), Some(CONNECTED));
+    let mut other = rig.open(16, None);
+
+    assert_eq!(page.rest().await, [LOGIN_ENDED, CLOSE_FRAME]);
+    page.stream.await.unwrap();
+    assert!(!rig.terminal.cancellation().is_cancelled());
+    rig.terminal.push(Sent::Output(7)).await;
+    assert_eq!(other.next().await.as_deref(), Some("7"));
+    assert!(rig.is_kept().await);
 }

@@ -93,9 +93,19 @@ pub enum CloseReason {
 pub struct SessionEnd {
     cancel: CancellationToken,
     login_ended: Arc<AtomicBool>,
+    /// The session ends with the browser session it was opened from.
+    ends_with_login: bool,
 }
 
 impl SessionEnd {
+    /// Of a session opened from the browser session `opened_from`.
+    pub fn new(opened_from: Option<UserSessionId>) -> Self {
+        Self {
+            ends_with_login: opened_from.is_some(),
+            ..Self::default()
+        }
+    }
+
     fn request(&self) {
         self.cancel.cancel();
     }
@@ -607,6 +617,8 @@ enum StreamEnd {
     Detached,
     /// The session is asked to end.
     Asked,
+    /// The browser session of the WebSocket has ended, but not the session.
+    LoginEnded,
     /// The session ended by itself.
     Ended,
 }
@@ -621,9 +633,10 @@ enum StreamEvent<T> {
 /// Pumps `session` to and from the browser's `socket` until either closes. The
 /// session counts as attached for as long, see [`DISCONNECT_GRACE`].
 ///
-/// At `session_ends_at`, when the browser session the socket was opened from
-/// ends (a fixed time after its sign-in), the web client session is ended
-/// too, closing its connection to the target.
+/// `login_ended` resolves when the browser session the socket was opened from
+/// ends. The web client session is then ended too, closing its connection to the
+/// target, if it was opened from a browser session: that is the same one. One opened
+/// with an API token goes on, and only this socket is told `login_ended` and closed.
 ///
 /// Once the session is asked to end, nothing more the browser sends is read. The
 /// browser is told that the session is closed, and why, and the socket is closed,
@@ -633,7 +646,7 @@ pub async fn run_stream_loop<S, M, E, Fut>(
     session: &Arc<S>,
     registry: ClientManager<S>,
     socket: impl Stream<Item = Result<Message, E>> + Sink<Message>,
-    session_ends_at: Option<std::time::SystemTime>,
+    login_ended: impl Future<Output = ()>,
     encode: impl Fn(&M) -> Message,
     mut decode_and_handle: impl FnMut(String) -> Fut,
 ) where
@@ -650,9 +663,15 @@ pub async fn run_stream_loop<S, M, E, Fut>(
 
     let asked = async {
         tokio::select! {
-            () = session.end_requested() => {}
-            () = warpgate_common_http::session_ended_at(session_ends_at) => {
-                session.end.login_ended();
+            biased;
+            () = session.end_requested() => StreamEnd::Asked,
+            () = login_ended => {
+                if session.end.ends_with_login {
+                    session.end.login_ended();
+                    StreamEnd::Asked
+                } else {
+                    StreamEnd::LoginEnded
+                }
             }
         }
     };
@@ -674,7 +693,7 @@ pub async fn run_stream_loop<S, M, E, Fut>(
         if !messages.is_empty() {
             tokio::select! {
                 biased;
-                () = asked.as_mut() => break StreamEnd::Asked,
+                end = asked.as_mut() => break end,
                 sent = send_all(&mut sink, messages.iter().map(&encode)) => {
                     if sent.is_err() {
                         break StreamEnd::Detached;
@@ -693,7 +712,7 @@ pub async fn run_stream_loop<S, M, E, Fut>(
         };
         let event = tokio::select! {
             biased;
-            () = asked.as_mut() => break StreamEnd::Asked,
+            end = asked.as_mut() => break end,
             event = next => event,
         };
         match event {
@@ -701,7 +720,7 @@ pub async fn run_stream_loop<S, M, E, Fut>(
             StreamEvent::Keepalive => {
                 tokio::select! {
                     biased;
-                    () = asked.as_mut() => break StreamEnd::Asked,
+                    end = asked.as_mut() => break end,
                     sent = sink.send(Message::Ping(vec![])) => {
                         if sent.is_err() {
                             break StreamEnd::Detached;
@@ -722,13 +741,21 @@ pub async fn run_stream_loop<S, M, E, Fut>(
         let _ = timeout_at(deadline, session.closed()).await;
     }
     if !matches!(end, StreamEnd::Detached) {
-        let reason = session.end.reason();
-        let messages = session.outbox.lock().await.drain_closing(reason);
+        let messages = if matches!(end, StreamEnd::LoginEnded) {
+            // What is queued is for the next to attach.
+            let (reason, message) = (CloseReason::LoginEnded, None);
+            vec![SessionPhase::Closed { reason, message }.into()]
+        } else {
+            let reason = session.end.reason();
+            session.outbox.lock().await.drain_closing(reason)
+        };
         let messages = messages.iter().map(&encode).chain([Message::Close(None)]);
         let sent = send_all(&mut sink, messages);
         // Polled once even when the time is up.
         let _ = match end {
-            StreamEnd::Asked => timeout_at(deadline, sent).await.unwrap_or(Ok(())),
+            StreamEnd::Asked | StreamEnd::LoginEnded => {
+                timeout_at(deadline, sent).await.unwrap_or(Ok(()))
+            }
             _ => sent.await,
         };
     }

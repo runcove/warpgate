@@ -192,6 +192,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use futures::StreamExt;
     use poem::http::Method;
     use poem::middleware::AddData;
     use poem::test::{TestClient, TestResponse};
@@ -201,12 +202,15 @@ mod tests {
     use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait};
     use time::OffsetDateTime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite;
     use uuid::Uuid;
     use warpgate_common::{RoleId, UserId};
     use warpgate_common_http::auth::{
         AuthenticatedRequestContext, FullUserAuthorization, UnauthenticatedRequestContext,
     };
-    use warpgate_common_http::{ClusterPeer, RequestAuthorization, SessionAuthorization};
+    use warpgate_common_http::{
+        ClusterPeer, LoginWatch, RequestAuthorization, SessionAuthorization, SessionKeepalive,
+    };
     use warpgate_core::Services;
     use warpgate_db_entities::SessionApprovalRequest::ApprovalRequestStatus;
     use warpgate_db_entities::{
@@ -792,5 +796,122 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rig.answers("web-ssh", id, &other).await, HIDDEN);
+    }
+
+    type Page = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    impl Rig {
+        /// A page of the browser session with a WebSocket to the client.
+        async fn page(
+            &self,
+            client: &str,
+            id: UserSessionId,
+            browser_session: UserSessionId,
+        ) -> Result<Page, tungstenite::Error> {
+            let session = Session::default();
+            session.set(SESSION_ID_SESSION_KEY, browser_session);
+            let app = self.streams(self.context(self.cookie()).await, session);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor = poem::listener::TcpAcceptor::from_tokio(listener).unwrap();
+            tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(app));
+            let url = format!("ws://{addr}/{client}/sessions/{id}/stream");
+            tokio_tungstenite::connect_async(url)
+                .await
+                .map(|(page, _)| page)
+        }
+    }
+
+    /// What the page gets, up to the end of its WebSocket or a pause of a second.
+    async fn received(page: &mut Page) -> Vec<String> {
+        let mut received = vec![];
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_secs(1), page.next()).await
+        {
+            received.push(format!("{message}"));
+            if message.is_close() {
+                break;
+            }
+        }
+        received
+    }
+
+    /// A client opened with an API token, with a page of each of two sign-ins. Signing out
+    /// of one closes its page only.
+    async fn page_ends_with_its_sign_in<S, M>(rig: &Rig, client: &str, manager: &ClientManager<S>)
+    where
+        S: ManagedSession + Deref<Target = WebSession<M>>,
+        M: Sheddable + From<SessionPhase>,
+    {
+        let db = &rig.services.db;
+        let sign_in = insert_open_user_session(db, rig.user_id).await;
+        let id = rig.waiting(client, rig.token()).await;
+        let mut page = rig.page(client, id, sign_in).await.unwrap();
+        let mut other = rig.page(client, id, rig.browser_session).await.unwrap();
+        assert!(!received(&mut page).await.is_empty());
+        received(&mut other).await;
+
+        close_logins(&rig.services, vec![sign_in]).await.unwrap();
+        let last = received(&mut page).await;
+        assert!(
+            last.iter().any(|text| text.contains(LOGIN_ENDED)),
+            "{last:?}"
+        );
+        assert!(received(&mut other).await.is_empty());
+        let user = rig.user().await;
+        let session = manager.lookup_user_session(id, &user).await.unwrap();
+        assert!(!session.cancellation().is_cancelled());
+        assert!(user_session_open(db, id).await);
+
+        // One that was closed before its page could watch it.
+        let refused = rig.page(client, id, sign_in).await.map(drop);
+        assert!(
+            matches!(&refused, Err(tungstenite::Error::Http(answer)) if answer.status() == 410),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_of_a_terminal_ends_with_its_own_sign_in() {
+        let rig = rig().await;
+        page_ends_with_its_sign_in(&rig, "web-ssh", &rig.ssh).await;
+    }
+
+    #[tokio::test]
+    async fn a_page_of_a_desktop_ends_with_its_own_sign_in() {
+        let rig = rig().await;
+        page_ends_with_its_sign_in(&rig, "web-desktop", &rig.desktop).await;
+    }
+
+    /// Also at the fixed end of the sign-in. The cookie sent along with an API token is
+    /// not what the request is made with.
+    #[tokio::test]
+    async fn a_login_is_watched_up_to_its_fixed_end() {
+        let rig = rig().await;
+        let request = |ends_at| {
+            let mut req = Request::default();
+            let session = Session::default();
+            session.set(SESSION_ID_SESSION_KEY, rig.browser_session);
+            req.extensions_mut().insert(session);
+            req.extensions_mut()
+                .insert(SessionKeepalive::new(Arc::default()).ending_at(ends_at));
+            req
+        };
+        let soon = Some(std::time::SystemTime::now() + Duration::from_millis(50));
+        let ctx = rig.context(rig.cookie()).await;
+        let mut login = LoginWatch::start(&request(soon), &ctx).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), login.ended())
+            .await
+            .expect("at the fixed end");
+
+        let ctx = rig.context(rig.token()).await;
+        let mut token = LoginWatch::start(&request(None), &ctx).await.unwrap();
+        close_logins(&rig.services, vec![rig.browser_session])
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_millis(100), token.ended()).await;
+        assert!(ended.is_err());
     }
 }
