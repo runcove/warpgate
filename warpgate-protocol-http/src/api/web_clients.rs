@@ -190,11 +190,12 @@ mod tests {
 
     use poem::middleware::AddData;
     use poem::test::{TestClient, TestResponse};
-    use poem::{Endpoint, EndpointExt, IntoEndpoint};
+    use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Route};
     use poem_openapi::OpenApiService;
     use sea_orm::ActiveValue::Set;
     use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait};
     use time::OffsetDateTime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use uuid::Uuid;
     use warpgate_common::{RoleId, UserId};
     use warpgate_common_http::auth::{
@@ -211,7 +212,7 @@ mod tests {
     use warpgate_web_ssh::WebSshClientManager;
 
     use super::*;
-    use crate::api::common::close_logins;
+    use crate::api::common::{close_logins, forward_ws_to_session_owner};
     use crate::session::SESSION_ID_SESSION_KEY;
     use crate::test_db::{
         insert_bound_target, insert_open_user_session, insert_user, memory_db, services,
@@ -332,6 +333,27 @@ mod tests {
             .with(AddData::new(session))
             .with(AddData::new(self.ssh.clone()))
             .with(AddData::new(self.desktop.clone()))
+        }
+
+        /// The WebSockets of the clients, routed as in `lib.rs`.
+        fn streams(
+            &self,
+            ctx: AuthenticatedRequestContext,
+            session: Session,
+        ) -> impl Endpoint<Output = Response> + 'static {
+            Route::new()
+                .at(
+                    "/web-ssh/sessions/:session_id/stream",
+                    forward_ws_to_session_owner(warpgate_web_ssh::api::ws_handler),
+                )
+                .at(
+                    "/web-desktop/sessions/:session_id/stream",
+                    forward_ws_to_session_owner(warpgate_web_desktop::api::ws_handler),
+                )
+                .with(AddData::new(ctx))
+                .with(AddData::new(session))
+                .with(AddData::new(self.ssh.clone()))
+                .with(AddData::new(self.desktop.clone()))
         }
 
         async fn create(
@@ -534,5 +556,66 @@ mod tests {
                 .assert_status(StatusCode::UNAUTHORIZED);
         }
         until(async || rig.open_clients().await == 0).await;
+    }
+
+    /// The upgrade to a WebSocket is accepted, but the connection never becomes one. The
+    /// client is ended when its time is up, like one that no page has come for.
+    async fn ends_after_a_failed_upgrade<S: ManagedSession>(
+        rig: &Rig,
+        client: &str,
+        manager: &ClientManager<S>,
+    ) {
+        let id = rig.waiting(client, rig.cookie()).await;
+        let session = Session::default();
+        session.set(SESSION_ID_SESSION_KEY, rig.browser_session);
+        let app = rig
+            .streams(rig.context(rig.cookie()).await, session)
+            .around(|ep, req| async move {
+                let accepted = ep.call(req).await?.status() == StatusCode::SWITCHING_PROTOCOLS;
+                Ok(if accepted {
+                    StatusCode::IM_A_TEAPOT
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+                .into_response())
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = poem::listener::TcpAcceptor::from_tokio(listener).unwrap();
+        let server = tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(app));
+
+        let mut page = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /{client}/sessions/{id}/stream HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Connection: Upgrade, close\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        page.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = vec![0; 12];
+        page.read_exact(&mut answer).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&answer), "HTTP/1.1 418");
+        let user = rig.user().await;
+        assert!(manager.lookup_user_session(id, &user).await.is_some());
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        until(async || manager.lookup_user_session(id, &user).await.is_none()).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_terminal_ends_after_a_failed_upgrade() {
+        let rig = rig().await;
+        ends_after_a_failed_upgrade(&rig, "web-ssh", &rig.ssh).await;
+    }
+
+    #[tokio::test]
+    async fn a_desktop_ends_after_a_failed_upgrade() {
+        let rig = rig().await;
+        ends_after_a_failed_upgrade(&rig, "web-desktop", &rig.desktop).await;
     }
 }

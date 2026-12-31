@@ -259,6 +259,16 @@ impl Rig {
         browser
     }
 
+    /// Whether the session is still there after the grace period, and a second.
+    async fn is_kept(&self) -> bool {
+        tokio::time::sleep(DISCONNECT_GRACE + Duration::from_secs(1)).await;
+        self.registry
+            .sessions
+            .lock()
+            .await
+            .contains_key(&self.terminal.id())
+    }
+
     async fn end_login(&self) {
         let ids = vec![self.browser_session];
         let busy =
@@ -409,4 +419,46 @@ async fn every_attached_page_is_told_of_the_end() {
 
     assert_eq!(first.rest().await, [LOGIN_ENDED, CLOSE_FRAME]);
     assert_eq!(second.rest().await, [LOGIN_ENDED, CLOSE_FRAME]);
+}
+
+/// After a short network cut the browser is back before the server has noticed that the
+/// first WebSocket is gone. The terminal goes on until the last one has left.
+#[tokio::test]
+async fn a_terminal_is_kept_while_any_page_is_attached() {
+    let rig = rig().await;
+    let first = rig.connected().await;
+    let second = rig.open(16, None);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    drop(first.input);
+    first.stream.await.unwrap();
+    assert!(rig.is_kept().await);
+
+    drop(second.input);
+    second.stream.await.unwrap();
+    assert!(!rig.is_kept().await);
+    assert!(rig.terminal.cancellation().is_cancelled());
+}
+
+/// A page that comes back in time finds its terminal, and the time starts anew when it
+/// leaves again.
+#[tokio::test]
+async fn attaching_again_stops_the_timer() {
+    let rig = rig().await;
+    rig.terminal
+        .start_disconnect_timer(rig.registry.clone())
+        .await;
+    tokio::time::sleep(DISCONNECT_GRACE / 2).await;
+    let page = rig.connected().await;
+    assert!(rig.is_kept().await);
+
+    drop(page.input);
+    page.stream.await.unwrap();
+    tokio::time::sleep(DISCONNECT_GRACE / 2).await;
+    let page = rig.open(16, None);
+    assert!(rig.is_kept().await);
+
+    drop(page.input);
+    page.stream.await.unwrap();
+    assert!(!rig.is_kept().await);
 }

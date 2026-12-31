@@ -38,8 +38,6 @@ pub async fn ws_handler(
         ));
     };
 
-    session.cancel_disconnect_timer().await;
-
     let registry = ClientManager::clone(&manager);
     let session_keepalive = session_keepalive.map(|x| x.guard());
     let session_ends_at = session_keepalive.as_ref().and_then(|x| x.ends_at());

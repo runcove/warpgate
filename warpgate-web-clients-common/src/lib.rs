@@ -240,6 +240,13 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
     }
 }
 
+/// The WebSockets attached to a session, and the grace timer that runs while there are none.
+#[derive(Default)]
+struct Attachments {
+    sockets: usize,
+    timer: Option<JoinHandle<()>>,
+}
+
 /// Protocol-agnostic session core: identity, a bounded replayable outbound buffer, the
 /// session phase, the request to end, and the disconnect grace timer.
 /// Each crate wraps this with its protocol-specific backend handles and input methods
@@ -260,7 +267,7 @@ pub struct WebSession<M> {
     outbox: Mutex<Outbox<M>>,
     output_notify: Notify,
 
-    disconnect_timer: Mutex<Option<JoinHandle<()>>>,
+    attachments: Mutex<Attachments>,
 }
 
 impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
@@ -285,7 +292,7 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
             ended_by_itself: AtomicBool::new(false),
             outbox: Mutex::new(Outbox::new(initial_capacity, shed_cap)),
             output_notify: Notify::new(),
-            disconnect_timer: Mutex::new(None),
+            attachments: Mutex::default(),
         }
     }
 
@@ -392,19 +399,38 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
     }
 
     /// Arm the grace timer that reaps this session if no client attaches in time.
+    /// Does nothing while a client is attached.
     pub async fn start_disconnect_timer<S: ManagedSession>(&self, registry: ClientManager<S>) {
+        let mut attachments = self.attachments.lock().await;
+        if attachments.sockets > 0 {
+            return;
+        }
         let id = self.id;
         let timer = tokio::spawn(async move {
             tokio::time::sleep(DISCONNECT_GRACE).await;
             registry.remove_session(id).await;
         });
-        *self.disconnect_timer.lock().await = Some(timer);
+        if let Some(earlier) = attachments.timer.replace(timer) {
+            earlier.abort();
+        }
     }
 
-    pub async fn cancel_disconnect_timer(&self) {
-        if let Some(handle) = self.disconnect_timer.lock().await.take() {
-            handle.abort();
+    /// Counts a WebSocket in: the session is kept until as many have left.
+    async fn attach(&self) {
+        let mut attachments = self.attachments.lock().await;
+        attachments.sockets = attachments.sockets.saturating_add(1);
+        if let Some(timer) = attachments.timer.take() {
+            timer.abort();
         }
+    }
+
+    /// Counts a WebSocket out. The last one to leave starts the grace timer.
+    async fn detach<S: ManagedSession>(&self, registry: ClientManager<S>) {
+        {
+            let mut attachments = self.attachments.lock().await;
+            attachments.sockets = attachments.sockets.saturating_sub(1);
+        }
+        self.start_disconnect_timer(registry).await;
     }
 }
 
@@ -592,7 +618,9 @@ enum StreamEvent<T> {
     Received(T),
 }
 
-/// Pumps `session` to and from the browser's `socket` until either closes.
+/// Pumps `session` to and from the browser's `socket` until either closes. The
+/// session counts as attached for as long, see [`DISCONNECT_GRACE`].
+///
 /// At `session_ends_at`, when the browser session the socket was opened from
 /// ends (a fixed time after its sign-in), the web client session is ended
 /// too, closing its connection to the target.
@@ -613,6 +641,7 @@ pub async fn run_stream_loop<S, M, E, Fut>(
     M: Sheddable + From<SessionPhase>,
     Fut: Future<Output = ()> + Send,
 {
+    session.attach().await;
     let (mut sink, mut stream) = socket.split();
 
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
@@ -704,7 +733,7 @@ pub async fn run_stream_loop<S, M, E, Fut>(
         };
     }
 
-    session.start_disconnect_timer(registry).await;
+    session.detach(registry).await;
 }
 
 async fn send_all<K: Sink<Message> + Unpin>(
