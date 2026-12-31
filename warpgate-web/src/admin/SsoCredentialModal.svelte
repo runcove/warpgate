@@ -9,6 +9,7 @@
         ModalBody,
         ModalFooter,
     } from '@sveltestrap/sveltestrap'
+    import { stringifyError } from 'common/errors'
     import Loadable from 'common/Loadable.svelte'
     import { api } from 'gateway/lib/api'
     import type { ExistingSsoCredential } from './lib/api'
@@ -20,7 +21,7 @@
             provider: string | null,
             email: string | null,
             subject: string | null,
-        ) => void
+        ) => Promise<void>
     }
 
     let { isOpen = $bindable(true), instance, save }: Props = $props()
@@ -29,10 +30,24 @@
     let email: string = $state('')
     let subject: string = $state('')
     let validated = $state(false)
+    let saving = $state(false)
+    let error: string | null = $state(null)
 
-    function _save() {
-        isOpen = false
-        save(provider, email.trim() || null, subject.trim() || null)
+    // Closes only once saved: a refusal says what to change
+    async function _save() {
+        if (saving) {
+            return
+        }
+        saving = true
+        error = null
+        try {
+            await save(provider, email.trim() || null, subject.trim() || null)
+            isOpen = false
+        } catch (err) {
+            error = await stringifyError(err)
+        } finally {
+            saving = false
+        }
     }
 
     function _cancel() {
@@ -101,12 +116,16 @@
                     {/if}
                 {/snippet}
             </Loadable>
+            {#if error}
+                <Alert color="danger" class="mt-3 mb-0">{error}</Alert>
+            {/if}
         </ModalBody>
         <ModalFooter>
             <Button
                 type="submit"
                 color="primary"
                 class="modal-button"
+                disabled={saving}
                 on:click={() => (validated = true)}
             >
                 Save

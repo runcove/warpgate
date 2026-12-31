@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{ExprTrait, ForeignKeyAction, Func, LikeExpr};
 use sea_orm::{Condition, Set};
@@ -93,6 +95,13 @@ fn lower_case_pattern(email: &str) -> String {
     pattern
 }
 
+/// The rows whose e-mail may equal `email`, for [`Model::holds_identity`] to
+/// choose from
+fn email_like(email: &str) -> Expr {
+    Expr::expr(Func::lower(Expr::col((Entity, Column::Email))))
+        .like(LikeExpr::new(lower_case_pattern(email)).escape(LIKE_ESCAPE))
+}
+
 impl Entity {
     /// The rows a verified login may match, for [`Model::holds_identity`] to
     /// choose from: how a database compares text depends on its collation, so
@@ -102,10 +111,7 @@ impl Entity {
         match identity {
             // A credential without a provider matches the e-mail at any provider
             SsoIdentity::Email { email, .. } => Condition::all()
-                .add(
-                    Expr::expr(Func::lower(Expr::col((Entity, Column::Email))))
-                        .like(LikeExpr::new(lower_case_pattern(email)).escape(LIKE_ESCAPE)),
-                )
+                .add(email_like(email))
                 .add(
                     Condition::any()
                         .add(Column::Provider.eq(provider))
@@ -117,6 +123,42 @@ impl Entity {
                 .add(Column::Subject.eq(subject))
                 .add(Column::Provider.eq(provider)),
         }
+    }
+
+    /// The users other than `user_id` who have a credential that one sign-in
+    /// by e-mail would match together with `credential`. An e-mail plays no
+    /// part at the providers named in `by_subject`, which match by subject
+    pub async fn others_sharing_email(
+        db: &impl ConnectionTrait,
+        user_id: UserId,
+        credential: &UserSsoCredential,
+        by_subject: &HashSet<String>,
+    ) -> Result<HashSet<UserId>, DbErr> {
+        let Some(email) = &credential.email else {
+            return Ok(HashSet::new());
+        };
+        let identity = SsoIdentity::Email {
+            email: email.clone(),
+            subject: String::new(),
+        };
+        Ok(Self::find()
+            .filter(Column::UserId.ne(user_id))
+            .filter(email_like(email))
+            .all(db)
+            .await?
+            .into_iter()
+            .filter(|other| {
+                // Where both could be matched; without a provider in either,
+                // that is at any of them
+                let provider = credential
+                    .provider
+                    .as_deref()
+                    .or(other.provider.as_deref())
+                    .unwrap_or_default();
+                !by_subject.contains(provider) && other.holds_identity(provider, &identity)
+            })
+            .map(|other| other.user_id)
+            .collect())
     }
 }
 
