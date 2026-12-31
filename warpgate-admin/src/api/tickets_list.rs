@@ -1,9 +1,11 @@
+use std::collections::HashMap;
+
 use anyhow::Context;
 use poem::session::Session;
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, Object, OpenApi};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, ModelTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::helpers::hash::{generate_ticket_secret, hash_secret};
@@ -34,33 +36,19 @@ pub struct TicketModel {
 }
 
 impl TicketModel {
-    async fn from_entity(
-        ticket: Ticket::Model,
-        db: &sea_orm::DatabaseConnection,
-    ) -> Result<Self, WarpgateError> {
-        let user = ticket
-            .find_related(User::Entity)
-            .one(db)
-            .await?
-            .ok_or_else(|| WarpgateError::InconsistentState("ticket user not found".into()))?;
-        let target = ticket
-            .find_related(Target::Entity)
-            .one(db)
-            .await?
-            .ok_or_else(|| WarpgateError::InconsistentState("ticket target not found".into()))?;
-
-        Ok(Self {
+    fn new(ticket: Ticket::Model, username: String, target: String) -> Self {
+        Self {
             id: ticket.id,
             user_id: ticket.user_id,
-            username: user.username,
+            username,
             description: ticket.description,
             target_id: ticket.target_id,
-            target: target.name,
+            target,
             uses_left: ticket.uses_left,
             expiry: ticket.expiry,
             created: ticket.created,
             self_service: ticket.origin.is_self_service(),
-        })
+        }
     }
 }
 
@@ -116,14 +104,39 @@ impl Api {
         if let Some(own) = limited_caller_target_ids(&admin).await? {
             tickets.retain(|ticket| own.contains(&ticket.target_id));
         }
-        let tickets = futures::future::join_all(
-            tickets
-                .into_iter()
-                .map(|ticket| TicketModel::from_entity(ticket, db)),
-        )
-        .await
-        .into_iter()
-        .collect::<Result<_, _>>()?;
+        // Each table is read once: two queries per ticket keep several CPU cores
+        // busy for seconds when there are more than a thousand.
+        let usernames: HashMap<UserId, String> = User::Entity::find()
+            .select_only()
+            .columns([User::Column::Id, User::Column::Username])
+            .into_tuple()
+            .all(db)
+            .await?
+            .into_iter()
+            .collect();
+        let target_names: HashMap<TargetId, String> = Target::Entity::find()
+            .select_only()
+            .columns([Target::Column::Id, Target::Column::Name])
+            .into_tuple()
+            .all(db)
+            .await?
+            .into_iter()
+            .collect();
+        let tickets = tickets
+            .into_iter()
+            .map(|ticket| {
+                let username = usernames.get(&ticket.user_id).cloned().ok_or_else(|| {
+                    WarpgateError::InconsistentState("ticket user not found".into())
+                })?;
+                let target = target_names
+                    .get(&ticket.target_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        WarpgateError::InconsistentState("ticket target not found".into())
+                    })?;
+                Ok(TicketModel::new(ticket, username, target))
+            })
+            .collect::<Result<_, WarpgateError>>()?;
         Ok(GetTicketsResponse::Ok(Json(tickets)))
     }
 
@@ -202,7 +215,7 @@ impl Api {
 
         Ok(CreateTicketResponse::Created(Json(TicketAndSecret {
             secret: secret.expose_secret().clone(),
-            ticket: TicketModel::from_entity(ticket, db).await?,
+            ticket: TicketModel::new(ticket, user.username, target.name),
         })))
     }
 }
@@ -301,6 +314,44 @@ mod target_owner_tests {
                 .len(),
             5
         );
+    }
+
+    #[tokio::test]
+    async fn the_list_names_each_tickets_own_user_and_target() {
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let session = Session::default();
+        let users = [insert_user(&db, "ann").await, insert_user(&db, "bo").await];
+        let targets = [
+            insert_target(&db, "one").await,
+            insert_target(&db, "two").await,
+        ];
+        for user in &users {
+            for target in &targets {
+                let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+                assert!(matches!(
+                    Api.api_create_ticket(&session, admin, ticket_for(user.id, target.id))
+                        .await,
+                    Ok(CreateTicketResponse::Created(_))
+                ));
+            }
+        }
+
+        let admin = admin_as(&services, RequestAuthorization::AdminToken).await;
+        let GetTicketsResponse::Ok(Json(tickets)) = Api.api_get_all_tickets(admin).await.unwrap();
+        let mut listed: Vec<_> = tickets
+            .into_iter()
+            .map(|ticket| {
+                let user = users.iter().find(|user| user.id == ticket.user_id).unwrap();
+                let target = targets.iter().find(|t| t.id == ticket.target_id).unwrap();
+                assert_eq!(ticket.username, user.username);
+                assert_eq!(ticket.target, target.name);
+                (ticket.username, ticket.target)
+            })
+            .collect();
+        listed.sort();
+        let expected = [("ann", "one"), ("ann", "two"), ("bo", "one"), ("bo", "two")];
+        assert_eq!(listed, expected.map(|(u, t)| (u.to_owned(), t.to_owned())));
     }
 
     #[tokio::test]
