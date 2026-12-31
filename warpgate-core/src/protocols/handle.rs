@@ -23,6 +23,12 @@ use crate::{
 
 pub trait SessionHandle {
     fn close(&mut self);
+
+    /// Closes the session because what it was signed in with has ended: the
+    /// browser session it was opened from, or all sessions of its user.
+    fn login_ended(&mut self) {
+        self.close();
+    }
 }
 
 // Deliberately not Clone: `Drop` tears the session down, so a second copy
