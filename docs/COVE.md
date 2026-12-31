@@ -1946,6 +1946,24 @@ A WebSocket asked for from a browser session that is already closed gets a
 `410`, and the other node is not asked. A browser session that reaches the end
 of its own lifetime is cut at once, without that second.
 
+- **Without being told, the node finds out by itself.** Every 15 seconds it
+  reads in the database whether the session, or the browser session, has ended.
+  The WebSocket then ends within about 15 seconds, plus the second above. If the
+  database cannot be read, the WebSocket goes on and the next read counts;
+  Warpgate logs a warning, at most one every 15 seconds.
+- **A session that is over by itself** still leaves a slow browser its last
+  messages: once Warpgate has read the other node's close frame, only the
+  browser session is looked at. If so much waits that the close frame is not
+  read yet, the end of the output can be missing.
+- **Connecting to the other node takes 10 seconds at most.** After that the
+  answer is a `502`. If one of the sessions is closed meanwhile, or the browser
+  session reaches its end, the answer is a `410` with `Cache-Control: no-store`,
+  and the connection to the other node is cut. Both hold for ordinary requests
+  that go to another node too.
+- **A session that ends after the other node has answered, but before the relay
+  starts,** leaves the browser nothing: its WebSocket opens and is cut at once.
+  The second above is only for a WebSocket that was already open.
+
 ## The largest WebSocket message through a web target
 
 | Who | One message | One frame |
