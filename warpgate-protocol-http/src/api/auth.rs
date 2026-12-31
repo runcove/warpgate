@@ -890,11 +890,11 @@ pub async fn api_get_web_auth_requests_stream(
     };
     let user_id = *user_id;
 
-    let mut login = LoginWatch::start(req, ctx).await?;
+    let mut login = LoginWatch::start(req, ctx).await?.passive();
     Ok(refresh_notification_stream(
         ws,
         ctx.services().cluster.subscribe(),
-        async move { login.ended().await },
+        move || async move { login.ended().await },
         move |msg| match msg {
             ClusterNotification::WebAuthRequested {
                 session_id,

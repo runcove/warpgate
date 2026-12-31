@@ -199,12 +199,15 @@ mod tests {
     use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Route};
     use poem_openapi::OpenApiService;
     use sea_orm::ActiveValue::Set;
-    use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait};
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
+        QueryFilter,
+    };
     use time::OffsetDateTime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite;
     use uuid::Uuid;
-    use warpgate_common::{RoleId, UserId};
+    use warpgate_common::{RoleId, TargetSessionId, UserId};
     use warpgate_common_http::auth::{
         AuthenticatedRequestContext, FullUserAuthorization, UnauthenticatedRequestContext,
     };
@@ -212,9 +215,14 @@ mod tests {
         ClusterPeer, LoginWatch, RequestAuthorization, SessionAuthorization, SessionKeepalive,
     };
     use warpgate_core::Services;
+    use warpgate_core::cluster::REAP_INTERVAL;
+    use warpgate_core::recordings::{RecordingOwner, TerminalRecorder};
+    use warpgate_core::test_clock::run_on_paused_clock;
+    use warpgate_db_entities::Parameters::{RecordingsDiskConfig, RecordingsStorageConfig};
     use warpgate_db_entities::SessionApprovalRequest::ApprovalRequestStatus;
     use warpgate_db_entities::{
-        Node, Role, SessionApprovalRequest, Target, TargetRoleAssignment, User, UserRoleAssignment,
+        AdminRole, HttpSession, Node, Parameters, Recording, Role, SessionApprovalRequest, Target,
+        TargetRoleAssignment, TargetSession, User, UserAdminRoleAssignment, UserRoleAssignment,
         UserSession,
     };
     use warpgate_web_desktop::WebDesktopClientManager;
@@ -223,7 +231,8 @@ mod tests {
     use super::*;
     use crate::api::common::{close_logins, forward_ws_to_session_owner};
     use crate::common::SessionExt;
-    use crate::session::SESSION_ID_SESSION_KEY;
+    use crate::session::{SESSION_ID_SESSION_KEY, SessionStore};
+    use crate::session_storage::SharedSessionStorage;
     use crate::test_db::{
         insert_bound_target, insert_open_user_session, insert_user, memory_db, services,
         user_session_open,
@@ -1020,6 +1029,83 @@ mod tests {
         node_id
     }
 
+    /// An `http.cookie_max_age` that passes while a test waits.
+    const COOKIE_MAX_AGE: Duration = Duration::from_millis(500);
+
+    /// The browser sessions that this node knows, and those that are stored.
+    struct SignIns {
+        store: Arc<tokio::sync::Mutex<SessionStore>>,
+        storage: SharedSessionStorage,
+    }
+
+    impl SignIns {
+        fn new(rig: &Rig) -> Self {
+            Self {
+                store: SessionStore::new(),
+                storage: SharedSessionStorage::new(rig.services.db.clone()),
+            }
+        }
+
+        /// The browser session `id`, stored, and known here from an earlier request.
+        async fn insert(&self, rig: &Rig, id: UserSessionId) -> Session {
+            let now = OffsetDateTime::now_utc();
+            HttpSession::ActiveModel {
+                id: Set(id.to_string()),
+                expires: Set(Some(now + Duration::from_secs(3600))),
+                data: Set("{}".into()),
+                updated: Set(now),
+                user_session_id: Set(Some(id)),
+                signed_in_at: Set(Some(now)),
+                ..Default::default()
+            }
+            .insert(&rig.services.db)
+            .await
+            .unwrap();
+            let session = Session::default();
+            session.set(SESSION_ID_SESSION_KEY, id);
+            session.set_auth(SessionAuthorization::User {
+                user_id: rig.user_id,
+                username: "alice".into(),
+            });
+            let mut earlier = Request::builder()
+                .header("cookie", format!("warpgate-http-session={id}"))
+                .finish();
+            earlier.extensions_mut().insert(session.clone());
+            let ctx = UnauthenticatedRequestContext::new(rig.services.clone()).await;
+            let mut store = self.store.lock().await;
+            drop(store.handle_for_request(&earlier, &ctx).await.unwrap());
+            session
+        }
+
+        /// The address of a server with `app` for requests in `session`, which count as
+        /// they do in `lib.rs`.
+        async fn serve(&self, app: impl Endpoint + 'static, session: Session) -> String {
+            let store = self.store.clone();
+            let app = app
+                .around(move |ep, req| {
+                    let store = store.clone();
+                    async move {
+                        let req = store.lock().await.process_request(req).await?;
+                        ep.call(req).await
+                    }
+                })
+                .with(AddData::new(session));
+            serve(app).await
+        }
+
+        /// Once `COOKIE_MAX_AGE` has passed, what `lib.rs` does once a minute.
+        async fn clean_up_when_idle(&self) {
+            tokio::time::sleep(COOKIE_MAX_AGE + Duration::from_millis(100)).await;
+            let live = {
+                let mut store = self.store.lock().await;
+                store.vacuum(COOKIE_MAX_AGE);
+                store.live_session_ids()
+            };
+            self.storage.touch(&live).await.unwrap();
+            self.storage.gc(COOKIE_MAX_AGE).await.unwrap();
+        }
+    }
+
     /// Somebody who works only in a terminal of another node is not idle: with an
     /// `http.cookie_max_age` that has passed since the last request, and long before the
     /// fixed end of the sign-in, the clean-up of this node leaves the browser session. Once
@@ -1027,13 +1113,6 @@ mod tests {
     #[tokio::test]
     async fn a_terminal_on_another_node_keeps_its_sign_in_in_use() {
         use futures::SinkExt;
-        use tokio::sync::Mutex;
-        use warpgate_db_entities::HttpSession;
-
-        use crate::session::SessionStore;
-        use crate::session_storage::SharedSessionStorage;
-
-        const COOKIE_MAX_AGE: Duration = Duration::from_millis(500);
 
         let rig = rig().await;
         let db = &rig.services.db;
@@ -1047,71 +1126,15 @@ mod tests {
         .update(db)
         .await
         .unwrap();
-        let now = OffsetDateTime::now_utc();
-        HttpSession::ActiveModel {
-            id: Set("stored".into()),
-            expires: Set(Some(now + Duration::from_secs(3600))),
-            data: Set("{}".into()),
-            updated: Set(now),
-            user_session_id: Set(Some(rig.browser_session)),
-            signed_in_at: Set(Some(now)),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
-
-        let store = SessionStore::new();
-        let session = Session::default();
-        session.set(SESSION_ID_SESSION_KEY, rig.browser_session);
-        session.set_auth(SessionAuthorization::User {
-            user_id: rig.user_id,
-            username: "alice".into(),
-        });
+        let sign_ins = SignIns::new(&rig);
+        let session = sign_ins.insert(&rig, rig.browser_session).await;
         let ctx = rig.context(rig.cookie()).await;
-        let visitors = store.clone();
-        let app = rig
-            .streams(ctx, session.clone())
-            // As `lib.rs` has it for every request.
-            .around(move |ep, req| {
-                let store: Arc<Mutex<SessionStore>> = visitors.clone();
-                async move {
-                    let req = store.lock().await.process_request(req).await?;
-                    ep.call(req).await
-                }
-            })
-            .with(AddData::new(session.clone()));
-        // This node knows the browser session from an earlier request.
-        let mut earlier = Request::builder()
-            .header("cookie", "warpgate-http-session=stored")
-            .finish();
-        earlier.extensions_mut().insert(session);
-        let ctx = UnauthenticatedRequestContext::new(rig.services.clone()).await;
-        drop(
-            store
-                .lock()
-                .await
-                .handle_for_request(&earlier, &ctx)
-                .await
-                .unwrap(),
-        );
-        let storage = SharedSessionStorage::new(db.clone());
-        // As the clean-up of `lib.rs` does, once a minute.
-        let clean_up_when_idle = async || {
-            tokio::time::sleep(COOKIE_MAX_AGE + Duration::from_millis(100)).await;
-            let live = {
-                let mut store = store.lock().await;
-                store.vacuum(COOKIE_MAX_AGE);
-                store.live_session_ids()
-            };
-            storage.touch(&live).await.unwrap();
-            storage.gc(COOKIE_MAX_AGE).await.unwrap();
-        };
+        let app = rig.streams(ctx, session.clone());
 
-        let url = serve(app).await;
+        let url = sign_ins.serve(app, session).await;
         let url = format!("{url}/web-ssh/sessions/{shown}/stream");
         let (mut page, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        clean_up_when_idle().await;
+        sign_ins.clean_up_when_idle().await;
         assert!(
             user_session_open(db, rig.browser_session).await,
             "the clean-up ended a sign-in in use"
@@ -1124,7 +1147,147 @@ mod tests {
 
         page.close(None).await.unwrap();
         while page.next().await.is_some() {}
-        clean_up_when_idle().await;
+        sign_ins.clean_up_when_idle().await;
         assert!(!user_session_open(db, rig.browser_session).await);
+    }
+
+    /// Two recordings in progress: one of this node, kept in `folder`, and one of the node
+    /// `other`.
+    async fn recordings(
+        rig: &Rig,
+        folder: &std::path::Path,
+        other: warpgate_common::NodeId,
+    ) -> (TerminalRecorder, [Uuid; 2]) {
+        let db = &rig.services.db;
+        let mut parameters = Parameters::Entity::get(db)
+            .await
+            .unwrap()
+            .into_active_model();
+        parameters.recordings_enable = Set(true);
+        let disk = RecordingsStorageConfig::Disk(RecordingsDiskConfig {
+            path: folder.to_string_lossy().into_owned(),
+        });
+        parameters.recordings_storage = Set(serde_json::to_string(&disk).unwrap());
+        parameters.update(db).await.unwrap();
+
+        let shown = TargetSessionId(Uuid::new_v4());
+        TargetSession::ActiveModel {
+            id: Set(shown),
+            user_session_id: Set(insert_open_user_session(db, rig.user_id).await),
+            target_snapshot: Set("{}".into()),
+            target_id: Set(rig.ssh_target),
+            started: Set(OffsetDateTime::now_utc()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let owner = RecordingOwner {
+            protocol: "test",
+            user: "alice".into(),
+            target: "t".into(),
+        };
+        let recorder = rig
+            .services
+            .recordings
+            .start_for::<TerminalRecorder, _>(&owner, &shown, ())
+            .await
+            .unwrap()
+            .unwrap();
+        let here = Recording::Entity::find().one(db).await.unwrap().unwrap();
+        let there = Uuid::new_v4();
+        Recording::ActiveModel {
+            id: Set(there),
+            name: Set("there".into()),
+            node_id: Set(Some(other)),
+            ..here.clone().into_active_model()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        (recorder, [here.id, there])
+    }
+
+    /// What a page has open by itself does not keep the sign-in in use: the clean-up ends
+    /// the browser session although the lists and live views are open, on this node and on
+    /// another one. No notice is sent then, and each of them closes once its row is read.
+    #[tokio::test]
+    async fn the_streams_of_a_page_leave_an_idle_sign_in_to_end() {
+        let rig = rig().await;
+        let db = &rig.services.db;
+        let role = AdminRole::Entity::find()
+            .filter(AdminRole::Column::Builtin.eq(true))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        UserAdminRoleAssignment::ActiveModel {
+            user_id: Set(rig.user_id),
+            admin_role_id: Set(role.id),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let folder = std::env::temp_dir().join(format!("warpgate-test-{}", Uuid::new_v4()));
+        let other_node = echoing_node(&rig.services).await;
+        let (_recorder, [here, there]) = recordings(&rig, &folder, other_node).await;
+
+        let sign_ins = SignIns::new(&rig);
+        let mut pages = vec![];
+        for path in [
+            "/sign-ins".to_owned(),
+            "/admin/sessions/changes".to_owned(),
+            "/admin/session-approvals/changes".to_owned(),
+            format!("/admin/recordings/{here}/stream"),
+            format!("/admin/recordings/{there}/stream"),
+        ] {
+            let id = insert_open_user_session(db, rig.user_id).await;
+            let session = sign_ins.insert(&rig, id).await;
+            let app = Route::new()
+                .at(
+                    "/sign-ins",
+                    crate::api::auth::api_get_web_auth_requests_stream,
+                )
+                .nest("/admin", warpgate_admin::admin_api_app())
+                .with(AddData::new(rig.context(rig.cookie()).await));
+            let url = format!("{}{path}", sign_ins.serve(app, session).await);
+            let (page, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            pages.push((path, id, page));
+        }
+        sign_ins.clean_up_when_idle().await;
+
+        let mut wrong = vec![];
+        for (path, id, page) in &mut pages {
+            // The live view first says what it shows.
+            while let Ok(message) =
+                tokio::time::timeout(Duration::from_millis(50), page.next()).await
+            {
+                if !matches!(message, Some(Ok(tungstenite::Message::Text(_)))) {
+                    wrong.push(format!("{path}: closed early: {message:?}"));
+                    break;
+                }
+            }
+            if user_session_open(db, *id).await {
+                wrong.push(format!("{path}: keeps its sign-in in use"));
+            }
+        }
+        let late = run_on_paused_clock(db, async move {
+            let mut late = vec![];
+            let by = tokio::time::Instant::now() + REAP_INTERVAL * 2;
+            for (path, _, page) in &mut pages {
+                if tokio::time::timeout_at(by, page.next())
+                    .await
+                    .is_ok_and(|last| !matches!(last, Some(Ok(message)) if !message.is_close()))
+                {
+                    continue;
+                }
+                late.push(format!("{path}: goes on after its sign-in"));
+            }
+            late
+        })
+        .await;
+        wrong.extend(late);
+        tokio::fs::remove_dir_all(&folder).await.unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -169,11 +169,11 @@ pub async fn api_get_session_approvals_stream(
     ws: WebSocket,
 ) -> poem::Result<impl IntoResponse> {
     require_admin_permission(&ctx, Some(AdminPermission::ApproveSessions)).await?;
-    let mut login = LoginWatch::start(req, &ctx).await?;
+    let mut login = LoginWatch::start(req, &ctx).await?.passive();
     Ok(refresh_notification_stream(
         ws,
         ctx.services().cluster.subscribe(),
-        async move { login.ended().await },
+        move || async move { login.ended().await },
         |msg| matches!(msg, ClusterNotification::SessionApprovalsChanged).then(String::new),
     ))
 }

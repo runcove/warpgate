@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
-use warpgate_admin::api::cluster_proxy::{Owner, forward_websocket};
+use warpgate_admin::api::cluster_proxy::{ForwardedWebSocket, Owner, forward_websocket};
 use warpgate_common::{
     PostQuantumService, Protocol, TargetId, TargetOptions, UserId, UserSessionId, WarpgateConfig,
     WarpgateError,
@@ -419,7 +419,8 @@ pub fn forward_ws_to_session_owner<E: Endpoint + 'static>(
             Some(Owner::Local) => ep.call(req).await.map(IntoResponse::into_response),
             Some(Owner::Remote(remote)) => {
                 let ws = WebSocket::from_request_without_body(&req).await?;
-                forward_websocket(&ctx, &req, ws, remote, Some(session_id)).await
+                let client = ForwardedWebSocket::Client(session_id);
+                forward_websocket(&ctx, &req, ws, remote, client).await
             }
         }
     })

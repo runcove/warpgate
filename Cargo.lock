@@ -10614,6 +10614,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "sea-orm",
  "serde",
  "thiserror 2.0.21",
  "tokio",

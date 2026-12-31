@@ -473,7 +473,7 @@ pub async fn api_get_recording_stream(
     let owner = recording_owner(&ctx, &recording).await?;
 
     proxy_or_serve_websocket(&ctx, req, ws, owner, async move |ws| {
-        let login = LoginWatch::start(req, &ctx).await?;
+        let login = LoginWatch::start(req, &ctx).await?.passive();
         let recordings = &ctx.services().recordings;
         let live = match recordings.subscribe_live(&id).await {
             Some(receiver) => {
