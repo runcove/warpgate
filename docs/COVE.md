@@ -2755,7 +2755,7 @@ to:
 | Back to | Count | Rows left in `seaql_migrations` | Also reverted, besides those 18 |
 |---|---|---|---|
 | v0.32.0-cove.1 to cove.3 | `-1` | 125 | nothing: only this release's own is reverted |
-| v0.30.2-cove.51 | `-18` | 108 | nothing |
+| v0.30.2-cove.51 and cove.52 | `-18` | 108 | nothing |
 | v0.30.2-cove.50 | `-18` | 108 | nothing |
 | v0.30.2-cove.49 | `-19` | 107 | `m00104_ticket_origin` |
 | v0.30.2-cove.46 to cove.48 | `-20` | 106 | and `m00100_cove_target_creator` |

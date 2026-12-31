@@ -68,9 +68,9 @@ async fn mysql_has_index(db: &impl ConnectionTrait) -> Result<bool, DbErr> {
     Ok(found.is_some())
 }
 
-// Both directions are safe to re-run. Only PostgreSQL wraps a migration in a
-// transaction, so on SQLite and MySQL a crash can leave some of it, or all of
-// it, done with that unrecorded.
+// Both directions are safe to re-run. On MySQL a crash can leave some of it, or
+// all of it, done with that unrecorded. PostgreSQL and SQLite run a migration
+// in a transaction (SQLite's is in `run_maybe_in_tx`).
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
