@@ -13,9 +13,18 @@ use warpgate_db_entities::{
 
 use crate::logging::AuditEvent;
 
-/// Logs the ended target sessions and closes the session's approval requests.
-/// Call it only after the transaction that ended them has committed
-pub async fn settle(ended: EndedTargetSessions, db: &DatabaseConnection) {
+/// Logs the ended target sessions and closes the approval requests, of the
+/// session and of those that ended with it. Call it only after the transaction
+/// that ended them has committed
+pub async fn settle(mut ended: EndedTargetSessions, db: &DatabaseConnection) {
+    let opened = std::mem::take(&mut ended.opened);
+    settle_one(&ended, db).await;
+    for session in &opened {
+        settle_one(session, db).await;
+    }
+}
+
+async fn settle_one(ended: &EndedTargetSessions, db: &DatabaseConnection) {
     let id = ended.id;
     if let (Some(user_id), Some(username)) = (ended.user_id, &ended.username) {
         for child in &ended.children {
