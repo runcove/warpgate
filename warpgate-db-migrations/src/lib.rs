@@ -166,6 +166,8 @@ mod m00099_cove_approval_sso_stamp;
 mod m00100_cove_target_creator;
 // When each browser session signed in, which its fixed lifetime counts from.
 mod m00112_cove_http_signed_in;
+// The browser session that each web terminal and desktop was opened from.
+mod m00113_cove_session_opened_from;
 
 pub(crate) mod helpers;
 
@@ -303,6 +305,7 @@ impl MigratorTrait for Migrator {
             Box::new(m00110_ssh_post_quantum_client_key::Migration),
             Box::new(m00111_post_quantum_services::Migration),
             Box::new(m00112_cove_http_signed_in::Migration),
+            Box::new(m00113_cove_session_opened_from::Migration),
         ]
     }
 }
@@ -878,9 +881,12 @@ mod tests {
         assert_upgrades_to_the_fresh_schema(&applied_later).await;
     }
 
-    /// The fork migration that stands after upstream's: a new one, so a
-    /// rollback to the previous release reverts it with them.
-    const FORK_LATER: &str = "m00112_cove_http_signed_in";
+    /// The fork migrations that stand after upstream's: new ones, so a
+    /// rollback to the previous release reverts them with those.
+    const FORK_LATER: [&str; 2] = [
+        "m00112_cove_http_signed_in",
+        "m00113_cove_session_opened_from",
+    ];
 
     /// An upstream v0.32.0 database has no fork migration: all of them run, and
     /// nothing else, although upstream's later ones are already applied.
@@ -892,7 +898,7 @@ mod tests {
         let mut upstream_later: Vec<&str> = names[after_m00094..]
             .iter()
             .map(String::as_str)
-            .filter(|name| !FORK_MIGRATIONS.contains(name) && *name != FORK_LATER)
+            .filter(|name| !FORK_MIGRATIONS.contains(name) && !FORK_LATER.contains(name))
             .collect();
         // Upstream runs them in the order of their numbers.
         upstream_later.sort_unstable();
@@ -910,7 +916,7 @@ mod tests {
             .map(|m| m.name().to_owned())
             .collect();
         let mut fork = FORK_MIGRATIONS.to_vec();
-        fork.push(FORK_LATER);
+        fork.extend(FORK_LATER);
         assert_eq!(pending, fork);
 
         migrate_database(&upstream).await.unwrap();
@@ -1151,7 +1157,7 @@ mod tests {
         let names = names();
         assert_eq!(names[..COVE50_MIGRATIONS.len()], COVE50_MIGRATIONS);
         // The count in docs/COVE.md, "Rolling back to the previous release".
-        assert_eq!(names.len() - COVE50_MIGRATIONS.len(), 17);
+        assert_eq!(names.len() - COVE50_MIGRATIONS.len(), 18);
     }
 
     /// Inserts a row with `values` (SQL literals), and an empty value in every
@@ -1445,7 +1451,9 @@ mod tests {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
-        migrate_database_down(&db, 1).await.unwrap();
+        migrate_database_down(&db, steps_through("m00112_cove_http_signed_in"))
+            .await
+            .unwrap();
         assert!(!applied(&db, "m00112_cove_http_signed_in").await);
 
         db.execute_unprepared(
@@ -1494,5 +1502,143 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// The column for the browser session a session was opened from starts empty
+    /// on existing rows, and the rollback drops it and leaves them. A start after
+    /// a crash between the statements goes on with what is missing.
+    #[tokio::test]
+    async fn opened_from_column_applies_again_and_rolls_back() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        const NAME: &str = "m00113_cove_session_opened_from";
+        const INDEX: &str = "idx_user_sessions_open_by_opened_from";
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+        migrate_database_down(&db, steps_through(NAME))
+            .await
+            .unwrap();
+        let without = normalized_schema(&db).await;
+        db.execute_unprepared(
+            "INSERT INTO user_sessions (id, remote_address, started, protocol) \
+             VALUES ('00000000-0000-0000-0000-0000000000b1', '', \
+             '2026-01-01 00:00:00+00:00', 'SSH')",
+        )
+        .await
+        .unwrap();
+        let row = async |columns: &str| {
+            db.query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                format!("SELECT {columns} FROM user_sessions"),
+            ))
+            .await
+        };
+
+        migrate_database_up(&db, 1).await.unwrap();
+        let with = normalized_schema(&db).await;
+        assert!(with.iter().any(|line| line.contains(INDEX)), "{with:?}");
+        let opened_from = row("opened_from").await.unwrap().unwrap();
+        assert_eq!(
+            opened_from.try_get_by_index::<Option<String>>(0).unwrap(),
+            None
+        );
+
+        // What a crash after the last statement leaves, and after the first.
+        for dropped in [None, Some(INDEX)] {
+            db.execute_unprepared(&format!(
+                "DELETE FROM seaql_migrations WHERE version = '{NAME}'"
+            ))
+            .await
+            .unwrap();
+            if let Some(index) = dropped {
+                db.execute_unprepared(&format!("DROP INDEX {index}"))
+                    .await
+                    .unwrap();
+            }
+            migrate_database(&db).await.unwrap();
+            assert!(applied(&db, NAME).await);
+            assert_eq!(normalized_schema(&db).await, with);
+        }
+
+        migrate_database_down(&db, 1).await.unwrap();
+        assert!(!applied(&db, NAME).await);
+        assert_eq!(normalized_schema(&db).await, without);
+        assert!(row("opened_from").await.is_err());
+        assert!(row("id").await.unwrap().is_some());
+    }
+
+    /// The same on an empty PostgreSQL or MySQL database.
+    #[tokio::test]
+    #[ignore = "needs a server: set WARPGATE_TEST_DATABASE_URL, enable the feature postgres or mysql"]
+    async fn opened_from_column_applies_again_and_rolls_back_on_a_server() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        const NAME: &str = "m00113_cove_session_opened_from";
+        const INDEX: &str = "idx_user_sessions_open_by_opened_from";
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let url = std::env::var("WARPGATE_TEST_DATABASE_URL").unwrap();
+        let db = Database::connect(url).await.unwrap();
+        let backend = db.get_database_backend();
+        let (schema, drop_index) = match backend {
+            DbBackend::MySql => ("DATABASE()", format!("DROP INDEX {INDEX} ON user_sessions")),
+            _ => ("CURRENT_SCHEMA()", format!("DROP INDEX {INDEX}")),
+        };
+        // Whether the column and the index are there.
+        let parts = async || {
+            let mut found = [false; 2];
+            let index = if backend == DbBackend::MySql {
+                format!(
+                    "SELECT 1 FROM information_schema.statistics \
+                     WHERE table_schema = {schema} AND index_name = '{INDEX}' LIMIT 1"
+                )
+            } else {
+                format!(
+                    "SELECT 1 FROM pg_indexes \
+                     WHERE schemaname = {schema} AND indexname = '{INDEX}'"
+                )
+            };
+            let column = format!(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = {schema} \
+                 AND table_name = 'user_sessions' AND column_name = 'opened_from'"
+            );
+            for (found, sql) in found.iter_mut().zip([column, index]) {
+                *found = db
+                    .query_one_raw(Statement::from_string(backend, sql))
+                    .await
+                    .unwrap()
+                    .is_some();
+            }
+            found
+        };
+
+        migrate_database(&db).await.unwrap();
+        assert_eq!(parts().await, [true, true]);
+        let drop_column = "ALTER TABLE user_sessions DROP COLUMN opened_from";
+        for dropped in [
+            vec![],
+            vec![drop_index.as_str()],
+            vec![drop_index.as_str(), drop_column],
+        ] {
+            db.execute_unprepared(&format!(
+                "DELETE FROM seaql_migrations WHERE version = '{NAME}'"
+            ))
+            .await
+            .unwrap();
+            for sql in dropped {
+                db.execute_unprepared(sql).await.unwrap();
+            }
+            migrate_database(&db).await.unwrap();
+            assert_eq!(parts().await, [true, true]);
+        }
+
+        migrate_database_down(&db, steps_through(NAME))
+            .await
+            .unwrap();
+        assert_eq!(parts().await, [false, false]);
+        migrate_database(&db).await.unwrap();
+        assert_eq!(parts().await, [true, true]);
     }
 }

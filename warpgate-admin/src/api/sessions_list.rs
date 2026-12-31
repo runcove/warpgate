@@ -547,6 +547,7 @@ mod tests {
                 protocol: Set("SSH".into()),
                 node_id: Set(None),
                 auth_state_node_id: Set(None),
+                opened_from: Set(None),
             }
             .insert(&db)
             .await
@@ -576,6 +577,7 @@ mod tests {
             protocol: Set("SSH".into()),
             node_id: Set(Some(node_id)),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
         }
         .insert(&db)
         .await

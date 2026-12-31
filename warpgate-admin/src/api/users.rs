@@ -2793,6 +2793,7 @@ mod delete_tests {
             protocol: Set("SSH".into()),
             node_id: Set(None),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
         }
         .insert(db)
         .await

@@ -24,6 +24,9 @@ pub struct Model {
     /// The node where this session's `AuthState` exists in runtime,
     /// all login requests are cluster-forwarded until login is completed
     pub auth_state_node_id: Option<NodeId>,
+    /// The browser session this one was opened from, as a web terminal or
+    /// desktop is. `None` for a session that stands on its own
+    pub opened_from: Option<UserSessionId>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter)]
