@@ -502,7 +502,9 @@ fn is_sso_auto_start(method: &http::Method, path: &str) -> bool {
 /// then refuses the request (401 or a login redirect). A target-host session
 /// is dropped alone, and its user's sign-in goes on. Tickets, tokens and
 /// anonymous requests return `false` unchanged and cost nothing: the config
-/// lock and the session read happen only on the `User` path.
+/// lock and the session read happen only on the `User` path. So does a request
+/// passed on by another node: that node has checked the browser session, which
+/// does not come with it.
 pub async fn end_session_if_step_up_stale(
     req: &Request,
     ctx: &AuthenticatedRequestContext,
@@ -511,6 +513,9 @@ pub async fn end_session_if_step_up_stale(
     else {
         return Ok(false);
     };
+    if is_cluster_peer_request(req) {
+        return Ok(false);
+    }
     // Absent config -> feature off, skip the session read entirely.
     let interval = http_step_up_interval(ctx.services()).await;
     if interval.is_none() {
