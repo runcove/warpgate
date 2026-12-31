@@ -1290,7 +1290,7 @@ mod tests {
             }
         }
 
-        /// The browser session `id`, stored, and known here from an earlier request.
+        /// The browser session `id`, stored, and not known here.
         async fn insert(&self, rig: &Rig, id: UserSessionId) -> Session {
             let now = OffsetDateTime::now_utc();
             HttpSession::ActiveModel {
@@ -1311,14 +1311,19 @@ mod tests {
                 user_id: rig.user_id,
                 username: "alice".into(),
             });
+            session
+        }
+
+        /// An earlier request that makes `session` known here: a sign-in, or one to a web
+        /// target. Those of the web UI do not.
+        async fn earlier_request(&self, rig: &Rig, session: &Session) {
             let mut earlier = Request::builder()
-                .header("cookie", format!("warpgate-http-session={id}"))
+                .header("cookie", "warpgate-http-session=x")
                 .finish();
             earlier.extensions_mut().insert(session.clone());
             let ctx = UnauthenticatedRequestContext::new(rig.services.clone()).await;
             let mut store = self.store.lock().await;
             drop(store.handle_for_request(&earlier, &ctx).await.unwrap());
-            session
         }
 
         /// The address of a server with `app` for requests in `session`, which count as
@@ -1354,8 +1359,7 @@ mod tests {
     /// `http.cookie_max_age` that has passed since the last request, and long before the
     /// fixed end of the sign-in, the clean-up of this node leaves the browser session. Once
     /// the terminal's page is gone, the clean-up ends it.
-    #[tokio::test]
-    async fn a_terminal_on_another_node_keeps_its_sign_in_in_use() {
+    async fn terminal_on_another_node_keeps_its_sign_in_in_use(known_here: bool) {
         use futures::SinkExt;
 
         let rig = rig().await;
@@ -1372,6 +1376,9 @@ mod tests {
         .unwrap();
         let sign_ins = SignIns::new(&rig);
         let session = sign_ins.insert(&rig, rig.browser_session).await;
+        if known_here {
+            sign_ins.earlier_request(&rig, &session).await;
+        }
         let ctx = rig.context(rig.cookie()).await;
         let app = rig.streams(ctx, session.clone());
 
@@ -1396,6 +1403,17 @@ mod tests {
         for id in [rig.browser_session, shown] {
             assert!(is_closed(db, id).await.unwrap(), "closed by the clean-up");
         }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_on_another_node_keeps_its_sign_in_in_use() {
+        terminal_on_another_node_keeps_its_sign_in_in_use(true).await;
+    }
+
+    /// The user signed in on another node, or this one has been restarted since.
+    #[tokio::test]
+    async fn a_terminal_keeps_a_sign_in_in_use_that_this_node_does_not_know() {
+        terminal_on_another_node_keeps_its_sign_in_in_use(false).await;
     }
 
     /// Two recordings in progress: one of this node, kept in `folder`, and one of the node
@@ -1490,6 +1508,7 @@ mod tests {
         ] {
             let id = insert_open_user_session(db, rig.user_id).await;
             let session = sign_ins.insert(&rig, id).await;
+            sign_ins.earlier_request(&rig, &session).await;
             let app = Route::new()
                 .at(
                     "/sign-ins",

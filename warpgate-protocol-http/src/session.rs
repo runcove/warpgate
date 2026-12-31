@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,6 @@ struct SessionEntry {
     handle: Arc<Mutex<WarpgateServerHandle>>,
     close_sender: broadcast::Sender<()>,
     last_activity: Instant,
-    keepalive: Weak<()>,
     /// Set for a [`TemporaryTicketSession`]: the key this entry is indexed
     /// under in `ticket_sessions`, so removing it clears the index too.
     ticket_key: Option<TicketSessionKey>,
@@ -36,15 +35,21 @@ struct SessionEntry {
 
 fn is_session_expired(
     last_activity: Instant,
-    keepalive: &Weak<()>,
+    keepalive: Option<&Weak<()>>,
     now: Instant,
     max_age: Duration,
 ) -> bool {
-    now.duration_since(last_activity) > max_age && keepalive.strong_count() == 0
+    now.duration_since(last_activity) > max_age
+        && keepalive.is_none_or(|token| token.strong_count() == 0)
 }
 
 pub struct SessionStore {
     sessions: HashMap<UserSessionId, SessionEntry>,
+    /// What the requests and connections of a browser session hold while it is
+    /// in use here, see [`Self::keepalive`]. Apart from `sessions`: a request
+    /// of the web UI makes no entry there. [`Self::vacuum`] removes those that
+    /// nothing holds any more.
+    keepalives: HashMap<UserSessionId, Weak<()>>,
     /// Lets consecutive header-ticket requests share one user session: they
     /// carry no cookie, so without this index every request would register a
     /// session (and a target session, and an audit event) of its own.
@@ -113,6 +118,7 @@ impl SessionStore {
         Arc::new_cyclic(|me| {
             Mutex::new(Self {
                 sessions: HashMap::new(),
+                keepalives: HashMap::new(),
                 ticket_sessions: HashMap::new(),
                 this: me.clone(),
                 session_lifetime: warpgate_common::HttpConfig::default().session_lifetime,
@@ -433,7 +439,6 @@ impl SessionStore {
                 handle: server_handle,
                 close_sender: session_close_sender,
                 last_activity: Instant::now(),
-                keepalive: Weak::new(),
                 ticket_key,
             },
         );
@@ -490,18 +495,16 @@ impl SessionStore {
     }
 
     /// Get a token that prevents the session from getting cleaned up
-    /// until it's dropped. For an unknown (already removed) session id the
-    /// token is returned unstored — there is nothing left to keep alive.
+    /// until it's dropped: its entry here, if it has one now or gets one
+    /// later, and its stored browser sessions ([`Self::live_session_ids`]).
+    /// All who hold one for the same session share it.
     fn keepalive(&mut self, id: UserSessionId) -> Arc<()> {
-        let Some(entry) = self.sessions.get_mut(&id) else {
-            return Arc::new(());
-        };
-        if let Some(token) = entry.keepalive.upgrade() {
-            return token;
-        }
-        let token = Arc::new(());
-        entry.keepalive = Arc::downgrade(&token);
-        token
+        let held = self.keepalives.entry(id).or_default();
+        held.upgrade().unwrap_or_else(|| {
+            let token = Arc::new(());
+            *held = Arc::downgrade(&token);
+            token
+        })
     }
 
     /// [`Self::keepalive`] as a guard a proxied request can hold for as long as
@@ -528,18 +531,19 @@ impl SessionStore {
     /// one is only detached, since another node may still be serving it and
     /// shared storage GC is the authority for global idle expiration.
     pub fn vacuum(&mut self, session_max_age: Duration) {
+        self.keepalives.retain(|_, token| token.strong_count() > 0);
         let now = Instant::now();
         let to_remove: Vec<UserSessionId> = self
             .sessions
             .iter()
-            .filter(|(_, entry)| {
+            .filter(|(id, entry)| {
                 // A handle a request still holds is in use even if the entry
                 // looks idle: a header-ticket request registers no keepalive,
                 // since the token is attached before its session exists.
                 Arc::strong_count(&entry.handle) == 1
                     && is_session_expired(
                         entry.last_activity,
-                        &entry.keepalive,
+                        self.keepalives.get(id),
                         now,
                         session_max_age,
                     )
@@ -555,13 +559,18 @@ impl SessionStore {
     /// The sessions this node is actively serving, so their stored browser
     /// sessions can be kept from ageing out under a long-lived connection.
     pub fn live_session_ids(&self) -> Vec<UserSessionId> {
-        self.sessions
+        let in_use = self
+            .keepalives
             .iter()
-            .filter(|(_, entry)| {
-                entry.keepalive.strong_count() > 0 || Arc::strong_count(&entry.handle) > 1
-            })
-            .map(|(id, _)| *id)
-            .collect()
+            .filter(|(_, token)| token.strong_count() > 0)
+            .map(|(id, _)| *id);
+        let served = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| Arc::strong_count(&entry.handle) > 1)
+            .map(|(id, _)| *id);
+        let live: HashSet<_> = in_use.chain(served).collect();
+        live.into_iter().collect()
     }
 
     /// Detaches the parent's local handle. Its target sessions are owned by
@@ -589,15 +598,10 @@ mod tests {
     fn idle_session_expires() {
         let now = Instant::now();
         let stale = now - Duration::from_secs(60);
-        assert!(is_session_expired(
-            stale,
-            &Weak::new(),
-            now,
-            Duration::from_secs(1)
-        ));
+        assert!(is_session_expired(stale, None, now, Duration::from_secs(1)));
         assert!(!is_session_expired(
             now,
-            &Weak::new(),
+            Some(&Weak::new()),
             now,
             Duration::from_secs(1)
         ));
@@ -612,7 +616,7 @@ mod tests {
         let keepalive = Arc::downgrade(&token);
         assert!(!is_session_expired(
             stale,
-            &keepalive,
+            Some(&keepalive),
             now,
             Duration::from_secs(1)
         ));
@@ -620,7 +624,7 @@ mod tests {
         drop(token);
         assert!(is_session_expired(
             stale,
-            &keepalive,
+            Some(&keepalive),
             now,
             Duration::from_secs(1)
         ));
@@ -701,6 +705,47 @@ mod tests {
 
         assert!(!guard.sessions.contains_key(&id));
         assert!(close_rx.try_recv().is_ok());
+    }
+
+    /// A web UI request makes no entry for its session, and a node that was
+    /// restarted has none. The session is in use until the last guard goes.
+    #[tokio::test]
+    async fn a_session_without_an_entry_is_live_while_a_guard_is_held() {
+        let store = SessionStore::new();
+        let mut store = store.lock().await;
+        let id = UserSessionId(uuid::Uuid::new_v4());
+
+        let first = store.keepalive_guard(id, None);
+        let second = store.keepalive_guard(id, None);
+        for guard in [first, second] {
+            store.vacuum(Duration::ZERO);
+            assert_eq!(store.live_session_ids(), [id]);
+            drop(guard);
+        }
+        assert!(store.live_session_ids().is_empty());
+        store.vacuum(Duration::ZERO);
+        assert!(store.keepalives.is_empty());
+    }
+
+    /// The guard was there first, and the entry comes with a later request.
+    #[tokio::test]
+    async fn a_guard_also_holds_an_entry_made_later() {
+        let max_age = Duration::from_secs(60);
+        let store = SessionStore::new();
+        let (id, _close_rx) = idle_throwaway_session(&store, max_age).await;
+
+        let mut store = store.lock().await;
+        let entry = store.sessions.remove(&id).unwrap();
+        let guard = store.keepalive_guard(id, None);
+        store.sessions.insert(id, entry);
+        store.vacuum(max_age);
+        assert!(store.sessions.contains_key(&id));
+        assert_eq!(store.live_session_ids(), [id]);
+
+        drop(guard);
+        store.vacuum(max_age);
+        assert!(store.sessions.is_empty());
+        assert!(store.live_session_ids().is_empty());
     }
 }
 
