@@ -133,8 +133,8 @@ async fn the_streams_of_a_page_end_with_its_sign_in() {
             .await
             .unwrap();
         // Up to a pause: the live view first says what it shows.
-        let mut until_quiet = async || loop {
-            match tokio::time::timeout(Duration::from_millis(400), page.next()).await {
+        let mut quiet_for = async |pause| loop {
+            match tokio::time::timeout(pause, page.next()).await {
                 Ok(Some(Ok(message))) if !message.is_close() => {
                     assert!(matches!(message, Message::Text(_)), "{message:?}");
                 }
@@ -142,11 +142,13 @@ async fn the_streams_of_a_page_end_with_its_sign_in() {
                 Err(_) => return true,
             }
         };
-        assert!(until_quiet().await, "{path}: ended at once");
+        let pause = Duration::from_millis(400);
+        assert!(quiet_for(pause).await, "{path}: ended at once");
         close(&services, another).await;
-        assert!(until_quiet().await, "{path}: ended with another sign-in");
+        assert!(quiet_for(pause).await, "{path}: ended with another sign-in");
         close(&services, browser_session).await;
-        if until_quiet().await {
+        // Expected, so with time to spare, but before the next regular read of the row.
+        if quiet_for(Duration::from_secs(10)).await {
             wrong.push(format!("{path}: goes on"));
         }
 
