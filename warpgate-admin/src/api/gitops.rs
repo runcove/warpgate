@@ -14,6 +14,7 @@ use warpgate_core::resources::{OwnedEntity, export, release};
 use warpgate_db_entities::ProviderSync::{self, PlanStats, PlannedChange, SyncStatus, SyncTrigger};
 
 use super::AdminContext;
+use super::common::require_not_role_limited;
 use super::limited_json::LimitedJson;
 use super::pagination::PaginatedResponse;
 
@@ -223,6 +224,7 @@ impl Api {
         offset: Query<Option<u64>>,
         #[oai(validator(maximum(value = "1000")))] limit: Query<Option<u64>>,
     ) -> Result<GetGitopsHistoryResponse, WarpgateError> {
+        require_not_role_limited(&admin, "list syncs").await?;
         let db = &admin.services().db;
         let query = newest_first();
         let offset = offset.unwrap_or(0);
@@ -275,6 +277,7 @@ impl Api {
         &self,
         admin: AdminContext,
     ) -> Result<GetGitopsHistoryLatestResponse, WarpgateError> {
+        require_not_role_limited(&admin, "read the latest sync").await?;
         let db = &admin.services().db;
         let latest_success = latest(db, true).await?;
         let latest = latest(db, false).await?;
@@ -285,5 +288,38 @@ impl Api {
                 latest_success: latest_success.map(Into::into),
             },
         )))
+    }
+}
+
+#[cfg(test)]
+mod limited_user_tests {
+    use warpgate_common_http::RequestAuthorization;
+
+    use super::*;
+    use crate::api::test_support::{admin_as, services, setup_db, user_token};
+
+    #[tokio::test]
+    async fn a_limited_user_cannot_read_the_sync_history() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let limited = || admin_as(&services, user_token("svc"));
+        assert!(matches!(
+            Api.api_get_history(limited().await, Query(None), Query(None))
+                .await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        assert!(matches!(
+            Api.api_get_history_latest(limited().await).await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        for auth in [RequestAuthorization::AdminToken, user_token("other")] {
+            let admin = || admin_as(&services, auth.clone());
+            assert!(
+                Api.api_get_history(admin().await, Query(None), Query(None))
+                    .await
+                    .is_ok()
+            );
+            assert!(Api.api_get_history_latest(admin().await).await.is_ok());
+        }
     }
 }

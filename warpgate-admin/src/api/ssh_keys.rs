@@ -15,7 +15,7 @@ use warpgate_core::resources::{Actor, ResourceError};
 use warpgate_db_entities::SshClientKey;
 
 use super::AdminContext;
-use super::common::audited;
+use super::common::{audited, limited_caller_ssh_key_ids};
 
 pub struct Api;
 
@@ -162,13 +162,15 @@ impl Api {
         &self,
         admin: AdminContext,
     ) -> Result<GetSSHOwnKeysResponse, WarpgateError> {
-        let keys = SshClientKey::Entity::find_ordered()
+        let mut keys = SshClientKey::Entity::find_ordered()
             .all(&admin.services().db)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        Ok(GetSSHOwnKeysResponse::Ok(Json(keys)))
+            .await?;
+        if let Some(own) = limited_caller_ssh_key_ids(&admin).await? {
+            keys.retain(|key| key.is_default || own.contains(&key.id));
+        }
+        Ok(GetSSHOwnKeysResponse::Ok(Json(
+            keys.into_iter().map(Into::into).collect(),
+        )))
     }
 
     #[oai(

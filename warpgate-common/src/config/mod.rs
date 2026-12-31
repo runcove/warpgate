@@ -697,9 +697,9 @@ pub struct HttpConfig {
     ///   clearing its revocation) and revoking one reach only roles that start
     ///   with the prefix, whatever other access roles the user holds. The user
     ///   must hold no admin role. So two listed users can share a user, and
-    ///   each can take its own role back and give it again. Revoking also
-    ///   needs a user that holds an access role that is not revoked, or one
-    ///   it created.
+    ///   each can take its own role back and give it again. An expiry that
+    ///   has passed is refused. Revoking also needs a user that holds an
+    ///   access role that is not revoked, or one it created.
     /// - Setting or replacing a password, adding a public key, OTP, single
     ///   sign-on or certificate credential, deleting or changing any other
     ///   credential, editing or renaming a user, and the LDAP link calls need
@@ -730,9 +730,27 @@ pub struct HttpConfig {
     ///   cannot close, without naming them. Closing all sessions is refused.
     ///   The sessions change stream carries no data and stays open to it.
     ///   Recordings are refused.
-    /// - It can add, list and delete SSH known host entries only for a host
-    ///   and port that match an SSH target it created; the rest of the
-    ///   configuration stays refused.
+    /// - It can list SSH known host entries only for a host and port that
+    ///   match an SSH target it created, and add and delete them only if no
+    ///   target of somebody else and none with a stored credential connects
+    ///   there or through a jump host there; the rest of the configuration
+    ///   stays refused. A host key accepted while connecting to a target it
+    ///   created is stored under the same rule. A target it created that has a
+    ///   stored credential is connected to only if its host key is known.
+    /// - On a target it can use a password, token or key it typed in, and the
+    ///   default SSH keys while one is marked as default. A secret reference,
+    ///   another stored credential, a stored SSH key, certificates from a
+    ///   secret backend, the cloud identity and a Unix socket are refused,
+    ///   unless the target already has them and its connection stays the same.
+    /// - It finds only the users, access roles and stored SSH keys that have
+    ///   to do with it: a user it created, or one who holds a role inside its
+    ///   prefix or on a target it created, not revoked or expired. Any other
+    ///   user is found by its whole name or its id,
+    ///   and shown with these two only. It finds no admin roles, except those
+    ///   a user holds. It reads the public keys of the users it finds, and
+    ///   other credentials only of users whose credentials it may change.
+    /// - It cannot read the log, the login protection reports, the sync
+    ///   history, the parameters or the list of secret backends.
     /// - It can check the SSH host key of, and name as a jump host, only a
     ///   target it created, and issue a ticket only for a target it created.
     ///   The ticket's user can be anybody. The secret backends' resolve test
@@ -752,14 +770,13 @@ pub struct HttpConfig {
     /// parameters, IP unblock), GitOps, SSH keys, admin roles, session
     /// approval, ticket requests, or the recording views.
     ///
-    /// Do not list an account yet: a listed account can still reach what it
-    /// does not own through the addresses and the secret references of its own
-    /// targets, and reads such as users, credentials, roles and logs are not
-    /// filtered.
+    /// Do not list an account yet: the addresses of a listed account's targets
+    /// are not limited, and an account that may create users lists every user
+    /// of an LDAP server.
     ///
-    /// The rules are checked when a listed user writes. Credentials it set on
-    /// a user it created stay with that user if an unlimited admin later grants
-    /// the user other roles, and roles that single sign-on mappings grant
+    /// The rules are checked on each request of a listed user. Credentials it
+    /// set on a user it created stay with that user if an unlimited admin later
+    /// grants the user other roles, and roles that single sign-on mappings grant
     /// follow the same rule, so the user can then sign in with them. A grant
     /// by any caller of a role outside the prefix to a user created by a
     /// listed account is not refused but is logged as a warning, naming the

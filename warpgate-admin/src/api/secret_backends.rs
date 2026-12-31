@@ -400,6 +400,7 @@ impl Api {
         &self,
         admin: AdminContext,
     ) -> Result<GetSecretBackendsSummaryResponse, WarpgateError> {
+        require_not_role_limited(&admin, "list secret backends").await?;
         let backends = SecretBackend::Entity::find()
             .order_by_asc(SecretBackend::Column::Name)
             .all(&admin.services().db)

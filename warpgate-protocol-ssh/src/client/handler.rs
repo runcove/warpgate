@@ -6,8 +6,9 @@ use russh::{Channel, ChannelOpenFailure};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::*;
-use warpgate_common::{TargetSSHOptions, UserSessionId};
+use warpgate_common::{TargetId, TargetSSHOptions, UserId, UserSessionId};
 use warpgate_core::Services;
+use warpgate_core::limited_accounts::{needs_known_host_key, stores_accepted_host_key};
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
 
@@ -41,7 +42,8 @@ impl std::fmt::Debug for WaitingOpen {
 #[derive(Debug)]
 pub enum ClientHandlerEvent {
     HostKeyReceived(PublicKey),
-    HostKeyUnknown(PublicKey, oneshot::Sender<bool>),
+    /// Whether the key is stored if it is accepted, and where to answer.
+    HostKeyUnknown(PublicKey, bool, oneshot::Sender<bool>),
     ForwardedTcpIp(
         Channel<Msg>,
         ChannelPlace,
@@ -60,6 +62,10 @@ pub enum ClientHandlerEvent {
 }
 
 pub struct ClientHandler {
+    /// The target whose host this is: of the session, or a jump host.
+    pub target_id: TargetId,
+    /// The limited account that created that target, if one did.
+    pub limited_creator: Option<UserId>,
     pub ssh_options: TargetSSHOptions,
     pub event_tx: UnboundedSender<ClientHandlerEvent>,
     pub services: Services,
@@ -72,6 +78,23 @@ pub struct ClientHandler {
 }
 
 impl ClientHandler {
+    /// Whether the host's key is stored if somebody accepts it now, for the
+    /// question. [`KnownHosts::trust_accepted`] decides once it is answered.
+    async fn stores_accepted_key(&self) -> bool {
+        stores_accepted_host_key(
+            &self.services.db,
+            self.limited_creator,
+            self.target_id,
+            &self.ssh_options.host,
+            self.ssh_options.port,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            error!(?error, session=%self.session_id, "Failed to tell whether the host key is stored");
+            false
+        })
+    }
+
     /// Accepts a channel the target opens, which names `names`, each at most
     /// `longest` bytes. Refuses it, returning `None`, when a name is longer,
     /// when the target takes only packets below [`SMALLEST_PACKET`] on it, when
@@ -156,26 +179,41 @@ impl russh::client::Handler for ClientHandler {
                 })
             }
             Ok(KnownHostValidationResult::Unknown) => {
+                let (host, port) = (&self.ssh_options.host, self.ssh_options.port);
+                if needs_known_host_key(self.limited_creator, &self.ssh_options.auth) {
+                    warn!(session=%self.session_id, host, port, "Refusing the connection: the host key is unknown, and a limited user's target has a stored credential");
+                    return Err(ConnectionError::HostKeyNotAdded);
+                }
                 warn!(session=%self.session_id, "Host key is unknown");
 
                 let (tx, rx) = oneshot::channel();
+                let stored = self.stores_accepted_key().await;
                 self.event_tx
                     .send(ClientHandlerEvent::HostKeyUnknown(
                         server_public_key.clone(),
+                        stored,
                         tx,
                     ))
                     .map_err(|_| ConnectionError::Internal)?;
                 let accepted = rx.await.map_err(|_| ConnectionError::Internal)?;
                 if accepted {
-                    if let Err(error) = known_hosts
-                        .trust(
-                            &self.ssh_options.host,
-                            self.ssh_options.port,
+                    let stored = known_hosts
+                        .trust_accepted(
+                            self.limited_creator,
+                            self.target_id,
+                            host,
+                            port,
                             &server_public_key,
                         )
-                        .await
-                    {
-                        error!(?error, session=%self.session_id, "Failed to save host key");
+                        .await;
+                    match stored {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            warn!(session=%self.session_id, host, port, "Host key accepted for this connection only: other targets rely on it, or the limited user's target is no longer there");
+                        }
+                        Err(error) => {
+                            error!(?error, session=%self.session_id, "Failed to save host key");
+                        }
                     }
                     Ok(true)
                 } else {

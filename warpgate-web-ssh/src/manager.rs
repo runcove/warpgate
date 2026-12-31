@@ -129,7 +129,7 @@ async fn run_session(
             session.bind_target_session(admitted.id());
             let last_error = match resolve_approved_ssh_chain(&services, admitted).await {
                 Ok(chain) => {
-                    session.connect(chain.into_iter().map(|x| x.ssh_options).collect());
+                    session.connect(chain);
                     relay_events(&session, &mut event_rx, &services).await
                 }
                 Err(error) => Err(error.into()),
@@ -201,7 +201,7 @@ pub(crate) async fn relay_events(
             RCEvent::HostKeyReceived(key, host, port) => {
                 debug!(%session_id, "Host key received for {host}:{port}: {}", key.algorithm());
             }
-            RCEvent::HostKeyUnknown(key, host, port, reply) => {
+            RCEvent::HostKeyUnknown(key, host, port, stored, reply) => {
                 let mode = match Parameters::Entity::get(&services.db).await {
                     Ok(p) => p.ssh_host_key_verification,
                     Err(e) => {
@@ -221,6 +221,7 @@ pub(crate) async fn relay_events(
                                 port,
                                 key_type: key.algorithm().to_string(),
                                 key_base64: key.public_key_base64(),
+                                stored,
                             })
                             .await;
                         session.set_pending_host_key(PendingHostKey { reply }).await;

@@ -62,6 +62,7 @@
               port: number
               key_type: string
               key_base64: string
+              stored: boolean
           }
 
     interface ChannelState {
@@ -569,6 +570,10 @@
                 There is currently no trusted {pendingHostKey.key_type} key for
                 the SSH server at {pendingHostKey.host}:{pendingHostKey.port}.
                 Trust this key?
+                {#if !pendingHostKey.stored}
+                    It will not be stored, as other targets rely on it too: you
+                    are asked again next time.
+                {/if}
             </div>
             <code>{pendingHostKey.key_type} {pendingHostKey.key_base64}</code>
         </ModalBody>

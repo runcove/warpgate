@@ -2130,6 +2130,39 @@ for may use the target by a role of their own.
 - Any other refused request spends no use of the ticket and opens no session.
 - With `impersonation` off or `allow_all` a ticket needs no role, as before.
 
+## Limited accounts: before you list one
+
+**The users that exist already.** Giving a user a role changes neither their
+credentials nor their sign-in rules, whoever set them. So before you list an
+account in `http.access_role_name_prefixes`, look at the users it may give a
+role to, and at those it created:
+
+- Credentials the person did not add themselves: passwords, public keys,
+  one-time codes, SSO entries and certificates. Remove what nobody can account
+  for.
+- A credential policy weaker than the server's default.
+
+Look at a user in the same way before you give them a role when a listed account
+created them.
+
+**The addresses the gateway reaches.** Which addresses a target connects to is
+not limited, and there is no setting for it. That includes the gateway's own
+machine (`127.0.0.1`, `::1`) and, on a cloud server, the address where the
+machine gets its own credentials (`169.254.169.254`). Close off in the network
+what a listed account must not reach from the gateway.
+
+**The gateway's own SSH keys.** A target that signs in with a public key and names
+no key is offered the gateway's default keys. A listed account can therefore sign
+in on every machine that trusts them. Let only machines trust them that every
+listed account may reach.
+
+**An account that a cove server uses.** Do not list it yet. cove adds and deletes
+people's public keys for them, and when somebody is offboarded it deletes their
+keys and their user. For a user it did not create, a listed account is refused with
+403 when it adds a key or deletes the user. It deletes a public key only while every
+access role the user holds is inside its prefix. List it once the notes of your cove
+version say so.
+
 ## Limited accounts: whose sessions they see and close
 
 An account listed in `http.access_role_name_prefixes` shares the gateway with
@@ -2186,18 +2219,22 @@ and each can take its own role back.
 
 - A role outside the prefix is refused with 403.
 - A user who holds an admin role is refused with 403.
+- An expiry that has passed is refused with 403, on `POST` and `PUT`. To end a
+  user's access, take the role back.
 - A role can be given to any other user: one who never had a role, and one
   whose roles were all revoked, too. So an account can give a role back to
   someone whose only role it took away.
-- Everything else about a user (credentials, editing, deleting) still needs
-  every role of the user to be inside the prefix.
+- Changing anything else about a user (credentials, editing, deleting) still
+  needs every role of the user to be inside the prefix.
 
 ## Limited accounts: what they can name
 
 An account listed in `http.access_role_name_prefixes` is refused with 403 when
 a request names something that is not its own:
 
-- `POST /ssh/check-host-key`: a target it did not create.
+- `POST /ssh/check-host-key`: a target it did not create. For its own target, when
+  the key of a jump host on the way is not trusted, the answer names a jump host
+  the account did not create without its address.
 - `POST /targets` and `PUT /targets/{id}`: a `jump_host` it did not create. This
   holds for an update that leaves the jump host as it is, too.
 - `POST /tickets`: a target it did not create. The user can be anybody: a ticket
@@ -2205,6 +2242,216 @@ a request names something that is not its own:
   admin API.
 - `POST /secret-backends/resolve-test` and `GET /secret-backends/{id}/usage`:
   always, as they reach every secret reference on the gateway.
+
+## Limited accounts: what they can put on a target
+
+Which addresses a target connects to is not limited: the account can enter any
+host the gateway reaches. This section covers what the target carries there. It
+also means that an account can create a target at an address that another instance
+uses. Neither of the two then changes the known host keys of that address (see
+[below](#limited-accounts-which-ssh-host-keys-they-change)); an administrator does.
+
+**Set `WARPGATE_ENCRYPTION_KEY` before you list an account.** Without it, stored
+passwords are plain text, and one that an administrator entered on the account's
+target counts as typed in by the account. Secret references, stored SSH keys,
+certificates and the cloud identity are recognised either way.
+
+For an account listed in `http.access_role_name_prefixes`, `POST /targets` and
+`PUT /targets/{id}` answer 403 in the cases below. The text starts with the name
+of the field, as in `` `auth.password`: this user cannot use … ``.
+
+**A credential stored on the gateway,** unless the target already has the same
+one:
+
+| Field | Refused |
+|---|---|
+| `auth.password`, `auth.token`, `auth.private_key` | a secret reference (`secret://…`), or a stored secret in the encrypted form that `GET` returns |
+| `auth.key_id` | any stored SSH key; without `key_id` the default keys are used, see below |
+| `auth.backend` | SSH certificates signed by a secret backend |
+| `auth.kind` | `iam_role`, the gateway's own cloud identity |
+
+**The default SSH keys while there are none.** An SSH target with
+`auth.kind: publickey` and no `key_id` uses the keys marked as default. If no key
+is marked, every stored key is offered to it, so the account can then neither
+create nor update such a target, not even its name. Mark a key as default before
+you list an account, and keep one marked: a target that already exists is not
+checked again when the mark is removed.
+
+**A change of the connection while such a credential stays.** The connection is
+the address (`host`, `port`, `cluster_url`, `kdc_url`, `jump_host`), the TLS and
+algorithm settings in either direction, the user name, `domain` and
+`impersonation`.
+
+- This includes a password the account entered itself: once it is stored
+  encrypted, send it again in plain text together with the change.
+- A target used as a jump host keeps its connection while a target behind it,
+  directly or through further jump hosts, has a stored credential.
+- `env`, `default_database_name`, `idle_timeout`, `protocol_version`,
+  `compression` and `interactive_logon` can change freely.
+
+**A `unix_socket`.** The account cannot set one. On a target that already has
+one, it can leave it in place and change only `external_host`, `public`,
+`single_websocket` and `sign_out_return`, or remove it.
+
+Apart from the default SSH keys above, an update that sends the options as `GET`
+returned them passes these checks, whatever it changes in the target's name,
+description or limits.
+
+## Limited accounts: which SSH host keys they change
+
+An account listed in `http.access_role_name_prefixes` adds and deletes known host
+keys (`POST /ssh/known-hosts`, `DELETE /ssh/known-hosts/{id}`) for the host and
+port of an SSH target it created. It gets 403 when another target relies on the
+same address too:
+
+- a target it did not create, one without a recorded creator included;
+- one of its own targets with a stored credential, as in the table above. A
+  password the account entered counts once it is stored encrypted.
+
+A target relies on its own address and on those of the jump hosts it goes
+through. Letter case, a final dot and the ways to write an IP address make no
+difference between two addresses here. A name and the IP address it stands for are
+two addresses. A known key itself belongs to exactly the spelling it was added for,
+letter case included, on every database.
+
+What this means for the account's own SSH targets:
+
+| Target | New machine at a new address | Machine rebuilt at the same address |
+|---|---|---|
+| default SSH keys, or a password stored in plain text | add the key | delete the old key, add the new one |
+| password stored encrypted | create the target without the password, add the key, then update the target with the password | delete the target if nothing else uses the address, which removes the known key, then as for a new machine; or update the target to the default SSH keys, replace the known key, enter the password again |
+| credential set by an administrator | an administrator adds the key | an administrator replaces the key |
+
+`GET /ssh/known-hosts` still lists the keys of all addresses where the account has
+a target.
+
+When the account changes the `host` or `port` of its target, the known host keys of
+the old address are deleted, unless another SSH target has the host in exactly the
+same spelling and the same port. The same happens when a target is deleted, by
+anybody. When an administrator who is not listed changes the address, the keys
+stay.
+
+**Connecting to a host whose key is not known.** When a limited account created the
+target, or the jump host on the way:
+
+| The target or jump host has | What happens |
+|---|---|
+| a stored credential, as in the table above | The connection is refused before anything is sent to that host to sign in, for everybody, SSH and web terminal alike. The text says that the host key has to be added first |
+| default SSH keys, or a password stored in plain text | The setting for unknown host keys decides, as before. An accepted key is stored if the account could add it itself. If not, the question says so, the connection goes on, and the question comes again the next time |
+
+- The refusal goes by who created the target or jump host that has the stored
+  credential. An administrator's target behind a limited account's jump host is not
+  covered: its own host key follows the setting for unknown host keys.
+- Who connects makes no difference, administrators and tickets included. An
+  administrator who wants a key stored adds it with `POST /ssh/known-hosts`.
+- A key is not stored either when the target was deleted or moved to another
+  address before the question was answered.
+- **With the setting for unknown host keys on "Don't check host keys at all"**, none
+  of this applies, and a stored credential goes to whatever answers at the address. Choose
+  another mode before you list an account.
+
+So for a stored credential: create the target without it, add the host key, then
+set the credential.
+
+**Before you put a stored credential on any SSH target,** your own included, check
+`GET /ssh/known-hosts` for its address and for those of its jump hosts, and remove
+every key you cannot confirm, whoever had a target there before. The rules above
+apply to new keys: one from before the account was listed, or one it added or
+accepted earlier, stays trusted.
+
+### Before upgrading: known host keys on MySQL and MariaDB
+
+This holds for everybody, whether an account is listed or not. A known host key
+now belongs to exactly the spelling of its host, letter case included. MySQL and
+MariaDB by default also found it for another spelling; PostgreSQL and SQLite
+already compared exactly.
+
+- **What to compare:** `GET /ssh/known-hosts` with `GET /targets`. Look for a key
+  and an SSH target with the same port, whose hosts differ only in letter case.
+- **What happens:** the key counts as unknown for that target. The setting for
+  unknown host keys decides, and a limited account's target with a stored
+  credential is refused until the key is added.
+- **What to do:** add the same key under the target's spelling
+  (`POST /ssh/known-hosts`), or change the target's host to the key's spelling.
+
+## Limited accounts: whose credentials they read
+
+An account listed in `http.access_role_name_prefixes` reads a user's credentials
+(`GET /users/{id}/credentials/…`) as follows:
+
+| List | Whose |
+|---|---|
+| `passwords`, `otp`, `sso`, `certificates` | users whose credentials it may add: it created the user, who holds at least one access role, only roles inside its prefix, and no admin role |
+| `public-keys` | users it created, and users who hold an access role inside its prefix, or one that opens a target it created, that is not revoked or expired. Their other roles do not matter |
+
+- Its own account is always included.
+- Anything else is refused with 403. A user without public keys is the
+  exception: `public-keys` then answers with an empty list for anybody, so an
+  account can still ask after it has taken away a user's last role.
+- Which credentials it adds and deletes has not changed. `GET /tickets` lists the
+  tickets for the targets it created.
+
+## Limited accounts: which users, roles and keys they find
+
+For an account listed in `http.access_role_name_prefixes`, the lists of the admin
+API hold only what is in its sight. What is left out is not mentioned or counted.
+
+- **A role is in sight** when its name starts with the account's prefix, or when it
+  opens a target the account created.
+- **A user is in sight** when it is the account itself, was created by it, or holds a
+  role in sight that is not revoked or expired.
+
+**Giving a user a role puts the user in sight.** The account can give a role inside
+its prefix to any user without an admin role. For as long as the user holds it, the
+account sees that user's description, credential policy, rate limit, directory link
+and allowed IP ranges, and reads the user's public keys. It does not read the user's
+other credentials.
+
+| Request | Answer |
+|---|---|
+| `GET /users`, also with `search` | users in sight. When `search` is a user's whole name, in any letter case, that user is found too, whoever it is |
+| `GET /users/{id}` | a user in sight as before; anybody else with `id` and `username` only |
+| `GET /users/{id}/roles` | the user's roles in sight, revoked and expired ones included as before; an empty list for a user without any |
+| `GET /users/{id}/roles/{role_id}` | 404 for a role out of sight |
+| `GET /users/{id}/admin-roles` | unchanged, for any user: an account that keeps a user has to be able to warn about its admin roles |
+| `GET /roles`, also with `search` | roles in sight |
+| `GET /role/{id}`, `GET /role/{id}/users` | 404 for a role out of sight |
+| `GET /role/{id}/targets` | unchanged: the targets the account created, for any role |
+| `GET /admin-roles` | an empty list |
+| `GET /admin-roles/{id}`, `GET /admin-roles/{id}/users` | 404 |
+| `GET /ssh/own-keys` | the keys marked as default, and those its own targets use |
+
+- A user found by its whole name only, or read by `id` while out of sight, has an empty
+  `description`, and `credential_policy`, `rate_limit_bytes_per_second`,
+  `ldap_server_id` and `allowed_ip_ranges` are null. So `ldap_server_id: null` does
+  not say that such a user has no link to a directory.
+- In the lists and in the requests above that answer 404, a role out of sight looks
+  like one that does not exist. Requests that name a role by `id` can still tell the
+  two apart: giving, changing or taking back a role out of the prefix answers 403,
+  and `GET /role/{id}/targets` answers with a list, which is empty when the role
+  opens none of the account's targets.
+- `GET /users` without `search` can no longer be used to look for names that other
+  accounts' users have. A `search` for a whole name returns every spelling of it that
+  differs only in letter case, accented letters included.
+- `POST /targets` and `PUT /targets/{id}` with an `external_host` that is taken still
+  answer 409. The text names the other target only when the account created it.
+- `GET /ldap-servers/{id}/users` still lists the whole directory, to an account that may
+  create users.
+
+Administrators who are not listed, and the admin token, get everything as before.
+
+## Limited accounts: what they cannot read
+
+These cover every instance on the gateway, so an account listed in
+`http.access_role_name_prefixes` always gets 403:
+
+- `POST /logs`, whatever the filter, audit entries included
+- `GET /login-protection/blocked-ips`, `/login-protection/locked-users` and
+  `/login-protection/status`
+- `GET /gitops/history` and `/gitops/history/latest`
+- `GET /parameters` and `GET /secret-backends/summary`
+
+`GET /@warpgate/api/info` still answers it, without `gitops_sync`.
 
 ## Usernames that differ only in case
 

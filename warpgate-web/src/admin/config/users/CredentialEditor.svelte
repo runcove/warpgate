@@ -31,6 +31,7 @@
         type ExistingPublicKeyCredential,
         type ExistingSsoCredential,
         type ParameterValues,
+        ResponseError,
         type UserRequireCredentialsPolicy,
     } from 'admin/lib/api'
     import { adminPermissions } from 'admin/lib/store'
@@ -66,6 +67,7 @@
 
     let credentials: ExistingCredential[] = $state([])
     let globalParameters: ParameterValues | undefined = $state()
+    let someHidden = $state(false)
 
     let creatingPassword = $state(false)
     let creatingOtp = $state(false)
@@ -80,14 +82,33 @@
     const loadPromise = load()
 
     async function load() {
-        await Promise.all([
-            loadPasswords(),
-            loadSso(),
-            loadPublicKeys(),
-            loadCertificates(),
-            loadOtp(),
-            loadParameters(),
-        ])
+        const lists = await Promise.all(
+            [
+                loadPasswords,
+                loadSso,
+                loadPublicKeys,
+                loadCertificates,
+                loadOtp,
+            ].map(unlessForbidden),
+        )
+        someHidden = lists.includes(false)
+        // The credentials can be edited without the parameters
+        await unlessForbidden(loadParameters)
+    }
+
+    // Not every administrator can read everything here: whether this one could
+    async function unlessForbidden(
+        loadPart: () => Promise<void>,
+    ): Promise<boolean> {
+        try {
+            await loadPart()
+            return true
+        } catch (err) {
+            if (err instanceof ResponseError && err.response.status === 403) {
+                return false
+            }
+            throw err
+        }
     }
 
     async function loadParameters() {
@@ -376,7 +397,11 @@
 </OnboardingHint>
 
 <Loadable promise={loadPromise}>
-    {#if credentials.length === 0}
+    {#if someHidden}
+        <p class="text-muted">
+            You cannot see all kinds of this user's credentials.
+        </p>
+    {:else if credentials.length === 0}
         <EmptyState
             title="No credentials added"
             hint="Users need credentials to authenticate with Warpgate"

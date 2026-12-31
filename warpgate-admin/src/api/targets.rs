@@ -1,11 +1,12 @@
 use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, OpenApi};
-use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tracing::warn;
 use warpgate_common::{
-    AdminPermission, Role as RoleConfig, RoleId, StoredSecrets, Target as TargetConfig,
-    TargetGroupId, TargetId, TargetOptions, WarpgateError, host_binding_conflict,
+    AdminPermission, HostBindingConflict, Role as RoleConfig, RoleId, StoredSecrets,
+    Target as TargetConfig, TargetGroupId, TargetId, TargetOptions, WarpgateError,
+    host_binding_conflict,
 };
 use warpgate_common_http::errors::invalid_field;
 use warpgate_core::AccessChange;
@@ -16,9 +17,11 @@ use warpgate_db_entities::{KnownHost, Role, Target, TargetGroup};
 
 use super::AdminContext;
 use crate::api::common::{
-    audited, limited_caller_target_ids, require_access_role_names, require_jump_host_owned,
-    require_target_group_id, require_target_owned, target_hidden_from_caller,
+    audited, caller_prefix, limited_caller_target_ids, limited_caller_target_names,
+    require_access_role_names, require_jump_host_owned, require_target_group_id,
+    require_target_owned, target_hidden_from_caller,
 };
+use crate::api::target_limits::require_limited_target_options;
 
 /// Why an HTTP target's `unix_socket` cannot be served by this Warpgate, if
 /// it cannot.
@@ -42,7 +45,9 @@ async fn unix_socket_refusal(admin: &AdminContext, options: &TargetOptions) -> O
 /// on the control-plane host (at any port), or another target's binding
 /// shares its hostname (at any port), compared ASCII case-insensitively
 /// ([`host_binding_conflict`]). `id` is the target being updated, left out of
-/// the comparison; `None` on create.
+/// the comparison; `None` on create. The log names the other target; the answer
+/// to a caller limited by `http.access_role_name_prefixes` does only when that
+/// target is its own.
 async fn host_binding_refusal(
     admin: &AdminContext,
     options: &TargetOptions,
@@ -50,7 +55,22 @@ async fn host_binding_refusal(
 ) -> Result<Option<String>, WarpgateError> {
     let services = admin.services();
     let control_plane = services.config.lock().await.control_plane_host();
-    binding_refusal_in(&services.db, control_plane.as_deref(), options, id).await
+    let Some(conflict) =
+        binding_refusal_in(&services.db, control_plane.as_deref(), options, id).await?
+    else {
+        return Ok(None);
+    };
+    warn!("Rejecting request: {conflict}");
+    if let HostBindingConflict::Shared { hostname, other } = &conflict
+        && limited_caller_target_names(admin)
+            .await?
+            .is_some_and(|own| !own.contains(other))
+    {
+        return Ok(Some(format!(
+            "the hostname `{hostname}` is already bound to another target; a hostname can be bound to one target only, whatever the port"
+        )));
+    }
+    Ok(Some(conflict.to_string()))
 }
 
 /// [`host_binding_refusal`] against the targets stored in `db` and the
@@ -60,7 +80,7 @@ async fn binding_refusal_in(
     control_plane: Option<&str>,
     options: &TargetOptions,
     id: Option<TargetId>,
-) -> Result<Option<String>, WarpgateError> {
+) -> Result<Option<HostBindingConflict>, WarpgateError> {
     let Some(binding) = options.external_host().filter(|host| !host.is_empty()) else {
         return Ok(None);
     };
@@ -85,8 +105,7 @@ async fn binding_refusal_in(
         others
             .iter()
             .map(|(name, host)| (name.as_str(), host.as_str())),
-    )
-    .map(|conflict| conflict.to_string()))
+    ))
 }
 
 pub fn maybe_redacted_target(
@@ -164,6 +183,7 @@ impl ListApi {
         admin.require(AdminPermission::TargetsCreate)?;
         require_target_group_id(&admin, "create target", body.group_id).await?;
         require_jump_host_owned(&admin, "create target", &body.options).await?;
+        require_limited_target_options(&admin, "create target", None, &body.options).await?;
 
         if let Some(reason) = unix_socket_refusal(&admin, &body.options).await {
             return Ok(CreateTargetResponse::BadRequest(invalid_field(
@@ -172,7 +192,6 @@ impl ListApi {
             )));
         }
         if let Some(reason) = host_binding_refusal(&admin, &body.options, None).await? {
-            warn!("Rejecting request: {reason}");
             return Ok(CreateTargetResponse::Conflict(Json(reason)));
         }
 
@@ -304,6 +323,7 @@ impl DetailApi {
         require_target_owned(&admin, "update target", id.0).await?;
         require_target_group_id(&admin, "update target", body.group_id).await?;
         require_jump_host_owned(&admin, "update target", &body.options).await?;
+        require_limited_target_options(&admin, "update target", Some(id.0), &body.options).await?;
 
         if let Some(reason) = unix_socket_refusal(&admin, &body.options).await {
             warn!("Rejecting request: {reason}");
@@ -314,10 +334,14 @@ impl DetailApi {
         }
         let services = admin.services();
         if let Some(reason) = host_binding_refusal(&admin, &body.options, Some(*id)).await? {
-            warn!("Rejecting request: {reason}");
             return Ok(UpdateTargetResponse::Conflict(Json(reason)));
         }
-        let target = match store::update(&services.db, Actor::Admin, id.0, &body).await {
+        let updated = if caller_prefix(&admin).await.is_some() {
+            store::update_limited(&services.db, Actor::Admin, id.0, &body).await
+        } else {
+            store::update(&services.db, Actor::Admin, id.0, &body).await
+        };
+        let target = match updated {
             Ok(target) => audited(&admin, target).await,
             Err(ResourceError::EmptyName) => {
                 return Ok(UpdateTargetResponse::BadRequest(invalid_field(
@@ -440,14 +464,7 @@ impl DetailApi {
             return Ok(TargetKnownSshHostKeysResponse::InvalidType);
         };
 
-        let known_hosts = KnownHost::Entity::find()
-            .filter(
-                KnownHost::Column::Host
-                    .eq(&options.host)
-                    .and(KnownHost::Column::Port.eq(options.port)),
-            )
-            .all(db)
-            .await?;
+        let known_hosts = KnownHost::Entity::at(db, &options.host, options.port).await?;
 
         Ok(TargetKnownSshHostKeysResponse::Found(Json(known_hosts)))
     }
@@ -715,9 +732,7 @@ mod host_binding_tests {
                 .await
                 .unwrap();
             assert!(
-                refusal
-                    .as_deref()
-                    .is_some_and(|r| r.contains("Warpgate's own host")),
+                matches!(refusal, Some(HostBindingConflict::ControlPlane { .. })),
                 "{binding}: {refusal:?}"
             );
         }
@@ -733,7 +748,7 @@ mod host_binding_tests {
                 .await
                 .unwrap();
             assert!(
-                refusal.as_deref().is_some_and(|r| r.contains("`other`")),
+                matches!(&refusal, Some(HostBindingConflict::Shared { other, .. }) if other == "other"),
                 "{binding}: {refusal:?}"
             );
         }
@@ -836,7 +851,7 @@ mod target_owner_tests {
 
     use super::*;
     use crate::api::test_support::{
-        admin_as, insert_role, insert_target, services, setup_db, user_token_for,
+        admin_as, insert_role, insert_ssh_key, insert_target, services, setup_db, user_token_for,
     };
 
     fn refused<T>(result: &Result<T, WarpgateError>) -> bool {
@@ -902,6 +917,7 @@ mod target_owner_tests {
     #[tokio::test]
     async fn a_limited_user_names_only_its_own_targets_as_jump_host() {
         let db = setup_db().await;
+        insert_ssh_key(&db, "default", true).await;
         let services = services(&db, &[("svc", "team-a/")]).await;
         let svc_id = UserId(Uuid::new_v4());
         let svc = || admin_as(&services, user_token_for("svc", svc_id));
