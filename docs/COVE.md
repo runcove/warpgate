@@ -2654,19 +2654,26 @@ What happens when that cannot be checked:
 ## Signing out ends what was opened from the browser
 
 **A web terminal or remote desktop ends with the browser sign-in it was opened
-from**, on every node at once: its connection to the target too, whether or not a
-page is attached, and also while it waits for an approval. It does not matter how
-the sign-in ends:
+from**, on every node: its connection to the target too, whether or not a
+page is attached, and also while it waits for an approval. These end a sign-in:
 
 - a sign-out, here or by the SSO provider (back-channel logout);
 - a close by an administrator;
-- the end of `http.session_lifetime`, or of `http.cookie_max_age` without use;
-- a step-up that Warpgate forces because the HTTP step-up interval has passed;
-- a user who may no longer sign in, or not from that address;
+- the end of `http.session_lifetime`, or of `http.cookie_max_age` without use
+  (this one is not at once, see below);
+- a step-up that Warpgate forces because the HTTP step-up interval has passed, at
+  the next request from that browser;
+- a user who may no longer sign in, or not from that address, at the next request
+  from that browser;
 - a sign-in as another user in the same browser.
 
-The user's other sign-ins, and what was opened from them, go on. A node that was not
-told finds out by itself within about 15 seconds.
+The user's other sign-ins, and what was opened from them, go on. The nodes are told
+at once, and one that was not told finds out by itself within about 15 seconds.
+
+A sign-in that nobody uses is ended by a clean-up that runs once a minute, and the
+nodes are not told of that: what was opened from it ends up to about 75 seconds after
+`http.cookie_max_age` has passed. So does a terminal or desktop without a page at the
+end of `http.session_lifetime`; one with a page ends on time.
 
 - **The page is told why:** the last message on its WebSocket is the phase `closed`
   with the reason `login_ended`, then comes the close frame. It gets them within
@@ -2675,7 +2682,7 @@ told finds out by itself within about 15 seconds.
   missing.
 - **A page whose WebSocket is cut** asks for the session before it connects again,
   and stops when the answer is `401`, `404` or `410`. A WebSocket asked for in a
-  sign-in that has ended gets a `410`.
+  sign-in that has ended gets a `401`, or a `410` if the sign-in ends at that moment.
 - **Who may use a terminal or desktop:** only the browser sign-in it was opened
   from. Its page, its WebSocket and closing it answer `404` in any other sign-in,
   also one of the same user, and with an API token.
@@ -2694,7 +2701,8 @@ What keeps a sign-in in use:
 - **What a page shows by itself does not:** the live lists of sessions, of sessions
   that wait for an approval and of sign-in requests, and the live view of a recording.
   With nothing else open, the sign-in ends `http.cookie_max_age` after the last
-  request, and these close up to about 15 seconds after that.
+  request, at the next clean-up, and these close with it: up to about 75 seconds
+  after that time.
 
 ## A browser session ends a fixed time after sign-in
 
@@ -2731,20 +2739,22 @@ with its cookie: to shorten sessions, set both.
 ## Rolling back to the previous release
 
 The way back from this release is to deploy the previous release,
-v0.30.2-cove.51. It refuses to start on a database this release has migrated
+v0.32.0-cove.3. It refuses to start on a database this release has migrated
 (`Migration file of version '...' is missing`), so the database goes back
 first. `migrate-database -<count> --destructive` reverts the last `<count>`
 migrations in this release's list, last one first, whatever the order they
 were applied in.
 
-The list starts with v0.30.2-cove.51's own, unchanged. The 18 migrations this
-release adds follow it: `m00095_kubernetes_sessions` to
+The list starts with v0.30.2-cove.51's own, unchanged. The 17 migrations that
+v0.32.0-cove.1 added follow it: `m00095_kubernetes_sessions` to
 `m00103_ldap_object_uuid_type`, then `m00105_sso_credential_subject` to
+`m00112_cove_http_signed_in`. This release adds the last one,
 `m00113_cove_session_opened_from`. The count depends on the release you go back
 to:
 
-| Back to | Count | Rows left in `seaql_migrations` | Also reverted, after the 18 |
+| Back to | Count | Rows left in `seaql_migrations` | Also reverted, besides those 18 |
 |---|---|---|---|
+| v0.32.0-cove.1 to cove.3 | `-1` | 125 | nothing: only this release's own is reverted |
 | v0.30.2-cove.51 | `-18` | 108 | nothing |
 | v0.30.2-cove.50 | `-18` | 108 | nothing |
 | v0.30.2-cove.49 | `-19` | 107 | `m00104_ticket_origin` |
@@ -2760,7 +2770,8 @@ uses.
 
 1. Stop every Warpgate node, and keep them all stopped until step 5.
 2. Take a backup of the database. What step 4 drops comes back only from it.
-   To see which users lose an SSO credential (see "What is lost"):
+   Only for v0.30.2-cove.51 and earlier, to see which users lose an SSO
+   credential (see "What is lost"):
    `SELECT id, user_id, provider FROM credentials_sso WHERE email IS NULL;`.
 3. Only for v0.30.2-cove.31: with the database's own client (`sqlite3`,
    `psql` or `mysql`), delete every row of `http_sessions`:
@@ -2794,7 +2805,12 @@ again and go on as above.
 
 ### What is lost
 
-Back to v0.30.2-cove.51 or cove.50, only what this release added. The statement
+Back to v0.32.0-cove.1 to cove.3, only which sign-in each web terminal or
+desktop was opened from, and whether a session was closed or ended by itself
+(`user_sessions.opened_from` and `closed`). The rest of this section is about
+going back to v0.30.2.
+
+Back to v0.30.2-cove.51 or cove.50, what v0.32.0 added. The statement
 signing keys, the creators of targets and users, the sign-in times on keys,
 certificates and approvals, the login protection's exempt addresses,
 `sso_auto_redirect`, ticket origins and pending closes all stay, and the
@@ -2813,16 +2829,14 @@ database keeps every browser session. Dropped are:
 - the limits before sign-in;
 - when each browser session signed in: the older release has no
   `http.session_lifetime`, only the end of the cookie (`http.cookie_max_age`);
-- which sign-in each web terminal or desktop was opened from, and whether a
-  session was closed or ended by itself (`user_sessions.opened_from` and
-  `closed`);
+- `user_sessions.opened_from` and `closed`, as above;
 - the post-quantum settings and the post-quantum SSH host key.
 
 Some changes stay, because their revert does not undo them:
 
 - admin roles and SSH client keys renamed because two had the same name keep
   the new name, for example `deploy (2)`;
-- the post-quantum SSH client key this release added
+- the post-quantum SSH client key v0.32.0 added
   (`client-mldsa44-ed25519`) stays in the key list. The older release is
   built without that key type: a target set to use this key fails there, so
   choose another key for it;
