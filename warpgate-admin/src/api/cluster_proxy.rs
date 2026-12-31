@@ -13,7 +13,8 @@
 //! side then trusts the identity headers stamped here.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
@@ -24,12 +25,14 @@ use poem::session::Session;
 use poem::web::websocket::WebSocket;
 use poem::{Body, IntoResponse, Request, Response};
 use poem_openapi::types::ParseFromJSON;
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::{Instant, Interval};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config, tungstenite,
 };
+use tracing::{info, warn};
 use warpgate_ca::CLUSTER_TLS_SNI_NAME;
 use warpgate_common::helpers::websocket::{
     TungsteniteCompatibleWebsocketMessage, connected_websocket_config, pump_websockets,
@@ -46,7 +49,9 @@ use warpgate_common_http::{
     X_WARPGATE_CLUSTER_IDENTITY_TOKEN, X_WARPGATE_CLUSTER_NODE, is_cluster_peer_request,
     trusted_host_header, trusted_proto,
 };
-use warpgate_core::cluster::{NOTIFICATION_TIMEOUT, PeerConnection};
+use warpgate_core::cluster::{
+    NOTIFICATION_TIMEOUT, PeerConnection, REAP_INTERVAL, db_task_interval,
+};
 pub use warpgate_core::cluster::{Owner, RemoteNode};
 use warpgate_core::{Services, SessionCloses};
 use warpgate_db_entities::{HttpSession, UserSession};
@@ -203,7 +208,14 @@ fn reject_second_hop(req: &Request) -> poem::Result<()> {
 /// The sessions that something this node passes to another one belongs to.
 struct SessionWatch {
     closes: SessionCloses,
-    session_ids: Vec<UserSessionId>,
+    db: DatabaseConnection,
+    /// For reading the rows of the sessions, as a node reads those of its own
+    /// (`State::close_local_sessions_ended_in_db`): it may not have been told
+    /// of a close.
+    recheck: Interval,
+    /// The session the peer runs, if it shows one.
+    shown: Option<UserSessionId>,
+    browser_session: Option<UserSessionId>,
     user_id: Option<UserId>,
     /// When the browser session ends, a fixed time after its sign-in.
     ends_at: Option<SystemTime>,
@@ -224,25 +236,88 @@ impl SessionWatch {
         let browser_session = req
             .data::<Session>()
             .and_then(|session| session.get(HttpSession::SESSION_ID_DATA_KEY));
-        if let Some(id) = browser_session
-            && !is_open(&services.db, id).await?
-        {
+        if !all_open(&services.db, browser_session.as_slice()).await? {
             // Maybe closed before the watch began, which then does not show it.
             return Err(gone_error());
         }
-        Ok(Self {
+        let ends_at = req
+            .data::<warpgate_common_http::SessionKeepalive>()
+            .and_then(warpgate_common_http::SessionKeepalive::ends_at);
+        let db = services.db.clone();
+        Ok(Self::new(
             closes,
-            session_ids: shown.into_iter().chain(browser_session).collect(),
+            db,
+            shown,
+            browser_session,
             user_id,
-            ends_at: req
-                .data::<warpgate_common_http::SessionKeepalive>()
-                .and_then(warpgate_common_http::SessionKeepalive::ends_at),
-        })
+            ends_at,
+        ))
     }
 
-    /// Resolves when one of the sessions is closed.
-    async fn closed(&mut self) {
-        self.closes.closed(&self.session_ids, self.user_id).await;
+    fn new(
+        closes: SessionCloses,
+        db: DatabaseConnection,
+        shown: Option<UserSessionId>,
+        browser_session: Option<UserSessionId>,
+        user_id: Option<UserId>,
+        ends_at: Option<SystemTime>,
+    ) -> Self {
+        let mut recheck = db_task_interval(REAP_INTERVAL);
+        // The first read is one interval from now.
+        recheck.reset();
+        Self {
+            closes,
+            db,
+            recheck,
+            shown,
+            browser_session,
+            user_id,
+            ends_at,
+        }
+    }
+
+    /// Resolves when one of the sessions is closed: when this node is told of
+    /// it, or has read it in the database, whichever is first. Once `peer_done`
+    /// is set, the row of the session shown no longer counts: the peer ends it
+    /// too when it is over by itself, and what it sent last is still delivered.
+    async fn closed(&mut self, peer_done: &AtomicBool) {
+        let Self {
+            closes,
+            db,
+            recheck,
+            shown,
+            browser_session,
+            user_id,
+            ..
+        } = self;
+        let ids: Vec<_> = shown.iter().chain(&*browser_session).copied().collect();
+        let ended_in_db = async {
+            loop {
+                recheck.tick().await;
+                let ids = if peer_done.load(Ordering::SeqCst) {
+                    browser_session.as_slice()
+                } else {
+                    &ids
+                };
+                match all_open(db, ids).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        info!(sessions = ?ids, "Ending what goes to another node for a session that has ended in the database");
+                        return;
+                    }
+                    Err(error) => {
+                        if is_log_due(&RECHECK_ERROR_LOGGED) {
+                            warn!(%error, "Could not check the sessions of what goes to other nodes");
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = closes.closed(&ids, *user_id) => {}
+            () = ended_in_db => {}
+        }
     }
 
     /// What `work` results in, or a 410 when one of the sessions is closed or
@@ -250,20 +325,43 @@ impl SessionWatch {
     /// with it a connection it was opening.
     async fn unless_over<T>(&mut self, work: impl Future<Output = T>) -> poem::Result<T> {
         let ends_at = self.ends_at;
+        let peer_done = AtomicBool::new(false);
         tokio::select! {
             biased;
-            () = self.closed() => Err(gone_error()),
+            () = self.closed(&peer_done) => Err(gone_error()),
             () = warpgate_common_http::session_ended_at(ends_at) => Err(gone_error()),
             result = work => Ok(result),
         }
     }
 }
 
-/// Whether the session `id` has not ended, by its row, which is ended before
-/// anyone is told of the close.
-async fn is_open(db: &DatabaseConnection, id: UserSessionId) -> Result<bool, WarpgateError> {
-    let session = UserSession::Entity::find_by_id(id).one(db).await?;
-    Ok(session.is_some_and(|session| session.ended.is_none()))
+/// When this node last logged that it could not read the rows of sessions for a
+/// [`SessionWatch`].
+static RECHECK_ERROR_LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether [`REAP_INTERVAL`] has passed since `last`, which is then set to now.
+/// All watches of a node share one, so that many of them log one line.
+fn is_log_due(last: &Mutex<Option<Instant>>) -> bool {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = last.is_none_or(|at| at.elapsed() >= REAP_INTERVAL);
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
+}
+
+/// Whether none of the sessions `ids`, each named once, has ended, by their
+/// rows, which are ended before anyone is told of the close.
+async fn all_open(db: &DatabaseConnection, ids: &[UserSessionId]) -> Result<bool, WarpgateError> {
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let open = UserSession::Entity::find()
+        .filter(UserSession::Column::Id.is_in(ids.iter().copied()))
+        .filter(UserSession::Column::Ended.is_null())
+        .count(db)
+        .await?;
+    Ok(open == ids.len() as u64)
 }
 
 /// Connect to the first reachable resolved address.
@@ -434,12 +532,24 @@ where
     anyhow::Error: From<CE> + From<<C as Sink<M>>::Error>,
 {
     let identity = |msg| std::future::ready(anyhow::Ok(msg));
-    let (to_peer, to_client) = pump_websockets(client.split(), peer.split(), identity, identity);
+    // Set when the peer has sent its last message.
+    let peer_done = AtomicBool::new(false);
+    let (peer_sink, peer_source) = peer.split();
+    let peer_source = peer_source.inspect(|message| {
+        if message
+            .as_ref()
+            .map_or(true, tungstenite::Message::is_close)
+        {
+            peer_done.store(true, Ordering::SeqCst);
+        }
+    });
+    let (to_peer, to_client) =
+        pump_websockets(client.split(), (peer_sink, peer_source), identity, identity);
     let mut to_client = std::pin::pin!(to_client);
     let session_ends_at = watch.ends_at;
     tokio::select! {
         biased;
-        () = watch.closed() => {
+        () = watch.closed(&peer_done) => {
             // `to_peer` is dropped by now, with what waited in it.
             let _ = tokio::time::timeout(CLOSED_SESSION_GRACE, to_client).await;
         }
@@ -797,7 +907,8 @@ mod tests {
     /// through connections that hold 1024 bytes.
     async fn forwarded(
         services: &warpgate_core::Services,
-        session_ids: Vec<UserSessionId>,
+        shown: UserSessionId,
+        browser_session: Option<UserSessionId>,
         user_id: UserId,
     ) -> (FarEnd, FarEnd, tokio::task::JoinHandle<()>) {
         use tokio_tungstenite::WebSocketStream;
@@ -814,12 +925,14 @@ mod tests {
             tokio::spawn(super::relay_until_closed(
                 browser_side,
                 peer_side,
-                super::SessionWatch {
+                super::SessionWatch::new(
                     closes,
-                    session_ids,
-                    user_id: Some(user_id),
-                    ends_at: None,
-                },
+                    services.db.clone(),
+                    Some(shown),
+                    browser_session,
+                    Some(user_id),
+                    None,
+                ),
             )),
         )
     }
@@ -1272,7 +1385,7 @@ mod tests {
                 SessionsFilter::User { user_id },
             ] {
                 let (mut browser, mut peer, forwarded) =
-                    forwarded(&services, vec![shown, browser_session], user_id).await;
+                    forwarded(&services, shown, Some(browser_session), user_id).await;
 
                 // Until nothing more is taken.
                 let message = || Message::Binary(vec![0; 1 << 20].into());
@@ -1323,7 +1436,7 @@ mod tests {
         tokio::time::pause();
         let test = async {
             let (mut browser, mut peer, forwarded) =
-                forwarded(&services, vec![shown], user_id).await;
+                forwarded(&services, shown, None, user_id).await;
             browser.send(Message::text("before")).await.unwrap();
             assert_eq!(peer.next().await.unwrap().unwrap(), Message::text("before"));
 
@@ -1351,6 +1464,157 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), test)
             .await
             .expect("does not end");
+    }
+
+    /// Two sessions of the user `user_id` with their rows: one to be shown, and
+    /// the browser session.
+    async fn two_sessions(
+        db: &sea_orm::DatabaseConnection,
+        user_id: UserId,
+    ) -> (UserSessionId, UserSessionId) {
+        use crate::api::test_support::insert_session_of;
+
+        (
+            insert_session_of(db, user_id, &[]).await,
+            insert_session_of(db, user_id, &[]).await,
+        )
+    }
+
+    /// Ends the row of the session `id`, which no node is told of.
+    async fn end_in_db(db: &sea_orm::DatabaseConnection, id: UserSessionId) {
+        let scope = warpgate_core::SessionsFilter::Sessions { ids: vec![id] };
+        scope.revoke(db).await.unwrap();
+    }
+
+    /// A session that has ended in the database, without this node being told:
+    /// its WebSocket through the peer ends at the next look at the rows, and one
+    /// of another session goes on.
+    #[tokio::test]
+    async fn a_session_ended_in_the_database_ends_a_forwarded_websocket() {
+        use tokio::time::{sleep, timeout};
+        use warpgate_core::test_clock::run_on_paused_clock;
+
+        use crate::api::test_support::{services, setup_db};
+
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let test_db = db.clone();
+        run_on_paused_clock(&db, async move {
+            for ends_shown in [true, false] {
+                let user_id = UserId(Uuid::new_v4());
+                let (shown, browser_session) = two_sessions(&test_db, user_id).await;
+                let (other, _) = two_sessions(&test_db, user_id).await;
+                let (_browser, _peer, forwarded) =
+                    forwarded(&services, shown, Some(browser_session), user_id).await;
+
+                end_in_db(&test_db, other).await;
+                sleep(super::REAP_INTERVAL * 2).await;
+                assert!(!forwarded.is_finished(), "ended with another session");
+
+                let ended = if ends_shown { shown } else { browser_session };
+                end_in_db(&test_db, ended).await;
+                timeout(super::REAP_INTERVAL * 2, forwarded)
+                    .await
+                    .unwrap_or_else(|_| panic!("goes on, ends_shown: {ends_shown}"))
+                    .unwrap();
+            }
+        })
+        .await;
+    }
+
+    /// While the rows cannot be read, a forwarded WebSocket goes on; afterwards
+    /// they count again.
+    #[tokio::test]
+    async fn a_database_error_does_not_end_a_forwarded_websocket() {
+        use futures::{SinkExt, StreamExt};
+        use sea_orm::ConnectionTrait;
+        use tokio::time::{sleep, timeout};
+        use tokio_tungstenite::tungstenite::Message;
+        use warpgate_core::test_clock::run_on_paused_clock;
+
+        use crate::api::test_support::{services, setup_db};
+
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let test_db = db.clone();
+        run_on_paused_clock(&db, async move {
+            let user_id = UserId(Uuid::new_v4());
+            let (shown, browser_session) = two_sessions(&test_db, user_id).await;
+            let (mut browser, mut peer, forwarded) =
+                forwarded(&services, shown, Some(browser_session), user_id).await;
+            let rename = async |from, to| {
+                test_db
+                    .execute_unprepared(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                    .await
+                    .unwrap();
+            };
+            rename("user_sessions", "away").await;
+            sleep(super::REAP_INTERVAL * 3).await;
+            rename("away", "user_sessions").await;
+            browser.send(Message::text("still here")).await.unwrap();
+            let got = peer.next().await.unwrap().unwrap();
+            assert_eq!(got, Message::text("still here"));
+
+            end_in_db(&test_db, browser_session).await;
+            timeout(super::REAP_INTERVAL * 2, forwarded)
+                .await
+                .expect("goes on after the error")
+                .unwrap();
+        })
+        .await;
+    }
+
+    /// A session that is over by itself ends in the database too: a browser that
+    /// takes long still gets what the peer sent before it closed. The end of the
+    /// browser session counts all the same.
+    #[tokio::test]
+    async fn the_end_of_a_shown_session_leaves_its_last_messages_time() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::time::{sleep, timeout};
+        use tokio_tungstenite::tungstenite::Message;
+        use warpgate_core::test_clock::run_on_paused_clock;
+
+        use crate::api::test_support::{services, setup_db};
+
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let test_db = db.clone();
+        run_on_paused_clock(&db, async move {
+            for ends_browser_session in [false, true] {
+                let user_id = UserId(Uuid::new_v4());
+                let (shown, browser_session) = two_sessions(&test_db, user_id).await;
+                let (mut browser, mut peer, forwarded) =
+                    forwarded(&services, shown, Some(browser_session), user_id).await;
+                // More than the connection to the browser holds.
+                let last = Message::text("x".repeat(100_000));
+                peer.send(last.clone()).await.unwrap();
+                peer.send(Message::Close(None)).await.unwrap();
+                end_in_db(&test_db, shown).await;
+                sleep(super::REAP_INTERVAL * 3).await;
+                if ends_browser_session {
+                    end_in_db(&test_db, browser_session).await;
+                    timeout(super::REAP_INTERVAL * 2, forwarded)
+                        .await
+                        .expect("goes on after the browser session")
+                        .unwrap();
+                } else {
+                    assert_eq!(browser.next().await.unwrap().unwrap(), last);
+                    assert!(browser.next().await.unwrap().unwrap().is_close());
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Many watches that cannot read the rows log one line per interval.
+    #[tokio::test(start_paused = true)]
+    async fn unreadable_rows_are_logged_once_per_interval() {
+        let last = std::sync::Mutex::new(None);
+        assert!(super::is_log_due(&last));
+        assert!(!super::is_log_due(&last));
+        tokio::time::advance(super::REAP_INTERVAL).await;
+        assert!(super::is_log_due(&last));
+        assert!(!super::is_log_due(&last));
     }
 
     #[test]
