@@ -1410,6 +1410,8 @@ then activates an approved one with `POST /@warpgate/api/ticket-requests/{id}/ac
   already gets a 409 like any other. Anybody who manages ticket requests can
   deny their own. The admin token belongs to no account, so it approves every
   request.
+  The rule is about requests only: whoever has the permission to create tickets
+  can create one for themselves directly. That is intended.
 - **The first answer stands.** A request that was approved or denied keeps that
   answer, also when two administrators answer at the same moment. The second is
   told what the first answer was.
