@@ -222,6 +222,7 @@ mod tests {
 
     use super::*;
     use crate::api::common::{close_logins, forward_ws_to_session_owner};
+    use crate::common::SessionExt;
     use crate::session::SESSION_ID_SESSION_KEY;
     use crate::test_db::{
         insert_bound_target, insert_open_user_session, insert_user, memory_db, services,
@@ -813,11 +814,7 @@ mod tests {
             let session = Session::default();
             session.set(SESSION_ID_SESSION_KEY, browser_session);
             let app = self.streams(self.context(self.cookie()).await, session);
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let acceptor = poem::listener::TcpAcceptor::from_tokio(listener).unwrap();
-            tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(app));
-            let url = format!("ws://{addr}/{client}/sessions/{id}/stream");
+            let url = format!("{}/{client}/sessions/{id}/stream", serve(app).await);
             tokio_tungstenite::connect_async(url)
                 .await
                 .map(|(page, _)| page)
@@ -913,5 +910,221 @@ mod tests {
             .unwrap();
         let ended = tokio::time::timeout(Duration::from_millis(100), token.ended()).await;
         assert!(ended.is_err());
+    }
+
+    /// The requests to approve a sign-in are told to a page only until its browser session
+    /// is closed.
+    #[tokio::test]
+    async fn the_stream_of_sign_in_requests_ends_with_its_sign_in() {
+        let rig = rig().await;
+        let session = Session::default();
+        session.set(SESSION_ID_SESSION_KEY, rig.browser_session);
+        let app = Route::new()
+            .at("/", crate::api::auth::api_get_web_auth_requests_stream)
+            .with(AddData::new(rig.context(rig.cookie()).await))
+            .with(AddData::new(session));
+        let url = serve(app).await;
+        let (mut page, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(300), page.next()).await;
+        assert!(early.is_err(), "{early:?}");
+
+        close_logins(&rig.services, vec![rig.browser_session])
+            .await
+            .unwrap();
+        let last = tokio::time::timeout(Duration::from_secs(5), page.next())
+            .await
+            .expect("goes on after the sign-out");
+        assert!(!matches!(&last, Some(Ok(message)) if !message.is_close()));
+        let again = tokio_tungstenite::connect_async(&url).await.map(drop);
+        assert!(
+            matches!(&again, Err(tungstenite::Error::Http(answer)) if answer.status() == 410),
+            "{again:?}"
+        );
+    }
+
+    /// The address of a server with `app`.
+    async fn serve(app: impl Endpoint + 'static) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = poem::listener::TcpAcceptor::from_tokio(listener).unwrap();
+        tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(app));
+        format!("ws://{addr}")
+    }
+
+    /// A node that takes connections of its own cluster only, and echoes on every WebSocket.
+    /// Its row, by which others reach it, is in the database of `services`.
+    async fn echoing_node(services: &Services) -> warpgate_common::NodeId {
+        use futures::SinkExt;
+        use poem::FromRequest;
+        use poem::listener::{Acceptor, Listener, TcpListener};
+        use poem::web::websocket::WebSocket;
+        use warpgate_common_http::cluster_tls::{
+            ClusterAwareTlsConfigs, PeerRegistry, cluster_aware_tls_acceptor,
+        };
+        use warpgate_tls::{TlsCertificateAndPrivateKey, TlsCertificateBundle, TlsPrivateKey};
+
+        struct Everyone(warpgate_common::NodeId);
+
+        impl PeerRegistry for Everyone {
+            async fn node_for_pin(&self, _pin: String) -> Option<warpgate_common::NodeId> {
+                Some(self.0)
+            }
+        }
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let identity = warpgate_core::cluster::Cluster::new(services.db.clone(), 0)
+            .await
+            .unwrap()
+            .tls_identity
+            .clone();
+        let public = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let public = TlsCertificateAndPrivateKey {
+            certificate: TlsCertificateBundle::from_bytes(public.cert.pem().into_bytes()).unwrap(),
+            private_key: TlsPrivateKey::from_bytes(public.signing_key.serialize_pem().into_bytes())
+                .unwrap(),
+        };
+        let configs =
+            ClusterAwareTlsConfigs::new(vec![public], &identity, || Box::pin(async { Ok(false) }))
+                .unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *tcp.local_addr()[0].as_socket_addr().unwrap();
+        let node_id = warpgate_common::NodeId(Uuid::new_v4());
+        Node::ActiveModel {
+            id: Set(node_id),
+            address: Set(addr.to_string()),
+            hostname: Set("other".into()),
+            last_seen: Set(OffsetDateTime::now_utc()),
+            tls_spki_sha256: Set(Some(identity.spki_sha256_hex.clone())),
+            encryption_key_fingerprint: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+        let registry = Arc::new(Everyone(services.cluster.node_id));
+        let acceptor = cluster_aware_tls_acceptor(tcp, false, configs, registry);
+        let echo = poem::endpoint::make(|req: Request| async move {
+            let ws = WebSocket::from_request_without_body(&req).await?;
+            let echo = ws.on_upgrade(|mut socket| async move {
+                while let Some(Ok(message)) = socket.next().await {
+                    if socket.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok::<_, poem::Error>(echo.into_response())
+        });
+        tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(echo));
+        node_id
+    }
+
+    /// Somebody who works only in a terminal of another node is not idle: with an
+    /// `http.cookie_max_age` that has passed since the last request, and long before the
+    /// fixed end of the sign-in, the clean-up of this node leaves the browser session. Once
+    /// the terminal's page is gone, the clean-up ends it.
+    #[tokio::test]
+    async fn a_terminal_on_another_node_keeps_its_sign_in_in_use() {
+        use futures::SinkExt;
+        use tokio::sync::Mutex;
+        use warpgate_db_entities::HttpSession;
+
+        use crate::session::SessionStore;
+        use crate::session_storage::SharedSessionStorage;
+
+        const COOKIE_MAX_AGE: Duration = Duration::from_millis(500);
+
+        let rig = rig().await;
+        let db = &rig.services.db;
+        let shown = insert_open_user_session(db, rig.user_id).await;
+        UserSession::ActiveModel {
+            id: Set(shown),
+            node_id: Set(Some(echoing_node(&rig.services).await)),
+            opened_from: Set(Some(rig.browser_session)),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        HttpSession::ActiveModel {
+            id: Set("stored".into()),
+            expires: Set(Some(now + Duration::from_secs(3600))),
+            data: Set("{}".into()),
+            updated: Set(now),
+            user_session_id: Set(Some(rig.browser_session)),
+            signed_in_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        let store = SessionStore::new();
+        let session = Session::default();
+        session.set(SESSION_ID_SESSION_KEY, rig.browser_session);
+        session.set_auth(SessionAuthorization::User {
+            user_id: rig.user_id,
+            username: "alice".into(),
+        });
+        let ctx = rig.context(rig.cookie()).await;
+        let visitors = store.clone();
+        let app = rig
+            .streams(ctx, session.clone())
+            // As `lib.rs` has it for every request.
+            .around(move |ep, req| {
+                let store: Arc<Mutex<SessionStore>> = visitors.clone();
+                async move {
+                    let req = store.lock().await.process_request(req).await?;
+                    ep.call(req).await
+                }
+            })
+            .with(AddData::new(session.clone()));
+        // This node knows the browser session from an earlier request.
+        let mut earlier = Request::builder()
+            .header("cookie", "warpgate-http-session=stored")
+            .finish();
+        earlier.extensions_mut().insert(session);
+        let ctx = UnauthenticatedRequestContext::new(rig.services.clone()).await;
+        drop(
+            store
+                .lock()
+                .await
+                .handle_for_request(&earlier, &ctx)
+                .await
+                .unwrap(),
+        );
+        let storage = SharedSessionStorage::new(db.clone());
+        // As the clean-up of `lib.rs` does, once a minute.
+        let clean_up_when_idle = async || {
+            tokio::time::sleep(COOKIE_MAX_AGE + Duration::from_millis(100)).await;
+            let live = {
+                let mut store = store.lock().await;
+                store.vacuum(COOKIE_MAX_AGE);
+                store.live_session_ids()
+            };
+            storage.touch(&live).await.unwrap();
+            storage.gc(COOKIE_MAX_AGE).await.unwrap();
+        };
+
+        let url = serve(app).await;
+        let url = format!("{url}/web-ssh/sessions/{shown}/stream");
+        let (mut page, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        clean_up_when_idle().await;
+        assert!(
+            user_session_open(db, rig.browser_session).await,
+            "the clean-up ended a sign-in in use"
+        );
+        page.send(tungstenite::Message::text("still here"))
+            .await
+            .unwrap();
+        let echo = page.next().await.unwrap().unwrap();
+        assert_eq!(echo, tungstenite::Message::text("still here"));
+
+        page.close(None).await.unwrap();
+        while page.next().await.is_some() {}
+        clean_up_when_idle().await;
+        assert!(!user_session_open(db, rig.browser_session).await);
     }
 }

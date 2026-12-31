@@ -2,7 +2,9 @@
 
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
+};
 use tracing::error;
 use uuid::Uuid;
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
@@ -58,11 +60,21 @@ fn emit_ended_audit_event(session: &TargetSession::Model, user_id: UserId, usern
     .emit();
 }
 
-/// Whether the session has not ended, by its row, which is ended before anyone is told
-/// of the close.
-pub async fn is_open(db: &DatabaseConnection, id: UserSessionId) -> Result<bool, WarpgateError> {
-    let session = UserSession::Entity::find_by_id(id).one(db).await?;
-    Ok(session.is_some_and(|session| session.ended.is_none()))
+/// Whether none of the sessions `ids`, each named once, has ended, by their
+/// rows, which are ended before anyone is told of the close.
+pub async fn all_open(
+    db: &DatabaseConnection,
+    ids: &[UserSessionId],
+) -> Result<bool, WarpgateError> {
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let open = UserSession::Entity::find()
+        .filter(UserSession::Column::Id.is_in(ids.iter().copied()))
+        .filter(UserSession::Column::Ended.is_null())
+        .count(db)
+        .await?;
+    Ok(open == ids.len() as u64)
 }
 
 pub async fn mark_ended_including_target_sessions(

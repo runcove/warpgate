@@ -26,6 +26,8 @@ mod login_protection;
 mod logs;
 mod network_status;
 mod otp_credentials;
+#[cfg(test)]
+mod page_stream_tests;
 mod pagination;
 mod parameters;
 mod password_credentials;

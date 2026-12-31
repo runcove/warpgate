@@ -8,7 +8,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use time::OffsetDateTime;
 use warpgate_common::auth::ApprovalKind;
 use warpgate_common::{AdminPermission, UserSessionId, WarpgateError};
-use warpgate_common_http::AuthenticatedRequestContext;
+use warpgate_common_http::{AuthenticatedRequestContext, LoginWatch};
 use warpgate_core::approvals::{ApprovalDecision, ApprovalScope};
 use warpgate_core::cluster::{ClusterNotification, refresh_notification_stream};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest};
@@ -165,14 +165,15 @@ impl Api {
 #[handler]
 pub async fn api_get_session_approvals_stream(
     ctx: Data<&AuthenticatedRequestContext>,
-    keepalive: Option<Data<&warpgate_common_http::SessionKeepalive>>,
+    req: &poem::Request,
     ws: WebSocket,
-) -> Result<impl IntoResponse, WarpgateError> {
+) -> poem::Result<impl IntoResponse> {
     require_admin_permission(&ctx, Some(AdminPermission::ApproveSessions)).await?;
+    let mut login = LoginWatch::start(req, &ctx).await?;
     Ok(refresh_notification_stream(
         ws,
         ctx.services().cluster.subscribe(),
-        keepalive.and_then(|keepalive| keepalive.ends_at()),
+        async move { login.ended().await },
         |msg| matches!(msg, ClusterNotification::SessionApprovalsChanged).then(String::new),
     ))
 }

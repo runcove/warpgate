@@ -15,17 +15,16 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::Context;
 use futures::{Sink, Stream, StreamExt, TryStreamExt};
 use poem::http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HOST, TRANSFER_ENCODING, UPGRADE};
 use poem::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use poem::session::Session;
 use poem::web::websocket::WebSocket;
 use poem::{Body, IntoResponse, Request, Response};
 use poem_openapi::types::ParseFromJSON;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::DatabaseConnection;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, Interval};
@@ -44,17 +43,17 @@ use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::errors::gone_error;
 use warpgate_common_http::logging::get_client_ip;
 use warpgate_common_http::{
-    AuthenticatedRequestContext, RequestAuthorization, X_WARPGATE_CLUSTER_CLIENT_HOST,
+    AuthenticatedRequestContext, LoginWatch, RequestAuthorization, X_WARPGATE_CLUSTER_CLIENT_HOST,
     X_WARPGATE_CLUSTER_CLIENT_IP, X_WARPGATE_CLUSTER_CLIENT_PROTO, X_WARPGATE_CLUSTER_IDENTITY,
-    X_WARPGATE_CLUSTER_IDENTITY_TOKEN, X_WARPGATE_CLUSTER_NODE, is_cluster_peer_request,
-    trusted_host_header, trusted_proto,
+    X_WARPGATE_CLUSTER_IDENTITY_TOKEN, X_WARPGATE_CLUSTER_NODE, browser_session_of,
+    is_cluster_peer_request, trusted_host_header, trusted_proto,
 };
+use warpgate_core::Services;
 use warpgate_core::cluster::{
     NOTIFICATION_TIMEOUT, PeerConnection, REAP_INTERVAL, db_task_interval,
 };
 pub use warpgate_core::cluster::{Owner, RemoteNode};
-use warpgate_core::{Services, SessionCloses};
-use warpgate_db_entities::{HttpSession, UserSession};
+use warpgate_core::user_sessions::all_open;
 
 /// Who a forwarded request acts as on the peer.
 enum ForwardIdentity<'a> {
@@ -205,9 +204,10 @@ fn reject_second_hop(req: &Request) -> poem::Result<()> {
     Ok(())
 }
 
-/// The sessions that something this node passes to another one belongs to.
+/// The sessions that something this node passes to another one belongs to. Keeps
+/// the browser session in use until dropped.
 struct SessionWatch {
-    closes: SessionCloses,
+    login: LoginWatch,
     db: DatabaseConnection,
     /// For reading the rows of the sessions, as a node reads those of its own
     /// (`State::close_local_sessions_ended_in_db`): it may not have been told
@@ -215,15 +215,12 @@ struct SessionWatch {
     recheck: Interval,
     /// The session the peer runs, if it shows one.
     shown: Option<UserSessionId>,
-    browser_session: Option<UserSessionId>,
-    user_id: Option<UserId>,
-    /// When the browser session ends, a fixed time after its sign-in.
-    ends_at: Option<SystemTime>,
 }
 
 impl SessionWatch {
     /// Watches the browser session `req` belongs to, the session `shown`, and
-    /// the closes of all sessions of `user_id`, from now on. A 410 if the
+    /// the closes of all sessions of `user_id`, from now on: from before the
+    /// peer is asked, which refuses a session closed earlier. A 410 if the
     /// browser session is closed already.
     async fn start(
         services: &Services,
@@ -231,48 +228,19 @@ impl SessionWatch {
         shown: Option<UserSessionId>,
         user_id: Option<UserId>,
     ) -> poem::Result<Self> {
-        // From before the peer is asked, which refuses a session closed earlier.
-        let closes = services.state.lock().await.watch_closes();
-        let browser_session = req
-            .data::<Session>()
-            .and_then(|session| session.get(HttpSession::SESSION_ID_DATA_KEY));
-        if !all_open(&services.db, browser_session.as_slice()).await? {
-            // Maybe closed before the watch began, which then does not show it.
-            return Err(gone_error());
-        }
-        let ends_at = req
-            .data::<warpgate_common_http::SessionKeepalive>()
-            .and_then(warpgate_common_http::SessionKeepalive::ends_at);
-        let db = services.db.clone();
-        Ok(Self::new(
-            closes,
-            db,
-            shown,
-            browser_session,
-            user_id,
-            ends_at,
-        ))
+        let login = LoginWatch::start_for(req, services, browser_session_of(req), user_id).await?;
+        Ok(Self::of(login, services.db.clone(), shown))
     }
 
-    fn new(
-        closes: SessionCloses,
-        db: DatabaseConnection,
-        shown: Option<UserSessionId>,
-        browser_session: Option<UserSessionId>,
-        user_id: Option<UserId>,
-        ends_at: Option<SystemTime>,
-    ) -> Self {
+    fn of(login: LoginWatch, db: DatabaseConnection, shown: Option<UserSessionId>) -> Self {
         let mut recheck = db_task_interval(REAP_INTERVAL);
         // The first read is one interval from now.
         recheck.reset();
         Self {
-            closes,
+            login,
             db,
             recheck,
             shown,
-            browser_session,
-            user_id,
-            ends_at,
         }
     }
 
@@ -282,15 +250,13 @@ impl SessionWatch {
     /// too when it is over by itself, and what it sent last is still delivered.
     async fn closed(&mut self, peer_done: &AtomicBool) {
         let Self {
-            closes,
+            login,
             db,
             recheck,
             shown,
-            browser_session,
-            user_id,
-            ..
         } = self;
-        let ids: Vec<_> = shown.iter().chain(&*browser_session).copied().collect();
+        let browser_session = login.browser_session();
+        let ids: Vec<_> = shown.iter().chain(&browser_session).copied().collect();
         let ended_in_db = async {
             loop {
                 recheck.tick().await;
@@ -313,7 +279,7 @@ impl SessionWatch {
         };
         tokio::select! {
             biased;
-            () = closes.closed(&ids, *user_id) => {}
+            () = login.closed(*shown) => {}
             () = ended_in_db => {}
         }
     }
@@ -322,7 +288,7 @@ impl SessionWatch {
     /// the browser session ends before it is done. `work` is dropped then, and
     /// with it a connection it was opening.
     async fn unless_over<T>(&mut self, work: impl Future<Output = T>) -> poem::Result<T> {
-        let ends_at = self.ends_at;
+        let ends_at = self.login.ends_at();
         let peer_done = AtomicBool::new(false);
         tokio::select! {
             biased;
@@ -338,7 +304,7 @@ impl SessionWatch {
     /// [`Self::closed`] once the peer is done: a session that is over by itself
     /// may have something to say. As there, a database error ends nothing.
     async fn is_open(&mut self) -> bool {
-        let (db, browser_session) = (self.db.clone(), self.browser_session);
+        let (db, browser_session) = (self.db.clone(), self.login.browser_session());
         match self
             .unless_over(all_open(&db, browser_session.as_slice()))
             .await
@@ -372,20 +338,6 @@ fn is_log_due(last: &Mutex<Option<Instant>>) -> bool {
         *last = Some(Instant::now());
     }
     due
-}
-
-/// Whether none of the sessions `ids`, each named once, has ended, by their
-/// rows, which are ended before anyone is told of the close.
-async fn all_open(db: &DatabaseConnection, ids: &[UserSessionId]) -> Result<bool, WarpgateError> {
-    if ids.is_empty() {
-        return Ok(true);
-    }
-    let open = UserSession::Entity::find()
-        .filter(UserSession::Column::Id.is_in(ids.iter().copied()))
-        .filter(UserSession::Column::Ended.is_null())
-        .count(db)
-        .await?;
-    Ok(open == ids.len() as u64)
 }
 
 /// Connect to the first reachable resolved address.
@@ -575,7 +527,7 @@ where
     let (to_peer, to_client) =
         pump_websockets(client.split(), (peer_sink, peer_source), identity, identity);
     let mut to_client = std::pin::pin!(to_client);
-    let session_ends_at = watch.ends_at;
+    let session_ends_at = watch.login.ends_at();
     tokio::select! {
         biased;
         () = watch.closed(&peer_done) => {
@@ -928,6 +880,28 @@ mod tests {
             tokio_tungstenite::accept_async(far),
         );
         assert_eq!(peer.unwrap().get_config().max_write_buffer_size, 65 << 20);
+    }
+
+    impl super::SessionWatch {
+        fn new(
+            closes: warpgate_core::SessionCloses,
+            db: sea_orm::DatabaseConnection,
+            shown: Option<UserSessionId>,
+            browser_session: Option<UserSessionId>,
+            user_id: Option<UserId>,
+            ends_at: Option<std::time::SystemTime>,
+        ) -> Self {
+            let keepalive = warpgate_common_http::SessionKeepalive::new(Arc::new(()))
+                .ending_at(ends_at)
+                .guard();
+            let login = warpgate_common_http::LoginWatch::new(
+                closes,
+                browser_session,
+                user_id,
+                Some(keepalive),
+            );
+            Self::of(login, db, shown)
+        }
     }
 
     type FarEnd = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
@@ -1456,6 +1430,65 @@ mod tests {
                 assert_eq!(got.unwrap().unwrap(), Message::text("hello"));
             } else {
                 assert!(!matches!(got, Some(Ok(_))), "{before_relay:?}: {got:?}");
+            }
+        }
+    }
+
+    /// A session shown that ends in the database just before the relay starts, which
+    /// this node is not told of. When it ended with the browser session it was opened
+    /// from, the browser gets nothing. When it ended by itself, what the peer says goes
+    /// to the browser.
+    #[tokio::test]
+    async fn a_shown_session_may_say_why_unless_it_ended_with_its_sign_in() {
+        use std::time::Duration;
+
+        use futures::StreamExt;
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+        use tokio_tungstenite::tungstenite::Message;
+        use warpgate_core::cluster::Cluster;
+        use warpgate_core::{SessionsFilter, user_sessions};
+        use warpgate_db_entities::UserSession;
+
+        use crate::api::test_support::{services, setup_db};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let peer = Cluster::new(db.clone(), 0).await.unwrap();
+        let nothing = SessionsFilter::Sessions { ids: vec![] };
+        let (peer_port, _) = echoing_peer(&services, &peer.tls_identity, nothing).await;
+        let user_id = UserId(Uuid::new_v4());
+        for with_sign_in in [true, false] {
+            let (shown, browser_session) = two_sessions(&db, user_id).await;
+            UserSession::ActiveModel {
+                id: Set(shown),
+                opened_from: Set(Some(browser_session)),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+            let ended = if with_sign_in { browser_session } else { shown };
+            let origin = Origin {
+                user_id,
+                browser_session,
+                ends_at: None,
+            };
+            let pin = peer.tls_identity.spki_sha256_hex.clone();
+            let before_relay = BeforeRelay::EndedInDb(ended);
+            let port =
+                forwarding_node(&services, origin, shown, peer_port, pin, before_relay).await;
+            let url = format!("ws://127.0.0.1:{port}{GREETING_PATH}");
+            let (mut browser, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(20), browser.next())
+                .await
+                .expect("neither a message nor the end");
+            assert!(!user_sessions::all_open(&db, &[shown]).await.unwrap());
+            if with_sign_in {
+                assert!(!matches!(got, Some(Ok(_))), "with its sign-in: {got:?}");
+            } else {
+                assert_eq!(got.unwrap().unwrap(), Message::text("hello"));
             }
         }
     }

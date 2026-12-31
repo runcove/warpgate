@@ -540,28 +540,17 @@ impl Cluster {
 
 /// Websocket that serves refresh notifications for a page from a cluster notification stream
 ///
-/// The socket is closed at `session_ends_at`, when the browser session it was
-/// opened from ends (a fixed time after its sign-in).
+/// The socket is closed when `login_ended` resolves: when the browser session it
+/// was opened from ends.
 pub fn refresh_notification_stream(
     ws: WebSocket,
     mut rx: broadcast::Receiver<ClusterNotification>,
-    session_ends_at: Option<std::time::SystemTime>,
+    login_ended: impl Future<Output = ()> + Send + Sync + 'static,
     mut filter_map: impl FnMut(ClusterNotification) -> Option<String> + Send + Sync + 'static,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| async move {
         let (mut sink, mut source) = socket.split();
-        let session_ended = async move {
-            match session_ends_at {
-                Some(ends_at) => {
-                    let remaining = ends_at
-                        .duration_since(std::time::SystemTime::now())
-                        .unwrap_or_default();
-                    tokio::time::sleep(remaining).await;
-                }
-                None => std::future::pending().await,
-            }
-        };
-        tokio::pin!(session_ended);
+        tokio::pin!(login_ended);
         loop {
             tokio::select! {
                 received = rx.recv() => match received {
@@ -583,7 +572,7 @@ pub fn refresh_notification_stream(
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 },
-                () = session_ended.as_mut() => {
+                () = login_ended.as_mut() => {
                     let _ = sink.send(Message::Close(None)).await;
                     break;
                 }

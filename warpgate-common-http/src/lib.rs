@@ -24,7 +24,7 @@ pub use cluster_tls::{ClusterPeer, cluster_peer, cluster_peer_extension, is_clus
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 pub use keepalive::{SessionKeepalive, SessionKeepaliveGuard, session_ended_at};
-pub use login_watch::LoginWatch;
+pub use login_watch::{LoginWatch, browser_session_of};
 use poem::error::ReadBodyError;
 use poem::http::{HeaderMap, HeaderName, HeaderValue, header};
 use poem::{Body, Request};

@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 use tracing::error;
 use uuid::Uuid;
 use warpgate_common::{AdminPermission, WarpgateError};
-use warpgate_common_http::AuthenticatedRequestContext;
+use warpgate_common_http::{AuthenticatedRequestContext, LoginWatch};
 use warpgate_core::recordings::{FileAccess, LiveChunk, LiveReceiver, RecordingFile};
 use warpgate_db_entities::Recording::{self, RecordingKind};
 use warpgate_db_entities::TargetSession;
@@ -426,12 +426,12 @@ async fn serve_live_stream(
     }
 }
 
-/// The live view of a recording. Closed at `session_ends_at`, when the
-/// browser session it was opened from ends (a fixed time after its sign-in).
+/// The live view of a recording. Closed when the browser session of `login`, which
+/// it was opened from, ends.
 fn live_stream_response(
     ws: WebSocket,
     live: Option<(LiveReceiver, std::path::PathBuf)>,
-    session_ends_at: Option<std::time::SystemTime>,
+    mut login: LoginWatch,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| async move {
         let (mut sink, source) = socket.split();
@@ -451,7 +451,7 @@ fn live_stream_response(
                             error!(%error, "Livestream error:");
                         }
                     }
-                    () = warpgate_common_http::session_ended_at(session_ends_at) => {}
+                    () = login.ended() => {}
                 }
             });
         }
@@ -471,11 +471,9 @@ pub async fn api_get_recording_stream(
 
     let recording = find_recording(&ctx, id.0, None).await?;
     let owner = recording_owner(&ctx, &recording).await?;
-    let session_ends_at = req
-        .data::<warpgate_common_http::SessionKeepalive>()
-        .and_then(warpgate_common_http::SessionKeepalive::ends_at);
 
     proxy_or_serve_websocket(&ctx, req, ws, owner, async move |ws| {
+        let login = LoginWatch::start(req, &ctx).await?;
         let recordings = &ctx.services().recordings;
         let live = match recordings.subscribe_live(&id).await {
             Some(receiver) => {
@@ -496,7 +494,7 @@ pub async fn api_get_recording_stream(
             None => None,
         };
 
-        Ok(live_stream_response(ws, live, session_ends_at).into_response())
+        Ok(live_stream_response(ws, live, login).into_response())
     })
     .await
 }
