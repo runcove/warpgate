@@ -273,7 +273,9 @@ async fn connect_any(
 
 /// Forwards `req` to `owner` as `identity`. When the browser session it belongs
 /// to ends before the peer has answered, the answer is a 410 and the peer is no
-/// longer waited for.
+/// longer waited for. Not so for a step of a login: it may end that session
+/// itself, for a sign-in as another user, and then goes on, as it does on one
+/// node.
 async fn forward_http_inner(
     services: &Services,
     req: &Request,
@@ -295,7 +297,13 @@ async fn forward_http_inner(
     let request = services
         .cluster
         .peer_request(&owner, req.method().clone(), path);
-    let mut request = watch.unless_over(request).await??.headers(headers);
+    let is_login_step = matches!(identity, ForwardIdentity::PendingLogin);
+    let request = if is_login_step {
+        request.await
+    } else {
+        watch.unless_over(request).await?
+    };
+    let mut request = request?.headers(headers);
     for (name, value) in identity.as_headers() {
         request = request.header(name, value);
     }
@@ -322,10 +330,12 @@ async fn forward_http_inner(
     if let Some(body) = body {
         request = request.body(body);
     }
-    let response = watch
-        .unless_over(request.send())
-        .await?
-        .map_err(|error| poem::error::BadGateway(error.without_url()))?;
+    let response = if is_login_step {
+        request.send().await
+    } else {
+        watch.unless_over(request.send()).await?
+    }
+    .map_err(|error| poem::error::BadGateway(error.without_url()))?;
 
     let mut builder = Response::builder().status(response.status());
     let filter = ForwardFilter::new(response.headers());
@@ -880,8 +890,11 @@ mod tests {
     /// Where an [`echoing_peer`] says hello first.
     const GREETING_PATH: &str = "/greeting";
 
-    /// A peer node whose identity is `peer`, which echoes on every WebSocket. As
-    /// soon as another node connects, before it has asked for anything, the
+    /// Where a [`forwarding_node`] passes a request on as a step of a login.
+    const LOGIN_PATH: &str = "/login";
+
+    /// A peer node whose identity is `peer`, which echoes on every WebSocket and
+    /// answers any other request with a 201. As soon as another node connects, before it has asked for anything, the
     /// sessions `scope` of `services` are closed. Its port, and a count of the
     /// connections.
     async fn echoing_peer(
@@ -938,6 +951,9 @@ mod tests {
         };
         let acceptor = cluster_aware_tls_acceptor(tcp, false, configs, Arc::new(registry));
         let echo = poem::endpoint::make(|req: Request| async move {
+            if !req.headers().contains_key(poem::http::header::UPGRADE) {
+                return Ok(poem::http::StatusCode::CREATED.into_response());
+            }
             let ws = WebSocket::from_request_without_body(&req).await?;
             let greets = req.uri().path() == GREETING_PATH;
             let echo = ws.on_upgrade(move |mut socket| async move {
@@ -1067,7 +1083,11 @@ mod tests {
                     tls_spki_sha256: Some(pin),
                 };
                 if !req.headers().contains_key(poem::http::header::UPGRADE) {
-                    let identity = super::ForwardIdentity::User(&ctx.auth);
+                    let identity = if req.uri().path() == LOGIN_PATH {
+                        super::ForwardIdentity::PendingLogin
+                    } else {
+                        super::ForwardIdentity::User(&ctx.auth)
+                    };
                     return super::forward_http_inner(
                         ctx.services(),
                         &req,
@@ -1115,6 +1135,7 @@ mod tests {
     enum Asked {
         WebSocket,
         Plain,
+        Login,
     }
 
     /// The head of the answer of the node at `port`, in lower case.
@@ -1126,12 +1147,17 @@ mod tests {
                 "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
             }
-            Asked::Plain => "",
+            Asked::Plain | Asked::Login => "",
+        };
+        let path = if matches!(asked, Asked::Login) {
+            LOGIN_PATH
+        } else {
+            "/"
         };
         let mut browser = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let request = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{upgrade}\r\n");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{upgrade}\r\n");
         browser.write_all(request.as_bytes()).await.unwrap();
         let mut answer = Vec::new();
         while !answer.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1139,6 +1165,49 @@ mod tests {
             assert!(read > 0, "hung up without an answer");
         }
         String::from_utf8_lossy(&answer).to_lowercase()
+    }
+
+    /// A sign-in as another user ends the browser's earlier sign-in on the peer,
+    /// which tells this node of it before it answers. The browser gets the peer's
+    /// answer all the same, and only for a step of a login.
+    #[tokio::test]
+    async fn a_login_step_that_ends_its_own_browser_session_gets_the_peers_answer() {
+        use warpgate_core::SessionsFilter;
+        use warpgate_core::cluster::Cluster;
+
+        use crate::api::test_support::{insert_session_of, services, setup_db};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let peer = Cluster::new(db.clone(), 0).await.unwrap();
+        for (asked, status) in [(Asked::Login, "201"), (Asked::Plain, "410")] {
+            let user_id = UserId(Uuid::new_v4());
+            let browser_session = insert_session_of(&db, user_id, &[]).await;
+            let scope = SessionsFilter::Sessions {
+                ids: vec![browser_session],
+            };
+            let (peer_port, _) = echoing_peer(&services, &peer.tls_identity, scope).await;
+            let origin = Origin {
+                user_id,
+                browser_session,
+                ends_at: None,
+            };
+            let port = forwarding_node(
+                &services,
+                origin,
+                UserSessionId(Uuid::new_v4()),
+                peer_port,
+                peer.tls_identity.spki_sha256_hex.clone(),
+                BeforeRelay::Nothing,
+            )
+            .await;
+            let answer = answer_of(port, asked).await;
+            assert!(
+                answer.starts_with(&format!("http/1.1 {status}")),
+                "{asked:?}: {answer}"
+            );
+        }
     }
 
     /// A session that ends while the peer has taken the connection and says
