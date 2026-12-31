@@ -1460,6 +1460,8 @@ credential is tried on it:
   remote desktop (RDP and VNC) closes.
 - The log has a warning, `Could not record a failed login`, with the username and
   the address.
+- MySQL and PostgreSQL send the refusal a wrong password gets, then end the
+  connection.
 
 ## A step-up ends older target-host sessions
 
