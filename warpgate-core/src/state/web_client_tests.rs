@@ -222,6 +222,31 @@ async fn a_terminal_ends_with_its_browser_session() {
     }
 }
 
+/// The row tells a session that was closed, on its own or with its browser session, from
+/// one that ended by itself. A close after the end changes nothing.
+#[tokio::test]
+async fn the_row_tells_a_close_from_an_end_by_itself() {
+    let db = test_db().await;
+    let state = test_state(&db);
+    let user = existing_user(&db).await;
+    let browser = browser_session(&state, &user).await;
+    let closed = terminal(&state, Some(browser.id), &user).await;
+    let by_itself = terminal(&state, Some(browser.id), &user).await;
+    let with_browser = terminal(&state, Some(browser.id), &user).await;
+
+    revoke(&db, closed.id).await.unwrap();
+    State::remove_session(&state, by_itself.id).await;
+    revoke(&db, by_itself.id).await.unwrap();
+    State::remove_session(&state, browser.id).await;
+
+    let mut found = vec![];
+    for id in [closed.id, by_itself.id, with_browser.id, browser.id] {
+        assert!(!is_open(&db, id).await);
+        found.push(row(&db, id).await.closed);
+    }
+    assert_eq!(found, [Some(true), None, Some(true), None]);
+}
+
 /// The end of a terminal ends neither its browser session nor another terminal.
 #[tokio::test]
 async fn a_browser_session_outlives_its_terminals() {
@@ -288,7 +313,7 @@ async fn a_sign_out_before_the_insert_refuses_the_terminal() {
     let browser = browser_session(&state, &user).await.id;
 
     let signing_out = begin_write(&db).await.unwrap();
-    let ended = mark_ended_in_transaction(&signing_out, browser)
+    let ended = mark_ended_in_transaction(&signing_out, browser, true)
         .await
         .unwrap();
     assert!(ended.opened.is_empty());
@@ -527,7 +552,7 @@ async fn terminals_end_with_their_browser_session_on_a_database_server() {
         .unwrap();
     let session = terminal(&state, Some(browser), &user).await;
     let target_session = session.target_session(&user).await;
-    let ended = mark_ended_in_transaction(&signing_out, browser)
+    let ended = mark_ended_in_transaction(&signing_out, browser, true)
         .await
         .unwrap();
     signing_out.commit().await.unwrap();
@@ -539,7 +564,7 @@ async fn terminals_end_with_their_browser_session_on_a_database_server() {
     // A terminal waits for a sign-out under way, and is refused then.
     let browser = browser_session(&state, &user).await.id;
     let signing_out = begin_write(&db).await.unwrap();
-    let ended = mark_ended_in_transaction(&signing_out, browser)
+    let ended = mark_ended_in_transaction(&signing_out, browser, true)
         .await
         .unwrap();
     assert!(ended.opened.is_empty());

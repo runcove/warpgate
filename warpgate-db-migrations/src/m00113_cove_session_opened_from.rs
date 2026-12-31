@@ -3,9 +3,10 @@ use sea_orm_migration::prelude::*;
 
 /// The browser session that a web terminal or desktop was opened from
 /// (`opened_from`), which it ends with. Empty for every other session, and for
-/// those recorded before this migration.
+/// those recorded before this migration. And whether a session that has ended was
+/// closed (`closed`), empty for one that ended by itself.
 ///
-/// There is no foreign key: old rows are deleted by their own age, whatever
+/// `opened_from` is no foreign key: old rows are deleted by their own age, whatever
 /// refers to them, and SQLite could not drop the column again.
 ///
 /// The index holds the open sessions only. MySQL has no partial indexes, so it
@@ -17,18 +18,19 @@ use sea_orm_migration::prelude::*;
 pub struct Migration;
 
 const TABLE: &str = "user_sessions";
-const COLUMN: &str = "opened_from";
+const OPENED_FROM: &str = "opened_from";
+const COLUMNS: [&str; 2] = [OPENED_FROM, "closed"];
 const INDEX: &str = "idx_user_sessions_open_by_opened_from";
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         // Safe to re-run. Only PostgreSQL wraps a migration in a transaction, so
-        // on SQLite and MySQL a crash can leave the column, or both, in place
+        // on SQLite and MySQL a crash can leave a column, or all of it, in place
         // with the migration unrecorded.
         let db = manager.get_connection();
         let backend = manager.get_database_backend();
-        let (has_column, create_index) = match backend {
+        let (columns, create_index) = match backend {
             DbBackend::MySql => {
                 let has_index = db
                     .query_one_raw(Statement::from_string(
@@ -44,24 +46,25 @@ impl MigrationTrait for Migration {
                     format!(
                         "SELECT 1 FROM information_schema.columns \
                          WHERE table_schema = DATABASE() AND table_name = '{TABLE}' \
-                         AND column_name = '{COLUMN}'"
+                         AND column_name"
                     ),
                     (!has_index)
-                        .then(|| format!("CREATE INDEX {INDEX} ON {TABLE} (ended, {COLUMN})")),
+                        .then(|| format!("CREATE INDEX {INDEX} ON {TABLE} (ended, {OPENED_FROM})")),
                 )
             }
             DbBackend::Postgres | DbBackend::Sqlite => (
                 if backend == DbBackend::Sqlite {
-                    format!("SELECT 1 FROM pragma_table_info('{TABLE}') WHERE name = '{COLUMN}'")
+                    format!("SELECT 1 FROM pragma_table_info('{TABLE}') WHERE name")
                 } else {
                     format!(
                         "SELECT 1 FROM information_schema.columns \
                          WHERE table_schema = CURRENT_SCHEMA() AND table_name = '{TABLE}' \
-                         AND column_name = '{COLUMN}'"
+                         AND column_name"
                     )
                 },
                 Some(format!(
-                    "CREATE INDEX IF NOT EXISTS {INDEX} ON {TABLE} ({COLUMN}) WHERE ended IS NULL"
+                    "CREATE INDEX IF NOT EXISTS {INDEX} ON {TABLE} ({OPENED_FROM}) \
+                     WHERE ended IS NULL"
                 )),
             ),
             backend => {
@@ -70,19 +73,30 @@ impl MigrationTrait for Migration {
                 )));
             }
         };
-        if db
-            .query_one_raw(Statement::from_string(backend, has_column))
-            .await?
-            .is_none()
-        {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new(TABLE))
-                        .add_column(ColumnDef::new(Alias::new(COLUMN)).uuid().null())
-                        .to_owned(),
-                )
-                .await?;
+        for column in COLUMNS {
+            if db
+                .query_one_raw(Statement::from_string(
+                    backend,
+                    format!("{columns} = '{column}'"),
+                ))
+                .await?
+                .is_none()
+            {
+                let mut definition = ColumnDef::new(Alias::new(column));
+                if column == OPENED_FROM {
+                    definition.uuid();
+                } else {
+                    definition.boolean();
+                }
+                manager
+                    .alter_table(
+                        Table::alter()
+                            .table(Alias::new(TABLE))
+                            .add_column(definition.null())
+                            .to_owned(),
+                    )
+                    .await?;
+            }
         }
         if let Some(sql) = create_index {
             db.execute_unprepared(&sql).await?;
@@ -100,13 +114,17 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Alias::new(TABLE))
-                    .drop_column(Alias::new(COLUMN))
-                    .to_owned(),
-            )
-            .await
+        // One statement each: SQLite drops one column at a time.
+        for column in COLUMNS.into_iter().rev() {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Alias::new(TABLE))
+                        .drop_column(Alias::new(column))
+                        .to_owned(),
+                )
+                .await?;
+        }
+        Ok(())
     }
 }

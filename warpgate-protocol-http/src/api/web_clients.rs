@@ -218,6 +218,7 @@ mod tests {
     use warpgate_core::cluster::REAP_INTERVAL;
     use warpgate_core::recordings::{RecordingOwner, TerminalRecorder};
     use warpgate_core::test_clock::run_on_paused_clock;
+    use warpgate_core::user_sessions::is_closed;
     use warpgate_db_entities::Parameters::{RecordingsDiskConfig, RecordingsStorageConfig};
     use warpgate_db_entities::SessionApprovalRequest::ApprovalRequestStatus;
     use warpgate_db_entities::{
@@ -1149,6 +1150,9 @@ mod tests {
         while page.next().await.is_some() {}
         sign_ins.clean_up_when_idle().await;
         assert!(!user_session_open(db, rig.browser_session).await);
+        for id in [rig.browser_session, shown] {
+            assert!(is_closed(db, id).await.unwrap(), "closed by the clean-up");
+        }
     }
 
     /// Two recordings in progress: one of this node, kept in `folder`, and one of the node

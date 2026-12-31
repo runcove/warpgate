@@ -152,10 +152,27 @@ impl LoginWatch {
         }
     }
 
-    /// Whether the browser session is open by its row, read when this is awaited.
-    pub fn is_open_in_db(&self) -> impl Future<Output = bool> + use<> {
+    /// Whether by their rows, read when this is awaited, the browser session is open and
+    /// the session `other` was not closed. `other` may have ended by itself. As in
+    /// [`Self::closed`], a database error ends nothing.
+    pub fn is_open_in_db(
+        &self,
+        other: Option<UserSessionId>,
+    ) -> impl Future<Output = bool> + use<> {
         let (db, browser_session) = (self.db.clone(), self.browser_session);
-        async move { open_in_db(&db, browser_session.as_slice()).await }
+        async move {
+            let open = open_in_db(&db, browser_session.as_slice()).await;
+            let closed = match other {
+                Some(id) => user_sessions::is_closed(&db, id)
+                    .await
+                    .unwrap_or_else(|error| {
+                        log_recheck_error(&error);
+                        false
+                    }),
+                None => false,
+            };
+            open && !closed
+        }
     }
 }
 

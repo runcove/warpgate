@@ -1504,8 +1504,8 @@ mod tests {
         }
     }
 
-    /// The column for the browser session a session was opened from starts empty
-    /// on existing rows, and the rollback drops it and leaves them. A start after
+    /// The columns for the browser session a session was opened from and for its close
+    /// start empty on existing rows, and the rollback drops them and leaves the rows. A start after
     /// a crash between the statements goes on with what is missing.
     #[tokio::test]
     async fn opened_from_column_applies_again_and_rolls_back() {
@@ -1539,23 +1539,28 @@ mod tests {
         migrate_database_up(&db, 1).await.unwrap();
         let with = normalized_schema(&db).await;
         assert!(with.iter().any(|line| line.contains(INDEX)), "{with:?}");
-        let opened_from = row("opened_from").await.unwrap().unwrap();
-        assert_eq!(
-            opened_from.try_get_by_index::<Option<String>>(0).unwrap(),
-            None
-        );
+        let added = row("opened_from, closed").await.unwrap().unwrap();
+        assert_eq!(added.try_get_by_index::<Option<String>>(0).unwrap(), None);
+        assert_eq!(added.try_get_by_index::<Option<bool>>(1).unwrap(), None);
 
-        // What a crash after the last statement leaves, and after the first.
-        for dropped in [None, Some(INDEX)] {
+        // What a crash after the last statement leaves, after the second and after the
+        // first. Then with the second column only.
+        let drop_index = format!("DROP INDEX {INDEX}");
+        let drop = ["opened_from", "closed"]
+            .map(|column| format!("ALTER TABLE user_sessions DROP COLUMN {column}"));
+        for dropped in [
+            vec![],
+            vec![&drop_index],
+            vec![&drop_index, &drop[1]],
+            vec![&drop_index, &drop[0]],
+        ] {
             db.execute_unprepared(&format!(
                 "DELETE FROM seaql_migrations WHERE version = '{NAME}'"
             ))
             .await
             .unwrap();
-            if let Some(index) = dropped {
-                db.execute_unprepared(&format!("DROP INDEX {index}"))
-                    .await
-                    .unwrap();
+            for sql in dropped {
+                db.execute_unprepared(sql).await.unwrap();
             }
             migrate_database(&db).await.unwrap();
             assert!(applied(&db, NAME).await);
@@ -1566,6 +1571,7 @@ mod tests {
         assert!(!applied(&db, NAME).await);
         assert_eq!(normalized_schema(&db).await, without);
         assert!(row("opened_from").await.is_err());
+        assert!(row("closed").await.is_err());
         assert!(row("id").await.unwrap().is_some());
     }
 
@@ -1586,9 +1592,9 @@ mod tests {
             DbBackend::MySql => ("DATABASE()", format!("DROP INDEX {INDEX} ON user_sessions")),
             _ => ("CURRENT_SCHEMA()", format!("DROP INDEX {INDEX}")),
         };
-        // Whether the column and the index are there.
+        // Whether the columns and the index are there.
         let parts = async || {
-            let mut found = [false; 2];
+            let mut found = [false; 3];
             let index = if backend == DbBackend::MySql {
                 format!(
                     "SELECT 1 FROM information_schema.statistics \
@@ -1600,11 +1606,13 @@ mod tests {
                      WHERE schemaname = {schema} AND indexname = '{INDEX}'"
                 )
             };
-            let column = format!(
-                "SELECT 1 FROM information_schema.columns WHERE table_schema = {schema} \
-                 AND table_name = 'user_sessions' AND column_name = 'opened_from'"
-            );
-            for (found, sql) in found.iter_mut().zip([column, index]) {
+            let [opened_from, closed] = ["opened_from", "closed"].map(|column| {
+                format!(
+                    "SELECT 1 FROM information_schema.columns WHERE table_schema = {schema} \
+                     AND table_name = 'user_sessions' AND column_name = '{column}'"
+                )
+            });
+            for (found, sql) in found.iter_mut().zip([opened_from, closed, index]) {
                 *found = db
                     .query_one_raw(Statement::from_string(backend, sql))
                     .await
@@ -1615,12 +1623,15 @@ mod tests {
         };
 
         migrate_database(&db).await.unwrap();
-        assert_eq!(parts().await, [true, true]);
-        let drop_column = "ALTER TABLE user_sessions DROP COLUMN opened_from";
+        assert_eq!(parts().await, [true; 3]);
+        let drop_opened_from = "ALTER TABLE user_sessions DROP COLUMN opened_from";
+        let drop_closed = "ALTER TABLE user_sessions DROP COLUMN closed";
         for dropped in [
             vec![],
             vec![drop_index.as_str()],
-            vec![drop_index.as_str(), drop_column],
+            vec![drop_index.as_str(), drop_closed],
+            vec![drop_index.as_str(), drop_opened_from],
+            vec![drop_index.as_str(), drop_opened_from, drop_closed],
         ] {
             db.execute_unprepared(&format!(
                 "DELETE FROM seaql_migrations WHERE version = '{NAME}'"
@@ -1631,14 +1642,14 @@ mod tests {
                 db.execute_unprepared(sql).await.unwrap();
             }
             migrate_database(&db).await.unwrap();
-            assert_eq!(parts().await, [true, true]);
+            assert_eq!(parts().await, [true; 3]);
         }
 
         migrate_database_down(&db, steps_through(NAME))
             .await
             .unwrap();
-        assert_eq!(parts().await, [false, false]);
+        assert_eq!(parts().await, [false; 3]);
         migrate_database(&db).await.unwrap();
-        assert_eq!(parts().await, [true, true]);
+        assert_eq!(parts().await, [true; 3]);
     }
 }

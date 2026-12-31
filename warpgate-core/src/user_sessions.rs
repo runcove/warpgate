@@ -77,12 +77,23 @@ pub async fn all_open(
     Ok(open == ids.len() as u64)
 }
 
+/// Whether the session `id` was closed, and did not end by itself
+/// ([`UserSession::Model::closed`]).
+pub async fn is_closed(db: &DatabaseConnection, id: UserSessionId) -> Result<bool, WarpgateError> {
+    let closed = UserSession::Entity::find_by_id(id)
+        .filter(UserSession::Column::Closed.eq(true))
+        .count(db)
+        .await?;
+    Ok(closed > 0)
+}
+
+/// Ends a session that is over by itself, or that its own page is done with.
 pub async fn mark_ended_including_target_sessions(
     db: &DatabaseConnection,
     id: UserSessionId,
 ) -> Result<(), WarpgateError> {
     let transaction = begin_write(db).await?;
-    let ended = mark_ended_in_transaction(&transaction, id).await?;
+    let ended = mark_ended_in_transaction(&transaction, id, false).await?;
     transaction.commit().await?;
     settle(ended, db).await;
     Ok(())
@@ -105,7 +116,7 @@ pub async fn revoke_keeping(
     keep: Option<&str>,
 ) -> Result<(), WarpgateError> {
     let transaction = begin_write(db).await?;
-    let ended = mark_ended_in_transaction(&transaction, id).await?;
+    let ended = mark_ended_in_transaction(&transaction, id, true).await?;
     let mut others =
         HttpSession::Entity::delete_many().filter(HttpSession::Column::UserSessionId.eq(id));
     if let Some(keep) = keep {

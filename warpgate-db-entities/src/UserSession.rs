@@ -27,6 +27,10 @@ pub struct Model {
     /// desktop is. It ends with that one ([`mark_ended_in_transaction`]).
     /// `None` for a session that stands on its own
     pub opened_from: Option<UserSessionId>,
+    /// Set with `ended` when the session was closed: by somebody, by a clean-up, or
+    /// with the session it was opened from. `None` for one that ended by itself, which
+    /// may have a last message that says why, and for one ended by an older release.
+    pub closed: Option<bool>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter)]
@@ -128,9 +132,13 @@ pub async fn insert_opened_from(
 /// order every path takes. A session is recorded as opened from another only
 /// under that one's lock ([`insert_opened_from`]), so there is no later one to
 /// miss. Nothing is opened from a session that was itself opened from one.
+///
+/// `closed` is recorded for the session ([`Model::closed`]). Those opened from it
+/// are closed either way.
 pub async fn mark_ended_in_transaction(
     transaction: &DatabaseTransaction,
     id: UserSessionId,
+    closed: bool,
 ) -> Result<EndedTargetSessions, WarpgateError> {
     let Some(session) = lock_for_update(transaction, id).await? else {
         return Ok(EndedTargetSessions::none(id));
@@ -138,7 +146,7 @@ pub async fn mark_ended_in_transaction(
     if session.ended.is_some() {
         return Ok(EndedTargetSessions::none(id));
     }
-    let mut ended = end_locked(transaction, session).await?;
+    let mut ended = end_locked(transaction, session, closed).await?;
 
     // A locking read: the caller may have read something before it got the lock,
     // and on MySQL a plain read would then show the rows as they were at that
@@ -150,7 +158,7 @@ pub async fn mark_ended_in_transaction(
         .all(transaction)
         .await?;
     for session in opened {
-        ended.opened.push(end_locked(transaction, session).await?);
+        ended.opened.push(end_locked(transaction, session, true).await?);
     }
     Ok(ended)
 }
@@ -159,10 +167,12 @@ pub async fn mark_ended_in_transaction(
 async fn end_locked(
     transaction: &DatabaseTransaction,
     session: Model,
+    closed: bool,
 ) -> Result<EndedTargetSessions, WarpgateError> {
     let id = session.id;
     Entity::update_many()
         .col_expr(Column::Ended, Expr::value(OffsetDateTime::now_utc()))
+        .col_expr(Column::Closed, Expr::value(closed.then_some(true)))
         .filter(Column::Id.eq(id))
         .filter(Column::Ended.is_null())
         .exec(transaction)

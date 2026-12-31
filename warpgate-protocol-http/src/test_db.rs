@@ -169,6 +169,7 @@ pub async fn insert_open_user_session(db: &DatabaseConnection, user_id: UserId) 
         node_id: Set(None),
         auth_state_node_id: Set(None),
         opened_from: Set(None),
+        closed: Set(None),
     }
     .insert(db)
     .await

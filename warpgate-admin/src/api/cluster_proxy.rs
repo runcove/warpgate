@@ -249,11 +249,10 @@ impl SessionWatch {
 
     /// Whether what the peer has opened may go to the browser at all: not when
     /// one of the sessions has been closed meanwhile, or the browser session is
-    /// at its end. The row of the session shown is not read here, as in
-    /// [`Self::closed`] once the peer is done: a session that is over by itself
-    /// may have something to say. As there, a database error ends nothing.
+    /// at its end. A session shown that is over by itself may have something to
+    /// say, so only the row of one that was closed counts.
     async fn is_open(&mut self) -> bool {
-        let open = self.login.is_open_in_db();
+        let open = self.login.is_open_in_db(self.shown);
         self.unless_over(open).await.unwrap_or(false)
     }
 }
@@ -1013,6 +1012,8 @@ mod tests {
         Told(UserSessionId),
         /// This session ends in the database, and the node is not told.
         EndedInDb(UserSessionId),
+        /// The same, as a session ends by itself.
+        EndedByItself(UserSessionId),
     }
 
     /// The browser session a request comes from.
@@ -1093,6 +1094,12 @@ mod tests {
                         State::close_local_sessions(&ctx.services().state, &scope).await;
                     }
                     BeforeRelay::EndedInDb(id) => end_in_db(&ctx.services().db, id).await,
+                    BeforeRelay::EndedByItself(id) => {
+                        let db = &ctx.services().db;
+                        warpgate_core::user_sessions::mark_ended_including_target_sessions(db, id)
+                            .await
+                            .unwrap();
+                    }
                 }
                 Ok(answer)
             }
@@ -1380,11 +1387,11 @@ mod tests {
     }
 
     /// A session shown that ends in the database just before the relay starts, which
-    /// this node is not told of. When it ended with the browser session it was opened
-    /// from, the browser gets nothing. When it ended by itself, what the peer says goes
-    /// to the browser.
+    /// this node is not told of. When it was closed, on its own or with the browser session
+    /// it was opened from, the browser gets nothing. When it ended by itself, what the peer
+    /// says goes to the browser.
     #[tokio::test]
-    async fn a_shown_session_may_say_why_unless_it_ended_with_its_sign_in() {
+    async fn a_shown_session_may_say_why_unless_it_was_closed() {
         use std::time::Duration;
 
         use futures::StreamExt;
@@ -1404,7 +1411,11 @@ mod tests {
         let nothing = SessionsFilter::Sessions { ids: vec![] };
         let (peer_port, _) = echoing_peer(&services, &peer.tls_identity, nothing).await;
         let user_id = UserId(Uuid::new_v4());
-        for with_sign_in in [true, false] {
+        for ends in [
+            |_, browser_session| BeforeRelay::EndedInDb(browser_session),
+            |shown, _| BeforeRelay::EndedInDb(shown),
+            |shown, _| BeforeRelay::EndedByItself(shown),
+        ] {
             let (shown, browser_session) = two_sessions(&db, user_id).await;
             UserSession::ActiveModel {
                 id: Set(shown),
@@ -1414,14 +1425,13 @@ mod tests {
             .update(&db)
             .await
             .unwrap();
-            let ended = if with_sign_in { browser_session } else { shown };
             let origin = Origin {
                 user_id,
                 browser_session,
                 ends_at: None,
             };
             let pin = peer.tls_identity.spki_sha256_hex.clone();
-            let before_relay = BeforeRelay::EndedInDb(ended);
+            let before_relay: BeforeRelay = ends(shown, browser_session);
             let port =
                 forwarding_node(&services, origin, shown, peer_port, pin, before_relay).await;
             let url = format!("ws://127.0.0.1:{port}{GREETING_PATH}");
@@ -1430,10 +1440,10 @@ mod tests {
                 .await
                 .expect("neither a message nor the end");
             assert!(!user_sessions::all_open(&db, &[shown]).await.unwrap());
-            if with_sign_in {
-                assert!(!matches!(got, Some(Ok(_))), "with its sign-in: {got:?}");
-            } else {
+            if matches!(before_relay, BeforeRelay::EndedByItself(_)) {
                 assert_eq!(got.unwrap().unwrap(), Message::text("hello"));
+            } else {
+                assert!(!matches!(got, Some(Ok(_))), "{before_relay:?}: {got:?}");
             }
         }
     }
