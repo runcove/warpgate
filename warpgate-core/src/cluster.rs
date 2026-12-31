@@ -87,7 +87,7 @@ pub(crate) fn may_reap_at(
 /// delays the next one instead of triggering a burst of catch-up runs: with
 /// tokio's default, a task slower than its period runs back to back and can
 /// hold SQLite's write lock almost continuously.
-pub(crate) fn db_task_interval(period: Duration) -> tokio::time::Interval {
+pub fn db_task_interval(period: Duration) -> tokio::time::Interval {
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
@@ -157,6 +157,8 @@ impl HeartbeatClock {
     }
 }
 
+/// How long a message to another node may take in all, and how long this node
+/// tries to connect to one.
 pub const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const NOTIFICATIONS_ROUTE: &str = "/cluster/notifications";
 pub const CLOSE_SESSIONS_ROUTE: &str = "/cluster/close-sessions";
@@ -372,6 +374,7 @@ impl Cluster {
         let client = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .resolve_to_addrs(CLUSTER_TLS_SNI_NAME, &addrs)
+            .connect_timeout(NOTIFICATION_TIMEOUT)
             .build()?;
         Ok(client
             .request(

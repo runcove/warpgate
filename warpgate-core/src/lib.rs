@@ -50,5 +50,6 @@ pub use revocation::{AccessChange, target_shared_publicly};
 pub use secret_backend_registry::SecretBackendRegistry;
 pub use services::*;
 pub use state::{
-    SessionsFilter, SharedSessionHandle, State, UserSessionState, UserSessionStateInit,
+    SessionCloses, SessionsFilter, SharedSessionHandle, State, UserSessionState,
+    UserSessionStateInit,
 };

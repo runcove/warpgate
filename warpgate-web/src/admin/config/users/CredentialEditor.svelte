@@ -259,23 +259,22 @@
         email: string | null,
         subject: string | null,
     ) {
+        const newSsoCredential = {
+            provider: provider ?? undefined,
+            email: email ?? undefined,
+            subject: subject ?? undefined,
+        }
         if (editingSsoCredentialInstance) {
-            editingSsoCredentialInstance.provider = provider ?? undefined
-            editingSsoCredentialInstance.email = email ?? undefined
-            editingSsoCredentialInstance.subject = subject ?? undefined
             await api.updateSsoCredential({
                 userId,
                 id: editingSsoCredentialInstance.id,
-                newSsoCredential: editingSsoCredentialInstance,
+                newSsoCredential,
             })
+            Object.assign(editingSsoCredentialInstance, newSsoCredential)
         } else {
             const credential = await api.createSsoCredential({
                 userId,
-                newSsoCredential: {
-                    provider: provider ?? undefined,
-                    email: email ?? undefined,
-                    subject: subject ?? undefined,
-                },
+                newSsoCredential,
             })
             credentials.push({
                 kind: CredentialKind.Sso,

@@ -129,6 +129,10 @@ pub struct SsoProviderConfig {
 }
 
 impl SsoProviderConfig {
+    pub fn matches_by_subject(&self) -> bool {
+        self.match_by == SsoMatchBy::Subject
+    }
+
     pub fn label(&self) -> &str {
         self.label
             .as_deref()

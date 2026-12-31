@@ -30,6 +30,7 @@ mod unauthenticated_page;
 mod unix_socket;
 mod unknown_host;
 mod viewer;
+mod websocket_limit;
 
 use std::fmt::Debug;
 use std::sync::Arc;

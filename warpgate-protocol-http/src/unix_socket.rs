@@ -22,6 +22,7 @@ use poem::Request;
 use tokio::net::UnixStream;
 #[cfg(unix)]
 use tokio_tungstenite::client_async_tls_with_config;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite,
 };
@@ -193,14 +194,17 @@ pub(crate) type UpstreamWebSocket = TcpWebSocket;
 /// `options`: its Unix socket is checked for this request first
 /// ([`checked_unix_socket`], refused with a 502), then connected as
 /// [`connect_upstream_websocket`] does; a failed connection is a 502 too.
+/// `config` sets the limits on what the target sends; `None` leaves the
+/// library's.
 pub(crate) async fn connect_target_websocket(
     req: &Request,
     options: &TargetHTTPOptions,
     request: http::Request<()>,
     connector: Connector,
+    config: Option<WebSocketConfig>,
 ) -> poem::Result<(UpstreamWebSocket, tungstenite::handshake::client::Response)> {
     let unix_socket = checked_unix_socket(req, options)?;
-    connect_upstream_websocket(request, unix_socket, connector)
+    connect_upstream_websocket(request, unix_socket, connector, config)
         .await
         .map_err(websocket_connect_failed)
 }
@@ -213,11 +217,12 @@ async fn connect_upstream_websocket(
     request: http::Request<()>,
     unix_socket: Option<PathBuf>,
     connector: Connector,
+    config: Option<WebSocketConfig>,
 ) -> Result<(UpstreamWebSocket, tungstenite::handshake::client::Response), tungstenite::Error> {
     match unix_socket {
         None => {
             let (client, response) =
-                connect_async_tls_with_config(request, None, true, Some(connector)).await?;
+                connect_async_tls_with_config(request, config, true, Some(connector)).await?;
             #[cfg(unix)]
             let client = Either::Left(client);
             Ok((client, response))
@@ -227,7 +232,7 @@ async fn connect_upstream_websocket(
             let our_uid = crate::loopback_owner::effective_uid().map_err(|error| {
                 tungstenite::Error::Io(std::io::Error::other(format!("{error:#}")))
             })?;
-            connect_unix_websocket(request, &path, our_uid, connector).await
+            connect_unix_websocket(request, &path, our_uid, connector, config).await
         }
         #[cfg(not(unix))]
         Some(_) => Err(tungstenite::Error::Io(std::io::Error::other(
@@ -244,6 +249,7 @@ async fn connect_unix_websocket(
     path: &Path,
     our_uid: u32,
     connector: Connector,
+    config: Option<WebSocketConfig>,
 ) -> Result<(UpstreamWebSocket, tungstenite::handshake::client::Response), tungstenite::Error> {
     let stream = UnixStream::connect(path)
         .await
@@ -251,7 +257,7 @@ async fn connect_unix_websocket(
     // Connected by us, so the listening process can be checked too.
     check_peer_uid(&stream, our_uid).map_err(tungstenite::Error::Io)?;
     let (client, response) =
-        client_async_tls_with_config(request, stream, None, Some(connector)).await?;
+        client_async_tls_with_config(request, stream, config, Some(connector)).await?;
     Ok((Either::Right(client), response))
 }
 
@@ -577,11 +583,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_limit_holds_through_the_targets_socket() {
+        let (_dir, socket) = serve_app().await;
+        let config = WebSocketConfig::default().max_message_size(Some(7));
+        let (mut upstream, _) =
+            connect_upstream_websocket(ws_request(), Some(socket), connector(), Some(config))
+                .await
+                .unwrap();
+        // The app answers "echo hi", 7 bytes, and then "echo hey".
+        for text in ["hi", "hey"] {
+            upstream
+                .send(tungstenite::Message::Text(text.into()))
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(10), upstream.next())
+                .await
+                .unwrap()
+                .unwrap();
+            match text {
+                "hi" => assert_eq!(reply.unwrap().len(), 7),
+                _ => assert!(
+                    matches!(reply, Err(tungstenite::Error::Capacity(_))),
+                    "{reply:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn websockets_reach_the_target_through_its_socket() {
         let (_dir, socket) = serve_app().await;
         let (upstream, response) = tokio::time::timeout(
             Duration::from_secs(10),
-            connect_upstream_websocket(ws_request(), Some(socket), connector()),
+            connect_upstream_websocket(ws_request(), Some(socket), connector(), None),
         )
         .await
         .unwrap()
@@ -610,7 +644,7 @@ mod tests {
             async move {
                 tokio::time::timeout(
                     Duration::from_secs(10),
-                    connect_unix_websocket(ws_request(), &socket, our_uid, connector()),
+                    connect_unix_websocket(ws_request(), &socket, our_uid, connector(), None),
                 )
                 .await
                 .unwrap()
@@ -635,7 +669,7 @@ mod tests {
                 let target = options(&socket);
                 tokio::time::timeout(
                     Duration::from_secs(10),
-                    connect_target_websocket(req, &target, ws_request(), connector()),
+                    connect_target_websocket(req, &target, ws_request(), connector(), None),
                 )
                 .await
                 .unwrap()
