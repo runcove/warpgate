@@ -20,6 +20,25 @@ pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
 
+impl Entity {
+    /// The keys known for exactly this host and port. A database may compare
+    /// text loosely (MySQL by default finds `vm-1` for `VM-1`), so the rows it
+    /// finds are compared again here.
+    pub async fn at<C: ConnectionTrait>(
+        db: &C,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<Model>, DbErr> {
+        let mut found = Self::find()
+            .filter(Column::Host.eq(host))
+            .filter(Column::Port.eq(i32::from(port)))
+            .all(db)
+            .await?;
+        found.retain(|known| known.host == host);
+        Ok(found)
+    }
+}
+
 impl Model {
     pub fn key_openssh(&self) -> String {
         format!("{} {}", self.key_type, self.key_base64)

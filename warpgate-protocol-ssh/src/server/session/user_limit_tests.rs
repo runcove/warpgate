@@ -39,6 +39,7 @@ use crate::connection_memory::{CONNECTION_COST, USER_MEMORY_LIMIT, UserMemory};
 use crate::input_budget::Share;
 use crate::server::{MAX_CHANNELS_PER_CONNECTION, RusshConfigInit, handle_connection};
 
+mod accepted_host_keys;
 mod channel_ends;
 mod target_side;
 mod terminals;
@@ -85,6 +86,8 @@ struct World {
     closed: Arc<watch::Sender<usize>>,
     /// The largest packet the target takes on a channel, for new connections.
     packet: Arc<AtomicU32>,
+    /// How many times somebody has signed in at the target.
+    logins: Arc<AtomicUsize>,
 }
 
 /// What OpenSSH takes on a session.
@@ -102,6 +105,7 @@ impl World {
             reports: Arc::default(),
             closed: Arc::default(),
             packet: Arc::new(AtomicU32::new(PACKET)),
+            logins: Arc::default(),
         }
     }
 
@@ -189,6 +193,16 @@ impl russh::server::Handler for TargetServer {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+        self.world.logins.fetch_add(1, Ordering::SeqCst);
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.world.logins.fetch_add(1, Ordering::SeqCst);
         Ok(Auth::Accept)
     }
 
@@ -257,15 +271,23 @@ impl russh::server::Handler for TargetServer {
 
     async fn channel_open_direct_tcpip(
         &mut self,
-        _: russh::Channel<russh::server::Msg>,
-        _: &str,
-        _: u32,
+        channel: russh::Channel<russh::server::Msg>,
+        host: &str,
+        port: u32,
         _: &str,
         _: u32,
         reply: russh::server::ChannelOpenHandle,
         _: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         reply.accept().await;
+        // As a jump host to another target of the test.
+        if host == "127.0.0.1" {
+            let port = u16::try_from(port).unwrap();
+            tokio::spawn(async move {
+                let mut next = TcpStream::connect(("127.0.0.1", port)).await?;
+                tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut next).await
+            });
+        }
         Ok(())
     }
 
@@ -494,6 +516,16 @@ impl Node {
             target_id: target,
             _dir: dir,
         }
+    }
+
+    /// The way to the target, straight from this node.
+    fn chain(&self) -> Vec<ResolvedSshChainHost> {
+        vec![ResolvedSshChainHost {
+            id: self.target_id,
+            name: "box".into(),
+            ssh_options: self.target.clone(),
+            limited_creator: None,
+        }]
     }
 
     /// The user's budget, for as long as the test holds it.

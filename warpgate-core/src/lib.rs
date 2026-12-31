@@ -12,6 +12,7 @@ mod data;
 pub mod db;
 mod db_auth;
 pub(crate) mod helpers;
+pub mod limited_accounts;
 mod listener_status;
 pub mod live_streams;
 pub mod logging;

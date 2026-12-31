@@ -9,7 +9,9 @@ use warpgate_core::resources::audit;
 use warpgate_db_entities::{AdminRole, User};
 
 use super::AdminContext;
-use crate::api::common::{case_insensitive_search, is_unique_violation, require_not_role_limited};
+use crate::api::common::{
+    caller_prefix, case_insensitive_search, is_unique_violation, require_not_role_limited,
+};
 
 #[derive(Object)]
 struct AdminRoleDataRequest {
@@ -153,6 +155,12 @@ impl ListApi {
         search: Query<Option<String>>,
     ) -> Result<GetAdminRolesResponse, WarpgateError> {
         // Obtaining `AdminContext` already proved admin access (the old `None` check).
+        // Admin roles count for the whole gateway, so a caller limited by
+        // `http.access_role_name_prefixes` finds none. It gets an empty list, not
+        // a refusal: the page of a user in the admin UI loads this.
+        if caller_prefix(&admin).await.is_some() {
+            return Ok(GetAdminRolesResponse::Ok(Json(vec![])));
+        }
         let db = &admin.services().db;
         let mut roles = AdminRole::Entity::find().order_by_asc(AdminRole::Column::Name);
 
@@ -223,6 +231,10 @@ impl DetailApi {
         admin: AdminContext,
         id: Path<Uuid>,
     ) -> Result<GetAdminRoleResponse, WarpgateError> {
+        if caller_prefix(&admin).await.is_some() {
+            return Ok(GetAdminRoleResponse::NotFound);
+        }
+
         let db = &admin.services().db;
         let role = AdminRole::Entity::find_by_id(id.0).one(db).await?;
         Ok(match role {
@@ -312,6 +324,10 @@ impl DetailApi {
         admin: AdminContext,
         id: Path<Uuid>,
     ) -> Result<GetAdminRoleUsersResponse, WarpgateError> {
+        if caller_prefix(&admin).await.is_some() {
+            return Ok(GetAdminRoleUsersResponse::NotFound);
+        }
+
         let db = &admin.services().db;
         let Some((_, users)) = AdminRole::Entity::find_by_id(id.0)
             .find_with_related(User::Entity)

@@ -91,6 +91,7 @@ impl Api {
         &self,
         admin: AdminContext,
     ) -> Result<ListBlockedIpsResponse, WarpgateError> {
+        require_not_role_limited(&admin, "list blocked addresses").await?;
         let blocked_ips = admin.services().login_protection.list_blocked_ips().await?;
         let result: Vec<BlockedIpInfo> = blocked_ips
             .into_iter()
@@ -143,6 +144,7 @@ impl Api {
         &self,
         admin: AdminContext,
     ) -> Result<ListLockedUsersResponse, WarpgateError> {
+        require_not_role_limited(&admin, "list locked users").await?;
         let locked_users = admin
             .services()
             .login_protection
@@ -191,6 +193,7 @@ impl Api {
         &self,
         admin: AdminContext,
     ) -> Result<SecurityStatusResponse, WarpgateError> {
+        require_not_role_limited(&admin, "read the login protection status").await?;
         let status = admin
             .services()
             .login_protection
@@ -207,6 +210,8 @@ impl Api {
 
 #[cfg(test)]
 mod role_limit_tests {
+    use warpgate_common_http::RequestAuthorization;
+
     use super::*;
     use crate::api::test_support::{admin_as, services, setup_db, user_token};
 
@@ -221,5 +226,31 @@ mod role_limit_tests {
         ));
         let other = admin_as(&services, user_token("other")).await;
         assert!(Api.unlock_user(other, Path("alice".into())).await.is_ok());
+    }
+
+    /// These report on the sign-ins of every instance on the gateway.
+    #[tokio::test]
+    async fn a_limited_user_cannot_read_the_login_protection_reports() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let limited = || admin_as(&services, user_token("svc"));
+        assert!(matches!(
+            Api.list_blocked_ips(limited().await).await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        assert!(matches!(
+            Api.list_locked_users(limited().await).await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        assert!(matches!(
+            Api.get_security_status(limited().await).await,
+            Err(WarpgateError::AccessRolePrefixLimited)
+        ));
+        for auth in [RequestAuthorization::AdminToken, user_token("other")] {
+            let admin = || admin_as(&services, auth.clone());
+            assert!(Api.list_blocked_ips(admin().await).await.is_ok());
+            assert!(Api.list_locked_users(admin().await).await.is_ok());
+            assert!(Api.get_security_status(admin().await).await.is_ok());
+        }
     }
 }

@@ -16,12 +16,14 @@ pub(crate) use admin_scheme::{
     AdminContext, ClusterOrAdminContext, guard_user_delete, guard_user_mutation,
     guard_user_removal, guard_user_role_add, guard_user_role_remove,
 };
-pub use common::admin_permission_set;
+pub use common::{admin_permission_set, caller_prefix};
 pub use limited_json::SELF_LIMITED_ROUTES;
 mod known_hosts_detail;
 mod known_hosts_list;
 mod ldap_servers;
 mod limited_json;
+#[cfg(test)]
+mod limited_lists_tests;
 mod login_protection;
 mod logs;
 mod network_status;
@@ -39,6 +41,7 @@ mod ssh_connection_test;
 mod ssh_keys;
 mod sso_credentials;
 mod target_groups;
+mod target_limits;
 mod targets;
 #[cfg(test)]
 pub(crate) mod test_support;

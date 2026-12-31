@@ -12,7 +12,7 @@ use warpgate_common::{
 };
 use warpgate_db_entities::{
     KnownHost, PendingSessionClose, Role, SshClientKey, Target, TargetGroup, TargetRoleAssignment,
-    TargetSession, Ticket, TicketRequest, begin_write,
+    TargetSession, Ticket, TicketRequest, begin_write, lock_known_hosts,
 };
 use warpgate_resources::{
     Comparable, ComparableValues, OptionReferences, ResourceKind, Row, TargetSpec,
@@ -218,6 +218,52 @@ pub async fn update<C: ConnectionTrait>(
     Ok(Unaudited::updated(before, after))
 }
 
+/// [`update`] by a limited account. What it stored for the address of its SSH
+/// target does not outlast the target there: when the host or the port changes,
+/// the known host keys of the old address go too, as with [`delete`].
+pub async fn update_limited<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    actor: Actor,
+    id: TargetId,
+    data: &TargetDataRequest,
+) -> Result<Unaudited<Target::Model>, ResourceError> {
+    let txn = begin_write(db).await?;
+    lock_known_hosts(&txn).await?;
+    let before = Target::Entity::find_by_id(id)
+        .one(&txn)
+        .await?
+        .ok_or(ResourceError::NotFound)?;
+    let target = update(&txn, actor, id, data).await?;
+    if let Ok(TargetOptions::Ssh(old)) = serde_json::from_value(before.options)
+        && !matches!(
+            &data.options,
+            TargetOptions::Ssh(new) if new.host == old.host && new.port == old.port
+        )
+    {
+        forget_host_keys(&txn, id, &old.host, old.port).await?;
+    }
+    txn.commit().await?;
+    Ok(target)
+}
+
+/// Deletes the known host keys of an address that the SSH target `id` leaves.
+/// SSH targets at one address share them: they go with the last of them.
+async fn forget_host_keys<C: ConnectionTrait>(
+    db: &C,
+    id: TargetId,
+    host: &str,
+    port: u16,
+) -> Result<(), DbErr> {
+    if !another_ssh_target_uses(db, id, host, port).await? {
+        for known in KnownHost::Entity::at(db, host, port).await? {
+            known.delete(db).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether another SSH target connects to `host` and `port`, in exactly this
+/// spelling of the host, as a known key belongs to one spelling.
 async fn another_ssh_target_uses<C: ConnectionTrait>(
     db: &C,
     except: TargetId,
@@ -243,6 +289,7 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
     id: TargetId,
 ) -> Result<(Unaudited<Target::Model>, AdmittedSessions), ResourceError> {
     let txn = begin_write(db).await?;
+    lock_known_hosts(&txn).await?;
     // The tickets are locked before the first read of the transaction, so the
     // snapshot that MySQL's REPEATABLE READ fixes at that read is taken after
     // any holder of a ticket lock has committed. A session being registered
@@ -282,16 +329,8 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
 
     let options = serde_json::from_value::<TargetOptions>(target.options.clone())
         .map_err(WarpgateError::from)?;
-    // SSH targets at one address share its known host key: it goes with the last
-    // of them.
-    if let TargetOptions::Ssh(ssh_options) = &options
-        && !another_ssh_target_uses(&txn, target.id, &ssh_options.host, ssh_options.port).await?
-    {
-        KnownHost::Entity::delete_many()
-            .filter(KnownHost::Column::Host.eq(&ssh_options.host))
-            .filter(KnownHost::Column::Port.eq(i32::from(ssh_options.port)))
-            .exec(&txn)
-            .await?;
+    if let TargetOptions::Ssh(ssh_options) = &options {
+        forget_host_keys(&txn, target.id, &ssh_options.host, ssh_options.port).await?;
     }
 
     target.clone().delete(&txn).await?;

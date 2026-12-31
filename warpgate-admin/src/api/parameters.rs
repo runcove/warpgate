@@ -23,6 +23,7 @@ use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::{GitopsSource, RecordingsStorageConfig};
 
 use super::AdminContext;
+use super::common::require_not_role_limited;
 use super::limited_json::LimitedJson;
 
 pub struct Api;
@@ -521,6 +522,7 @@ enum TestRecordingsStorageResponse {
 impl Api {
     #[oai(path = "/parameters", method = "get", operation_id = "get_parameters")]
     async fn api_get(&self, admin: AdminContext) -> Result<GetParametersResponse, WarpgateError> {
+        require_not_role_limited(&admin, "read the parameters").await?;
         let mut values = ParameterValues::stored(admin.parameters().await?)?;
         values.redact();
         Ok(GetParametersResponse::Ok(Json(values)))

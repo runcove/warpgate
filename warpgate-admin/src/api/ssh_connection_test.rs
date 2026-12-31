@@ -6,7 +6,7 @@ use warpgate_common::{AdminPermission, TargetId, UserSessionId, WarpgateError};
 use warpgate_protocol_ssh::{RCCommand, RCEvent, RemoteClient, resolve_ssh_chain_for_admin};
 
 use super::AdminContext;
-use crate::api::common::require_target_owned;
+use crate::api::common::{limited_caller_target_ids, require_target_owned};
 
 pub struct Api;
 
@@ -53,12 +53,15 @@ impl Api {
                 "Did not resolve SSH chain".into(),
             ));
         };
+        // An administrator can set a jump host on a limited caller's target that
+        // the caller did not create. It does not read that address here.
+        let own = limited_caller_target_ids(&admin).await?;
+        let foreign_hops: Vec<_> = ssh_chain
+            .iter()
+            .filter(|hop| own.as_ref().is_some_and(|own| !own.contains(&hop.id)))
+            .map(|hop| (hop.ssh_options.host.clone(), hop.ssh_options.port))
+            .collect();
         let (target_host, target_port) = (target.ssh_options.host.clone(), target.ssh_options.port);
-
-        let ssh_chain = ssh_chain
-            .into_iter()
-            .map(|x| x.ssh_options)
-            .collect::<Vec<_>>();
 
         let mut handles =
             RemoteClient::create(UserSessionId(Uuid::new_v4()), admin.services().clone())?;
@@ -84,9 +87,14 @@ impl Api {
                     {
                         break key;
                     }
-                    Some(RCEvent::HostKeyUnknown(_, host, port, reply)) => {
+                    Some(RCEvent::HostKeyUnknown(_, host, port, _, reply)) => {
                         // this is a jump host, target key would hit  HostKeyReceived
                         let _ = reply.send(false);
+                        if foreign_hops.contains(&(host.clone(), port)) {
+                            anyhow::bail!(
+                                "A jump host on the way to this target has an untrusted host key"
+                            );
+                        }
                         anyhow::bail!("Jump host {host}:{port} has an untrusted host key");
                     }
                     Some(RCEvent::ConnectionError(err)) => return Err(anyhow::Error::from(err)),
@@ -116,7 +124,12 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use russh::keys::{Algorithm, PrivateKey};
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
     use warpgate_common::UserId;
+    use warpgate_common::helpers::rng::get_crypto_rng;
 
     use super::*;
     use crate::api::test_support::{
@@ -159,5 +172,70 @@ mod tests {
             check(own.id).await,
             Err(WarpgateError::TargetNotOwned)
         ));
+    }
+
+    struct AnyServer;
+
+    impl russh::server::Handler for AnyServer {
+        type Error = russh::Error;
+    }
+
+    /// An SSH server that nobody knows the host key of, for one connection
+    /// after the other.
+    async fn ssh_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = russh::server::Config::default();
+        config.keys = vec![PrivateKey::random(&mut get_crypto_rng(), Algorithm::Ed25519).unwrap()];
+        let config = Arc::new(config);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(session) =
+                    russh::server::run_stream(config.clone(), stream, AnyServer).await
+                {
+                    let _ = session.await;
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_reads_the_address_of_its_own_jump_hosts_only() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc_id = UserId(Uuid::new_v4());
+        let port = ssh_server().await;
+        // Who created the jump host, who asks, and whether the text names it.
+        for (creator, caller, named) in [
+            (Some(svc_id), "svc", true),
+            (None, "svc", false),
+            (Some(UserId(Uuid::new_v4())), "svc", false),
+            (None, "root", true),
+        ] {
+            let name = || Uuid::new_v4().to_string();
+            let jump = insert_ssh_target(&db, &name(), "127.0.0.1", Some(port), creator).await;
+            let target = insert_ssh_target(&db, &name(), "behind", None, Some(svc_id)).await;
+            let target_id = target.id;
+            let mut options = target.options.clone();
+            options["ssh"]["jump_host"] = serde_json::json!(jump.id);
+            let mut target = target.into_active_model();
+            target.options = Set(options);
+            target.update(&db).await.unwrap();
+
+            let admin = admin_as(&services, user_token_for(caller, svc_id)).await;
+            let request = Json(CheckSshHostKeyRequest { target_id });
+            let answer = Api.api_ssh_check_host_key(admin, request).await.unwrap();
+            let CheckSshHostKeyResponse::Error(PlainText(text)) = answer else {
+                panic!("the jump host is not known");
+            };
+            assert!(text.ends_with("has an untrusted host key"), "{text}");
+            let address = format!("127.0.0.1:{port}");
+            assert_eq!(
+                text.contains(&address),
+                named,
+                "{creator:?} {caller}: {text}"
+            );
+        }
     }
 }

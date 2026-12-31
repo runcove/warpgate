@@ -5,15 +5,23 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, Set};
+use poem::test::TestClient;
+use poem::{Endpoint, EndpointExt};
+use poem_openapi::OpenApiService;
+use sea_orm::{
+    ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, EntityTrait,
+    Set,
+};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use warpgate_common::{
-    AdminPermissionSet, GlobalParams, PostQuantumPolicy, RoleId, TargetId, UserId, WarpgateConfig,
-    WarpgateConfigStore,
+    AdminPermissionSet, GlobalParams, PostQuantumPolicy, RoleId, SshClientKeyId, TargetId, UserId,
+    WarpgateConfig, WarpgateConfigStore,
 };
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
-use warpgate_common_http::{AuthenticatedRequestContext, RequestAuthorization};
+use warpgate_common_http::{
+    AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization,
+};
 use warpgate_core::cluster::Cluster;
 use warpgate_core::login_protection::LoginProtectionService;
 use warpgate_core::rate_limiting::RateLimiterRegistry;
@@ -23,7 +31,9 @@ use warpgate_core::{
     SecretBackendRegistry, Services, State,
 };
 use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
-use warpgate_db_entities::{Role, Target, User, UserRoleAssignment};
+use warpgate_db_entities::{
+    AdminRole, Role, SshClientKey, Target, User, UserAdminRoleAssignment, UserRoleAssignment,
+};
 use warpgate_db_migrations::migrate_database;
 
 use super::AdminContext;
@@ -33,6 +43,22 @@ pub async fn setup_db() -> DatabaseConnection {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     migrate_database(&db).await.unwrap();
     db
+}
+
+/// [`setup_db`] on disk in WAL mode, as in production, where a read goes on
+/// while another connection writes. The folder is removed on drop.
+pub async fn setup_file_db() -> (DatabaseConnection, tempfile::TempDir) {
+    set_config_migration_values(ConfigMigrationValues::default());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite3");
+    let mut options = ConnectOptions::new(format!("sqlite://{}?mode=rwc", path.display()));
+    options.max_connections(5);
+    let db = Database::connect(options).await.unwrap();
+    db.execute_unprepared("PRAGMA journal_mode = WAL")
+        .await
+        .unwrap();
+    migrate_database(&db).await.unwrap();
+    (db, dir)
 }
 
 /// The services a node runs with, over `db`, with `prefixes` as
@@ -170,6 +196,21 @@ pub async fn insert_role(db: &DatabaseConnection, name: &str) -> Role::Model {
     .unwrap()
 }
 
+/// A stored SSH key, marked as default or not.
+pub async fn insert_ssh_key(db: &DatabaseConnection, label: &str, is_default: bool) {
+    SshClientKey::ActiveModel {
+        id: Set(SshClientKeyId(Uuid::new_v4())),
+        label: Set(label.into()),
+        secret_key: Set("secret://vault/kv/ssh#key".parse().unwrap()),
+        public_key: Set(label.into()),
+        is_default: Set(is_default),
+        provider: Set(None),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+}
+
 /// An SSH target at `host`:`port` (`None` leaves the port out, so it is 22)
 /// created by `creator`.
 pub async fn insert_ssh_target(
@@ -283,4 +324,36 @@ pub async fn insert_session_named(
         .unwrap();
     }
     id
+}
+
+/// Gives `user` the built-in admin role.
+pub async fn make_admin(services: &Services, user: UserId) {
+    let role = AdminRole::Entity::find().one(&services.db).await.unwrap();
+    UserAdminRoleAssignment::ActiveModel {
+        user_id: Set(user),
+        admin_role_id: Set(role.unwrap().id),
+    }
+    .insert(&services.db)
+    .await
+    .unwrap();
+}
+
+/// The admin API for the caller `auth`.
+pub async fn api(services: &Services, auth: RequestAuthorization) -> TestClient<impl Endpoint> {
+    let service = OpenApiService::new(crate::api::get(), "test", "1");
+    TestClient::new(service.data(context(services, auth).await))
+}
+
+/// A web session of `user`.
+pub fn signed_in(user: &User::Model) -> RequestAuthorization {
+    RequestAuthorization::Session(SessionAuthorization::User {
+        user_id: user.id,
+        username: user.username.clone(),
+    })
+}
+
+pub async fn grant(services: &Services, user: &User::Model, role: &Role::Model) {
+    UserRoleAssignment::Entity::idempotent_grant(&services.db, user.id, role.id, None)
+        .await
+        .unwrap();
 }

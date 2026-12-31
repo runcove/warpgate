@@ -58,6 +58,8 @@ pub enum ServerMessage {
         port: u16,
         key_type: String,
         key_base64: String,
+        /// Whether the key is stored as known if it is accepted.
+        stored: bool,
     },
 }
 

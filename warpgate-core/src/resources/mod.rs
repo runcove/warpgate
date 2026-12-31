@@ -345,6 +345,82 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_an_ssh_target_drops_the_host_key_beside_another_spelling() {
+        // The sibling does not use this key: a key belongs to one spelling.
+        assert!(!host_key_survives_with_sibling_at("Shared.Example.", 22).await);
+    }
+
+    #[tokio::test]
+    async fn deleting_the_ssh_targets_of_every_spelling_leaves_no_host_key() {
+        let db = db().await;
+        let mut ids = vec![];
+        for host in ["vm-1", "VM-1"] {
+            let request = target(host, json!({"ssh": {"host": host, "port": 22}}));
+            let created = targets::create(&db, Actor::Admin, &request).await.unwrap();
+            ids.push(created.skip_audit().id);
+        }
+        KnownHost::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            host: Set("vm-1".into()),
+            port: Set(22),
+            key_type: Set("ssh-ed25519".into()),
+            key_base64: Set("AAAA".into()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        for id in ids {
+            let _ = targets::delete(&db, Actor::Admin, id).await.unwrap();
+        }
+
+        assert!(KnownHost::Entity::find().all(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_an_ssh_target_drops_the_key_of_its_own_spelling_only() {
+        let db = db().await;
+        // Finds text in any letter case, as MySQL does by default.
+        known_hosts_in_any_case(&db).await;
+        let own = target("a", json!({"ssh": {"host": "VM-1", "port": 22}}));
+        let own = targets::create(&db, Actor::Admin, &own)
+            .await
+            .unwrap()
+            .skip_audit();
+        for host in ["VM-1", "vm-1"] {
+            KnownHost::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                host: Set(host.into()),
+                port: Set(22),
+                key_type: Set("ssh-ed25519".into()),
+                key_base64: Set("AAAA".into()),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        let _ = targets::delete(&db, Actor::Admin, own.id).await.unwrap();
+
+        let left = KnownHost::Entity::find().all(&db).await.unwrap();
+        let left: Vec<_> = left.iter().map(|known| known.host.as_str()).collect();
+        assert_eq!(left, ["vm-1"]);
+    }
+
+    async fn known_hosts_in_any_case(db: &DatabaseConnection) {
+        db.execute_unprepared("DROP TABLE known_hosts")
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE known_hosts (id uuid_text PRIMARY KEY, \
+             host varchar NOT NULL COLLATE NOCASE, port integer NOT NULL, \
+             key_type varchar NOT NULL, key_base64 text NOT NULL)",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn deleting_a_target_waits_for_the_write_lock() {
         let (db, _dir) = file_db().await;
         let web = targets::create(&db, Actor::Admin, &ssh("web"))

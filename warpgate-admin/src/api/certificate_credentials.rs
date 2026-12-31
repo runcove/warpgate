@@ -11,7 +11,7 @@ use warpgate_common::{AdminPermission, UserId, WarpgateError};
 use warpgate_core::logging::CredentialChange;
 use warpgate_db_entities::{CertificateCredential, CertificateRevocation, User};
 
-use super::common::audit_credential;
+use super::common::{audit_credential, require_may_read_credentials};
 use super::{AdminContext, guard_user_mutation};
 
 fn certificate_fingerprint(certificate_pem: &str) -> Result<String, WarpgateError> {
@@ -96,6 +96,7 @@ impl ListApi {
         user_id: Path<UserId>,
     ) -> Result<GetCertificateCredentialsResponse, WarpgateError> {
         admin.require(AdminPermission::UsersEdit)?;
+        require_may_read_credentials(&admin, *user_id).await?;
 
         let db = &admin.services().db;
 

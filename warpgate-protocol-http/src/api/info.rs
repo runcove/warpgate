@@ -206,6 +206,10 @@ impl Api {
             Some(ctx) => Some(warpgate_admin::api::admin_permission_set(ctx).await?),
             None => None,
         };
+        let limited = match &auth_ctx {
+            Some(ctx) => warpgate_admin::api::caller_prefix(ctx).await.is_some(),
+            None => false,
+        };
         let admin_permissions = permission_set.map(AdminPermissions::from);
 
         let config = ctx.services().config.lock().await;
@@ -320,8 +324,9 @@ impl Api {
         };
 
         // Without a source, only syncs pushed through the API count: an old
-        // failure from a source since removed would never clear
-        let gitops_sync = if permission_set.is_some_and(AdminPermissionSet::is_admin) {
+        // failure from a source since removed would never clear. A limited
+        // account gets none: the error names resources of the whole gateway
+        let gitops_sync = if !limited && permission_set.is_some_and(AdminPermissionSet::is_admin) {
             latest_outcome(&ctx.services().db)
                 .await
                 .context("loading the latest GitOps sync")?
@@ -492,12 +497,16 @@ mod tests {
     use poem::Request;
     use poem::session::Session;
     use poem::web::Data;
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
     use uuid::Uuid;
-    use warpgate_common::UserId;
+    use warpgate_common::{ProviderId, UserId};
     use warpgate_common_http::auth::UnauthenticatedRequestContext;
     use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_core::resources::sync::REQUEST_SOURCE;
+    use warpgate_db_entities::ProviderSync::{SyncStatus, SyncTrigger};
+    use warpgate_db_entities::{AdminRole, ProviderSync, UserAdminRoleAssignment};
 
-    use super::Api;
+    use super::{Api, InstanceInfoResponse};
     use crate::test_db::{insert_user, memory_db, services};
 
     /// `/info` resolves the caller's admin permissions, which takes the config lock.
@@ -556,6 +565,55 @@ mod tests {
             username: "alice".into(),
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn the_latest_gitops_sync_is_for_administrators_who_are_not_limited() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = memory_db().await;
+        let role = AdminRole::Entity::find().one(&db).await.unwrap().unwrap();
+        ProviderSync::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            provider: Set(ProviderId::GITOPS),
+            triggered_by: Set(SyncTrigger::Api),
+            source: Set(REQUEST_SOURCE.into()),
+            status: Set(SyncStatus::Failed),
+            started_at: Set(time::OffsetDateTime::now_utc()),
+            checked_at: Set(time::OffsetDateTime::now_utc()),
+            error: Set(Some("no role other-team/ops".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let services = services(db.clone()).await;
+        let mut config = services.config.lock().await;
+        let prefixes = &mut config.store.http.access_role_name_prefixes;
+        prefixes.insert("listed".into(), "team-a/".into());
+        drop(config);
+
+        for (username, expected) in [("Listed", None), ("root", Some("no role other-team/ops"))] {
+            let user_id = UserId(Uuid::new_v4());
+            insert_user(&db, user_id, username).await;
+            UserAdminRoleAssignment::ActiveModel {
+                user_id: Set(user_id),
+                admin_role_id: Set(role.id),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            let unauth = UnauthenticatedRequestContext::new(services.clone()).await;
+            let username = username.to_owned();
+            let user = SessionAuthorization::User { user_id, username };
+            let authed = unauth.to_authenticated(RequestAuthorization::Session(user));
+            let req = Request::builder().uri_str("/@warpgate/api/info").finish();
+            let session = Session::default();
+            let answer = Api.api_get_info(&req, &session, Data(&unauth), Some(Data(&authed)));
+            let InstanceInfoResponse::Ok(info) = answer.await.unwrap();
+            assert!(info.0.admin_permissions.unwrap().targets_edit);
+            let error = info.0.gitops_sync.map(|sync| sync.error.unwrap());
+            assert_eq!(error.as_deref(), expected);
+        }
     }
 
     #[tokio::test]

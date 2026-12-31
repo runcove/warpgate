@@ -3,21 +3,24 @@ use std::collections::{BTreeMap, HashSet};
 use sea_orm::prelude::Expr;
 use sea_orm::sea_query::{Alias, ExprTrait, Func, IntoCondition, SimpleExpr};
 use sea_orm::{
-    ColumnTrait, Condition, DbBackend, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    ModelTrait, PaginatorTrait, QueryFilter,
 };
+use time::OffsetDateTime;
 use tracing::warn;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
-    AdminPermission, AdminPermissionSet, RoleId, TargetGroupId, TargetId, TargetOptions, UserId,
-    WarpgateError,
+    AdminPermission, AdminPermissionSet, RoleId, SshClientKeyId, TargetGroupId, TargetId,
+    TargetOptions, UserId, WarpgateError,
 };
 pub use warpgate_common_http::RequestAuthorization;
 pub use warpgate_core::db::is_unique_violation;
+use warpgate_core::limited_accounts::known_host_keys_held;
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
 use warpgate_core::resources::audit::{Audited, Unaudited};
 use warpgate_db_entities::{
-    AdminRole, Role, Target, TargetGroup, TargetSession, User, UserAdminRoleAssignment,
-    UserRoleAssignment,
+    AdminRole, Role, Target, TargetGroup, TargetRoleAssignment, TargetSession, User,
+    UserAdminRoleAssignment, UserRoleAssignment, begin_write, lock_known_hosts,
 };
 
 use super::AdminContext;
@@ -394,14 +397,22 @@ pub async fn limited_caller_ssh_endpoints(
     if caller_role_prefix(ctx).await.is_none() {
         return Ok(None);
     }
-    let user_id = ctx.auth.user_id();
+    let endpoints = ssh_endpoints_of(&ctx.services().db, ctx.auth.user_id()).await?;
+    Ok(Some(endpoints))
+}
+
+/// The host and port pairs of the SSH targets that the user `user_id` created.
+async fn ssh_endpoints_of<C: ConnectionTrait>(
+    db: &C,
+    user_id: UserId,
+) -> Result<HashSet<(String, i32)>, WarpgateError> {
     if user_id.0.is_nil() {
-        return Ok(Some(HashSet::new()));
+        return Ok(HashSet::new());
     }
     let endpoints = Target::Entity::find()
         .filter(Target::Column::CreatorUserId.eq(user_id))
         .filter(Target::Column::Kind.eq(Target::TargetKind::Ssh))
-        .all(&ctx.services().db)
+        .all(db)
         .await?
         .into_iter()
         .filter_map(|target| {
@@ -413,20 +424,64 @@ pub async fn limited_caller_ssh_endpoints(
             Some((host, i32::try_from(port).ok()?))
         })
         .collect();
-    Ok(Some(endpoints))
+    Ok(endpoints)
 }
 
-/// Whether a caller limited by `http.access_role_name_prefixes` created an SSH
-/// target at `host` and `port`. A caller who is not limited gets `false`: it
-/// needs the configuration permission instead.
-pub async fn is_own_ssh_endpoint(
+/// The stored SSH keys that the targets a caller limited by
+/// `http.access_role_name_prefixes` created are set to use, or `None` when the
+/// caller is not limited.
+pub async fn limited_caller_ssh_key_ids(
     ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Result<Option<HashSet<SshClientKeyId>>, WarpgateError> {
+    let Some(ids) = limited_caller_target_ids(ctx).await? else {
+        return Ok(None);
+    };
+    let keys = Target::Entity::find()
+        .filter(Target::Column::Id.is_in(ids))
+        .filter(Target::Column::Kind.eq(Target::TargetKind::Ssh))
+        .all(&ctx.services().db)
+        .await?
+        .into_iter()
+        .filter_map(|target| {
+            serde_json::from_value(target.options.pointer("/ssh/auth/key_id")?.clone()).ok()
+        })
+        .collect();
+    Ok(Some(keys))
+}
+
+/// Begins the transaction in which a caller without the configuration
+/// permission changes the known host keys of `host` and `port`. No target
+/// leaves an address between the check and the commit. The caller is refused
+/// with `refusal` unless it is limited by
+/// `http.access_role_name_prefixes` and created an SSH target there. It is
+/// refused too when the keys also matter to a target that is not its own or
+/// that has a stored credential ([`known_host_keys_held`]).
+pub async fn begin_own_known_host_write(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    refusal: WarpgateError,
     host: &str,
     port: i32,
-) -> Result<bool, WarpgateError> {
-    Ok(limited_caller_ssh_endpoints(ctx)
-        .await?
-        .is_some_and(|endpoints| endpoints.contains(&(host.to_owned(), port))))
+) -> Result<DatabaseTransaction, WarpgateError> {
+    if caller_role_prefix(ctx).await.is_none() {
+        return Err(refusal);
+    }
+    let user_id = ctx.auth.user_id();
+    let txn = begin_write(&ctx.services().db).await?;
+    lock_known_hosts(&txn).await?;
+    let own = ssh_endpoints_of(&txn, user_id).await?;
+    if !own.contains(&(host.to_owned(), port)) {
+        return Err(refusal);
+    }
+    if !known_host_keys_held(&txn, user_id, host, port).await? {
+        return Ok(txn);
+    }
+    warn!(
+        username = ctx.auth.username().map_or_default(String::as_str),
+        host,
+        port,
+        "Refusing request: another user's target, or one with a stored credential, relies on the host keys of this address"
+    );
+    Err(WarpgateError::LimitedKnownHost)
 }
 
 /// The sessions a caller limited by `http.access_role_name_prefixes` may see
@@ -803,6 +858,141 @@ pub async fn require_may_change_user(
         Some(_) => WarpgateError::AccessRoleOutsidePrefix(prefix),
         None => WarpgateError::AccessRolePrefixLimited,
     })
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` a look at a
+/// user's credentials unless it may change them: the rule of
+/// [`UserChange::OwnedOnly`]. A caller who is not limited always passes, and so
+/// does one that asks about its own account.
+pub async fn require_may_read_credentials(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    user_id: UserId,
+) -> Result<(), WarpgateError> {
+    require_may_change_user(ctx, "read credentials", user_id, UserChange::OwnedOnly).await
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` a look at the
+/// public keys of a user that has nothing to do with it. It may read those of
+/// its own account, of a user it created, and of one that holds, not revoked
+/// or expired, an access role inside its prefix or one that opens a target it created,
+/// whatever else that user holds. A caller who is not limited always passes.
+pub async fn require_may_read_public_keys(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    user_id: UserId,
+) -> Result<(), WarpgateError> {
+    let Some(sight) = limited_sight(ctx).await? else {
+        return Ok(());
+    };
+    let db = &ctx.services().db;
+    if let Some(user) = User::Entity::find_by_id(user_id).one(db).await?
+        && sight.sees_user(db, &user).await?
+    {
+        return Ok(());
+    }
+    warn!(
+        %user_id,
+        "Refusing request: the user was not created by this caller and holds no access role of its own"
+    );
+    Err(WarpgateError::AccessRolePrefixLimited)
+}
+
+/// Refuses a caller limited by `http.access_role_name_prefixes` to give or
+/// change an access role with an expiry that has passed: it would open nothing.
+/// A caller who is not limited always passes.
+pub async fn require_expiry_ahead(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+    action: &str,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<(), WarpgateError> {
+    let Some((username, _)) = caller_role_prefix(ctx).await else {
+        return Ok(());
+    };
+    if expires_at.is_none_or(|expires_at| expires_at > OffsetDateTime::now_utc()) {
+        return Ok(());
+    }
+    warn!(
+        username,
+        action, "Refusing request: the expiry of the access role has passed"
+    );
+    Err(WarpgateError::LimitedRoleExpiry)
+}
+
+/// The access roles and users a caller limited by
+/// `http.access_role_name_prefixes` finds in lists.
+pub struct LimitedSight {
+    user_id: UserId,
+    role_ids: HashSet<RoleId>,
+}
+
+impl LimitedSight {
+    /// A role whose name starts with the caller's prefix, or one that opens a
+    /// target the caller created.
+    pub fn sees_role(&self, role_id: RoleId) -> bool {
+        self.role_ids.contains(&role_id)
+    }
+
+    /// The users among `users` that are the caller itself, were created by it,
+    /// or hold a role it sees. An assignment counts until it is revoked or
+    /// expires.
+    pub async fn users_seen(
+        &self,
+        db: &sea_orm::DatabaseConnection,
+        users: Vec<User::Model>,
+    ) -> Result<Vec<User::Model>, WarpgateError> {
+        let held = UserRoleAssignment::Column::RoleId.is_in(self.role_ids.iter().copied());
+        let mut holders = UserRoleAssignment::Entity::find_active().filter(held);
+        if let [user] = users.as_slice() {
+            holders = holders.filter(UserRoleAssignment::Column::UserId.eq(user.id));
+        }
+        let holders: HashSet<UserId> = holders
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|assignment| assignment.user_id)
+            .collect();
+        Ok(users
+            .into_iter()
+            .filter(|user| {
+                owned_by(self.user_id, Some(user.id))
+                    || owned_by(self.user_id, user.creator_user_id)
+                    || holders.contains(&user.id)
+            })
+            .collect())
+    }
+
+    pub async fn sees_user(
+        &self,
+        db: &sea_orm::DatabaseConnection,
+        user: &User::Model,
+    ) -> Result<bool, WarpgateError> {
+        Ok(!self.users_seen(db, vec![user.clone()]).await?.is_empty())
+    }
+}
+
+/// What the request's caller sees of roles and users, or `None` when it is not
+/// limited by `http.access_role_name_prefixes` and sees everything.
+pub async fn limited_sight(
+    ctx: &warpgate_common_http::AuthenticatedRequestContext,
+) -> Result<Option<LimitedSight>, WarpgateError> {
+    let Some(scope) = limited_session_scope(ctx).await? else {
+        return Ok(None);
+    };
+    let on_own_targets = TargetRoleAssignment::Entity::find()
+        .filter(TargetRoleAssignment::Column::TargetId.is_in(scope.own_target_ids))
+        .all(&ctx.services().db)
+        .await?;
+    Ok(Some(LimitedSight {
+        user_id: scope.user_id,
+        role_ids: scope
+            .prefix_role_ids
+            .into_iter()
+            .chain(
+                on_own_targets
+                    .into_iter()
+                    .map(|assignment| assignment.role_id),
+            )
+            .collect(),
+    }))
 }
 
 pub async fn user_admin_permission_set(
@@ -1577,6 +1767,122 @@ mod target_owner_tests {
                         .await
                         .is_ok()
                 );
+            }
+        }
+    }
+}
+
+/// Reading credentials, through the routes as they are served.
+#[cfg(test)]
+mod read_credentials_tests {
+    use poem::Endpoint;
+    use poem::http::StatusCode;
+    use poem::test::TestClient;
+    use sea_orm::{ActiveModelTrait, Set};
+    use uuid::Uuid;
+    use warpgate_common::UserId;
+    use warpgate_common_http::RequestAuthorization;
+    use warpgate_core::Services;
+    use warpgate_db_entities::{PublicKeyCredential, TargetRoleAssignment};
+
+    use crate::api::test_support::{
+        api, grant, insert_role, insert_ssh_target, insert_user, insert_user_by, make_admin,
+        services, setup_db, signed_in,
+    };
+
+    async fn add_key(services: &Services, user: UserId) {
+        PublicKeyCredential::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(user),
+            label: Set("laptop".into()),
+            date_added: Set(None),
+            last_used: Set(None),
+            last_sso_at: Set(None),
+            openssh_public_key: Set("ssh-ed25519 AAAA".into()),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+    }
+
+    async fn status(api: &TestClient<impl Endpoint>, user: UserId, list: &str) -> StatusCode {
+        api.get(format!("/users/{user}/credentials/{list}"))
+            .header("X-Warpgate-Token", "any")
+            .send()
+            .await
+            .0
+            .status()
+    }
+
+    const OTHER_LISTS: [&str; 4] = ["passwords", "otp", "sso", "certificates"];
+
+    #[tokio::test]
+    async fn a_limited_user_reads_credentials_only_of_users_it_may_change() {
+        let db = setup_db().await;
+        let services = services(&db, &[("svc", "team-a/")]).await;
+        let svc = insert_user(&db, "svc").await;
+        let root = insert_user(&db, "root").await;
+        make_admin(&services, svc.id).await;
+        make_admin(&services, root.id).await;
+        let inside = insert_role(&db, "team-a/ops").await;
+        let outside = insert_role(&db, "team-b/ops").await;
+        let opens = insert_role(&db, "everyone").await;
+        let target = insert_ssh_target(&db, "own", "10.0.0.1", None, Some(svc.id)).await;
+        TargetRoleAssignment::ActiveModel {
+            target_id: Set(target.id),
+            role_id: Set(opens.id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let made = insert_user_by(&db, "made", Some(svc.id)).await;
+        grant(&services, &made, &inside).await;
+        // Created by somebody else: only their public keys, and only while a
+        // role ties them to the caller.
+        let shared = insert_user(&db, "shared").await;
+        grant(&services, &shared, &inside).await;
+        grant(&services, &shared, &outside).await;
+        let reaches = insert_user(&db, "reaches").await;
+        grant(&services, &reaches, &opens).await;
+        let stranger = insert_user(&db, "stranger").await;
+        grant(&services, &stranger, &outside).await;
+        let no_keys = insert_user(&db, "no-keys").await;
+        for user in [&svc, &made, &shared, &reaches, &stranger] {
+            add_key(&services, user.id).await;
+        }
+
+        let limited = api(&services, signed_in(&svc)).await;
+        for (user, others, public_keys) in [
+            (&svc, StatusCode::OK, StatusCode::OK),
+            (&made, StatusCode::OK, StatusCode::OK),
+            (&shared, StatusCode::FORBIDDEN, StatusCode::OK),
+            (&reaches, StatusCode::FORBIDDEN, StatusCode::OK),
+            (&stranger, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+            (&no_keys, StatusCode::FORBIDDEN, StatusCode::OK),
+        ] {
+            for list in OTHER_LISTS {
+                assert_eq!(
+                    status(&limited, user.id, list).await,
+                    others,
+                    "{list} of {}",
+                    user.username
+                );
+            }
+            assert_eq!(
+                status(&limited, user.id, "public-keys").await,
+                public_keys,
+                "public keys of {}",
+                user.username
+            );
+        }
+
+        for auth in [RequestAuthorization::AdminToken, signed_in(&root)] {
+            let unlimited = api(&services, auth).await;
+            for user in [&svc, &made, &shared, &reaches, &stranger, &no_keys] {
+                for list in OTHER_LISTS.into_iter().chain(["public-keys"]) {
+                    assert_eq!(status(&unlimited, user.id, list).await, StatusCode::OK);
+                }
             }
         }
     }
