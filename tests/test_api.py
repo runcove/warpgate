@@ -671,7 +671,9 @@ ADMIN_API_TEST_CASES: list[AdminApiTestCase] = [
         permission="users_edit",
         call=lambda api, r: api.create_sso_credential_with_http_info(
             r["user_id"],
-            sdk.NewSsoCredential(email="test@example.com", provider="test"),
+            sdk.NewSsoCredential(
+                email=f"{uuid4()}@example.com", provider="test"
+            ),
         ),
         expected_statuses={201},
     ),
@@ -681,7 +683,9 @@ ADMIN_API_TEST_CASES: list[AdminApiTestCase] = [
         call=lambda api, r: api.update_sso_credential_with_http_info(
             r["user_id"],
             r["sso_id"],
-            sdk.NewSsoCredential(email="test@example.com", provider="test"),
+            sdk.NewSsoCredential(
+                email=f"{uuid4()}@example.com", provider="test"
+            ),
         ),
         expected_statuses={200},
     ),
@@ -1258,7 +1262,9 @@ def api_test_resources(
     resources["password_id"] = pw.id
     sso = ac.create_sso_credential(
         resources["user_id"],
-        sdk.NewSsoCredential(email="test@example.com", provider="test"),
+        sdk.NewSsoCredential(
+            email=f"{uuid4()}@example.com", provider="test"
+        ),
     )
     resources["sso_id"] = sso.id
     public_key = ac.create_public_key_credential(
