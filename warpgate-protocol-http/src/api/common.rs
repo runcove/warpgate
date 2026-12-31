@@ -191,7 +191,9 @@ pub async fn logout(
 /// every node, as an administrator's close does. `keep` is the storage id of
 /// the browser session when the caller goes on to write it ([`end_login`]).
 /// Without one, closing the login tries once more if ending it fails; with
-/// one it does not, as that would delete the stored browser session.
+/// one it does not, as that would delete the stored browser session: the
+/// caller passes the error on before it clears anything, and the next request
+/// tries again.
 ///
 /// The result says whether the login has ended in the database. A node that
 /// cannot be reached is only logged (`Cluster::for_each_peer`), and so is a

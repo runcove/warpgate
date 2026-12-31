@@ -288,14 +288,10 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
                 let session_store =
                     Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(&req).await?;
                 let keep = storage_session_id(<&CookieJar>::from_request_without_body(&req).await?);
-                // An error is logged there.
-                let _ = end_login_everywhere(
-                    &session,
-                    keep.as_deref(),
-                    session_store.0,
-                    ctx.services(),
-                )
-                .await;
+                // An error is passed on before anything is cleared, so the
+                // browser's next request tries again.
+                end_login_everywhere(&session, keep.as_deref(), session_store.0, ctx.services())
+                    .await?;
                 session.clear();
             }
         } else if !session_is_temporary && let Some(bound) = session.get_bound_auth() {

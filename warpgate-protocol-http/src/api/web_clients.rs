@@ -201,13 +201,14 @@ mod tests {
     use poem_openapi::OpenApiService;
     use sea_orm::ActiveValue::Set;
     use sea_orm::{
-        ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
-        QueryFilter,
+        ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+        IntoActiveModel, QueryFilter,
     };
     use time::OffsetDateTime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite;
     use uuid::Uuid;
+    use warpgate_common::auth::AuthStateUserInfo;
     use warpgate_common::{RoleId, TargetSessionId, UserId};
     use warpgate_common_http::auth::{
         AuthenticatedRequestContext, FullUserAuthorization, UnauthenticatedRequestContext,
@@ -898,6 +899,8 @@ mod tests {
     enum EndedBy {
         StepUp,
         Recheck,
+        OtherUser,
+        RefusedSignIn,
     }
 
     /// A request that ends its own sign-in, and goes on in the same browser session: what
@@ -914,6 +917,21 @@ mod tests {
         fn go_on(session: &Session) {
             session.set("after", true);
         }
+        #[poem::handler]
+        async fn sign_in(
+            req: &Request,
+            session: &Session,
+            ctx: poem::web::Data<&UnauthenticatedRequestContext>,
+            user: poem::web::Data<&AuthStateUserInfo>,
+        ) -> poem::Result<&'static str> {
+            let signed_in = crate::common::authorize_session(req, ctx.0, user.0.clone()).await;
+            session.set("after", true);
+            match signed_in {
+                Ok(()) => Ok("signed in"),
+                Err(WarpgateError::UserNoLongerAdmitted) => Ok("refused"),
+                Err(error) => Err(error.into()),
+            }
+        }
 
         let rig = rig().await;
         rig.services.config.lock().await.store.http.client_ip_header =
@@ -928,9 +946,24 @@ mod tests {
                 username: "alice".into(),
             });
         });
+        let signs_in = AuthStateUserInfo {
+            id: match by {
+                EndedBy::OtherUser => UserId(Uuid::new_v4()),
+                _ => user_id,
+            },
+            username: match by {
+                EndedBy::OtherUser => "bob".into(),
+                _ => "alice".into(),
+            },
+        };
+        if matches!(by, EndedBy::OtherUser) {
+            insert_user(db, signs_in.id, &signs_in.username).await;
+        }
+        let storage = SharedSessionStorage::new(db.clone());
         let client = TestClient::new(
             Route::new()
                 .at("/seed", seed)
+                .at("/sign-in", poem::post(sign_in).data(signs_in))
                 .at("/step-up", poem::get(step_up))
                 .at(
                     "/recheck",
@@ -938,10 +971,8 @@ mod tests {
                 )
                 .data(SessionStore::new())
                 .data(UnauthenticatedRequestContext::new(rig.services.clone()).await)
-                .with(ServerSession::new(
-                    session_cookie_config(),
-                    SharedSessionStorage::new(db.clone()),
-                )),
+                .data(storage.clone())
+                .with(ServerSession::new(session_cookie_config(), storage)),
         );
         let seeded = client.get("/seed").send().await;
         seeded.assert_status_is_ok();
@@ -961,7 +992,8 @@ mod tests {
 
         let path = match by {
             EndedBy::StepUp => "/step-up",
-            EndedBy::Recheck => {
+            EndedBy::OtherUser => "/sign-in",
+            EndedBy::Recheck | EndedBy::RefusedSignIn => {
                 User::ActiveModel {
                     id: Set(user_id),
                     allowed_ip_ranges: Set(serde_json::json!(["203.0.113.0/24"])),
@@ -970,16 +1002,47 @@ mod tests {
                 .update(db)
                 .await
                 .unwrap();
-                "/recheck"
+                match by {
+                    EndedBy::Recheck => "/recheck",
+                    _ => "/sign-in",
+                }
             }
         };
-        let resp = client
-            .get(path)
-            .header("cookie", cookie)
-            .header("x-test-client-ip", "198.51.100.7")
-            .send()
-            .await;
+        let ask = async || {
+            let request = match path {
+                "/sign-in" => client.post(path),
+                _ => client.get(path),
+            };
+            request
+                .header("cookie", &cookie)
+                .header("x-test-client-ip", "198.51.100.7")
+                .send()
+                .await
+        };
+
+        // An end that fails is told, and leaves the browser with its sign-in.
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_end BEFORE UPDATE OF ended ON user_sessions \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .await
+        .unwrap();
+        ask().await.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(stored().await, before);
+        assert!(user_session_open(db, browser_session).await);
+        db.execute_unprepared("DROP TRIGGER fail_end")
+            .await
+            .unwrap();
+
+        // The next request ends it.
+        let resp = ask().await;
         resp.assert_status_is_ok();
+        let answer = resp.0.into_body().into_string().await.unwrap();
+        match by {
+            EndedBy::OtherUser => assert_eq!(answer, "signed in"),
+            EndedBy::RefusedSignIn => assert_eq!(answer, "refused"),
+            _ => {}
+        }
 
         assert!(!user_session_open(db, browser_session).await);
         assert!(!user_session_open(db, id).await);
@@ -992,6 +1055,13 @@ mod tests {
         until(async || rig.ssh.lookup_user_session(id, &user).await.is_none()).await;
         // The store hears of the close as well, and leaves what the request wrote.
         let after = stored().await;
+        if matches!(by, EndedBy::OtherUser) {
+            let new = after.user_session_id.unwrap();
+            assert_ne!(new, browser_session);
+            assert!(user_session_open(db, new).await);
+            assert!(after.data.contains("bob"), "{}", after.data);
+            return;
+        }
         assert_eq!(after.id, before.id);
         assert_eq!(after.user_session_id, None);
         assert_eq!(
@@ -1008,6 +1078,16 @@ mod tests {
     #[tokio::test]
     async fn a_terminal_ends_with_a_sign_in_that_is_no_longer_admitted() {
         ends_by_a_request(EndedBy::Recheck).await;
+    }
+
+    #[tokio::test]
+    async fn a_terminal_ends_when_another_user_signs_in_on_its_browser_session() {
+        ends_by_a_request(EndedBy::OtherUser).await;
+    }
+
+    #[tokio::test]
+    async fn a_terminal_ends_with_a_sign_in_that_is_refused_a_renewal() {
+        ends_by_a_request(EndedBy::RefusedSignIn).await;
     }
 
     /// The question about a target's host key waits for an answer while any page is

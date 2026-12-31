@@ -565,14 +565,15 @@ pub(crate) async fn force_step_up(req: &Request, session: &Session) -> poem::Res
     let session_middleware =
         Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(req).await?;
     let keep = storage_session_id(<&CookieJar>::from_request_without_body(req).await?);
-    // An error is logged there.
-    let _ = crate::api::common::end_login_everywhere(
+    // An error goes to the browser before anything is cleared: it stores nothing,
+    // so the browser's next request tries again.
+    crate::api::common::end_login_everywhere(
         session,
         keep.as_deref(),
         session_middleware.0,
         ctx.services(),
     )
-    .await;
+    .await?;
     session.clear();
     Ok(())
 }
@@ -1276,7 +1277,7 @@ pub async fn authorize_session(
     match attributed {
         Ok(()) => {}
         Err(WarpgateError::UserSessionAlreadyAttributed) => {
-            discard_login_session(session_middleware.0, session, ctx, &server_handle).await;
+            discard_login_session(req, session_middleware.0, session, ctx, &server_handle).await?;
             server_handle = session_middleware
                 .lock()
                 .await
@@ -1290,7 +1291,8 @@ pub async fn authorize_session(
                 .await;
             if let Err(error) = attributed {
                 if matches!(error, WarpgateError::UserNoLongerAdmitted) {
-                    discard_login_session(session_middleware.0, session, ctx, &server_handle).await;
+                    discard_login_session(req, session_middleware.0, session, ctx, &server_handle)
+                        .await?;
                 }
                 return Err(error);
             }
@@ -1298,7 +1300,7 @@ pub async fn authorize_session(
         // Refused where it completes: the attempt's session ends, and the
         // browser starts over on a fresh one.
         Err(error @ WarpgateError::UserNoLongerAdmitted) => {
-            discard_login_session(session_middleware.0, session, ctx, &server_handle).await;
+            discard_login_session(req, session_middleware.0, session, ctx, &server_handle).await?;
             return Err(error);
         }
         Err(error) => return Err(error),
@@ -1321,18 +1323,29 @@ pub async fn authorize_session(
     Ok(())
 }
 
-/// Ends the user session behind this browser session and clears the browser
-/// session, so the next request starts on a fresh one.
+/// Ends the user session behind this browser session, and what was opened from
+/// it, on every node, and clears the browser session, so the next request
+/// starts on a fresh one. As in [`force_step_up`], what this request goes on
+/// to write is still stored, and after an error nothing is cleared.
 async fn discard_login_session(
+    req: &Request,
     store: &Arc<Mutex<SessionStore>>,
     session: &Session,
     ctx: &UnauthenticatedRequestContext,
     server_handle: &Arc<Mutex<WarpgateServerHandle>>,
-) {
+) -> Result<(), WarpgateError> {
     let id = server_handle.lock().await.user_session_id();
-    store.lock().await.remove_session(session);
+    let keep = <&CookieJar>::from_request_without_body(req)
+        .await
+        .ok()
+        .and_then(storage_session_id);
+    // Before anything is cleared, as in `force_step_up`.
+    crate::api::common::end_login_everywhere(session, keep.as_deref(), store, ctx.services())
+        .await?;
+    // The caller still holds the handle, which would keep it in this node's map.
     State::remove_session(&ctx.services().state, id).await;
     session.clear();
+    Ok(())
 }
 
 /// Authorization for a request from an authenticated cluster peer. The proxying

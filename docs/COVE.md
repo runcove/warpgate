@@ -2662,7 +2662,8 @@ the sign-in ends:
 - a close by an administrator;
 - the end of `http.session_lifetime`, or of `http.cookie_max_age` without use;
 - a step-up that Warpgate forces because the HTTP step-up interval has passed;
-- a user who may no longer sign in, or not from that address.
+- a user who may no longer sign in, or not from that address;
+- a sign-in as another user in the same browser.
 
 The user's other sign-ins, and what was opened from them, go on. A node that was not
 told finds out by itself within about 15 seconds.
