@@ -23,6 +23,7 @@
         ReconnectingWebSocket,
         SocketState,
     } from './lib/ReconnectingWebSocket.svelte'
+    import { type Gone, whyGone } from './lib/reconnect'
     import type { SessionPhase } from './lib/webClientSession'
 
     // Match both routes (start & viewer)
@@ -81,12 +82,33 @@
         if (!sessionId) {
             return
         }
+        const id = sessionId
+        let gone: Gone | null = null
         ws = new ReconnectingWebSocket({
             url: `wss://${location.host}/@warpgate/api/web-desktop/sessions/${sessionId}/stream`,
             onOpen: () => null,
             onMessage: onWsMessage,
+            isGone: async () => {
+                gone = await whyGone(() =>
+                    api.getWebDesktopSession({ sessionId: id }),
+                )
+                return gone !== null
+            },
+            onGone: () => showGone(gone),
         })
         ws.connect()
+    }
+
+    function showGone(gone: Gone | null) {
+        // A reason the server has given stays.
+        if (phase?.phase === 'closed') {
+            return
+        }
+        if (gone === 'not_found') {
+            sessionNotFound = true
+        } else {
+            phase = { phase: 'closed', reason: 'login_ended', message: null }
+        }
     }
 
     function send(msg: unknown) {
