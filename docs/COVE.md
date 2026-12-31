@@ -2130,6 +2130,39 @@ for may use the target by a role of their own.
 - Any other refused request spends no use of the ticket and opens no session.
 - With `impersonation` off or `allow_all` a ticket needs no role, as before.
 
+## Limited accounts: before you list one
+
+**The users that exist already.** Giving a user a role changes neither their
+credentials nor their sign-in rules, whoever set them. So before you list an
+account in `http.access_role_name_prefixes`, look at the users it may give a
+role to, and at those it created:
+
+- Credentials the person did not add themselves: passwords, public keys,
+  one-time codes, SSO entries and certificates. Remove what nobody can account
+  for.
+- A credential policy weaker than the server's default.
+
+Look at a user in the same way before you give them a role when a listed account
+created them.
+
+**The addresses the gateway reaches.** Which addresses a target connects to is
+not limited, and there is no setting for it. That includes the gateway's own
+machine (`127.0.0.1`, `::1`) and, on a cloud server, the address where the
+machine gets its own credentials (`169.254.169.254`). Close off in the network
+what a listed account must not reach from the gateway.
+
+**The gateway's own SSH keys.** A target that signs in with a public key and names
+no key is offered the gateway's default keys. A listed account can therefore sign
+in on every machine that trusts them. Let only machines trust them that every
+listed account may reach.
+
+**An account that a cove server uses.** Do not list it yet. cove adds and deletes
+people's public keys for them, and when somebody is offboarded it deletes their
+keys and their user. For a user it did not create, a listed account is refused with
+403 when it adds a key or deletes the user. It deletes a public key only while every
+access role the user holds is inside its prefix. List it once the notes of your cove
+version say so.
+
 ## Limited accounts: whose sessions they see and close
 
 An account listed in `http.access_role_name_prefixes` shares the gateway with
@@ -2199,7 +2232,9 @@ and each can take its own role back.
 An account listed in `http.access_role_name_prefixes` is refused with 403 when
 a request names something that is not its own:
 
-- `POST /ssh/check-host-key`: a target it did not create.
+- `POST /ssh/check-host-key`: a target it did not create. For its own target, when
+  the key of a jump host on the way is not trusted, the answer names a jump host
+  the account did not create without its address.
 - `POST /targets` and `PUT /targets/{id}`: a `jump_host` it did not create. This
   holds for an update that leaves the jump host as it is, too.
 - `POST /tickets`: a target it did not create. The user can be anybody: a ticket
@@ -2291,9 +2326,10 @@ What this means for the account's own SSH targets:
 a target.
 
 When the account changes the `host` or `port` of its target, the known host keys of
-the old address are deleted, unless another target uses that address. The same
-happens when a target is deleted, by anybody. When an administrator who is not
-listed changes the address, the keys stay.
+the old address are deleted, unless another SSH target has the host in exactly the
+same spelling and the same port. The same happens when a target is deleted, by
+anybody. When an administrator who is not listed changes the address, the keys
+stay.
 
 **Connecting to a host whose key is not known.** When a limited account created the
 target, or the jump host on the way:
@@ -2322,6 +2358,21 @@ set the credential.
 every key you cannot confirm, whoever had a target there before. The rules above
 apply to new keys: one from before the account was listed, or one it added or
 accepted earlier, stays trusted.
+
+### Before upgrading: known host keys on MySQL and MariaDB
+
+This holds for everybody, whether an account is listed or not. A known host key
+now belongs to exactly the spelling of its host, letter case included. MySQL and
+MariaDB by default also found it for another spelling; PostgreSQL and SQLite
+already compared exactly.
+
+- **What to compare:** `GET /ssh/known-hosts` with `GET /targets`. Look for a key
+  and an SSH target with the same port, whose hosts differ only in letter case.
+- **What happens:** the key counts as unknown for that target. The setting for
+  unknown host keys decides, and a limited account's target with a stored
+  credential is refused until the key is added.
+- **What to do:** add the same key under the target's spelling
+  (`POST /ssh/known-hosts`), or change the target's host to the key's spelling.
 
 ## Limited accounts: whose credentials they read
 
@@ -2399,6 +2450,8 @@ These cover every instance on the gateway, so an account listed in
   `/login-protection/status`
 - `GET /gitops/history` and `/gitops/history/latest`
 - `GET /parameters` and `GET /secret-backends/summary`
+
+`GET /@warpgate/api/info` still answers it, without `gitops_sync`.
 
 ## Usernames that differ only in case
 
