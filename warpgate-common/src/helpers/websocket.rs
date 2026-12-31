@@ -1027,7 +1027,8 @@ mod tests {
     #[tokio::test]
     async fn both_directions_full_do_not_deadlock() {
         const N: u32 = PUMP_QUEUE_HIGH_WATER as u32;
-        const PIPE_BYTES: usize = 64;
+        // Half a message. Much less makes the test slow: each read costs the same.
+        const PIPE_BYTES: usize = 512;
 
         fn message(i: u32) -> tungstenite::Message {
             tungstenite::Message::Binary(i.to_le_bytes().repeat(256).into())
