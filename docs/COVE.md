@@ -2793,7 +2793,8 @@ uses.
 - **MySQL:** the same, but each statement commits on its own too. A migration
   that failed after its first statement is still recorded, with part of it
   undone, and running it again fails on the part already done. Restore the
-  backup and start again from step 3.
+  backup and start again from step 3. Only `m00113_cove_session_opened_from`
+  can run again: with the count `-1`, remove the cause and run step 4 again.
 
 Do not start either release in between: the older one refuses, and this one
 applies the reverted migrations again.

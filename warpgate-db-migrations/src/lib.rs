@@ -1567,12 +1567,21 @@ mod tests {
             assert_eq!(normalized_schema(&db).await, with);
         }
 
-        migrate_database_down(&db, 1).await.unwrap();
-        assert!(!applied(&db, NAME).await);
-        assert_eq!(normalized_schema(&db).await, without);
-        assert!(row("opened_from").await.is_err());
-        assert!(row("closed").await.is_err());
-        assert!(row("id").await.unwrap().is_some());
+        // The same on the way back: broken off before the first statement, and after each.
+        for done in 0..=3 {
+            for sql in [&drop_index, &drop[1], &drop[0]].into_iter().take(done) {
+                db.execute_unprepared(sql).await.unwrap();
+            }
+            migrate_database_down(&db, 1)
+                .await
+                .unwrap_or_else(|error| panic!("after {done} statements: {error}"));
+            assert!(!applied(&db, NAME).await);
+            assert_eq!(normalized_schema(&db).await, without);
+            assert!(row("opened_from").await.is_err());
+            assert!(row("closed").await.is_err());
+            assert!(row("id").await.unwrap().is_some());
+            migrate_database_up(&db, 1).await.unwrap();
+        }
     }
 
     /// The same on an empty PostgreSQL or MySQL database.
@@ -1645,11 +1654,19 @@ mod tests {
             assert_eq!(parts().await, [true; 3]);
         }
 
-        migrate_database_down(&db, steps_through(NAME))
-            .await
-            .unwrap();
-        assert_eq!(parts().await, [false; 3]);
-        migrate_database(&db).await.unwrap();
-        assert_eq!(parts().await, [true; 3]);
+        for done in 0..=3 {
+            for sql in [drop_index.as_str(), drop_closed, drop_opened_from]
+                .into_iter()
+                .take(done)
+            {
+                db.execute_unprepared(sql).await.unwrap();
+            }
+            migrate_database_down(&db, steps_through(NAME))
+                .await
+                .unwrap();
+            assert_eq!(parts().await, [false; 3]);
+            migrate_database(&db).await.unwrap();
+            assert_eq!(parts().await, [true; 3]);
+        }
     }
 }

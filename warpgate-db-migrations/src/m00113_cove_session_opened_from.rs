@@ -22,100 +22,108 @@ const OPENED_FROM: &str = "opened_from";
 const COLUMNS: [&str; 2] = [OPENED_FROM, "closed"];
 const INDEX: &str = "idx_user_sessions_open_by_opened_from";
 
+/// What a statement needs to know before it runs again: whether `column` is there.
+async fn has_column(db: &impl ConnectionTrait, column: &str) -> Result<bool, DbErr> {
+    let backend = db.get_database_backend();
+    let columns = match backend {
+        DbBackend::Sqlite => format!("SELECT 1 FROM pragma_table_info('{TABLE}') WHERE name"),
+        DbBackend::MySql | DbBackend::Postgres => {
+            let schema = if backend == DbBackend::MySql {
+                "DATABASE()"
+            } else {
+                "CURRENT_SCHEMA()"
+            };
+            format!(
+                "SELECT 1 FROM information_schema.columns \
+                 WHERE table_schema = {schema} AND table_name = '{TABLE}' \
+                 AND column_name"
+            )
+        }
+        backend => {
+            return Err(DbErr::Migration(format!(
+                "unsupported database backend: {backend:?}"
+            )));
+        }
+    };
+    let found = db
+        .query_one_raw(Statement::from_string(
+            backend,
+            format!("{columns} = '{column}'"),
+        ))
+        .await?;
+    Ok(found.is_some())
+}
+
+/// Whether the index is there, on MySQL, which has no `IF [NOT] EXISTS` for one.
+async fn mysql_has_index(db: &impl ConnectionTrait) -> Result<bool, DbErr> {
+    let found = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::MySql,
+            format!(
+                "SELECT 1 FROM information_schema.statistics \
+                 WHERE table_schema = DATABASE() AND index_name = '{INDEX}' LIMIT 1"
+            ),
+        ))
+        .await?;
+    Ok(found.is_some())
+}
+
+// Both directions are safe to re-run. Only PostgreSQL wraps a migration in a
+// transaction, so on SQLite and MySQL a crash can leave some of it, or all of
+// it, done with that unrecorded.
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        // Safe to re-run. Only PostgreSQL wraps a migration in a transaction, so
-        // on SQLite and MySQL a crash can leave a column, or all of it, in place
-        // with the migration unrecorded.
         let db = manager.get_connection();
-        let backend = manager.get_database_backend();
-        let (columns, create_index) = match backend {
-            DbBackend::MySql => {
-                let has_index = db
-                    .query_one_raw(Statement::from_string(
-                        backend,
-                        format!(
-                            "SELECT 1 FROM information_schema.statistics \
-                             WHERE table_schema = DATABASE() AND index_name = '{INDEX}' LIMIT 1"
-                        ),
-                    ))
-                    .await?
-                    .is_some();
-                (
-                    format!(
-                        "SELECT 1 FROM information_schema.columns \
-                         WHERE table_schema = DATABASE() AND table_name = '{TABLE}' \
-                         AND column_name"
-                    ),
-                    (!has_index)
-                        .then(|| format!("CREATE INDEX {INDEX} ON {TABLE} (ended, {OPENED_FROM})")),
-                )
-            }
-            DbBackend::Postgres | DbBackend::Sqlite => (
-                if backend == DbBackend::Sqlite {
-                    format!("SELECT 1 FROM pragma_table_info('{TABLE}') WHERE name")
-                } else {
-                    format!(
-                        "SELECT 1 FROM information_schema.columns \
-                         WHERE table_schema = CURRENT_SCHEMA() AND table_name = '{TABLE}' \
-                         AND column_name"
-                    )
-                },
-                Some(format!(
-                    "CREATE INDEX IF NOT EXISTS {INDEX} ON {TABLE} ({OPENED_FROM}) \
-                     WHERE ended IS NULL"
-                )),
-            ),
-            backend => {
-                return Err(DbErr::Migration(format!(
-                    "unsupported database backend: {backend:?}"
-                )));
-            }
-        };
         for column in COLUMNS {
-            if db
-                .query_one_raw(Statement::from_string(
-                    backend,
-                    format!("{columns} = '{column}'"),
-                ))
-                .await?
-                .is_none()
-            {
-                let mut definition = ColumnDef::new(Alias::new(column));
-                if column == OPENED_FROM {
-                    definition.uuid();
-                } else {
-                    definition.boolean();
-                }
-                manager
-                    .alter_table(
-                        Table::alter()
-                            .table(Alias::new(TABLE))
-                            .add_column(definition.null())
-                            .to_owned(),
-                    )
-                    .await?;
+            if has_column(db, column).await? {
+                continue;
             }
+            let mut definition = ColumnDef::new(Alias::new(column));
+            if column == OPENED_FROM {
+                definition.uuid();
+            } else {
+                definition.boolean();
+            }
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Alias::new(TABLE))
+                        .add_column(definition.null())
+                        .to_owned(),
+                )
+                .await?;
         }
-        if let Some(sql) = create_index {
-            db.execute_unprepared(&sql).await?;
+        if manager.get_database_backend() != DbBackend::MySql {
+            db.execute_unprepared(&format!(
+                "CREATE INDEX IF NOT EXISTS {INDEX} ON {TABLE} ({OPENED_FROM}) \
+                 WHERE ended IS NULL"
+            ))
+            .await?;
+        } else if !mysql_has_index(db).await? {
+            db.execute_unprepared(&format!(
+                "CREATE INDEX {INDEX} ON {TABLE} (ended, {OPENED_FROM})"
+            ))
+            .await?;
         }
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
         // First: SQLite drops no column that an index uses.
-        manager
-            .drop_index(
-                Index::drop()
-                    .name(INDEX)
-                    .table(Alias::new(TABLE))
-                    .to_owned(),
-            )
-            .await?;
+        if manager.get_database_backend() != DbBackend::MySql {
+            db.execute_unprepared(&format!("DROP INDEX IF EXISTS {INDEX}"))
+                .await?;
+        } else if mysql_has_index(db).await? {
+            db.execute_unprepared(&format!("DROP INDEX {INDEX} ON {TABLE}"))
+                .await?;
+        }
         // One statement each: SQLite drops one column at a time.
         for column in COLUMNS.into_iter().rev() {
+            if !has_column(db, column).await? {
+                continue;
+            }
             manager
                 .alter_table(
                     Table::alter()
