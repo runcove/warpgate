@@ -190,6 +190,7 @@ impl ReparseForwardedResponse for DeleteWebClientSessionResponse {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use futures::StreamExt;
@@ -216,11 +217,11 @@ mod tests {
     use warpgate_common_http::{
         ClusterPeer, LoginWatch, RequestAuthorization, SessionAuthorization, SessionKeepalive,
     };
-    use warpgate_core::Services;
     use warpgate_core::cluster::REAP_INTERVAL;
     use warpgate_core::recordings::{RecordingOwner, TerminalRecorder};
     use warpgate_core::test_clock::run_on_paused_clock;
     use warpgate_core::user_sessions::{is_closed, revoke};
+    use warpgate_core::{Services, SessionsFilter, State};
     use warpgate_db_entities::Parameters::{RecordingsDiskConfig, RecordingsStorageConfig};
     use warpgate_db_entities::SessionApprovalRequest::ApprovalRequestStatus;
     use warpgate_db_entities::{
@@ -1198,6 +1199,42 @@ mod tests {
             .unwrap();
         let ended = tokio::time::timeout(Duration::from_millis(100), token.ended()).await;
         assert!(ended.is_err());
+    }
+
+    /// More closes at once than wait for a watch are no end of a sign-in that is open, and
+    /// one that has ended is found long before the next regular read.
+    #[tokio::test]
+    async fn a_watch_that_missed_closes_reads_whether_its_sign_in_is_open() {
+        let rig = rig().await;
+        let db = &rig.services.db;
+        let watch = async |browser_session| {
+            let closes = rig.services.state.lock().await.watch_closes();
+            let user = Some(rig.user_id);
+            LoginWatch::new(closes, db.clone(), browser_session, user, None)
+        };
+        let fall_behind = async || {
+            for _ in 0..1000 {
+                let ids = vec![UserSessionId(Uuid::new_v4())];
+                let scope = SessionsFilter::Sessions { ids };
+                State::close_local_sessions(&rig.services.state, &scope).await;
+            }
+        };
+        let mut login = watch(Some(rig.browser_session)).await;
+        let mut user_only = watch(None).await;
+        fall_behind().await;
+        let early = tokio::time::timeout(Duration::from_millis(300), login.ended()).await;
+        assert!(early.is_err(), "ended with the sign-in still open");
+        // No row tells of a close of all the user's sessions.
+        let done = AtomicBool::new(false);
+        tokio::time::timeout(Duration::from_secs(5), user_only.closed(None, &done))
+            .await
+            .expect("goes on, though the user may have been closed");
+
+        revoke(db, rig.browser_session).await.unwrap();
+        fall_behind().await;
+        tokio::time::timeout(Duration::from_secs(5), login.ended())
+            .await
+            .expect("not found in the database");
     }
 
     /// The requests to approve a sign-in are told to a page only until its browser session

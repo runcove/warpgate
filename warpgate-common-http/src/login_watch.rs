@@ -5,11 +5,12 @@ use std::time::SystemTime;
 use poem::Request;
 use poem::session::Session;
 use sea_orm::DatabaseConnection;
+use tokio::sync::Notify;
 use tokio::time::{Instant, Interval};
 use tracing::{info, warn};
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
 use warpgate_core::cluster::{REAP_INTERVAL, db_task_interval};
-use warpgate_core::{Services, SessionCloses, user_sessions};
+use warpgate_core::{CloseNotice, Services, SessionCloses, user_sessions};
 use warpgate_db_entities::HttpSession;
 
 use crate::auth::AuthenticatedRequestContext;
@@ -121,6 +122,7 @@ impl LoginWatch {
     /// Resolves when the browser session, the session `other` or all of the user's
     /// sessions are closed: when this node is told of it, or has read it in the database,
     /// whichever is first. Once `other_done` is set, the row of `other` no longer counts.
+    /// A watch that missed closes reads the rows at once.
     pub async fn closed(&mut self, other: Option<UserSessionId>, other_done: &AtomicBool) {
         let Self {
             closes,
@@ -131,9 +133,22 @@ impl LoginWatch {
             ..
         } = self;
         let ids: Vec<_> = other.iter().chain(&*browser_session).copied().collect();
+        let missed = Notify::new();
+        let told = async {
+            while closes.closed(&ids, *user_id).await == CloseNotice::Missed {
+                if browser_session.is_none() && user_id.is_some() {
+                    // A close of all the user's sessions is not in the row of `other`.
+                    return;
+                }
+                missed.notify_one();
+            }
+        };
         let ended_in_db = async {
             loop {
-                recheck.tick().await;
+                tokio::select! {
+                    _ = recheck.tick() => {}
+                    () = missed.notified() => {}
+                }
                 let ids = if other_done.load(Ordering::SeqCst) {
                     browser_session.as_slice()
                 } else {
@@ -147,7 +162,7 @@ impl LoginWatch {
         };
         tokio::select! {
             biased;
-            () = closes.closed(&ids, *user_id) => {}
+            () = told => {}
             () = ended_in_db => {}
         }
     }

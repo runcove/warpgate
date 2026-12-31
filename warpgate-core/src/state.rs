@@ -586,14 +586,29 @@ pub enum SessionsFilter {
     All,
 }
 
+/// What a watch learns from [`SessionCloses::closed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseNotice {
+    /// One of the sessions is closed.
+    Closed,
+    /// It fell behind, and closes were missed. One of them may have been of these
+    /// sessions, which their rows tell: a row is ended before anyone is told.
+    Missed,
+}
+
 /// The closes of sessions a node is told of, see [`State::watch_closes`].
 pub struct SessionCloses(broadcast::Receiver<SessionsFilter>);
 
 impl SessionCloses {
-    /// Resolves when one of the sessions `ids` is closed, or all of `user_id`.
-    /// Also when closes were missed, as one of those may have been it.
-    pub async fn closed(&mut self, ids: &[UserSessionId], user_id: Option<UserId>) {
-        while let Ok(scope) = self.0.recv().await {
+    /// Resolves when one of the sessions `ids` is closed, or all of `user_id`, and
+    /// when closes were missed. The watch can then go on.
+    pub async fn closed(&mut self, ids: &[UserSessionId], user_id: Option<UserId>) -> CloseNotice {
+        loop {
+            let scope = match self.0.recv().await {
+                Ok(scope) => scope,
+                Err(broadcast::error::RecvError::Lagged(_)) => return CloseNotice::Missed,
+                Err(broadcast::error::RecvError::Closed) => return CloseNotice::Closed,
+            };
             let included = match &scope {
                 SessionsFilter::Sessions { ids: closed } => {
                     closed.iter().any(|id| ids.contains(id))
@@ -602,7 +617,7 @@ impl SessionCloses {
                 SessionsFilter::All => true,
             };
             if included {
-                return;
+                return CloseNotice::Closed;
             }
         }
     }
@@ -1867,10 +1882,10 @@ mod tests {
         assert_eq!(second.2.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// A watch that has fallen behind no longer has the oldest closes, and takes
-    /// its session as closed, which is what one of them may have been about.
+    /// A watch that has fallen behind no longer has the oldest closes. It says so,
+    /// as one of them may have been about its session, and goes on.
     #[tokio::test]
-    async fn a_watch_that_missed_closes_takes_its_session_as_closed() {
+    async fn a_watch_that_missed_closes_says_so_and_goes_on() {
         let state = test_state(&test_db().await);
         let watched = UserSessionId(Uuid::new_v4());
         let close = async |id| {
@@ -1889,9 +1904,16 @@ mod tests {
         for _ in 0..1000 {
             close(UserSessionId(Uuid::new_v4())).await;
         }
-        tokio::time::timeout(limit, closes.closed(&[watched], None))
-            .await
-            .expect("the watch goes on after missed closes");
+        let mut told = async || {
+            tokio::time::timeout(limit, closes.closed(&[watched], None))
+                .await
+                .ok()
+        };
+        assert_eq!(told().await, Some(CloseNotice::Missed));
+        // Those still there are of other sessions.
+        assert_eq!(told().await, None);
+        close(watched).await;
+        assert_eq!(told().await, Some(CloseNotice::Closed));
     }
 
     /// A live session whose row another node's reaper ended is closed by the
