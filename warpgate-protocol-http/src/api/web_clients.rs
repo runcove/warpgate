@@ -220,7 +220,7 @@ mod tests {
     use warpgate_core::cluster::REAP_INTERVAL;
     use warpgate_core::recordings::{RecordingOwner, TerminalRecorder};
     use warpgate_core::test_clock::run_on_paused_clock;
-    use warpgate_core::user_sessions::is_closed;
+    use warpgate_core::user_sessions::{is_closed, revoke};
     use warpgate_db_entities::Parameters::{RecordingsDiskConfig, RecordingsStorageConfig};
     use warpgate_db_entities::SessionApprovalRequest::ApprovalRequestStatus;
     use warpgate_db_entities::{
@@ -507,6 +507,41 @@ mod tests {
     async fn a_desktop_ends_with_the_sign_in_it_was_opened_from() {
         let rig = rig().await;
         ends_with_the_sign_in(&rig, "web-desktop", &rig.desktop).await;
+    }
+
+    /// A client that waits for its approval reads in the database that it is closed, and may
+    /// do so before this node is told of the close, which here it never is. Its page still
+    /// learns whether that is because of the sign-in.
+    #[tokio::test]
+    async fn a_waiting_terminal_finds_out_by_itself_that_its_sign_in_has_ended() {
+        for (sign_in, approved, told) in [
+            (false, false, r#""reason":"approval_timed_out""#),
+            (true, false, LOGIN_ENDED),
+            (true, true, LOGIN_ENDED),
+        ] {
+            let rig = rig().await;
+            let db = &rig.services.db;
+            let user = rig.user().await;
+            let id = rig.waiting("web-ssh", rig.cookie()).await;
+            let terminal = rig.ssh.lookup_user_session(id, &user).await.unwrap();
+            if approved {
+                SessionApprovalRequest::Entity::update_many()
+                    .set(SessionApprovalRequest::ActiveModel {
+                        status: Set(ApprovalRequestStatus::Approved),
+                        ..Default::default()
+                    })
+                    .filter(SessionApprovalRequest::Column::SessionId.eq(id))
+                    .exec(db)
+                    .await
+                    .unwrap();
+            }
+            let ended = if sign_in { rig.browser_session } else { id };
+            revoke(db, ended).await.unwrap();
+            until(async || rig.ssh.lookup_user_session(id, &user).await.is_none()).await;
+            let messages = terminal.drain_buffer().await;
+            let last = serde_json::to_string(messages.last().unwrap()).unwrap();
+            assert!(last.contains(told), "{sign_in} {approved}: {last}");
+        }
     }
 
     /// One opened with an API token belongs to no browser session, whatever cookie the

@@ -34,7 +34,7 @@ use warpgate_common_http::auth::FullUserAuthorization;
 use warpgate_core::approvals::{Admission, GatedConnection, admit_target_session};
 use warpgate_core::{
     AdmittedTarget, Services, SessionHandle, State, TargetAuthorization, UserSessionStateInit,
-    WarpgateServerHandle,
+    WarpgateServerHandle, user_sessions,
 };
 use warpgate_db_entities::Target::TargetKind;
 
@@ -93,15 +93,15 @@ pub enum CloseReason {
 pub struct SessionEnd {
     cancel: CancellationToken,
     login_ended: Arc<AtomicBool>,
-    /// The session ends with the browser session it was opened from.
-    ends_with_login: bool,
+    /// The browser session it was opened from, with which it ends.
+    opened_from: Option<UserSessionId>,
 }
 
 impl SessionEnd {
     /// Of a session opened from the browser session `opened_from`.
     pub fn new(opened_from: Option<UserSessionId>) -> Self {
         Self {
-            ends_with_login: opened_from.is_some(),
+            opened_from,
             ..Self::default()
         }
     }
@@ -114,6 +114,16 @@ impl SessionEnd {
         // First: whoever sees the cancellation reads the reason.
         self.login_ended.store(true, Ordering::SeqCst);
         self.cancel.cancel();
+    }
+
+    /// Whether the browser session has ended by its row, which is ended before
+    /// anyone is told of the close.
+    async fn has_login_ended(&self, services: &Services) -> bool {
+        let open = user_sessions::all_open(&services.db, self.opened_from.as_slice()).await;
+        !open.unwrap_or_else(|error| {
+            warn!(%error, "Could not check the sign-in of a web client session");
+            true
+        })
     }
 
     fn reason(&self) -> CloseReason {
@@ -501,6 +511,17 @@ pub async fn run_web_client_lifecycle<S, M, O, E, Fut>(
         () = cancel.cancelled() => None,
         admission = admit(session, services, authorization, remote_address) => Some(admission),
     };
+    let admission = match admission {
+        // Closed in the database. If that is because the sign-in has ended, this
+        // node is told of it at any moment.
+        Some(Ok(Admission::Expired) | Err(WarpgateError::UserSessionEnded))
+            if session.end.has_login_ended(services).await =>
+        {
+            session.end.login_ended();
+            None
+        }
+        admission => admission,
+    };
     let (reason, message) = match admission {
         Some(Ok(Admission::Admitted(admitted))) if !cancel.is_cancelled() => {
             match connect(admitted).await {
@@ -672,7 +693,7 @@ where
             biased;
             () = session.end_requested() => StreamEnd::Asked,
             () = login_ended => {
-                if session.end.ends_with_login {
+                if session.end.opened_from.is_some() {
                     session.end.login_ended();
                     StreamEnd::Asked
                 } else {
