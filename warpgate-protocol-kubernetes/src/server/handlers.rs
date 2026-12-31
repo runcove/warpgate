@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
-use futures::{StreamExt, TryStreamExt};
+use futures::{Sink, Stream, StreamExt, TryStreamExt};
 use poem::web::Data;
 use poem::web::websocket::{WebSocket, WebSocketStream};
 use poem::{Body, IntoResponse, Request, Response, handler};
-use reqwest_websocket::Upgrade;
+use reqwest_websocket::{Upgrade, Upgraded};
 use serde::Deserialize;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_tungstenite::tungstenite;
@@ -19,7 +19,10 @@ use url::Url;
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::helpers::logging::variant_name;
-use warpgate_common::helpers::websocket::pump_websocket;
+use warpgate_common::helpers::websocket::{
+    TungsteniteCompatibleWebsocketMessage, pump_websockets, served_websocket_config,
+    websocket_write_buffer_limit,
+};
 use warpgate_common::http_headers::ForwardFilter;
 use warpgate_common::{
     KubernetesImpersonation, Target, TargetKubernetesOptions, TargetOptions, TargetSessionId,
@@ -1219,6 +1222,84 @@ impl Drop for FrameRecorder {
     }
 }
 
+/// Passes an upgraded stream between the user and the cluster, and records it,
+/// until it ends or `closed` or `recording_failed` ends it.
+async fn relay_stream<U, UM, UE, C, CM, CE>(
+    user: U,
+    cluster: C,
+    recorder_tx: Option<FrameQueue>,
+    recording_failed: CancellationToken,
+    closed: CancellationToken,
+    required: bool,
+    framing: ChannelFraming,
+) -> anyhow::Result<()>
+where
+    U: Stream<Item = Result<UM, UE>> + Sink<UM>,
+    UM: TungsteniteCompatibleWebsocketMessage,
+    C: Stream<Item = Result<CM, CE>> + Sink<CM>,
+    CM: TungsteniteCompatibleWebsocketMessage,
+    anyhow::Error:
+        From<UE> + From<<U as Sink<UM>>::Error> + From<CE> + From<<C as Sink<CM>>::Error>,
+{
+    let frame_recorder = |sender| {
+        Arc::new(FrameRecorder {
+            sender,
+            recorder_tx: recorder_tx.clone(),
+            recording_failed: recording_failed.clone(),
+            required,
+            framing,
+            unrecorded: AtomicU64::new(0),
+            client_output: AtomicU64::new(0),
+        })
+    };
+
+    // From the user to the cluster.
+    let from_user = frame_recorder(FrameSender::Client);
+    let from_cluster = frame_recorder(FrameSender::Cluster);
+    let (server_to_client, client_to_server) = pump_websockets(
+        user.split(),
+        cluster.split(),
+        move |msg| {
+            let frames = from_user.clone();
+            async move {
+                tracing::debug!("Server: {}, {} bytes", variant_name(&msg), msg.len());
+                frames.record(&msg).await?;
+                anyhow::Ok(msg)
+            }
+        },
+        move |msg| {
+            let frames = from_cluster.clone();
+            async move {
+                tracing::debug!("Client: {}, {} bytes", variant_name(&msg), msg.len());
+                frames.record(&msg).await?;
+                anyhow::Ok(msg)
+            }
+        },
+    );
+
+    // Whichever direction ends first takes the stream down; the pumps see to
+    // it that this is not before the user has what the cluster sent. A
+    // session close (admin close, or a user's deletion) takes the stream
+    // down the same way, so a long-lived `exec`/`attach`/`port-forward`
+    // cannot outlive the access that opened it.
+    let result = tokio::select! {
+        biased;
+        () = closed.cancelled() => Ok(()),
+        () = recording_failed.cancelled() => {
+            warn!("Closing the Kubernetes stream: its recording failed");
+            Ok(())
+        }
+        result = server_to_client => result,
+        result = client_to_server => result,
+    };
+    match result {
+        Err(error) if is_peer_gone(&error) => debug!("Websocket peer gone: {error:#}"),
+        result => result?,
+    }
+    debug!("Closing Websocket stream");
+    Ok::<(), anyhow::Error>(())
+}
+
 async fn _handle_websocket_request_inner(
     request: AdmittedRequest<'_>,
     ws: WebSocket,
@@ -1333,74 +1414,24 @@ async fn _handle_websocket_request_inner(
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _session_handle = handle;
-        let (client_sink, client_source) = client_socket.split();
-        let (server_sink, server_source) = socket.split();
-
-        let frame_recorder = |sender| {
-            Arc::new(FrameRecorder {
-                sender,
-                recorder_tx: recorder_tx.clone(),
-                recording_failed: recording_failed.clone(),
-                required: recording_required,
-                framing,
-                unrecorded: AtomicU64::new(0),
-                client_output: AtomicU64::new(0),
-            })
-        };
-
-        let server_to_client = {
-            // From the user (`socket`) to the cluster (`client_socket`).
-            let frames = frame_recorder(FrameSender::Client);
-            pump_websocket(server_source, client_sink, move |msg| {
-                let frames = frames.clone();
-                async move {
-                    tracing::debug!("Server: {}, {} bytes", variant_name(&msg), msg.len());
-                    frames.record(&msg).await?;
-                    anyhow::Ok(msg)
-                }
-            })
-        };
-
-        let client_to_server = {
-            // From the cluster to the user.
-            let frames = frame_recorder(FrameSender::Cluster);
-            pump_websocket(client_source, server_sink, move |msg| {
-                let frames = frames.clone();
-                async move {
-                    tracing::debug!("Client: {}, {} bytes", variant_name(&msg), msg.len());
-                    frames.record(&msg).await?;
-                    anyhow::Ok(msg)
-                }
-            })
-        };
-
-        // Whichever direction ends first takes the stream down; the other is
-        // dropped rather than left to fail writing into the closed socket. A
-        // session close (admin close, or a user's deletion) takes the stream
-        // down the same way, so a long-lived `exec`/`attach`/`port-forward`
-        // cannot outlive the access that opened it.
-        let result = tokio::select! {
-            biased;
-            () = closed.cancelled() => Ok(()),
-            () = recording_failed.cancelled() => {
-                warn!("Closing the Kubernetes stream: its recording failed");
-                Ok(())
-            }
-            result = server_to_client => result,
-            result = client_to_server => result,
-        };
-        match result {
-            Err(error) if is_peer_gone(&error) => debug!("Websocket peer gone: {error:#}"),
-            result => result?,
-        }
-        debug!("Closing Websocket stream");
-        Ok::<(), anyhow::Error>(())
+        relay_stream(
+            socket,
+            *client_socket,
+            recorder_tx,
+            recording_failed,
+            closed,
+            recording_required,
+            framing,
+        )
+        .await
     };
 
     // poem drives the upgraded stream after this handler has returned, so the
     // request span is carried over explicitly; the database log layer keeps
     // only events that fall under a session span.
     let span = tracing::Span::current();
+
+    let ws = ws.config(served_websocket_config(None));
 
     // Echo the API server's selection, which the library checked was offered.
     let ws = match selected_protocol {
@@ -1495,6 +1526,12 @@ fn forward_rejected_upstream_response(response: reqwest::Response) -> Response {
         .body(Body::from_bytes_stream(body))
 }
 
+/// The default of a method's argument, whose type is of a version of the
+/// WebSocket library that `reqwest_websocket` does not hand on.
+fn default_argument<T, A: Default, R>(_method: fn(T, A) -> R) -> A {
+    A::default()
+}
+
 /// Connect before replying downstream so both sides use the selected protocol.
 /// Audit a 101 before validation: the cluster has already started the stream.
 async fn connect_upstream_websocket(
@@ -1502,9 +1539,12 @@ async fn connect_upstream_websocket(
     protocols: &[String],
     on_switching_protocols: impl FnOnce(),
 ) -> anyhow::Result<UpstreamWebsocket> {
+    let config = default_argument(Upgraded::<KubernetesWebsocketRequest>::web_socket_config)
+        .max_write_buffer_size(websocket_write_buffer_limit(None));
     let response = KubernetesWebsocketRequest(request)
         .upgrade()
         .protocols(protocols.to_vec())
+        .web_socket_config(config)
         .send()
         .await
         .map_err(websocket_error_without_url)
@@ -2102,6 +2142,10 @@ mod tests {
                     protocol.as_deref(),
                     selected.first().copied().filter(|p| !p.is_empty())
                 );
+                // It holds a limited amount unsent. Only its text shows that.
+                let shown = format!("{socket:?}");
+                let limit = format!("max_write_buffer_size: {}", 65 << 20);
+                assert!(shown.contains(&limit), "{shown}");
                 drop(socket);
             }
             server.await.unwrap();
@@ -3267,12 +3311,14 @@ mod tests {
         use tokio_tungstenite::tungstenite;
         use tokio_util::sync::CancellationToken;
         use warpgate_common::WarpgateError;
-        use warpgate_common::helpers::websocket::pump_websocket;
+        use warpgate_common::helpers::websocket::pump_websockets;
+        use warpgate_core::memory_budget::Budget;
 
         use super::super::{
             ChannelFraming, FRAME_QUEUE_BYTES, FrameQueue, FrameRecorder, FrameSender,
             StreamRecording, checked_stream_recording, cluster_subprotocols,
-            is_recordable_subprotocol, prepare_stream_recording,
+            is_recordable_subprotocol, prepare_stream_recording, relay_stream,
+            run_websocket_recording,
         };
         use crate::audit::classify_stream;
         use crate::recording::SessionRecordingMetadata;
@@ -3528,9 +3574,16 @@ mod tests {
             let (recorder_tx, mut recorder_rx) = FrameQueue::new();
             let (sink, passed_on) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
             let recorder = Arc::new(frame_recorder(sender, Some(recorder_tx), required, framing));
-            let result = pump_websocket(
-                futures::stream::iter(frames.into_iter().map(Ok::<_, std::io::Error>)),
-                sink,
+            let (other_sink, _other) = futures::channel::mpsc::unbounded::<tungstenite::Message>();
+            let (result, _) = pump_websockets(
+                (
+                    other_sink,
+                    futures::stream::iter(frames.into_iter().map(Ok::<_, std::io::Error>)),
+                ),
+                (
+                    sink,
+                    futures::stream::pending::<Result<tungstenite::Message, std::io::Error>>(),
+                ),
                 move |msg| {
                     let recorder = recorder.clone();
                     async move {
@@ -3538,14 +3591,151 @@ mod tests {
                         anyhow::Ok(msg)
                     }
                 },
-            )
-            .await;
+                |msg| async move { anyhow::Ok(msg) },
+            );
+            let result = result.await;
             let passed_on = passed_on.collect().await;
             let mut recorded = Vec::new();
             while let Ok((frame, _)) = recorder_rx.try_recv() {
                 recorded.push(frame);
             }
             (result, passed_on, recorded)
+        }
+
+        /// The items of a recording's data file under `dir`.
+        #[cfg(target_os = "linux")]
+        fn recorded_items(dir: &std::path::Path) -> Vec<serde_json::Value> {
+            let mut items = Vec::new();
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    items.append(&mut recorded_items(&path));
+                } else if path.file_name().is_some_and(|name| name == "data.ndjson") {
+                    let data = std::fs::read_to_string(&path).unwrap();
+                    items.extend(
+                        data.lines()
+                            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                            .filter(|item| item["stream"] != serde_json::Value::Null),
+                    );
+                }
+            }
+            items
+        }
+
+        /// The cluster sends a command's whole output, how it ended, and closes,
+        /// while the user has read nothing. The user's pings and input before
+        /// every frame read then cost none of it, and the recording has it all.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_slow_user_who_sends_gets_the_whole_output_and_the_exit_status() {
+            use std::time::Duration;
+
+            use base64::Engine;
+            use base64::engine::general_purpose::STANDARD as BASE64;
+            use futures::SinkExt;
+            use tokio_tungstenite::WebSocketStream;
+            use tokio_tungstenite::tungstenite::Message;
+            use tokio_tungstenite::tungstenite::protocol::Role;
+
+            const FRAMES: u32 = 3000;
+            const STATUS: &[u8] = b"\x03{\"status\":\"Failure\",\"reason\":\"NonZeroExitCode\"}";
+            let output = |i: u32| [b"\x01", i.to_le_bytes().repeat(256).as_slice()].concat();
+
+            let r = test_recordings(true, false).await;
+            let started = r
+                .recordings
+                .start_for::<warpgate_core::recordings::TerminalRecorder, _>(
+                    &owner(),
+                    &r.id,
+                    exec(),
+                )
+                .await;
+            let recorder = checked_stream_recording(&r.recordings, started)
+                .await
+                .unwrap()
+                .unwrap();
+            let (recorder_tx, recorder_rx) = FrameQueue::new();
+            let failed = CancellationToken::new();
+            let recording = tokio::spawn(run_websocket_recording(
+                recorder,
+                None,
+                Box::new(Budget::new(usize::MAX).share()),
+                recorder_rx,
+                failed.clone(),
+            ));
+
+            let (user, user_side) = tokio::io::duplex(1024);
+            let (cluster, cluster_side) = tokio::io::duplex(1024);
+            let mut user = WebSocketStream::from_raw_socket(user, Role::Client, None).await;
+            let user_side = WebSocketStream::from_raw_socket(user_side, Role::Server, None).await;
+            let mut cluster = WebSocketStream::from_raw_socket(cluster, Role::Server, None).await;
+            let cluster_side =
+                WebSocketStream::from_raw_socket(cluster_side, Role::Client, None).await;
+            let relay = tokio::spawn(relay_stream(
+                user_side,
+                cluster_side,
+                Some(recorder_tx),
+                failed,
+                CancellationToken::new(),
+                true,
+                ChannelFraming::Binary,
+            ));
+
+            tokio::time::timeout(Duration::from_secs(30), async {
+                for i in 0..FRAMES {
+                    let frame = Message::Binary(output(i).into());
+                    cluster.send(frame).await.unwrap();
+                }
+                cluster.send(Message::Binary(STATUS.into())).await.unwrap();
+                cluster.send(Message::Close(None)).await.unwrap();
+                while let Some(Ok(_)) = cluster.next().await {}
+                drop(cluster);
+
+                let mut got = Vec::new();
+                loop {
+                    user.send(Message::Ping(Vec::new().into())).await.unwrap();
+                    let input = Message::Binary(b"\x00y".to_vec().into());
+                    user.send(input).await.unwrap();
+                    let message = loop {
+                        match user.next().await {
+                            Some(Ok(Message::Pong(_))) => {}
+                            message => break message,
+                        }
+                    };
+                    match message {
+                        Some(Ok(Message::Binary(data))) => got.push(data),
+                        Some(Ok(Message::Close(None))) => break,
+                        end => panic!("{end:?} after {} frames", got.len()),
+                    }
+                }
+                assert_eq!(got.pop().unwrap(), STATUS);
+                assert_eq!(got.len(), FRAMES as usize);
+                assert!((0..).zip(&got).all(|(i, frame)| *frame == output(i)));
+                while let Some(Ok(_)) = user.next().await {}
+                relay.await.unwrap().unwrap();
+                recording.await.unwrap();
+            })
+            .await
+            .unwrap();
+
+            let from_cluster = || {
+                let mut items = recorded_items(&r.root);
+                items.retain(|item| item["stream"] != "Input");
+                items
+            };
+            for _ in 0..1000 {
+                if from_cluster().len() > FRAMES as usize {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let recorded = from_cluster();
+            assert_eq!(recorded.len(), FRAMES as usize + 1);
+            for (i, item) in (0..FRAMES).zip(&recorded) {
+                assert_eq!(item["data"], BASE64.encode(&output(i)[1..]));
+            }
+            let status = &recorded.last().unwrap()["data"];
+            assert_eq!(*status, BASE64.encode(&STATUS[1..]));
         }
 
         /// Ping and pong frames carry no stream data: they pass, unrecorded,

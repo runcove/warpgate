@@ -1783,6 +1783,9 @@ The identity named to a public target is only ever the one Warpgate checked
 for this host: the handoff session made for this target on this host, or a
 ticket for this target. Anyone else is `<public>`.
 
+WebSocket messages of an anonymous visitor may have up to 8 MiB: see "The
+largest WebSocket message through a web target".
+
 ## Who a target is told a ticket visitor is
 
 A ticket can be handed on as a link, so whoever holds it need not be the user
@@ -1843,6 +1846,139 @@ last use, so a machine that was paused for longer gets its first request on a
 new connection. If a reused connection breaks before the answer, a `GET` or
 `HEAD` without a body is sent once more on a new connection, so the target may
 see it twice; any other request is sent once and gets the `502`.
+
+## A web target that redirects
+
+- **A redirect to the target's own address** reaches the browser as a path on
+  the host the browser is on. The target's host and port are compared without
+  any credentials in the target's `url`, and a default port counts as no port:
+  `http://app` and `https://app:443` are the same address. The path starts with
+  exactly one `/`: `Location: http://app//wiki` arrives as `/wiki`.
+- **A redirect to any other address**, another port of the same host included,
+  is passed on as the target sent it.
+- **From `http` to `https` on the same host and port**, Warpgate follows the
+  redirect itself, once, when TLS is `Preferred`. It does not for a target with
+  a `path_allowlist` or with `signed_statement` on: the browser gets the
+  redirect and asks for the new path itself, so that the list is checked, and a
+  statement made, for each address.
+- **Such a target needs an `https` URL** if it only takes `https`. A redirect
+  that changes nothing but `http` to `https` would lead the browser back to the
+  address it just asked for, so it gets a `502` instead, body `This target
+  cannot be opened as it is set up. The reason is in Warpgate's log.` One log
+  line, at warning level, names the target and says that it needs an `https`
+  URL. A redirect that also sets a cookie reaches the browser, as the target may
+  answer the next request with the page; if it does not, the browser stops. It
+  carries `Cache-Control: no-store`, in place of the target's own value, so the
+  browser asks again.
+
+## A WebSocket whose receiver is slow
+
+This holds for WebSockets to web targets, to the Kubernetes API and to another
+Warpgate node of the cluster, in each direction on its own.
+
+- **A slow receiver slows the sender down.** Up to 4,096 messages or 32 MiB,
+  whichever comes first, wait in Warpgate. After that Warpgate reads nothing
+  more from the sender until there is room. The message that waits for room
+  comes on top of this, and one larger than 32 MiB is let in once nothing else
+  waits. Messages keep their order.
+- **The other direction goes on** while one waits.
+- **A receiver that finishes no message for 300 seconds** while Warpgate waits
+  for room ends the connection, and what waits is dropped. Only whole messages
+  count, so a very large one has to be taken within that time. While there is
+  still room, this limit does not run, unless the sender has closed (below).
+- **Pings and a close wait their turn too.** While a direction waits, Warpgate
+  does not see that its sender has closed the connection until there is room
+  again.
+- **Many pings do not hold messages back, nor pile up.** After 32 pings from a
+  side, Warpgate reads nothing more from it until the answers, and the message
+  on its way to it, are sent, for 10 seconds at most.
+- **A limit holds beside the queue.** At most 65 MiB (9 MiB for an anonymous
+  visitor of a public target) is handed over for sending to one side and not
+  sent yet. Further answers to pings are dropped then.
+- **The end of the user's session** still ends the WebSocket at once, also while
+  a direction waits. One closed early while its WebSocket goes to another node:
+  see below.
+
+### When one side closes
+
+**The other side still gets everything that was sent before**, in order, and
+then the close frame with its code. For `kubectl exec` that includes the end of
+the output and the exit status.
+
+- **What the slow side sends meanwhile**, pings included, is dropped. It does
+  not end the connection.
+- **While messages still wait**, the connection ends when the slow side finishes
+  none for 300 seconds, and at the latest one hour after Warpgate has seen the
+  other side close. What still waits then is dropped.
+- **Once the last one, the close frame, is handed to the operating system**,
+  Warpgate keeps the connection until the slow side has answered or hung up, for
+  10 seconds at most.
+- **On a very slow connection the last part can be missing.** What was handed to
+  the operating system may still be on its way when those 10 seconds are over.
+  It arrives all the same, unless the receiver sends something after that, a
+  ping for example: this resets the connection. The same holds for a receiver
+  that has only stopped reading for a while, such as a paused
+  `kubectl exec … | less`: if it sends something after those 10 seconds, the end
+  of the output and the exit status can be missing.
+- **A receiver that has vanished without hanging up** holds the connection just
+  as long: up to 10 seconds when everything was handed over, up to 300 seconds
+  after the last message it took when more waits. On a target with
+  `single_websocket` it holds the one viewer slot until then. Meanwhile the same
+  user gets in at once with a new socket on a full sign-in, which takes the slot
+  over; everyone else, a ticket session included, gets the `409`. Closing the
+  session that holds the slot frees it at once.
+
+### When a session is closed and its WebSocket goes to another node
+
+In a cluster, a web terminal or desktop can be open on one node while its
+session runs on another. **Closing that session ends the WebSocket too**, also
+while messages wait. So does closing the browser session it was opened from, or
+all of the user's sessions. The live view of a recording on another node ends
+with the viewer's browser session, or all of the viewer's sessions.
+
+1. As soon as the node the browser is connected to is told of the close, nothing
+   more the user sends is passed on.
+2. For up to one second the browser still gets what the other node sends, so
+   that the message that says why, and the close frame, can arrive.
+3. Then both connections are cut.
+
+A WebSocket asked for from a browser session that is already closed gets a
+`410`, and the other node is not asked. A browser session that reaches the end
+of its own lifetime is cut at once, without that second.
+
+- **Without being told, the node finds out by itself.** Every 15 seconds it
+  reads in the database whether the session, or the browser session, has ended.
+  The WebSocket then ends within about 15 seconds, plus the second above. If the
+  database cannot be read, the WebSocket goes on and the next read counts;
+  Warpgate logs a warning, at most one every 15 seconds.
+- **A session that is over by itself** still leaves a slow browser its last
+  messages: once Warpgate has read the other node's close frame, only the
+  browser session is looked at. If so much waits that the close frame is not
+  read yet, the end of the output can be missing.
+- **Connecting to the other node takes 10 seconds at most.** After that the
+  answer is a `502`. If one of the sessions is closed meanwhile, or the browser
+  session reaches its end, the answer is a `410` with `Cache-Control: no-store`,
+  and the connection to the other node is cut. Both hold for ordinary requests
+  that go to another node too.
+- **A session that ends after the other node has answered, but before the relay
+  starts,** leaves the browser nothing: its WebSocket opens and is cut at once.
+  The second above is only for a WebSocket that was already open.
+
+## The largest WebSocket message through a web target
+
+| Who | One message | One frame |
+| --- | --- | --- |
+| An anonymous visitor of a public target (served as `<public>`) | 8 MiB | 8 MiB |
+| Anyone else, a ticket's user included | 64 MiB | 16 MiB |
+
+- **The limits are the same in both directions**, and there is no option to
+  change them.
+- **A message is passed on whole**, in one frame, however many frames it came
+  in.
+- **A larger message ends the WebSocket.** Its sender gets a close frame with
+  code 1009 (message too big). The other side gets nothing of that message.
+  After one second it is sent the same close frame, and then both connections
+  end. Warpgate logs one line, at error level, with the size and the limit.
 
 ## One viewer per web target, and the paths it serves
 
@@ -2291,6 +2427,12 @@ with its cookie: to shorten sessions, set both.
   read-only, and the page shows it disconnected), and WebSockets and streamed
   responses proxied to web targets, and the live views and notification
   streams of the web UI, are closed.
+- A request to a web target that is still waiting ends then too: one the target
+  has not answered, a page that gets the session menu and has not arrived whole,
+  and a WebSocket upgrade the target has not accepted. The browser gets `410`
+  with an empty body and `Cache-Control: no-store`, and Warpgate closes its
+  connection to the target. A session that is closed or revoked early ends them
+  the same way.
 - With the defaults, a session nobody uses still ends after one day, as
   before; a session in constant use now ends one day after its sign-in.
 

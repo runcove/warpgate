@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use poem::http::{Method, Uri};
+use poem::http::{Method, StatusCode, Uri, header};
 use poem::{Endpoint, IntoResponse, Request, Response};
 use poem_openapi::payload::Json;
 use uuid::Uuid;
@@ -23,6 +23,17 @@ pub fn bad_request(reason: impl Into<String>) -> Json<String> {
 pub fn invalid_field(field: &str, reason: &str) -> Json<String> {
     tracing::warn!("Rejecting request: {reason}");
     Json(field.to_owned())
+}
+
+/// A 410 with an empty body. Browsers may store a 410 that does not forbid it,
+/// and would show it again to the next session.
+pub fn gone_error() -> poem::Error {
+    poem::Error::from_response(
+        Response::builder()
+            .status(StatusCode::GONE)
+            .header(header::CACHE_CONTROL, "no-store")
+            .finish(),
+    )
 }
 
 pub fn render_error(error: poem::Error, method: &Method, uri: &Uri, as_document: bool) -> Response {
