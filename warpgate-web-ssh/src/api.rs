@@ -45,7 +45,7 @@ pub async fn ws_handler(
         session.replay_phase().await;
 
         let input_session = session.clone();
-        run_stream_loop(
+        let last = run_stream_loop(
             &session,
             registry,
             socket,
@@ -62,8 +62,8 @@ pub async fn ws_handler(
         )
         .await;
 
-        // reject any pending host key prompt on disconnect
-        if let Some(pending) = session.take_pending_host_key().await {
+        // reject any pending host key prompt once no page is left to answer it
+        if last && let Some(pending) = session.take_pending_host_key().await {
             let _ = pending.reply.send(false);
         }
     }))

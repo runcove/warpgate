@@ -434,13 +434,16 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
         }
     }
 
-    /// Counts a WebSocket out. The last one to leave starts the grace timer.
-    async fn detach<S: ManagedSession>(&self, registry: ClientManager<S>) {
-        {
+    /// Counts a WebSocket out, and says whether it was the last. The last one to leave
+    /// starts the grace timer.
+    async fn detach<S: ManagedSession>(&self, registry: ClientManager<S>) -> bool {
+        let last = {
             let mut attachments = self.attachments.lock().await;
             attachments.sockets = attachments.sockets.saturating_sub(1);
-        }
+            attachments.sockets == 0
+        };
         self.start_disconnect_timer(registry).await;
+        last
     }
 }
 
@@ -642,6 +645,8 @@ enum StreamEvent<T> {
 /// browser is told that the session is closed, and why, and the socket is closed,
 /// within [`CLOSE_LIMIT`]. When the session ends by itself, the browser first gets
 /// all of its output, however long that takes.
+///
+/// Returns whether no other socket is attached any more.
 pub async fn run_stream_loop<S, M, E, Fut>(
     session: &Arc<S>,
     registry: ClientManager<S>,
@@ -649,7 +654,8 @@ pub async fn run_stream_loop<S, M, E, Fut>(
     login_ended: impl Future<Output = ()>,
     encode: impl Fn(&M) -> Message,
     mut decode_and_handle: impl FnMut(String) -> Fut,
-) where
+) -> bool
+where
     S: ManagedSession + Deref<Target = WebSession<M>>,
     M: Sheddable + From<SessionPhase>,
     Fut: Future<Output = ()> + Send,
@@ -760,7 +766,7 @@ pub async fn run_stream_loop<S, M, E, Fut>(
         };
     }
 
-    session.detach(registry).await;
+    session.detach(registry).await
 }
 
 async fn send_all<K: Sink<Message> + Unpin>(

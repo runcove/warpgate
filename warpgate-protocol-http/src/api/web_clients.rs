@@ -229,6 +229,7 @@ mod tests {
     };
     use warpgate_web_desktop::WebDesktopClientManager;
     use warpgate_web_ssh::WebSshClientManager;
+    use warpgate_web_ssh::session::PendingHostKey;
 
     use super::*;
     use crate::api::common::{close_logins, forward_ws_to_session_owner};
@@ -1007,6 +1008,51 @@ mod tests {
     #[tokio::test]
     async fn a_terminal_ends_with_a_sign_in_that_is_no_longer_admitted() {
         ends_by_a_request(EndedBy::Recheck).await;
+    }
+
+    /// The question about a target's host key waits for an answer while any page is
+    /// attached, and is a no once the last has gone.
+    #[tokio::test]
+    async fn a_host_key_question_waits_for_the_last_page() {
+        use futures::SinkExt;
+
+        let rig = rig().await;
+        let id = rig.waiting("web-ssh", rig.cookie()).await;
+        let terminal = rig
+            .ssh
+            .lookup_user_session(id, &rig.user().await)
+            .await
+            .unwrap();
+        let ask = async || {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            terminal
+                .set_pending_host_key(PendingHostKey { reply })
+                .await;
+            answer
+        };
+        let leave = async |mut page: Page| {
+            page.close(None).await.unwrap();
+            while page.next().await.is_some() {}
+        };
+        let page = async || rig.page("web-ssh", id, rig.browser_session).await.unwrap();
+        let (first, mut second) = (page().await, page().await);
+        // The stream loop takes input once both are attached.
+        received(&mut second).await;
+
+        let mut answer = ask().await;
+        leave(first).await;
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut answer).await;
+        assert!(early.is_err(), "answered with a page left: {early:?}");
+        second
+            .send(tungstenite::Message::text(r#"{"type":"accept_host_key"}"#))
+            .await
+            .unwrap();
+        assert_eq!(answer.await, Ok(true));
+
+        let answer = ask().await;
+        leave(second).await;
+        let last = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        assert_eq!(last.expect("no answer after the last page"), Ok(false));
     }
 
     /// Also at the fixed end of the sign-in. The cookie sent along with an API token is
