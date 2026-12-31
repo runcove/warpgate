@@ -18,3 +18,12 @@ warpgate-common = { path = "../warpgate-common" }
 warpgate-common-http = { path = "../warpgate-common-http" }
 warpgate-core = { path = "../warpgate-core" }
 warpgate-db-entities = { path = "../warpgate-db-entities", default-features = false }
+
+[dev-dependencies]
+sea-orm.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+warpgate-core = { path = "../warpgate-core", features = ["test-util"] }
+warpgate-db-migrations = { path = "../warpgate-db-migrations", features = [
+    "sqlite",
+] }

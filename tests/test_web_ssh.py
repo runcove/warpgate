@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 import requests
 from websocket import WebSocketTimeoutException, create_connection
 
@@ -296,3 +297,46 @@ class TestWebSsh:
                 break
             time.sleep(0.25)
         assert resp.status_code == 404
+
+    @pytest.mark.parametrize("end", ["sign_out", "administrator"])
+    def test_terminal_ends_with_the_sign_in(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey: Path,
+        timeout,
+        shared_wg: WarpgateProcess,
+        end,
+    ):
+        """Signing out, or an administrator closing the browser session, ends the
+        terminals opened from it: the one a page is attached to, which is told why,
+        and the one without a page."""
+        url, http, user, ssh_target = _web_ssh_login(
+            processes, wg_c_ed25519_pubkey, shared_wg
+        )
+        attached = _create_session(url, http, ssh_target)
+        alone = _create_session(url, http, ssh_target)
+
+        def is_open(api):
+            items = api.get_sessions(username=user.username).items
+            return {s.id: s.ended is None for s in items}
+
+        ws = _open_stream(shared_wg, http, attached)
+        try:
+            deadline = time.time() + timeout
+            _wait_for_phase(ws, "connected", deadline)
+            with admin_client(url) as api:
+                before = is_open(api)
+                assert before[attached] and before[alone]
+                if end == "sign_out":
+                    resp = http.post(f"{url}/@warpgate/api/auth/logout")
+                    assert resp.status_code // 100 == 2
+                else:
+                    (browser_session,) = before.keys() - {attached, alone}
+                    api.close_session(browser_session)
+
+                assert _wait_for_close(ws, deadline)["reason"] == "login_ended"
+                # Then the stream itself is closed.
+                assert ws.recv() in ("", b"")
+                assert not any(is_open(api).values())
+        finally:
+            ws.close()

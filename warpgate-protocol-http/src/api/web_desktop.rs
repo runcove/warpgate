@@ -43,14 +43,21 @@ impl Api {
         manager: Data<&Arc<WebDesktopClientManager>>,
     ) -> poem::Result<CreateWebClientSessionResponse> {
         let remote_address = get_client_socket_addr(req, ctx.services()).await;
-        create_web_client_session(req, &ctx, session, body.target_id, |authorization| {
-            manager.create_session(
-                ctx.services(),
-                authorization,
-                remote_address,
-                body.width.zip(body.height),
-            )
-        })
+        create_web_client_session(
+            req,
+            &ctx,
+            session,
+            body.target_id,
+            |opened_from, authorization| {
+                manager.create_session(
+                    ctx.services(),
+                    opened_from,
+                    authorization,
+                    remote_address,
+                    body.width.zip(body.height),
+                )
+            },
+        )
         .await
     }
 

@@ -342,6 +342,18 @@ pub async fn get_user(
         .await?)
 }
 
+/// The browser session a request is made in: `None` for one with an API token, whatever
+/// cookie it carries.
+pub fn browser_session_id(
+    ctx: &AuthenticatedRequestContext,
+    session: &Session,
+) -> Option<UserSessionId> {
+    ctx.auth
+        .is_session()
+        .then(|| session.get_session_id())
+        .flatten()
+}
+
 /// The node holding a web-client session's live state. Web-client sessions
 /// are direct-protocol user sessions, so the session id is the user-session
 /// id and its row records the owning node. A missing or ended row resolves

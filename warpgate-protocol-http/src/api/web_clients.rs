@@ -20,7 +20,8 @@ use warpgate_web_clients_common::{
 
 use crate::api::auth_scheme::AuthedSession;
 use crate::api::common::{
-    WebClientTargetAccess, authorize_web_client_target, web_client_session_owner,
+    WebClientTargetAccess, authorize_web_client_target, browser_session_id,
+    web_client_session_owner,
 };
 
 #[derive(Object)]
@@ -64,7 +65,12 @@ pub enum DeleteWebClientSessionResponse {
     NotFound,
 }
 
-/// `start` registers the session and returns its id
+/// `start` registers the session and returns its id. It is given the browser session
+/// that the new one is opened from and ends with: `None` for an API token, which has none.
+///
+/// A browser session that has ended, and a user who may no longer sign in (deleted or
+/// renamed, or at an address they are not allowed), get the answer of a sign-in that is
+/// too old. The page then asks for a new one, which says what is wrong if it is refused.
 pub async fn create_web_client_session<F, Fut>(
     req: &Request,
     ctx: &AuthedSession,
@@ -73,7 +79,7 @@ pub async fn create_web_client_session<F, Fut>(
     start: F,
 ) -> poem::Result<CreateWebClientSessionResponse>
 where
-    F: FnOnce(TargetAuthorization) -> Fut,
+    F: FnOnce(Option<UserSessionId>, TargetAuthorization) -> Fut,
     Fut: Future<Output = Result<UserSessionId, WarpgateError>>,
 {
     let authorization = match authorize_web_client_target(req, ctx, session, target_id).await? {
@@ -85,11 +91,19 @@ where
         WebClientTargetAccess::NotFound => return Ok(CreateWebClientSessionResponse::NotFound),
     };
 
-    Ok(match start(authorization).await {
+    let opened_from = browser_session_id(ctx, session);
+    if ctx.auth.is_session() && opened_from.is_none() {
+        return Ok(CreateWebClientSessionResponse::ReauthRequired);
+    }
+
+    Ok(match start(opened_from, authorization).await {
         Ok(session_id) => {
             CreateWebClientSessionResponse::Created(Json(WebClientSessionCreated { session_id }))
         }
         Err(WarpgateError::SessionLimitReached) => CreateWebClientSessionResponse::TooManyRequests,
+        Err(WarpgateError::UserSessionEnded | WarpgateError::UserNoLongerAdmitted) => {
+            CreateWebClientSessionResponse::ReauthRequired
+        }
         Err(WarpgateError::InvalidTarget) => CreateWebClientSessionResponse::NotFound,
         Err(e) => return Err(e.into()),
     })
@@ -164,5 +178,361 @@ impl ReparseForwardedResponse for DeleteWebClientSessionResponse {
             StatusCode::NOT_FOUND => Ok(Self::NotFound),
             _ => Err(forwarded_error(response).await),
         }
+    }
+}
+
+/// Through the API endpoints. The targets ask for an approval that nobody gives, so
+/// nothing is ever dialled.
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use poem::middleware::AddData;
+    use poem::test::{TestClient, TestResponse};
+    use poem::{Endpoint, EndpointExt, IntoEndpoint};
+    use poem_openapi::OpenApiService;
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait};
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+    use warpgate_common::{RoleId, UserId};
+    use warpgate_common_http::auth::{
+        AuthenticatedRequestContext, FullUserAuthorization, UnauthenticatedRequestContext,
+    };
+    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_core::Services;
+    use warpgate_db_entities::SessionApprovalRequest::ApprovalRequestStatus;
+    use warpgate_db_entities::{
+        Role, SessionApprovalRequest, Target, TargetRoleAssignment, User, UserRoleAssignment,
+        UserSession,
+    };
+    use warpgate_web_desktop::WebDesktopClientManager;
+    use warpgate_web_ssh::WebSshClientManager;
+
+    use super::*;
+    use crate::api::common::close_logins;
+    use crate::session::SESSION_ID_SESSION_KEY;
+    use crate::test_db::{
+        insert_bound_target, insert_open_user_session, insert_user, memory_db, services,
+        user_session_open,
+    };
+
+    const LOGIN_ENDED: &str = r#""phase":"closed","reason":"login_ended""#;
+
+    struct Rig {
+        services: Services,
+        user_id: UserId,
+        browser_session: UserSessionId,
+        ssh_target: TargetId,
+        vnc_target: TargetId,
+        ssh: Arc<WebSshClientManager>,
+        desktop: Arc<WebDesktopClientManager>,
+    }
+
+    async fn approved_target(
+        db: &DatabaseConnection,
+        role_id: RoleId,
+        kind: TargetKind,
+        options: serde_json::Value,
+    ) -> TargetId {
+        let target_id = insert_bound_target(db, "vm1.warp.example").await;
+        Target::ActiveModel {
+            id: Set(target_id),
+            kind: Set(kind),
+            options: Set(options),
+            require_approval: Set(true),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        TargetRoleAssignment::Entity::insert(TargetRoleAssignment::ActiveModel {
+            target_id: Set(target_id),
+            role_id: Set(role_id),
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        target_id
+    }
+
+    async fn rig() -> Rig {
+        let db = memory_db().await;
+        let user_id = UserId(Uuid::new_v4());
+        insert_user(&db, user_id, "alice").await;
+        let role_id = RoleId(Uuid::new_v4());
+        Role::Entity::insert(Role::ActiveModel {
+            id: Set(role_id),
+            name: Set("role".into()),
+            description: Set(String::new()),
+            is_default: Set(false),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        UserRoleAssignment::Entity::insert(UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            granted_at: Set(Some(OffsetDateTime::now_utc())),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        let ssh = serde_json::json!({"ssh": {
+            "host": "h",
+            "port": 22,
+            "username": "u",
+            "auth": {"kind": "publickey"},
+        }});
+        let vnc = serde_json::json!({"vnc": {"host": "h", "port": 5900}});
+        Rig {
+            user_id,
+            browser_session: insert_open_user_session(&db, user_id).await,
+            ssh_target: approved_target(&db, role_id, TargetKind::Ssh, ssh).await,
+            vnc_target: approved_target(&db, role_id, TargetKind::Vnc, vnc).await,
+            services: services(db).await,
+            ssh: Arc::default(),
+            desktop: Arc::default(),
+        }
+    }
+
+    impl Rig {
+        fn cookie(&self) -> RequestAuthorization {
+            RequestAuthorization::Session(SessionAuthorization::User {
+                user_id: self.user_id,
+                username: "alice".into(),
+            })
+        }
+
+        fn token(&self) -> RequestAuthorization {
+            RequestAuthorization::UserToken {
+                user_id: self.user_id,
+                username: "alice".into(),
+            }
+        }
+
+        async fn context(&self, auth: RequestAuthorization) -> AuthenticatedRequestContext {
+            UnauthenticatedRequestContext::new(self.services.clone())
+                .await
+                .to_authenticated(auth)
+        }
+
+        fn app(&self, ctx: AuthenticatedRequestContext, session: Session) -> impl Endpoint {
+            OpenApiService::new(
+                (crate::api::web_ssh::Api, crate::api::web_desktop::Api),
+                "test",
+                "1.0",
+            )
+            .into_endpoint()
+            .with(AddData::new(ctx))
+            .with(AddData::new(session))
+            .with(AddData::new(self.ssh.clone()))
+            .with(AddData::new(self.desktop.clone()))
+        }
+
+        async fn create(
+            &self,
+            client: &str,
+            auth: RequestAuthorization,
+            browser_session: Option<UserSessionId>,
+        ) -> TestResponse {
+            let session = Session::default();
+            if let Some(id) = browser_session {
+                session.set(SESSION_ID_SESSION_KEY, id);
+            }
+            let (header, value) = if auth.is_session() {
+                ("cookie", "warpgate-http-session=x")
+            } else {
+                ("x-warpgate-token", "x")
+            };
+            let target_id = match client {
+                "web-ssh" => self.ssh_target,
+                _ => self.vnc_target,
+            };
+            TestClient::new(self.app(self.context(auth).await, session))
+                .post(format!("/{client}/sessions"))
+                .header(header, value)
+                .body_json(&serde_json::json!({"target_id": target_id}))
+                .send()
+                .await
+        }
+
+        /// A session that waits for its approval.
+        async fn waiting(&self, client: &str, auth: RequestAuthorization) -> UserSessionId {
+            let resp = self.create(client, auth, Some(self.browser_session)).await;
+            resp.assert_status(StatusCode::CREATED);
+            let body = resp.json().await;
+            let id = body.value().object().get("session_id").string().to_owned();
+            let id = UserSessionId(id.parse().unwrap());
+            until(async || self.approval(id).await == Some(ApprovalRequestStatus::Pending)).await;
+            id
+        }
+
+        async fn approval(&self, id: UserSessionId) -> Option<ApprovalRequestStatus> {
+            SessionApprovalRequest::Entity::find()
+                .all(&self.services.db)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|request| request.session_id == id)
+                .map(|request| request.status)
+        }
+
+        async fn opened_from(&self, id: UserSessionId) -> Option<UserSessionId> {
+            UserSession::Entity::find_by_id(id)
+                .one(&self.services.db)
+                .await
+                .unwrap()
+                .unwrap()
+                .opened_from
+        }
+
+        async fn user(&self) -> FullUserAuthorization {
+            self.context(self.cookie())
+                .await
+                .auth
+                .as_full_user()
+                .unwrap()
+        }
+
+        /// How many web clients are open, by the database.
+        async fn open_clients(&self) -> usize {
+            UserSession::Entity::find()
+                .all(&self.services.db)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.id != self.browser_session && row.ended.is_none())
+                .count()
+        }
+    }
+
+    async fn until(condition: impl AsyncFn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("in time");
+    }
+
+    /// Signing out ends what was opened in that browser session, also while it waits
+    /// for an approval and with no page attached.
+    async fn ends_with_the_sign_in<S, M>(rig: &Rig, client: &str, manager: &ClientManager<S>)
+    where
+        S: ManagedSession + Deref<Target = WebSession<M>>,
+        M: Sheddable + From<SessionPhase> + serde::Serialize,
+    {
+        let id = rig.waiting(client, rig.cookie()).await;
+        assert_eq!(rig.opened_from(id).await, Some(rig.browser_session));
+        let user = rig.user().await;
+        let session = manager.lookup_user_session(id, &user).await.unwrap();
+
+        close_logins(&rig.services, vec![rig.browser_session])
+            .await
+            .unwrap();
+
+        until(async || manager.lookup_user_session(id, &user).await.is_none()).await;
+        assert!(!user_session_open(&rig.services.db, id).await);
+        assert_eq!(
+            rig.approval(id).await,
+            Some(ApprovalRequestStatus::Abandoned)
+        );
+        let messages = session.drain_buffer().await;
+        let last = serde_json::to_string(messages.last().unwrap()).unwrap();
+        assert!(last.contains(LOGIN_ENDED), "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_ends_with_the_sign_in_it_was_opened_from() {
+        let rig = rig().await;
+        ends_with_the_sign_in(&rig, "web-ssh", &rig.ssh).await;
+    }
+
+    #[tokio::test]
+    async fn a_desktop_ends_with_the_sign_in_it_was_opened_from() {
+        let rig = rig().await;
+        ends_with_the_sign_in(&rig, "web-desktop", &rig.desktop).await;
+    }
+
+    /// One opened with an API token belongs to no browser session, whatever cookie the
+    /// request carries.
+    #[tokio::test]
+    async fn a_client_opened_with_an_api_token_outlives_a_sign_out() {
+        let rig = rig().await;
+        let terminal = rig.waiting("web-ssh", rig.token()).await;
+        let desktop = rig.waiting("web-desktop", rig.token()).await;
+        assert_eq!(rig.opened_from(terminal).await, None);
+        assert_eq!(rig.opened_from(desktop).await, None);
+
+        close_logins(&rig.services, vec![rig.browser_session])
+            .await
+            .unwrap();
+
+        let user = rig.user().await;
+        let terminal = rig.ssh.lookup_user_session(terminal, &user).await.unwrap();
+        let desktop = rig
+            .desktop
+            .lookup_user_session(desktop, &user)
+            .await
+            .unwrap();
+        assert!(!terminal.cancellation().is_cancelled());
+        assert!(!desktop.cancellation().is_cancelled());
+        assert_eq!(rig.open_clients().await, 2);
+    }
+
+    /// The page asks for a new sign-in when the browser session has just ended.
+    #[tokio::test]
+    async fn nothing_is_opened_from_a_browser_session_that_has_ended() {
+        let rig = rig().await;
+        close_logins(&rig.services, vec![rig.browser_session])
+            .await
+            .unwrap();
+        for client in ["web-ssh", "web-desktop"] {
+            rig.create(client, rig.cookie(), Some(rig.browser_session))
+                .await
+                .assert_status(StatusCode::UNAUTHORIZED);
+        }
+        until(async || rig.open_clients().await == 0).await;
+    }
+
+    /// Also when the user no longer has the name of the sign-in.
+    #[tokio::test]
+    async fn a_user_who_is_no_longer_admitted_is_asked_to_sign_in() {
+        let rig = rig().await;
+        User::ActiveModel {
+            id: Set(rig.user_id),
+            username: Set("alice2".into()),
+            ..Default::default()
+        }
+        .update(&rig.services.db)
+        .await
+        .unwrap();
+        for client in ["web-ssh", "web-desktop"] {
+            let resp = rig
+                .create(client, rig.cookie(), Some(rig.browser_session))
+                .await;
+            resp.assert_status(StatusCode::UNAUTHORIZED);
+            // As for a sign-in that is too old.
+            resp.assert_text("").await;
+        }
+        until(async || rig.open_clients().await == 0).await;
+    }
+
+    /// And when the cookie names no browser session the client could end with.
+    #[tokio::test]
+    async fn a_cookie_without_a_browser_session_is_asked_to_sign_in() {
+        let rig = rig().await;
+        for client in ["web-ssh", "web-desktop"] {
+            rig.create(client, rig.cookie(), None)
+                .await
+                .assert_status(StatusCode::UNAUTHORIZED);
+        }
+        until(async || rig.open_clients().await == 0).await;
     }
 }

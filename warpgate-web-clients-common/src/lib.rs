@@ -16,16 +16,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
-use poem::web::websocket::{Message, WebSocketStream};
+use futures::{Sink, SinkExt, Stream, StreamExt};
+use poem::web::websocket::Message;
 use serde::Serialize;
 use tokio::sync::futures::Notified;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-use warpgate_common::auth::RememberApprovalBy;
+use warpgate_common::auth::{AuthStateUserInfo, RememberApprovalBy};
 use warpgate_common::{
     FromTargetOptions, Protocol, UserFacingReason, UserId, UserSessionId, WarpgateError,
 };
@@ -42,6 +43,9 @@ use warpgate_db_entities::Target::TargetKind;
 const DISCONNECT_GRACE: Duration = Duration::from_secs(60);
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a WebSocket stays open once its session is to end, to tell the browser why.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveSessionPhase {
@@ -80,13 +84,46 @@ pub enum CloseReason {
     ApprovalTimedOut,
     Error,
     Disconnected,
+    /// The browser session it was opened from has ended, or all of the user's.
+    LoginEnded,
 }
 
-pub struct WebSessionHandle(CancellationToken);
+/// Asks a web client session to end, and keeps why it was asked to.
+#[derive(Clone, Default)]
+pub struct SessionEnd {
+    cancel: CancellationToken,
+    login_ended: Arc<AtomicBool>,
+}
+
+impl SessionEnd {
+    fn request(&self) {
+        self.cancel.cancel();
+    }
+
+    fn login_ended(&self) {
+        // First: whoever sees the cancellation reads the reason.
+        self.login_ended.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+
+    fn reason(&self) -> CloseReason {
+        if self.login_ended.load(Ordering::SeqCst) {
+            CloseReason::LoginEnded
+        } else {
+            CloseReason::Disconnected
+        }
+    }
+}
+
+pub struct WebSessionHandle(SessionEnd);
 
 impl SessionHandle for WebSessionHandle {
     fn close(&mut self) {
-        self.0.cancel();
+        self.0.request();
+    }
+
+    fn login_ended(&mut self) {
+        self.0.login_ended();
     }
 }
 
@@ -177,10 +214,34 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
         self.phase_queued = false;
         self.buffer.drain(..).collect()
     }
+
+    const fn is_closed(&self) -> bool {
+        matches!(self.phase, SessionPhase::Closed { .. })
+    }
+
+    /// The last messages for one WebSocket. They always say that the session is
+    /// closed: also when another WebSocket has taken that message, or, with
+    /// `reason`, when the session has not finished closing.
+    fn drain_closing(&mut self, reason: CloseReason) -> Vec<M> {
+        let told = self.phase_queued && self.is_closed();
+        let mut messages = self.drain();
+        if !told {
+            let closed = if self.is_closed() {
+                self.phase.clone()
+            } else {
+                SessionPhase::Closed {
+                    reason,
+                    message: None,
+                }
+            };
+            messages.push(M::from(closed));
+        }
+        messages
+    }
 }
 
 /// Protocol-agnostic session core: identity, a bounded replayable outbound buffer, the
-/// session phase, a cancellation token, a liveness flag, and the disconnect grace timer.
+/// session phase, the request to end, and the disconnect grace timer.
 /// Each crate wraps this with its protocol-specific backend handles and input methods
 /// (and `Deref`s to it for the shared surface).
 pub struct WebSession<M> {
@@ -192,12 +253,13 @@ pub struct WebSession<M> {
     // Kept alive so the registered Warpgate session (and its DB row) isn't dropped early.
     server_handle: Arc<Mutex<WarpgateServerHandle>>,
 
-    cancel: CancellationToken,
+    end: SessionEnd,
+    /// It closed without being asked to (the target hung up, say).
+    ended_by_itself: AtomicBool,
 
     outbox: Mutex<Outbox<M>>,
     output_notify: Notify,
 
-    is_dead: AtomicBool,
     disconnect_timer: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -209,7 +271,7 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
         target_name: String,
         target_kind: TargetKind,
         server_handle: Arc<Mutex<WarpgateServerHandle>>,
-        cancel: CancellationToken,
+        end: SessionEnd,
         initial_capacity: usize,
         shed_cap: usize,
     ) -> Self {
@@ -219,10 +281,10 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
             target_name,
             target_kind,
             server_handle,
-            cancel,
+            end,
+            ended_by_itself: AtomicBool::new(false),
             outbox: Mutex::new(Outbox::new(initial_capacity, shed_cap)),
             output_notify: Notify::new(),
-            is_dead: AtomicBool::new(false),
             disconnect_timer: Mutex::new(None),
         }
     }
@@ -243,10 +305,12 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
     }
 
     async fn end(&self, reason: CloseReason, message: Option<String>) {
+        // Read before the session is taken down, which cancels it in any case.
+        if !self.end.cancel.is_cancelled() {
+            self.ended_by_itself.store(true, Ordering::SeqCst);
+        }
         self.transition(SessionPhase::Closed { reason, message })
             .await;
-        self.is_dead.store(true, Ordering::Relaxed);
-        self.output_notify.notify_waiters();
     }
 
     pub async fn replay_phase(&self) {
@@ -278,12 +342,35 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
         &self.target_kind
     }
 
-    fn is_dead(&self) -> bool {
-        self.is_dead.load(Ordering::Relaxed)
+    /// What is queued, or `None` once the session is closed: then
+    /// [`Outbox::drain_closing`] has the rest.
+    async fn next_messages(&self) -> Option<Vec<M>> {
+        let mut outbox = self.outbox.lock().await;
+        (!outbox.is_closed()).then(|| outbox.drain())
+    }
+
+    async fn closed(&self) {
+        loop {
+            let notified = self.wait_buffer();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.outbox.lock().await.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Resolves when the session is asked to end; never for one that ends by itself.
+    async fn end_requested(&self) {
+        self.end.cancel.cancelled().await;
+        if self.ended_by_itself.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
     }
 
     pub const fn cancellation(&self) -> &CancellationToken {
-        &self.cancel
+        &self.end.cancel
     }
 
     pub const fn server_handle(&self) -> &Arc<Mutex<WarpgateServerHandle>> {
@@ -292,12 +379,12 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
 
     /// Ask the lifecycle task to tear this session down (admin disconnect, reaping).
     pub fn abort(&self) {
-        self.cancel.cancel();
+        self.end.request();
     }
 
     /// Forward cancellation event into mpsc channel
     pub fn forward_cancellation(&self, abort_tx: UnboundedSender<()>) {
-        let cancel = self.cancel.clone();
+        let cancel = self.end.cancel.clone();
         tokio::spawn(async move {
             cancel.cancelled().await;
             let _ = abort_tx.send(());
@@ -329,23 +416,28 @@ pub trait ManagedSession: Send + Sync + 'static {
     fn on_removed(&self);
 }
 
-pub async fn register_provisional_web_client_session(
+/// Registers a web client session of `user_info` that ends with `opened_from`, the
+/// browser session it is opened from; see [`State::register_web_client_session`]. `end`
+/// is the one the session is then made with.
+pub async fn register_web_client_session(
     services: &Services,
+    opened_from: Option<UserSessionId>,
+    user_info: AuthStateUserInfo,
     protocol: Protocol,
     remote_address: Option<SocketAddr>,
-    cancel: &CancellationToken,
+    end: &SessionEnd,
 ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
-    let server_handle = State::register_node_local_user_session(
+    State::register_web_client_session(
         &services.state,
+        opened_from,
+        user_info,
         protocol,
         UserSessionStateInit {
             remote_address,
-            handle: Box::new(WebSessionHandle(cancel.clone())),
+            handle: Box::new(WebSessionHandle(end.clone())),
         },
     )
-    .await?;
-    server_handle.lock().await.mark_provisional();
-    Ok(server_handle)
+    .await
 }
 
 /// `connect` connects to target and relays until the backend is done
@@ -377,10 +469,10 @@ pub async fn run_web_client_lifecycle<S, M, O, E, Fut>(
                     (CloseReason::Error, Some(error.user_facing_reason()))
                 }
                 // The backend ended because we told it to.
-                _ => (CloseReason::Disconnected, None),
+                _ => (session.end.reason(), None),
             }
         }
-        Some(Ok(Admission::Admitted(_))) | None => (CloseReason::Disconnected, None),
+        Some(Ok(Admission::Admitted(_))) | None => (session.end.reason(), None),
         Some(Ok(Admission::Refused)) => (CloseReason::ApprovalRejected, None),
         Some(Ok(Admission::Expired)) => (CloseReason::ApprovalTimedOut, None),
         Some(Err(error)) => {
@@ -483,14 +575,36 @@ impl<S: ManagedSession> ClientManager<S> {
     }
 }
 
+/// Why [`run_stream_loop`] stops.
+enum StreamEnd {
+    /// The browser is gone.
+    Detached,
+    /// The session is asked to end.
+    Asked,
+    /// The session ended by itself.
+    Ended,
+}
+
+enum StreamEvent<T> {
+    /// The session has something for the browser.
+    Queued,
+    Keepalive,
+    Received(T),
+}
+
 /// Pumps `session` to and from the browser's `socket` until either closes.
 /// At `session_ends_at`, when the browser session the socket was opened from
 /// ends (a fixed time after its sign-in), the web client session is ended
-/// too, closing its connection to the target, and the socket is closed.
-pub async fn run_stream_loop<S, M, Fut>(
+/// too, closing its connection to the target.
+///
+/// Once the session is asked to end, nothing more the browser sends is read. The
+/// browser is told that the session is closed, and why, and the socket is closed,
+/// within [`CLOSE_LIMIT`]. When the session ends by itself, the browser first gets
+/// all of its output, however long that takes.
+pub async fn run_stream_loop<S, M, E, Fut>(
     session: &Arc<S>,
     registry: ClientManager<S>,
-    socket: WebSocketStream,
+    socket: impl Stream<Item = Result<Message, E>> + Sink<Message>,
     session_ends_at: Option<std::time::SystemTime>,
     encode: impl Fn(&M) -> Message,
     mut decode_and_handle: impl FnMut(String) -> Fut,
@@ -505,58 +619,106 @@ pub async fn run_stream_loop<S, M, Fut>(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await; // consume the immediate first tick
 
-    let session_ended = warpgate_common_http::session_ended_at(session_ends_at);
-    tokio::pin!(session_ended);
+    let asked = async {
+        tokio::select! {
+            () = session.end_requested() => {}
+            () = warpgate_common_http::session_ended_at(session_ends_at) => {
+                session.end.login_ended();
+            }
+        }
+    };
+    tokio::pin!(asked);
 
-    loop {
+    let end = loop {
         let notified = session.wait_buffer();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
         // flush entire outbound buffer before reading inputs
-        let mut closed = false;
-        let batch = session.drain_buffer().await;
-        let had_messages = !batch.is_empty();
-        for msg in batch {
-            if sink.feed(encode(&msg)).await.is_err() {
-                closed = true;
-                break;
-            }
-        }
-        if !closed && had_messages && sink.flush().await.is_err() {
-            closed = true;
-        }
-        if closed || session.is_dead() {
-            break;
-        }
-
-        tokio::select! {
-            () = notified.as_mut() => {}
-
-            maybe_msg = stream.next() => {
-                match maybe_msg {
-                    Some(Ok(Message::Text(text))) => decode_and_handle(text).await,
-                    Some(Ok(Message::Close(_))) | None => break,
-                    _ => {}
+        let Some(messages) = session.next_messages().await else {
+            break if session.ended_by_itself.load(Ordering::SeqCst) {
+                StreamEnd::Ended
+            } else {
+                StreamEnd::Asked
+            };
+        };
+        if !messages.is_empty() {
+            tokio::select! {
+                biased;
+                () = asked.as_mut() => break StreamEnd::Asked,
+                sent = send_all(&mut sink, messages.iter().map(&encode)) => {
+                    if sent.is_err() {
+                        break StreamEnd::Detached;
+                    }
                 }
             }
+        }
 
-            _ = keepalive.tick() => {
-                if sink.send(Message::Ping(vec![])).await.is_err() {
-                    break;
+        // Taken in any order: a steady output must not keep input waiting.
+        let next = async {
+            tokio::select! {
+                () = notified.as_mut() => StreamEvent::Queued,
+                _ = keepalive.tick() => StreamEvent::Keepalive,
+                message = stream.next() => StreamEvent::Received(message),
+            }
+        };
+        let event = tokio::select! {
+            biased;
+            () = asked.as_mut() => break StreamEnd::Asked,
+            event = next => event,
+        };
+        match event {
+            StreamEvent::Queued => {}
+            StreamEvent::Keepalive => {
+                tokio::select! {
+                    biased;
+                    () = asked.as_mut() => break StreamEnd::Asked,
+                    sent = sink.send(Message::Ping(vec![])) => {
+                        if sent.is_err() {
+                            break StreamEnd::Detached;
+                        }
+                    }
                 }
             }
-
-            () = session_ended.as_mut() => {
-                session.abort();
-                let _ = sink.send(Message::Close(None)).await;
-                break;
-            }
+            StreamEvent::Received(message) => match message {
+                Some(Ok(Message::Text(text))) => decode_and_handle(text).await,
+                Some(Ok(Message::Close(_))) | None => break StreamEnd::Detached,
+                _ => {}
+            },
         }
+    };
+
+    let deadline = Instant::now() + CLOSE_LIMIT;
+    if matches!(end, StreamEnd::Asked) {
+        let _ = timeout_at(deadline, session.closed()).await;
+    }
+    if !matches!(end, StreamEnd::Detached) {
+        let reason = session.end.reason();
+        let messages = session.outbox.lock().await.drain_closing(reason);
+        let messages = messages.iter().map(&encode).chain([Message::Close(None)]);
+        let sent = send_all(&mut sink, messages);
+        // Polled once even when the time is up.
+        let _ = match end {
+            StreamEnd::Asked => timeout_at(deadline, sent).await.unwrap_or(Ok(())),
+            _ => sent.await,
+        };
     }
 
     session.start_disconnect_timer(registry).await;
 }
+
+async fn send_all<K: Sink<Message> + Unpin>(
+    sink: &mut K,
+    messages: impl Iterator<Item = Message>,
+) -> Result<(), K::Error> {
+    for message in messages {
+        sink.feed(message).await?;
+    }
+    sink.flush().await
+}
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {

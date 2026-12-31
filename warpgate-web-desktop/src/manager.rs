@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use futures::stream::{FuturesOrdered, StreamExt};
-use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info_span};
 use warpgate_common::{TargetOptions, TargetSessionId, UserSessionId, WarpgateError};
 use warpgate_core::recordings::{
@@ -18,7 +17,7 @@ use warpgate_core::{
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_web_clients_common::{
-    ClientManager, register_provisional_web_client_session, run_web_client_lifecycle,
+    ClientManager, SessionEnd, register_web_client_session, run_web_client_lifecycle,
 };
 
 use crate::dirty::DirtyTracker;
@@ -45,6 +44,7 @@ impl WebDesktopClientManager {
     pub async fn create_session(
         &self,
         services: &Services,
+        opened_from: Option<UserSessionId>,
         authorization: TargetAuthorization,
         remote_address: Option<SocketAddr>,
         size: Option<(u16, u16)>,
@@ -59,10 +59,16 @@ impl WebDesktopClientManager {
             _ => return Err(WarpgateError::InvalidTarget),
         };
 
-        let cancel = CancellationToken::new();
-        let server_handle =
-            register_provisional_web_client_session(services, protocol, remote_address, &cancel)
-                .await?;
+        let end = SessionEnd::default();
+        let server_handle = register_web_client_session(
+            services,
+            opened_from,
+            authorization.user_info().clone(),
+            protocol,
+            remote_address,
+            &end,
+        )
+        .await?;
         let session_id = server_handle.lock().await.user_session_id();
 
         let session = Arc::new(WebDesktopSession::new(
@@ -71,7 +77,7 @@ impl WebDesktopClientManager {
             target_name.clone(),
             target_kind,
             server_handle,
-            cancel,
+            end,
         ));
 
         self.try_insert(session.clone(), MAX_SESSIONS_PER_USER)
