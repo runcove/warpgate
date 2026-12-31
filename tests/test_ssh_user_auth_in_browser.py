@@ -1,4 +1,5 @@
 import asyncio
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -29,6 +30,7 @@ class Test:
         timeout,
         shared_wg: WarpgateProcess,
         include_pk: bool,
+        tmp_path: Path,
     ):
         ssh_port = processes.start_ssh_server(
             trusted_keys=[wg_c_ed25519_pubkey.read_text()]
@@ -104,6 +106,16 @@ class Test:
         )
         ws = await session.ws_connect(url.replace('https:', 'wss:') + '/@warpgate/api/auth/web-auth-requests/stream', ssl=False)
 
+        # Enter is pressed only after the approval. Without a terminal and
+        # without this helper, ssh answers every prompt at once and may use up
+        # the connection's rounds before the approval arrives.
+        approved = tmp_path / "approved"
+        press_enter = tmp_path / "press-enter"
+        press_enter.write_text(
+            f"#!/bin/sh\nwhile [ ! -e '{approved}' ]; do sleep 0.1; done\necho\n"
+        )
+        press_enter.chmod(0o755)
+
         ssh_client = processes.start_ssh_client(
             f"{user.username}:{ssh_target.name}@localhost",
             "-p",
@@ -112,6 +124,11 @@ class Test:
             "IdentityFile=ssh-keys/id_ed25519",
             "ls",
             "/bin/sh",
+            env={
+                **os.environ,
+                "SSH_ASKPASS": str(press_enter),
+                "SSH_ASKPASS_REQUIRE": "force",
+            },
         )
 
         msg = await ws.receive(5)
@@ -135,8 +152,7 @@ class Test:
 
         r = await session.post(f'{url}/@warpgate/api/auth/state/{auth_id}/approve', json={"scope": "Once"}, ssl=False)
         assert r.status == 200
-
-        ssh_client.stdin.write(b"\r\n")
+        approved.touch()
 
         assert ssh_client.communicate(timeout=timeout)[0] == b"/bin/sh\n"
         assert ssh_client.returncode == 0
