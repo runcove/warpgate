@@ -306,9 +306,7 @@ impl SessionWatch {
                         return;
                     }
                     Err(error) => {
-                        if is_log_due(&RECHECK_ERROR_LOGGED) {
-                            warn!(%error, "Could not check the sessions of what goes to other nodes");
-                        }
+                        log_recheck_error(&error);
                     }
                 }
             }
@@ -333,11 +331,37 @@ impl SessionWatch {
             result = work => Ok(result),
         }
     }
+
+    /// Whether what the peer has opened may go to the browser at all: not when
+    /// one of the sessions has been closed meanwhile, or the browser session is
+    /// at its end. The row of the session shown is not read here, as in
+    /// [`Self::closed`] once the peer is done: a session that is over by itself
+    /// may have something to say. As there, a database error ends nothing.
+    async fn is_open(&mut self) -> bool {
+        let (db, browser_session) = (self.db.clone(), self.browser_session);
+        match self
+            .unless_over(all_open(&db, browser_session.as_slice()))
+            .await
+        {
+            Ok(Ok(open)) => open,
+            Ok(Err(error)) => {
+                log_recheck_error(&error);
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// When this node last logged that it could not read the rows of sessions for a
 /// [`SessionWatch`].
 static RECHECK_ERROR_LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn log_recheck_error(error: &WarpgateError) {
+    if is_log_due(&RECHECK_ERROR_LOGGED) {
+        warn!(%error, "Could not check the sessions of what goes to other nodes");
+    }
+}
 
 /// Whether [`REAP_INTERVAL`] has passed since `last`, which is then set to now.
 /// All watches of a node share one, so that many of them log one line.
@@ -452,8 +476,9 @@ async fn forward_http_inner(
 /// shows, if it shows one. The WebSocket ends when that session is closed, the
 /// browser session it was opened from, or all of the user's: see
 /// [`relay_until_closed`]. When that happens before the peer is connected to,
-/// or the browser session is closed already, the answer is a 410. The peer has
-/// [`NOTIFICATION_TIMEOUT`] to open its side.
+/// or the browser session is closed already, the answer is a 410. When it
+/// happens after that and before the relay starts, the browser gets nothing. The
+/// peer has [`NOTIFICATION_TIMEOUT`] to open its side.
 pub async fn forward_websocket(
     ctx: &AuthenticatedRequestContext,
     req: &Request,
@@ -475,7 +500,11 @@ pub async fn forward_websocket(
     Ok(ws
         .config(served_websocket_config(None))
         .on_upgrade(move |socket| async move {
-            relay_until_closed(socket, peer, watch).await;
+            // The time a closed session leaves for the last messages is for a
+            // WebSocket that was open before. This one is cut on both sides.
+            if watch.is_open().await {
+                relay_until_closed(socket, peer, watch).await;
+            }
         })
         .into_response())
 }
@@ -937,6 +966,9 @@ mod tests {
         )
     }
 
+    /// Where an [`echoing_peer`] says hello first.
+    const GREETING_PATH: &str = "/greeting";
+
     /// A peer node whose identity is `peer`, which echoes on every WebSocket. As
     /// soon as another node connects, before it has asked for anything, the
     /// sessions `scope` of `services` are closed. Its port, and a count of the
@@ -948,7 +980,7 @@ mod tests {
     ) -> (u16, Arc<AtomicUsize>) {
         use futures::{SinkExt, StreamExt};
         use poem::listener::{Listener, TcpListener};
-        use poem::web::websocket::WebSocket;
+        use poem::web::websocket::{Message as PoemMessage, WebSocket};
         use poem::{FromRequest, IntoResponse, Request, Server};
         use warpgate_common::NodeId;
         use warpgate_common_http::cluster_tls::{
@@ -996,7 +1028,11 @@ mod tests {
         let acceptor = cluster_aware_tls_acceptor(tcp, false, configs, Arc::new(registry));
         let echo = poem::endpoint::make(|req: Request| async move {
             let ws = WebSocket::from_request_without_body(&req).await?;
-            let echo = ws.on_upgrade(|mut socket| async move {
+            let greets = req.uri().path() == GREETING_PATH;
+            let echo = ws.on_upgrade(move |mut socket| async move {
+                if greets {
+                    let _ = socket.send(PoemMessage::text("hello")).await;
+                }
                 while let Some(Ok(message)) = socket.next().await {
                     if socket.send(message).await.is_err() {
                         break;
@@ -1043,9 +1079,28 @@ mod tests {
             browser_session,
             ends_at: None,
         };
-        let port = forwarding_node(services, origin, shown, peer_port, pin).await;
+        let port = forwarding_node(
+            services,
+            origin,
+            shown,
+            peer_port,
+            pin,
+            BeforeRelay::Nothing,
+        )
+        .await;
         let browser = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/")).await;
         (browser.map(|(socket, _)| socket), asked)
+    }
+
+    /// What happens at a [`forwarding_node`] once the peer has opened its side of
+    /// a WebSocket, before the browser is answered.
+    #[derive(Clone, Copy, Debug)]
+    enum BeforeRelay {
+        Nothing,
+        /// The node is told of a close of this session.
+        Told(UserSessionId),
+        /// This session ends in the database, and the node is not told.
+        EndedInDb(UserSessionId),
     }
 
     /// The browser session a request comes from.
@@ -1058,13 +1113,14 @@ mod tests {
 
     /// The port of a node that passes every request, as one from `origin`, to
     /// the peer at `peer_port` whose certificate has `pin`: a WebSocket to show
-    /// the session `shown`, and any other as it is.
+    /// the session `shown`, with `before_relay`, and any other as it is.
     async fn forwarding_node(
         services: &warpgate_core::Services,
         origin: Origin,
         shown: UserSessionId,
         peer_port: u16,
         pin: String,
+        before_relay: BeforeRelay,
     ) -> u16 {
         use std::time::Duration;
 
@@ -1074,6 +1130,7 @@ mod tests {
         use poem::{FromRequest, Request, Server};
         use warpgate_common_http::SessionKeepalive;
         use warpgate_core::cluster::RemoteNode;
+        use warpgate_core::{SessionsFilter, State};
         use warpgate_db_entities::HttpSession;
 
         use crate::api::test_support::{context, user_token_for};
@@ -1109,7 +1166,16 @@ mod tests {
                     .await;
                 }
                 let ws = WebSocket::from_request_without_body(&req).await?;
-                super::forward_websocket(&ctx, &req, ws, owner, Some(shown)).await
+                let answer = super::forward_websocket(&ctx, &req, ws, owner, Some(shown)).await?;
+                match before_relay {
+                    BeforeRelay::Nothing => {}
+                    BeforeRelay::Told(id) => {
+                        let scope = SessionsFilter::Sessions { ids: vec![id] };
+                        State::close_local_sessions(&ctx.services().state, &scope).await;
+                    }
+                    BeforeRelay::EndedInDb(id) => end_in_db(&ctx.services().db, id).await,
+                }
+                Ok(answer)
             }
         });
         // It has no limit on the time a request takes.
@@ -1186,7 +1252,15 @@ mod tests {
             let shown = UserSessionId(Uuid::new_v4());
             let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let peer_port = peer.local_addr().unwrap().port();
-            let port = forwarding_node(&services, origin, shown, peer_port, "00".into()).await;
+            let port = forwarding_node(
+                &services,
+                origin,
+                shown,
+                peer_port,
+                "00".into(),
+                BeforeRelay::Nothing,
+            )
+            .await;
             let ending = async {
                 let (mut connection, _) = peer.accept().await.unwrap();
                 let mut hello = [0; 5];
@@ -1248,7 +1322,15 @@ mod tests {
         let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_port = peer.local_addr().unwrap().port();
         let shown = UserSessionId(Uuid::new_v4());
-        let port = forwarding_node(&services, origin, shown, peer_port, "00".into()).await;
+        let port = forwarding_node(
+            &services,
+            origin,
+            shown,
+            peer_port,
+            "00".into(),
+            BeforeRelay::Nothing,
+        )
+        .await;
         for asked in [Asked::WebSocket, Asked::Plain] {
             let (answer, took) = run_on_paused_clock(&db, async move {
                 let started = Instant::now();
@@ -1325,6 +1407,76 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(20), case(closed))
                 .await
                 .unwrap_or_else(|_| panic!("{closed:?}: the WebSocket goes on"));
+        }
+    }
+
+    /// A session that ends once the peer has opened its side, but before the
+    /// relay starts: the browser gets nothing of what the peer has said, not even
+    /// for the time an open WebSocket is left.
+    #[tokio::test]
+    async fn a_session_that_ends_before_the_relay_starts_leaves_the_browser_nothing() {
+        use std::time::Duration;
+
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        use warpgate_core::SessionsFilter;
+        use warpgate_core::cluster::Cluster;
+
+        use crate::api::test_support::{services, setup_db};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let peer = Cluster::new(db.clone(), 0).await.unwrap();
+        let nothing = SessionsFilter::Sessions { ids: vec![] };
+        let (peer_port, _) = echoing_peer(&services, &peer.tls_identity, nothing).await;
+        let user_id = UserId(Uuid::new_v4());
+        let (shown, told) = two_sessions(&db, user_id).await;
+        let (ended_in_db, open) = two_sessions(&db, user_id).await;
+        for (browser_session, before_relay) in [
+            (open, BeforeRelay::Nothing),
+            (told, BeforeRelay::Told(told)),
+            (open, BeforeRelay::Told(shown)),
+            (ended_in_db, BeforeRelay::EndedInDb(ended_in_db)),
+        ] {
+            let origin = Origin {
+                user_id,
+                browser_session,
+                ends_at: None,
+            };
+            let pin = peer.tls_identity.spki_sha256_hex.clone();
+            let port =
+                forwarding_node(&services, origin, shown, peer_port, pin, before_relay).await;
+            let url = format!("ws://127.0.0.1:{port}{GREETING_PATH}");
+            let (mut browser, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(20), browser.next())
+                .await
+                .unwrap_or_else(|_| panic!("{before_relay:?}: neither a message nor the end"));
+            if matches!(before_relay, BeforeRelay::Nothing) {
+                assert_eq!(got.unwrap().unwrap(), Message::text("hello"));
+            } else {
+                assert!(!matches!(got, Some(Ok(_))), "{before_relay:?}: {got:?}");
+            }
+        }
+    }
+
+    /// The same for a browser session that is at the end of its lifetime.
+    #[tokio::test]
+    async fn a_browser_session_at_its_end_starts_no_relay() {
+        use std::time::{Duration, SystemTime};
+
+        use crate::api::test_support::{services, setup_db};
+
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        for (ends_at, open) in [
+            (SystemTime::now() - Duration::from_secs(1), false),
+            (SystemTime::now() + Duration::from_secs(3600), true),
+        ] {
+            let closes = services.state.lock().await.watch_closes();
+            let mut watch =
+                super::SessionWatch::new(closes, db.clone(), None, None, None, Some(ends_at));
+            assert_eq!(watch.is_open().await, open);
         }
     }
 
