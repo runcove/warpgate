@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// HTTP session remains "in use" for as long as the guard is held
 ///
@@ -64,10 +64,10 @@ impl SessionKeepaliveGuard {
 pub async fn session_ended_at(ends_at: Option<SystemTime>) {
     match ends_at {
         Some(ends_at) => {
-            let remaining = ends_at
-                .duration_since(SystemTime::now())
-                .unwrap_or(Duration::ZERO);
-            tokio::time::sleep(remaining).await;
+            // Even a sleep of no time does not resolve at once.
+            if let Ok(remaining) = ends_at.duration_since(SystemTime::now()) {
+                tokio::time::sleep(remaining).await;
+            }
         }
         None => std::future::pending().await,
     }
@@ -75,6 +75,8 @@ pub async fn session_ended_at(ends_at: Option<SystemTime>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[tokio::test]

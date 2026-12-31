@@ -1867,6 +1867,33 @@ mod tests {
         assert_eq!(second.2.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// A watch that has fallen behind no longer has the oldest closes, and takes
+    /// its session as closed, which is what one of them may have been about.
+    #[tokio::test]
+    async fn a_watch_that_missed_closes_takes_its_session_as_closed() {
+        let state = test_state(&test_db().await);
+        let watched = UserSessionId(Uuid::new_v4());
+        let close = async |id| {
+            let scope = SessionsFilter::Sessions { ids: vec![id] };
+            State::close_local_sessions(&state, &scope).await;
+        };
+        let limit = std::time::Duration::from_millis(500);
+
+        let mut closes = state.lock().await.watch_closes();
+        close(UserSessionId(Uuid::new_v4())).await;
+        let closed = tokio::time::timeout(limit, closes.closed(&[watched], None)).await;
+        assert!(closed.is_err(), "closed with another session");
+
+        close(watched).await;
+        // More than wait for a watch.
+        for _ in 0..1000 {
+            close(UserSessionId(Uuid::new_v4())).await;
+        }
+        tokio::time::timeout(limit, closes.closed(&[watched], None))
+            .await
+            .expect("the watch goes on after missed closes");
+    }
+
     /// A live session whose row another node's reaper ended is closed by the
     /// reconcile; one with an open row, or with no row yet, is left alone.
     #[tokio::test]

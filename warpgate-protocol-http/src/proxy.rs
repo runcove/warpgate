@@ -24,6 +24,7 @@ use warpgate_common::http_headers::{
     ForwardFilter, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO,
 };
 use warpgate_common::{TargetHTTPOptions, TargetId, WarpgateError};
+use warpgate_common_http::errors::gone_error;
 use warpgate_common_http::logging::{get_client_ip, log_request_result, upstream_uri_for_log};
 use warpgate_common_http::ticket_query::without_ticket_query_param;
 use warpgate_common_http::{
@@ -1151,17 +1152,6 @@ async fn session_over(close_rx: &mut broadcast::Receiver<()>, ends_at: Option<Sy
 /// of the target's answer.
 fn session_over_error() -> poem::Error {
     gone_error()
-}
-
-/// A 410 with an empty body. Browsers may store a 410 that does not forbid it,
-/// and would show it again to the next session.
-fn gone_error() -> poem::Error {
-    poem::Error::from_response(
-        Response::builder()
-            .status(StatusCode::GONE)
-            .header(http::header::CACHE_CONTROL, "no-store")
-            .finish(),
-    )
 }
 
 /// Logs a request that ended with [`session_over_error`], or gave its viewer

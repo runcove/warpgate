@@ -1410,6 +1410,8 @@ then activates an approved one with `POST /@warpgate/api/ticket-requests/{id}/ac
   already gets a 409 like any other. Anybody who manages ticket requests can
   deny their own. The admin token belongs to no account, so it approves every
   request.
+  The rule is about requests only: whoever has the permission to create tickets
+  can create one for themselves directly. That is intended.
 - **The first answer stands.** A request that was approved or denied keeps that
   answer, also when two administrators answer at the same moment. The second is
   told what the first answer was.
@@ -1458,6 +1460,8 @@ credential is tried on it:
   password". It is the same for a username nobody has.
 - SSH answers as it does for a wrong password. The one-time code screen of a
   remote desktop (RDP and VNC) closes.
+- MySQL and PostgreSQL send the refusal a wrong password gets, then end the
+  connection.
 - The log has a warning, `Could not record a failed login`, with the username and
   the address.
 
@@ -1942,6 +1946,24 @@ A WebSocket asked for from a browser session that is already closed gets a
 `410`, and the other node is not asked. A browser session that reaches the end
 of its own lifetime is cut at once, without that second.
 
+- **Without being told, the node finds out by itself.** Every 15 seconds it
+  reads in the database whether the session, or the browser session, has ended.
+  The WebSocket then ends within about 15 seconds, plus the second above. If the
+  database cannot be read, the WebSocket goes on and the next read counts;
+  Warpgate logs a warning, at most one every 15 seconds.
+- **A session that is over by itself** still leaves a slow browser its last
+  messages: once Warpgate has read the other node's close frame, only the
+  browser session is looked at. If so much waits that the close frame is not
+  read yet, the end of the output can be missing.
+- **Connecting to the other node takes 10 seconds at most.** After that the
+  answer is a `502`. If one of the sessions is closed meanwhile, or the browser
+  session reaches its end, the answer is a `410` with `Cache-Control: no-store`,
+  and the connection to the other node is cut. Both hold for ordinary requests
+  that go to another node too.
+- **A session that ends after the other node has answered, but before the relay
+  starts,** leaves the browser nothing: its WebSocket opens and is cut at once.
+  The second above is only for a WebSocket that was already open.
+
 ## The largest WebSocket message through a web target
 
 | Who | One message | One frame |
@@ -2280,6 +2302,10 @@ It may also list e-mails that differ in more than the case of A to Z, such as
 upgrade. Two users with the same e-mail at two different providers are not
 listed, and both can sign in.
 
+SQLite is the case to look at closely: there `Alice@example.com` and
+`alice@example.com` worked side by side for two users. After the upgrade they are
+one e-mail, which signs in neither. The query finds them.
+
 **On MySQL, also:** an e-mail that matched only because of the database's
 collation (`é` for `e`, a trailing space), or a provider's name in another letter
 case, no longer matches after the upgrade. With `auto_create_users`, such a
@@ -2295,6 +2321,24 @@ a failed sign-in for its IP address, so repeated ones can block that address.
 Several matching credentials of one user are no problem.
 The way out is to remove the e-mail from all but one of the users, in the admin
 UI, or to match by subject.
+
+The admin UI and the admin API do not let a second user have an e-mail in the
+first place. Entering one in an SSO credential, or changing one to it, is
+answered with HTTP 409 and a text that says why, if one sign-in could match it
+together with a credential of another user:
+
+- E-mails and provider names are compared as above, and a credential without a
+  provider meets those of every provider.
+- At a provider with `match_by: subject` the e-mail plays no part, so users may
+  share one there. Look for shared ones before setting such a provider back to
+  `email`.
+- The same user may have an e-mail in several credentials.
+- A credential whose e-mail is shared already can still be edited, as long as
+  the edit does not share it with yet another user.
+- The text names the other user, except to an account listed in
+  `http.access_role_name_prefixes`.
+- On PostgreSQL and MySQL, two requests at the same moment that give one e-mail
+  to two users can both succeed. Then it signs in neither of them, as above.
 
 With `email` and `auto_create_users`, an e-mail that no credential has creates no
 account if a credential that names the provider already has the sign-in's
