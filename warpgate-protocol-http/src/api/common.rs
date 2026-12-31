@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use poem::http::StatusCode;
 use poem::session::Session;
 use poem::web::Data;
 use poem::web::websocket::WebSocket;
@@ -18,6 +19,7 @@ use warpgate_common_http::auth::{
     AuthenticatedRequestContext, FullUserAuthorization, UnauthenticatedRequestContext,
     web_reauth_required,
 };
+use warpgate_common_http::is_cluster_peer_request;
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
 use warpgate_core::target_refusals::RequestOrigin;
 use warpgate_core::{ConfigProvider, Services, SessionsFilter, TargetAuthorization};
@@ -358,24 +360,43 @@ pub fn browser_session_id(
 /// are direct-protocol user sessions, so the session id is the user-session
 /// id and its row records the owning node. A missing or ended row resolves
 /// `Local`, where the manager lookup then reports not-found.
+///
+/// `None` when the session was opened from another browser session than the one
+/// `req` is made in: only that one may use it, and the answer is a 404. A
+/// session opened with an API token was opened from none, and is there for every
+/// sign-in and API token of its user.
 pub async fn web_client_session_owner(
     ctx: &AuthenticatedRequestContext,
+    req: &Request,
     session_id: UserSessionId,
-) -> poem::Result<Owner> {
+) -> poem::Result<Option<Owner>> {
     let Some(row) = entities::UserSession::Entity::find_by_id(session_id)
         .one(&ctx.services().db)
         .await
         .map_err(WarpgateError::from)?
-        .filter(|row| row.ended.is_none())
     else {
-        return Ok(Owner::Local);
+        return Ok(Some(Owner::Local));
     };
-    Ok(ctx.services().cluster.owner(row.node_id).await?)
+    // The node that forwarded a request has checked this, and passes on who the user
+    // is, but not their browser session.
+    if row.opened_from.is_some() && !is_cluster_peer_request(req) {
+        let browser_session = req
+            .data::<Session>()
+            .and_then(|session| browser_session_id(ctx, session));
+        if row.opened_from != browser_session {
+            return Ok(None);
+        }
+    }
+    if row.ended.is_some() {
+        return Ok(Some(Owner::Local));
+    }
+    Ok(Some(ctx.services().cluster.owner(row.node_id).await?))
 }
 
 /// Wraps a web-client websocket endpoint (`:session_id` in its path) with
 /// session-owner forwarding: a stream request landing on a node that does not
-/// hold the session's live state is forwarded to the node that does.
+/// hold the session's live state is forwarded to the node that does. One from
+/// another browser session than the session was opened from gets a 404.
 pub fn forward_ws_to_session_owner<E: Endpoint + 'static>(
     ep: E,
 ) -> impl Endpoint<Output = Response> {
@@ -390,9 +411,13 @@ pub fn forward_ws_to_session_owner<E: Endpoint + 'static>(
         let Some(session_id) = session_id else {
             return ep.call(req).await.map(IntoResponse::into_response);
         };
-        match web_client_session_owner(&ctx, session_id).await? {
-            Owner::Local => ep.call(req).await.map(IntoResponse::into_response),
-            Owner::Remote(remote) => {
+        match web_client_session_owner(&ctx, &req, session_id).await? {
+            None => Err(poem::Error::from_string(
+                "Session not found",
+                StatusCode::NOT_FOUND,
+            )),
+            Some(Owner::Local) => ep.call(req).await.map(IntoResponse::into_response),
+            Some(Owner::Remote(remote)) => {
                 let ws = WebSocket::from_request_without_body(&req).await?;
                 forward_websocket(&ctx, &req, ws, remote, Some(session_id)).await
             }

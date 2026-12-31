@@ -119,7 +119,9 @@ where
     S: ManagedSession + Deref<Target = WebSession<M>>,
     M: Sheddable + From<SessionPhase>,
 {
-    let owner = web_client_session_owner(ctx, session_id).await?;
+    let Some(owner) = web_client_session_owner(ctx, req, session_id).await? else {
+        return Ok(GetWebClientSessionResponse::NotFound);
+    };
     proxy_or_serve(ctx, req, owner, None::<&()>, || async {
         let Some(user) = ctx.auth.as_full_user() else {
             return Ok(GetWebClientSessionResponse::NotFound);
@@ -143,7 +145,9 @@ pub async fn delete_web_client_session<S: ManagedSession>(
     session_id: UserSessionId,
     manager: &ClientManager<S>,
 ) -> poem::Result<DeleteWebClientSessionResponse> {
-    let owner = web_client_session_owner(ctx, session_id).await?;
+    let Some(owner) = web_client_session_owner(ctx, req, session_id).await? else {
+        return Ok(DeleteWebClientSessionResponse::NotFound);
+    };
     proxy_or_serve(ctx, req, owner, None::<&()>, || async {
         let Some(user) = ctx.auth.as_full_user() else {
             return Ok(DeleteWebClientSessionResponse::NotFound);
@@ -188,6 +192,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use poem::http::Method;
     use poem::middleware::AddData;
     use poem::test::{TestClient, TestResponse};
     use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Route};
@@ -201,11 +206,11 @@ mod tests {
     use warpgate_common_http::auth::{
         AuthenticatedRequestContext, FullUserAuthorization, UnauthenticatedRequestContext,
     };
-    use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+    use warpgate_common_http::{ClusterPeer, RequestAuthorization, SessionAuthorization};
     use warpgate_core::Services;
     use warpgate_db_entities::SessionApprovalRequest::ApprovalRequestStatus;
     use warpgate_db_entities::{
-        Role, SessionApprovalRequest, Target, TargetRoleAssignment, User, UserRoleAssignment,
+        Node, Role, SessionApprovalRequest, Target, TargetRoleAssignment, User, UserRoleAssignment,
         UserSession,
     };
     use warpgate_web_desktop::WebDesktopClientManager;
@@ -322,7 +327,11 @@ mod tests {
                 .to_authenticated(auth)
         }
 
-        fn app(&self, ctx: AuthenticatedRequestContext, session: Session) -> impl Endpoint {
+        fn app(
+            &self,
+            ctx: AuthenticatedRequestContext,
+            session: Session,
+        ) -> impl Endpoint<Output = Response> {
             OpenApiService::new(
                 (crate::api::web_ssh::Api, crate::api::web_desktop::Api),
                 "test",
@@ -617,5 +626,171 @@ mod tests {
     async fn a_desktop_ends_after_a_failed_upgrade() {
         let rig = rig().await;
         ends_after_a_failed_upgrade(&rig, "web-desktop", &rig.desktop).await;
+    }
+
+    /// Who asks for a client.
+    struct Visitor {
+        auth: RequestAuthorization,
+        browser_session: Option<UserSessionId>,
+        /// The request was passed on by another node.
+        forwarded: bool,
+    }
+
+    impl Rig {
+        /// The answers to a look at the client, to a WebSocket for it, and to its removal.
+        async fn answers(&self, client: &str, id: UserSessionId, visitor: &Visitor) -> Vec<u16> {
+            let (header, value) = if visitor.auth.is_session() {
+                ("cookie", "warpgate-http-session=x")
+            } else {
+                ("x-warpgate-token", "x")
+            };
+            let ctx = self.context(visitor.auth.clone()).await;
+            let session = Session::default();
+            if let Some(id) = visitor.browser_session {
+                session.set(SESSION_ID_SESSION_KEY, id);
+            }
+            let request = |method, stream: &str| {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri_str(format!("/{client}/sessions/{id}{stream}"))
+                    .header(header, value)
+                    .finish();
+                if visitor.forwarded {
+                    req.extensions_mut().insert(ClusterPeer {
+                        node_id: warpgate_common::NodeId(Uuid::new_v4()),
+                    });
+                }
+                req
+            };
+            let api = self.app(ctx.clone(), session.clone());
+            let streams = self.streams(ctx, session);
+            vec![
+                api.get_response(request(Method::GET, "")).await.status(),
+                streams
+                    .get_response(request(Method::GET, "/stream"))
+                    .await
+                    .status(),
+                api.get_response(request(Method::DELETE, "")).await.status(),
+            ]
+            .into_iter()
+            .map(|status| status.as_u16())
+            .collect()
+        }
+
+        fn visitor(&self, browser_session: UserSessionId) -> Visitor {
+            Visitor {
+                auth: self.cookie(),
+                browser_session: Some(browser_session),
+                forwarded: false,
+            }
+        }
+
+        fn token_visitor(&self) -> Visitor {
+            Visitor {
+                auth: self.token(),
+                // Of a cookie sent along, which does not count.
+                browser_session: Some(self.browser_session),
+                forwarded: false,
+            }
+        }
+    }
+
+    /// Looked at and removed. The WebSocket is 400, as the request is not for an upgrade,
+    /// which is looked at only once the client may be used.
+    const SERVED: [u16; 3] = [200, 400, 204];
+    const HIDDEN: [u16; 3] = [404, 404, 404];
+
+    /// Another sign-in of the same user, and an API token of theirs, do not find it.
+    #[tokio::test]
+    async fn a_client_is_there_only_for_the_sign_in_it_was_opened_from() {
+        let rig = rig().await;
+        let other_sign_in = insert_open_user_session(&rig.services.db, rig.user_id).await;
+        for client in ["web-ssh", "web-desktop"] {
+            let id = rig.waiting(client, rig.cookie()).await;
+            let mut without_session = rig.visitor(other_sign_in);
+            without_session.browser_session = None;
+            for visitor in [
+                rig.visitor(other_sign_in),
+                without_session,
+                rig.token_visitor(),
+            ] {
+                assert_eq!(rig.answers(client, id, &visitor).await, HIDDEN);
+            }
+            assert!(user_session_open(&rig.services.db, id).await);
+
+            let own = rig.visitor(rig.browser_session);
+            assert_eq!(rig.answers(client, id, &own).await, SERVED);
+        }
+    }
+
+    /// The node a request comes in at has checked it.
+    #[tokio::test]
+    async fn a_request_passed_on_by_another_node_is_served() {
+        let rig = rig().await;
+        for client in ["web-ssh", "web-desktop"] {
+            let id = rig.waiting(client, rig.cookie()).await;
+            let node = Visitor {
+                auth: rig.cookie(),
+                browser_session: None,
+                forwarded: true,
+            };
+            assert_eq!(rig.answers(client, id, &node).await, SERVED);
+        }
+    }
+
+    /// One opened with an API token is there for whatever its user signs in with.
+    #[tokio::test]
+    async fn a_client_opened_with_an_api_token_is_there_for_all_of_the_user() {
+        let rig = rig().await;
+        for client in ["web-ssh", "web-desktop"] {
+            for visitor in [rig.visitor(rig.browser_session), rig.token_visitor()] {
+                let id = rig.waiting(client, rig.token()).await;
+                assert_eq!(rig.answers(client, id, &visitor).await, SERVED);
+            }
+        }
+    }
+
+    /// Nor is it asked for at the node that has it, or served from memory when it has
+    /// just ended.
+    #[tokio::test]
+    async fn another_sign_in_is_not_told_where_a_client_is() {
+        let rig = rig().await;
+        let db = &rig.services.db;
+        let other_sign_in = insert_open_user_session(db, rig.user_id).await;
+        let id = rig.waiting("web-ssh", rig.cookie()).await;
+        let node_id = warpgate_common::NodeId(Uuid::new_v4());
+        // Nothing can be asked of it: that would be an error.
+        Node::ActiveModel {
+            id: Set(node_id),
+            address: Set("127.0.0.1:1".into()),
+            hostname: Set("other".into()),
+            last_seen: Set(OffsetDateTime::now_utc()),
+            tls_spki_sha256: Set(None),
+            encryption_key_fingerprint: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        UserSession::ActiveModel {
+            id: Set(id),
+            node_id: Set(Some(node_id)),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        let other = rig.visitor(other_sign_in);
+        assert_eq!(rig.answers("web-ssh", id, &other).await, HIDDEN);
+
+        // The row is ended a moment before the client is gone from memory.
+        UserSession::ActiveModel {
+            id: Set(id),
+            ended: Set(Some(OffsetDateTime::now_utc())),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        assert_eq!(rig.answers("web-ssh", id, &other).await, HIDDEN);
     }
 }
