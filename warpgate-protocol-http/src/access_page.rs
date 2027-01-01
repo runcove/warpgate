@@ -11,13 +11,19 @@ use poem::Response;
 use poem::http::{StatusCode, header};
 use sha2::{Digest, Sha256};
 
+/// Light, or dark where the visitor's computer is set to dark.
 const STYLE: &str = "\
+:root{color-scheme:light dark}\
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
 background:#fff;color:#101828;font:16px/1.5 ui-sans-serif,system-ui,sans-serif}\
 main{box-sizing:border-box;width:100%;max-width:30rem;padding:1.5rem;overflow-wrap:anywhere}\
 h1{margin:0;font-size:1.25rem;line-height:1.3;font-weight:600}\
 p{margin:.6rem 0 0;color:#364153;font-size:.9375rem}\
-b{color:#101828;font-weight:600}";
+b{color:#101828;font-weight:600}\
+@media(prefers-color-scheme:dark){\
+body{background:#101828;color:#f9fafb}\
+p{color:#d1d5dc}\
+b{color:#f9fafb}}";
 
 /// The page's own style, by its hash, and nothing else: no script runs and
 /// nothing is loaded.
@@ -74,6 +80,7 @@ mod tests {
         for loads in ["<script", "/@warpgate", "src=", "href=", "<link", "url("] {
             assert!(!html.contains(loads), "{loads} is on the page: {html}");
         }
+        assert!(STYLE.contains("@media(prefers-color-scheme:dark)"));
         assert_eq!(html.matches("<style>").count(), 1);
         assert!(html.contains(&format!("<style>{STYLE}</style>")));
     }

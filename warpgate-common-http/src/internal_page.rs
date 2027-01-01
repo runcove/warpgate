@@ -31,6 +31,10 @@ pub fn internal_page(
         r#"<!DOCTYPE html>
         {refresh}
         <style>
+            :root {{
+                color-scheme: light dark;
+            }}
+
             body {{
                 font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol";
             }}
@@ -42,6 +46,13 @@ pub fn internal_page(
             main {{
                 width: 400px;
                 margin: 200px auto;
+            }}
+
+            /* The logo is black and has no other colour. */
+            @media (prefers-color-scheme: dark) {{
+                img {{
+                    filter: invert(1);
+                }}
             }}
         </style>
         <main>

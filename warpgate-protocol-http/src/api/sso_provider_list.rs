@@ -698,6 +698,7 @@ impl Api {
             poem_openapi::payload::Html(format!(
                 "<!doctype html>\n
                 <html>
+                    <meta name=\"color-scheme\" content=\"light dark\">
                     <script nonce=\"{csp_nonce}\">location.href = {serialized_url};</script>
                     <body>
                         Redirecting to <a href=\"{attr_url}\">{text_url}</a>...

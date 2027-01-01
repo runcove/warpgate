@@ -31,7 +31,9 @@ impl ResponseError for UnixSocketMissing {
     }
 }
 
+/// Light, or dark where the visitor's computer is set to dark.
 const STYLE: &str = "\
+:root{color-scheme:light dark}\
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
 background:#fff;color:#101828;font:16px/1.5 ui-sans-serif,system-ui,sans-serif}\
 main{box-sizing:border-box;width:100%;max-width:30rem;padding:1.5rem}\
@@ -40,7 +42,13 @@ p{margin:.6rem 0 0;color:#364153;font-size:.9375rem}\
 a{display:inline-block;margin-top:1.1rem;padding:.6rem 1rem;border:1px solid #d1d5dc;\
 border-radius:.375rem;color:#101828;font-size:.9375rem;font-weight:500;text-decoration:none}\
 a:hover{background:#f9fafb}\
-a:focus-visible{outline:2px solid #101828;outline-offset:2px}";
+a:focus-visible{outline:2px solid #101828;outline-offset:2px}\
+@media(prefers-color-scheme:dark){\
+body{background:#101828;color:#f9fafb}\
+p{color:#d1d5dc}\
+a{border-color:#4a5565;color:#f9fafb}\
+a:hover{background:#1e2939}\
+a:focus-visible{outline-color:#f9fafb}}";
 
 /// Opens the address again every five seconds, only while the page is in view
 /// and for ten minutes at most: a tab left open must not send requests to the

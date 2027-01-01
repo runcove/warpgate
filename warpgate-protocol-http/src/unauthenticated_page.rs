@@ -36,6 +36,8 @@ pub(crate) fn unauthenticated_page(req: &Request, message: Option<&str>) -> Opti
     )
 }
 
+/// The page has no style of its own: `color-scheme` has the browser draw it
+/// dark where the visitor's computer is set to dark.
 fn page_html(message: &str) -> String {
     let message = message
         .lines()
@@ -43,7 +45,7 @@ fn page_html(message: &str) -> String {
         .collect::<Vec<_>>()
         .join("<br>\n");
     format!(
-        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Warpgate</title>\n</head>\n<body>\n<p>{message}</p>\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>Warpgate</title>\n</head>\n<body>\n<p>{message}</p>\n</body>\n</html>\n"
     )
 }
 
@@ -103,6 +105,7 @@ mod tests {
             "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt; &amp; &quot;more&quot;<br>\nSecond line"
         ));
         assert!(!html.contains("<script>"));
+        assert!(html.contains(r#"<meta name="color-scheme" content="light dark">"#));
     }
 
     #[tokio::test]
