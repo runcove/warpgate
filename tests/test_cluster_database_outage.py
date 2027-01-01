@@ -109,13 +109,32 @@ def _answers(client):
     return token in read_until(client.stdout, token, time.monotonic() + 10)
 
 
-def _assert_closed(client, since, what):
-    left = since + CLOSED_WITHIN_S - time.monotonic()
-    try:
-        client.wait(timeout=max(left, 0))
-    except subprocess.TimeoutExpired:
-        pytest.fail(f"{what} was still open {CLOSED_WITHIN_S} s later")
-    logging.info("%s: closed %.1f s later", what, time.monotonic() - since)
+class _Ending:
+    """Notes when a session ends, also while nobody waits for it."""
+
+    def __init__(self, client):
+        self._client = client
+        self._ended = threading.Event()
+        threading.Thread(target=self._wait, daemon=True).start()
+
+    def _wait(self):
+        self._client.wait()
+        self.at = time.monotonic()
+        self._ended.set()
+
+    def assert_closed(self, since, what, taken_away_at=None):
+        """Closed in time after `since`. The log tells from when on: a session
+        that had ended before says nothing about how fast the node is."""
+        left = since + CLOSED_WITHIN_S - time.monotonic()
+        if not self._ended.wait(max(left, 0)):
+            pytest.fail(f"{what} was still open {CLOSED_WITHIN_S} s later")
+        if taken_away_at is not None:
+            assert self.at >= taken_away_at, f"{what} had ended before the deletion"
+            logging.info("%s: closed %.1f s after it", what, self.at - taken_away_at)
+        if self.at < since:
+            logging.warning("%s: closed %.1f s too early", what, since - self.at)
+        else:
+            logging.info("%s: closed %.1f s later", what, self.at - since)
 
 
 class Test:
@@ -208,11 +227,20 @@ class Test:
         assert before, "node A is not registered"
         beat = poll(lambda: (now := last_seen()) != before and now, deadline_s=20)
         assert beat, "node A sent no heartbeat"
+        endings = {
+            user.username: _Ending(client)
+            for user, client in (
+                (ticket_user, by_ticket),
+                (leaving_user, leaving),
+                (staying_user, staying),
+            )
+        }
         link.cut()
         cut_at = time.monotonic()
+        taken_away_at = {}
 
-        def take_away(what, delete):
-            started = time.monotonic()
+        def take_away(what, user, delete):
+            started = taken_away_at[user.username] = time.monotonic()
             with admin_client(url_b) as api:
                 delete(api)
             logging.info("%s: deleted in %.1f s", what, time.monotonic() - started)
@@ -228,7 +256,10 @@ class Test:
         background = ThreadPoolExecutor()
         removals = [
             background.submit(
-                take_away, "ticket", lambda api: api.delete_ticket(ticket.ticket.id)
+                take_away,
+                "ticket",
+                ticket_user,
+                lambda api: api.delete_ticket(ticket.ticket.id),
             )
         ]
         if outage_s == 60:
@@ -241,7 +272,10 @@ class Test:
             assert ended_in_database(leaving_user)
         removals.append(
             background.submit(
-                take_away, "user", lambda api: api.delete_user(leaving_user.id)
+                take_away,
+                "user",
+                leaving_user,
+                lambda api: api.delete_user(leaving_user.id),
             )
         )
         for user in (ticket_user, leaving_user):
@@ -255,8 +289,13 @@ class Test:
 
         link.restore()
         restored_at = time.monotonic()
-        _assert_closed(by_ticket, restored_at, "the session of the deleted ticket")
-        _assert_closed(leaving, restored_at, "the session of the deleted user")
+        for user, what in (
+            (ticket_user, "the session of the deleted ticket"),
+            (leaving_user, "the session of the deleted user"),
+        ):
+            endings[user.username].assert_closed(
+                restored_at, what, taken_away_at[user.username]
+            )
         for removal in removals:
             removal.result(timeout=30)
 
@@ -268,7 +307,9 @@ class Test:
         else:
             # Its row was ended while A was silent, so it goes too, and the
             # user signs in again
-            _assert_closed(staying, restored_at, "the staying session")
+            endings[staying_user.username].assert_closed(
+                restored_at, "the staying session"
+            )
             staying = _open_session(
                 processes, node_a, staying_login, timeout, password="123"
             )
@@ -278,6 +319,11 @@ class Test:
         assert poll(
             lambda: last_seen() not in ("", beat), deadline_s=30
         ), "node A did not register again"
+        ending = _Ending(staying)
         started = time.monotonic()
-        take_away("user after the outage", lambda api: api.delete_user(staying_user.id))
-        _assert_closed(staying, started, "a session after the outage")
+        take_away(
+            "user after the outage",
+            staying_user,
+            lambda api: api.delete_user(staying_user.id),
+        )
+        ending.assert_closed(started, "a session after the outage")
