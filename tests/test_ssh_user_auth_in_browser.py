@@ -210,7 +210,7 @@ def _setup_pubkey_user(api, ssh_port, pubkey_text, require_web_approval: bool):
                 sdk.TargetOptionsTargetSSHOptions(
                     kind="Ssh",
                     allow_insecure_algos=False,
-                    host="localhost",
+                    host=target_host(ssh_port),
                     port=ssh_port,
                     username="root",
                     auth=sdk.SSHTargetAuth(
