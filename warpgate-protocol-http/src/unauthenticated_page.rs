@@ -1,18 +1,32 @@
 //! The page a browser gets, in place of the redirect to the login form, when it
 //! opens a target without a session and `http.unauthenticated_message` is set.
 
+use std::sync::LazyLock;
+
+use data_encoding::BASE64;
 use http::{StatusCode, header};
 use poem::{Request, Response};
+use sha2::{Digest, Sha256};
 use warpgate_common_http::ext::is_navigation_request;
 
+use crate::access_page::STYLE;
 use crate::middleware::warpgate_surface_path;
+
+/// The page's own style, by its hash, and nothing else. It says nothing about
+/// frames: a target's page may be open in one.
+static CONTENT_SECURITY_POLICY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "default-src 'none'; style-src 'sha256-{}'",
+        BASE64.encode(&Sha256::digest(STYLE.as_bytes())),
+    )
+});
 
 /// The not-signed-in page for an unauthenticated request, or `None` where the
 /// request keeps its current answer: no message is configured, or it is not a
 /// browser navigation (API calls and websocket upgrades keep their 401), or it
 /// is for a Warpgate management path.
 ///
-/// The page shows the operator's message only, never anything from the
+/// The page shows a fixed heading and the operator's message, never anything from the
 /// request, and is answered by Warpgate itself: nothing reaches the target.
 pub(crate) fn unauthenticated_page(req: &Request, message: Option<&str>) -> Option<Response> {
     let message = message?;
@@ -30,14 +44,15 @@ pub(crate) fn unauthenticated_page(req: &Request, message: Option<&str>) -> Opti
             .status(StatusCode::UNAUTHORIZED)
             .content_type("text/html; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-store")
-            .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+            .header(
+                header::CONTENT_SECURITY_POLICY,
+                CONTENT_SECURITY_POLICY.as_str(),
+            )
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .body(page_html(message)),
     )
 }
 
-/// The page has no style of its own: `color-scheme` has the browser draw it
-/// dark where the visitor's computer is set to dark.
 fn page_html(message: &str) -> String {
     let message = message
         .lines()
@@ -45,7 +60,10 @@ fn page_html(message: &str) -> String {
         .collect::<Vec<_>>()
         .join("<br>\n");
     format!(
-        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>Warpgate</title>\n</head>\n<body>\n<p>{message}</p>\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>You're not signed in</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<main>\n\
+         <h1>You're not signed in</h1>\n<p>{message}</p>\n</main>\n</body>\n</html>\n"
     )
 }
 
@@ -66,8 +84,10 @@ fn escape_html(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use data_encoding::BASE64;
     use http::StatusCode;
     use poem::Request;
+    use sha2::{Digest, Sha256};
 
     use super::unauthenticated_page;
 
@@ -96,16 +116,23 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(resp.content_type(), Some("text/html; charset=utf-8"));
         assert_eq!(resp.header("cache-control"), Some("no-store"));
-        assert_eq!(
-            resp.header("content-security-policy"),
-            Some("default-src 'none'")
+        let policy = resp.header("content-security-policy").unwrap().to_owned();
+        assert!(
+            policy.starts_with("default-src 'none'; style-src 'sha256-"),
+            "{policy}"
         );
+        assert!(!policy.contains("unsafe"), "{policy}");
         let html = body(resp).await;
         assert!(html.contains(
             "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt; &amp; &quot;more&quot;<br>\nSecond line"
         ));
         assert!(!html.contains("<script>"));
-        assert!(html.contains(r#"<meta name="color-scheme" content="light dark">"#));
+        assert!(html.contains("<h1>You're not signed in</h1>"));
+        let (_, rest) = html.split_once("<style>").unwrap();
+        let (style, rest) = rest.split_once("</style>").unwrap();
+        assert!(!rest.contains("<style"), "{html}");
+        let hash = BASE64.encode(&Sha256::digest(style.as_bytes()));
+        assert!(policy.ends_with(&format!("'sha256-{hash}'")), "{policy}");
     }
 
     #[tokio::test]

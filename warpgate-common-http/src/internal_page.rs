@@ -48,8 +48,13 @@ pub fn internal_page(
                 margin: 200px auto;
             }}
 
-            /* The logo is black and has no other colour. */
+            /* The colours of the other message pages. The logo is black and has no other colour. */
             @media (prefers-color-scheme: dark) {{
+                body {{
+                    background: #101828;
+                    color: #f9fafb;
+                }}
+
                 img {{
                     filter: invert(1);
                 }}

@@ -933,8 +933,9 @@ pub struct HttpConfig {
     pub serve_unbound_http_targets: bool,
 
     /// Plain text shown to a browser that opens a target without a Warpgate
-    /// session, on a page in place of the redirect to the login form. API and
-    /// websocket requests still get a 401.
+    /// session, on a page in place of the redirect to the login form, below
+    /// the heading "You're not signed in". API and websocket requests still
+    /// get a 401.
     #[serde(default)]
     pub unauthenticated_message: Option<String>,
 

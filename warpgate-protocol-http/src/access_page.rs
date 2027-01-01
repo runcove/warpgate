@@ -11,8 +11,9 @@ use poem::Response;
 use poem::http::{StatusCode, header};
 use sha2::{Digest, Sha256};
 
-/// Light, or dark where the visitor's computer is set to dark.
-const STYLE: &str = "\
+/// Light, or dark where the visitor's computer is set to dark. The
+/// not-signed-in page has it too.
+pub(crate) const STYLE: &str = "\
 :root{color-scheme:light dark}\
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
 background:#fff;color:#101828;font:16px/1.5 ui-sans-serif,system-ui,sans-serif}\

@@ -264,7 +264,7 @@
           "default": false
         },
         "unauthenticated_message": {
-          "description": "Plain text shown to a browser that opens a target without a Warpgate\nsession, on a page in place of the redirect to the login form. API and\nwebsocket requests still get a 401.",
+          "description": "Plain text shown to a browser that opens a target without a Warpgate\nsession, on a page in place of the redirect to the login form, below\nthe heading \"You're not signed in\". API and websocket requests still\nget a 401.",
           "type": [
             "string",
             "null"
