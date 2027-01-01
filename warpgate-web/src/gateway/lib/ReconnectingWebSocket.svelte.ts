@@ -1,3 +1,5 @@
+import { askThenReconnect } from './reconnect'
+
 export enum SocketState {
     Connecting = 'Connecting',
     Connected = 'Connected',
@@ -9,6 +11,9 @@ export interface ReconnectingWebSocketOptions {
     url: string
     onOpen: () => void
     onMessage: (data: string | ArrayBuffer) => void
+    // Asked before each reconnect; `true` stops reconnecting.
+    isGone?: () => Promise<boolean>
+    onGone?: () => void
 }
 
 export class ReconnectingWebSocket {
@@ -21,12 +26,16 @@ export class ReconnectingWebSocket {
     private readonly url: string
     private readonly onOpen: () => void
     private readonly onMessage: (data: string | ArrayBuffer) => void
+    private readonly isGone?: () => Promise<boolean>
+    private readonly onGone?: () => void
     private readonly maxAttempts = 5
 
     constructor(opts: ReconnectingWebSocketOptions) {
         this.url = opts.url
         this.onOpen = opts.onOpen
         this.onMessage = opts.onMessage
+        this.isGone = opts.isGone
+        this.onGone = opts.onGone
     }
 
     connect(): void {
@@ -82,7 +91,15 @@ export class ReconnectingWebSocket {
         this.state = SocketState.Connecting
         this.timer = setTimeout(() => {
             this.timer = null
-            this.connect()
+            void askThenReconnect({
+                isGone: this.isGone,
+                isClosed: () => this.closed,
+                reconnect: () => this.connect(),
+                stop: () => {
+                    this.state = SocketState.Disconnected
+                    this.onGone?.()
+                },
+            })
         }, delay)
     }
 

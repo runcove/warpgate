@@ -16,7 +16,7 @@ use sea_orm::{
 use warpgate_common::auth::ApprovalKind;
 use warpgate_common::helpers::username::{username_eq_ci, username_key};
 use warpgate_common::{AdminPermission, Protocol, TargetId, UserId, WarpgateError};
-use warpgate_common_http::AuthenticatedRequestContext;
+use warpgate_common_http::{AuthenticatedRequestContext, LoginWatch};
 use warpgate_core::cluster::{ClusterNotification, refresh_notification_stream};
 use warpgate_core::live_streams::LiveStreamsQuery;
 use warpgate_core::{
@@ -507,14 +507,15 @@ pub(super) async fn user_session_snapshots(
 #[handler]
 pub async fn api_get_sessions_changes_stream(
     ctx: Data<&AuthenticatedRequestContext>,
-    keepalive: Option<Data<&warpgate_common_http::SessionKeepalive>>,
+    req: &poem::Request,
     ws: WebSocket,
-) -> Result<impl IntoResponse, WarpgateError> {
+) -> poem::Result<impl IntoResponse> {
     require_admin_permission(&ctx, Some(AdminPermission::SessionsView)).await?;
+    let mut login = LoginWatch::start(req, &ctx).await?.passive();
     Ok(refresh_notification_stream(
         ws,
         ctx.services().cluster.subscribe(),
-        keepalive.and_then(|keepalive| keepalive.ends_at()),
+        move || async move { login.ended().await },
         |msg| matches!(msg, ClusterNotification::SessionsChanged).then(String::new),
     ))
 }
@@ -547,6 +548,8 @@ mod tests {
                 protocol: Set("SSH".into()),
                 node_id: Set(None),
                 auth_state_node_id: Set(None),
+                opened_from: Set(None),
+                closed: Set(None),
             }
             .insert(&db)
             .await
@@ -576,6 +579,8 @@ mod tests {
             protocol: Set("SSH".into()),
             node_id: Set(Some(node_id)),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
+            closed: Set(None),
         }
         .insert(&db)
         .await

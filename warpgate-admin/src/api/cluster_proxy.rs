@@ -13,48 +13,41 @@
 //! side then trusts the identity headers stamped here.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::Context;
 use futures::{Sink, Stream, StreamExt, TryStreamExt};
 use poem::http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HOST, TRANSFER_ENCODING, UPGRADE};
 use poem::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use poem::session::Session;
 use poem::web::websocket::WebSocket;
 use poem::{Body, IntoResponse, Request, Response};
 use poem_openapi::types::ParseFromJSON;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::{Instant, Interval};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config, tungstenite,
 };
-use tracing::{info, warn};
 use warpgate_ca::CLUSTER_TLS_SNI_NAME;
 use warpgate_common::helpers::websocket::{
     TungsteniteCompatibleWebsocketMessage, connected_websocket_config, pump_websockets,
     served_websocket_config, websocket_connect_failed,
 };
 use warpgate_common::http_headers::ForwardFilter;
-use warpgate_common::{UserId, UserSessionId, WarpgateError};
+use warpgate_common::{UserId, UserSessionId};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::errors::gone_error;
 use warpgate_common_http::logging::get_client_ip;
 use warpgate_common_http::{
-    AuthenticatedRequestContext, RequestAuthorization, X_WARPGATE_CLUSTER_CLIENT_HOST,
+    AuthenticatedRequestContext, LoginWatch, RequestAuthorization, X_WARPGATE_CLUSTER_CLIENT_HOST,
     X_WARPGATE_CLUSTER_CLIENT_IP, X_WARPGATE_CLUSTER_CLIENT_PROTO, X_WARPGATE_CLUSTER_IDENTITY,
-    X_WARPGATE_CLUSTER_IDENTITY_TOKEN, X_WARPGATE_CLUSTER_NODE, is_cluster_peer_request,
-    trusted_host_header, trusted_proto,
+    X_WARPGATE_CLUSTER_IDENTITY_TOKEN, X_WARPGATE_CLUSTER_NODE, browser_session_of,
+    is_cluster_peer_request, trusted_host_header, trusted_proto,
 };
-use warpgate_core::cluster::{
-    NOTIFICATION_TIMEOUT, PeerConnection, REAP_INTERVAL, db_task_interval,
-};
+use warpgate_core::Services;
+use warpgate_core::cluster::{NOTIFICATION_TIMEOUT, PeerConnection};
 pub use warpgate_core::cluster::{Owner, RemoteNode};
-use warpgate_core::{Services, SessionCloses};
-use warpgate_db_entities::{HttpSession, UserSession};
 
 /// Who a forwarded request acts as on the peer.
 enum ForwardIdentity<'a> {
@@ -178,6 +171,8 @@ where
     }
 }
 
+/// The same for a WebSocket with which a page shows something
+/// ([`ForwardedWebSocket::View`]).
 pub async fn proxy_or_serve_websocket<F, Fut>(
     ctx: &AuthenticatedRequestContext,
     req: &Request,
@@ -190,7 +185,9 @@ where
     Fut: Future<Output = poem::Result<Response>>,
 {
     match owner {
-        Owner::Remote(remote) => forward_websocket(ctx, req, ws, remote, None).await,
+        Owner::Remote(remote) => {
+            forward_websocket(ctx, req, ws, remote, ForwardedWebSocket::View).await
+        }
         Owner::Local => serve_local(ws).await,
     }
 }
@@ -205,25 +202,18 @@ fn reject_second_hop(req: &Request) -> poem::Result<()> {
     Ok(())
 }
 
-/// The sessions that something this node passes to another one belongs to.
+/// The sessions that something this node passes to another one belongs to. Keeps
+/// the browser session in use until dropped, unless `login` is passive.
 struct SessionWatch {
-    closes: SessionCloses,
-    db: DatabaseConnection,
-    /// For reading the rows of the sessions, as a node reads those of its own
-    /// (`State::close_local_sessions_ended_in_db`): it may not have been told
-    /// of a close.
-    recheck: Interval,
+    login: LoginWatch,
     /// The session the peer runs, if it shows one.
     shown: Option<UserSessionId>,
-    browser_session: Option<UserSessionId>,
-    user_id: Option<UserId>,
-    /// When the browser session ends, a fixed time after its sign-in.
-    ends_at: Option<SystemTime>,
 }
 
 impl SessionWatch {
     /// Watches the browser session `req` belongs to, the session `shown`, and
-    /// the closes of all sessions of `user_id`, from now on. A 410 if the
+    /// the closes of all sessions of `user_id`, from now on: from before the
+    /// peer is asked, which refuses a session closed earlier. A 410 if the
     /// browser session is closed already.
     async fn start(
         services: &Services,
@@ -231,98 +221,23 @@ impl SessionWatch {
         shown: Option<UserSessionId>,
         user_id: Option<UserId>,
     ) -> poem::Result<Self> {
-        // From before the peer is asked, which refuses a session closed earlier.
-        let closes = services.state.lock().await.watch_closes();
-        let browser_session = req
-            .data::<Session>()
-            .and_then(|session| session.get(HttpSession::SESSION_ID_DATA_KEY));
-        if !all_open(&services.db, browser_session.as_slice()).await? {
-            // Maybe closed before the watch began, which then does not show it.
-            return Err(gone_error());
-        }
-        let ends_at = req
-            .data::<warpgate_common_http::SessionKeepalive>()
-            .and_then(warpgate_common_http::SessionKeepalive::ends_at);
-        let db = services.db.clone();
-        Ok(Self::new(
-            closes,
-            db,
-            shown,
-            browser_session,
-            user_id,
-            ends_at,
-        ))
+        let login = LoginWatch::start_for(req, services, browser_session_of(req), user_id).await?;
+        Ok(Self { login, shown })
     }
 
-    fn new(
-        closes: SessionCloses,
-        db: DatabaseConnection,
-        shown: Option<UserSessionId>,
-        browser_session: Option<UserSessionId>,
-        user_id: Option<UserId>,
-        ends_at: Option<SystemTime>,
-    ) -> Self {
-        let mut recheck = db_task_interval(REAP_INTERVAL);
-        // The first read is one interval from now.
-        recheck.reset();
-        Self {
-            closes,
-            db,
-            recheck,
-            shown,
-            browser_session,
-            user_id,
-            ends_at,
-        }
-    }
-
-    /// Resolves when one of the sessions is closed: when this node is told of
-    /// it, or has read it in the database, whichever is first. Once `peer_done`
-    /// is set, the row of the session shown no longer counts: the peer ends it
-    /// too when it is over by itself, and what it sent last is still delivered.
+    /// Resolves when one of the sessions is closed ([`LoginWatch::closed`]). Once
+    /// `peer_done` is set, the row of the session shown no longer counts: the
+    /// peer ends it too when it is over by itself, and what it sent last is
+    /// still delivered.
     async fn closed(&mut self, peer_done: &AtomicBool) {
-        let Self {
-            closes,
-            db,
-            recheck,
-            shown,
-            browser_session,
-            user_id,
-            ..
-        } = self;
-        let ids: Vec<_> = shown.iter().chain(&*browser_session).copied().collect();
-        let ended_in_db = async {
-            loop {
-                recheck.tick().await;
-                let ids = if peer_done.load(Ordering::SeqCst) {
-                    browser_session.as_slice()
-                } else {
-                    &ids
-                };
-                match all_open(db, ids).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        info!(sessions = ?ids, "Ending what goes to another node for a session that has ended in the database");
-                        return;
-                    }
-                    Err(error) => {
-                        log_recheck_error(&error);
-                    }
-                }
-            }
-        };
-        tokio::select! {
-            biased;
-            () = closes.closed(&ids, *user_id) => {}
-            () = ended_in_db => {}
-        }
+        self.login.closed(self.shown, peer_done).await;
     }
 
     /// What `work` results in, or a 410 when one of the sessions is closed or
     /// the browser session ends before it is done. `work` is dropped then, and
     /// with it a connection it was opening.
     async fn unless_over<T>(&mut self, work: impl Future<Output = T>) -> poem::Result<T> {
-        let ends_at = self.ends_at;
+        let ends_at = self.login.ends_at();
         let peer_done = AtomicBool::new(false);
         tokio::select! {
             biased;
@@ -334,58 +249,12 @@ impl SessionWatch {
 
     /// Whether what the peer has opened may go to the browser at all: not when
     /// one of the sessions has been closed meanwhile, or the browser session is
-    /// at its end. The row of the session shown is not read here, as in
-    /// [`Self::closed`] once the peer is done: a session that is over by itself
-    /// may have something to say. As there, a database error ends nothing.
+    /// at its end. A session shown that is over by itself may have something to
+    /// say, so only the row of one that was closed counts.
     async fn is_open(&mut self) -> bool {
-        let (db, browser_session) = (self.db.clone(), self.browser_session);
-        match self
-            .unless_over(all_open(&db, browser_session.as_slice()))
-            .await
-        {
-            Ok(Ok(open)) => open,
-            Ok(Err(error)) => {
-                log_recheck_error(&error);
-                true
-            }
-            Err(_) => false,
-        }
+        let open = self.login.is_open_in_db(self.shown);
+        self.unless_over(open).await.unwrap_or(false)
     }
-}
-
-/// When this node last logged that it could not read the rows of sessions for a
-/// [`SessionWatch`].
-static RECHECK_ERROR_LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
-
-fn log_recheck_error(error: &WarpgateError) {
-    if is_log_due(&RECHECK_ERROR_LOGGED) {
-        warn!(%error, "Could not check the sessions of what goes to other nodes");
-    }
-}
-
-/// Whether [`REAP_INTERVAL`] has passed since `last`, which is then set to now.
-/// All watches of a node share one, so that many of them log one line.
-fn is_log_due(last: &Mutex<Option<Instant>>) -> bool {
-    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-    let due = last.is_none_or(|at| at.elapsed() >= REAP_INTERVAL);
-    if due {
-        *last = Some(Instant::now());
-    }
-    due
-}
-
-/// Whether none of the sessions `ids`, each named once, has ended, by their
-/// rows, which are ended before anyone is told of the close.
-async fn all_open(db: &DatabaseConnection, ids: &[UserSessionId]) -> Result<bool, WarpgateError> {
-    if ids.is_empty() {
-        return Ok(true);
-    }
-    let open = UserSession::Entity::find()
-        .filter(UserSession::Column::Id.is_in(ids.iter().copied()))
-        .filter(UserSession::Column::Ended.is_null())
-        .count(db)
-        .await?;
-    Ok(open == ids.len() as u64)
 }
 
 /// Connect to the first reachable resolved address.
@@ -404,7 +273,9 @@ async fn connect_any(
 
 /// Forwards `req` to `owner` as `identity`. When the browser session it belongs
 /// to ends before the peer has answered, the answer is a 410 and the peer is no
-/// longer waited for.
+/// longer waited for. Not so for a step of a login: it may end that session
+/// itself, for a sign-in as another user, and then goes on, as it does on one
+/// node.
 async fn forward_http_inner(
     services: &Services,
     req: &Request,
@@ -426,7 +297,13 @@ async fn forward_http_inner(
     let request = services
         .cluster
         .peer_request(&owner, req.method().clone(), path);
-    let mut request = watch.unless_over(request).await??.headers(headers);
+    let is_login_step = matches!(identity, ForwardIdentity::PendingLogin);
+    let request = if is_login_step {
+        request.await
+    } else {
+        watch.unless_over(request).await?
+    };
+    let mut request = request?.headers(headers);
     for (name, value) in identity.as_headers() {
         request = request.header(name, value);
     }
@@ -453,10 +330,12 @@ async fn forward_http_inner(
     if let Some(body) = body {
         request = request.body(body);
     }
-    let response = watch
-        .unless_over(request.send())
-        .await?
-        .map_err(|error| poem::error::BadGateway(error.without_url()))?;
+    let response = if is_login_step {
+        request.send().await
+    } else {
+        watch.unless_over(request.send()).await?
+    }
+    .map_err(|error| poem::error::BadGateway(error.without_url()))?;
 
     let mut builder = Response::builder().status(response.status());
     let filter = ForwardFilter::new(response.headers());
@@ -472,8 +351,20 @@ async fn forward_http_inner(
     )))
 }
 
-/// Forwards a WebSocket to the node `owner`. `session_id` is the session it
-/// shows, if it shows one. The WebSocket ends when that session is closed, the
+/// What a WebSocket that goes to another node is to the browser session it was
+/// opened from.
+#[derive(Clone, Copy)]
+pub enum ForwardedWebSocket {
+    /// Somebody's work in this session, a web terminal or desktop. It keeps the
+    /// browser session in use.
+    Client(UserSessionId),
+    /// Something a page shows for as long as it is open, whether or not anyone
+    /// looks. It keeps nothing in use.
+    View,
+}
+
+/// Forwards a WebSocket to the node `owner`. It ends when the session it is a
+/// client of is closed, the
 /// browser session it was opened from, or all of the user's: see
 /// [`relay_until_closed`]. When that happens before the peer is connected to,
 /// or the browser session is closed already, the answer is a 410. When it
@@ -484,11 +375,18 @@ pub async fn forward_websocket(
     req: &Request,
     ws: WebSocket,
     owner: RemoteNode,
-    session_id: Option<UserSessionId>,
+    kind: ForwardedWebSocket,
 ) -> poem::Result<Response> {
     reject_second_hop(req)?;
     let user_id = ctx.auth.as_full_user().map(|user| user.user_id());
-    let mut watch = SessionWatch::start(ctx.services(), req, session_id, user_id).await?;
+    let shown = match kind {
+        ForwardedWebSocket::Client(session_id) => Some(session_id),
+        ForwardedWebSocket::View => None,
+    };
+    let mut watch = SessionWatch::start(ctx.services(), req, shown, user_id).await?;
+    if shown.is_none() {
+        watch.login = watch.login.passive();
+    }
     let connecting = tokio::time::timeout(NOTIFICATION_TIMEOUT, connect_to_peer(ctx, req, &owner));
     // The peer serves the forwarded identity, not the browser session: the
     // socket is cut here when that session ends (a fixed time after its
@@ -575,7 +473,7 @@ where
     let (to_peer, to_client) =
         pump_websockets(client.split(), (peer_sink, peer_source), identity, identity);
     let mut to_client = std::pin::pin!(to_client);
-    let session_ends_at = watch.ends_at;
+    let session_ends_at = watch.login.ends_at();
     tokio::select! {
         biased;
         () = watch.closed(&peer_done) => {
@@ -725,6 +623,7 @@ mod tests {
         X_WARPGATE_CLUSTER_CLIENT_PROTO, X_WARPGATE_CLUSTER_IDENTITY,
         X_WARPGATE_CLUSTER_IDENTITY_TOKEN,
     };
+    use warpgate_core::cluster::REAP_INTERVAL;
 
     use super::{
         ForwardFilter, headers_for_peer,
@@ -930,6 +829,28 @@ mod tests {
         assert_eq!(peer.unwrap().get_config().max_write_buffer_size, 65 << 20);
     }
 
+    impl super::SessionWatch {
+        fn new(
+            closes: warpgate_core::SessionCloses,
+            db: sea_orm::DatabaseConnection,
+            shown: Option<UserSessionId>,
+            browser_session: Option<UserSessionId>,
+            user_id: Option<UserId>,
+            ends_at: Option<std::time::SystemTime>,
+        ) -> Self {
+            let keepalive =
+                warpgate_common_http::SessionKeepalive::new(Arc::new(())).ending_at(ends_at);
+            let login = warpgate_common_http::LoginWatch::new(
+                closes,
+                db,
+                browser_session,
+                user_id,
+                Some(&keepalive),
+            );
+            Self { login, shown }
+        }
+    }
+
     type FarEnd = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
 
     /// A WebSocket forwarded between a browser and a peer, whose ends these are,
@@ -969,8 +890,11 @@ mod tests {
     /// Where an [`echoing_peer`] says hello first.
     const GREETING_PATH: &str = "/greeting";
 
-    /// A peer node whose identity is `peer`, which echoes on every WebSocket. As
-    /// soon as another node connects, before it has asked for anything, the
+    /// Where a [`forwarding_node`] passes a request on as a step of a login.
+    const LOGIN_PATH: &str = "/login";
+
+    /// A peer node whose identity is `peer`, which echoes on every WebSocket and
+    /// answers any other request with a 201. As soon as another node connects, before it has asked for anything, the
     /// sessions `scope` of `services` are closed. Its port, and a count of the
     /// connections.
     async fn echoing_peer(
@@ -1027,6 +951,9 @@ mod tests {
         };
         let acceptor = cluster_aware_tls_acceptor(tcp, false, configs, Arc::new(registry));
         let echo = poem::endpoint::make(|req: Request| async move {
+            if !req.headers().contains_key(poem::http::header::UPGRADE) {
+                return Ok(poem::http::StatusCode::CREATED.into_response());
+            }
             let ws = WebSocket::from_request_without_body(&req).await?;
             let greets = req.uri().path() == GREETING_PATH;
             let echo = ws.on_upgrade(move |mut socket| async move {
@@ -1101,6 +1028,8 @@ mod tests {
         Told(UserSessionId),
         /// This session ends in the database, and the node is not told.
         EndedInDb(UserSessionId),
+        /// The same, as a session ends by itself.
+        EndedByItself(UserSessionId),
     }
 
     /// The browser session a request comes from.
@@ -1154,7 +1083,11 @@ mod tests {
                     tls_spki_sha256: Some(pin),
                 };
                 if !req.headers().contains_key(poem::http::header::UPGRADE) {
-                    let identity = super::ForwardIdentity::User(&ctx.auth);
+                    let identity = if req.uri().path() == LOGIN_PATH {
+                        super::ForwardIdentity::PendingLogin
+                    } else {
+                        super::ForwardIdentity::User(&ctx.auth)
+                    };
                     return super::forward_http_inner(
                         ctx.services(),
                         &req,
@@ -1166,7 +1099,14 @@ mod tests {
                     .await;
                 }
                 let ws = WebSocket::from_request_without_body(&req).await?;
-                let answer = super::forward_websocket(&ctx, &req, ws, owner, Some(shown)).await?;
+                let answer = super::forward_websocket(
+                    &ctx,
+                    &req,
+                    ws,
+                    owner,
+                    super::ForwardedWebSocket::Client(shown),
+                )
+                .await?;
                 match before_relay {
                     BeforeRelay::Nothing => {}
                     BeforeRelay::Told(id) => {
@@ -1174,6 +1114,12 @@ mod tests {
                         State::close_local_sessions(&ctx.services().state, &scope).await;
                     }
                     BeforeRelay::EndedInDb(id) => end_in_db(&ctx.services().db, id).await,
+                    BeforeRelay::EndedByItself(id) => {
+                        let db = &ctx.services().db;
+                        warpgate_core::user_sessions::mark_ended_including_target_sessions(db, id)
+                            .await
+                            .unwrap();
+                    }
                 }
                 Ok(answer)
             }
@@ -1189,6 +1135,7 @@ mod tests {
     enum Asked {
         WebSocket,
         Plain,
+        Login,
     }
 
     /// The head of the answer of the node at `port`, in lower case.
@@ -1200,12 +1147,17 @@ mod tests {
                 "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
             }
-            Asked::Plain => "",
+            Asked::Plain | Asked::Login => "",
+        };
+        let path = if matches!(asked, Asked::Login) {
+            LOGIN_PATH
+        } else {
+            "/"
         };
         let mut browser = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let request = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{upgrade}\r\n");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{upgrade}\r\n");
         browser.write_all(request.as_bytes()).await.unwrap();
         let mut answer = Vec::new();
         while !answer.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1213,6 +1165,49 @@ mod tests {
             assert!(read > 0, "hung up without an answer");
         }
         String::from_utf8_lossy(&answer).to_lowercase()
+    }
+
+    /// A sign-in as another user ends the browser's earlier sign-in on the peer,
+    /// which tells this node of it before it answers. The browser gets the peer's
+    /// answer all the same, and only for a step of a login.
+    #[tokio::test]
+    async fn a_login_step_that_ends_its_own_browser_session_gets_the_peers_answer() {
+        use warpgate_core::SessionsFilter;
+        use warpgate_core::cluster::Cluster;
+
+        use crate::api::test_support::{insert_session_of, services, setup_db};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let peer = Cluster::new(db.clone(), 0).await.unwrap();
+        for (asked, status) in [(Asked::Login, "201"), (Asked::Plain, "410")] {
+            let user_id = UserId(Uuid::new_v4());
+            let browser_session = insert_session_of(&db, user_id, &[]).await;
+            let scope = SessionsFilter::Sessions {
+                ids: vec![browser_session],
+            };
+            let (peer_port, _) = echoing_peer(&services, &peer.tls_identity, scope).await;
+            let origin = Origin {
+                user_id,
+                browser_session,
+                ends_at: None,
+            };
+            let port = forwarding_node(
+                &services,
+                origin,
+                UserSessionId(Uuid::new_v4()),
+                peer_port,
+                peer.tls_identity.spki_sha256_hex.clone(),
+                BeforeRelay::Nothing,
+            )
+            .await;
+            let answer = answer_of(port, asked).await;
+            assert!(
+                answer.starts_with(&format!("http/1.1 {status}")),
+                "{asked:?}: {answer}"
+            );
+        }
     }
 
     /// A session that ends while the peer has taken the connection and says
@@ -1453,6 +1448,68 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("{before_relay:?}: neither a message nor the end"));
             if matches!(before_relay, BeforeRelay::Nothing) {
+                assert_eq!(got.unwrap().unwrap(), Message::text("hello"));
+            } else {
+                assert!(!matches!(got, Some(Ok(_))), "{before_relay:?}: {got:?}");
+            }
+        }
+    }
+
+    /// A session shown that ends in the database just before the relay starts, which
+    /// this node is not told of. When it was closed, on its own or with the browser session
+    /// it was opened from, the browser gets nothing. When it ended by itself, what the peer
+    /// says goes to the browser.
+    #[tokio::test]
+    async fn a_shown_session_may_say_why_unless_it_was_closed() {
+        use std::time::Duration;
+
+        use futures::StreamExt;
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+        use tokio_tungstenite::tungstenite::Message;
+        use warpgate_core::cluster::Cluster;
+        use warpgate_core::{SessionsFilter, user_sessions};
+        use warpgate_db_entities::UserSession;
+
+        use crate::api::test_support::{services, setup_db};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = setup_db().await;
+        let services = services(&db, &[]).await;
+        let peer = Cluster::new(db.clone(), 0).await.unwrap();
+        let nothing = SessionsFilter::Sessions { ids: vec![] };
+        let (peer_port, _) = echoing_peer(&services, &peer.tls_identity, nothing).await;
+        let user_id = UserId(Uuid::new_v4());
+        for ends in [
+            |_, browser_session| BeforeRelay::EndedInDb(browser_session),
+            |shown, _| BeforeRelay::EndedInDb(shown),
+            |shown, _| BeforeRelay::EndedByItself(shown),
+        ] {
+            let (shown, browser_session) = two_sessions(&db, user_id).await;
+            UserSession::ActiveModel {
+                id: Set(shown),
+                opened_from: Set(Some(browser_session)),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+            let origin = Origin {
+                user_id,
+                browser_session,
+                ends_at: None,
+            };
+            let pin = peer.tls_identity.spki_sha256_hex.clone();
+            let before_relay: BeforeRelay = ends(shown, browser_session);
+            let port =
+                forwarding_node(&services, origin, shown, peer_port, pin, before_relay).await;
+            let url = format!("ws://127.0.0.1:{port}{GREETING_PATH}");
+            let (mut browser, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(20), browser.next())
+                .await
+                .expect("neither a message nor the end");
+            assert!(!user_sessions::all_open(&db, &[shown]).await.unwrap());
+            if matches!(before_relay, BeforeRelay::EndedByItself(_)) {
                 assert_eq!(got.unwrap().unwrap(), Message::text("hello"));
             } else {
                 assert!(!matches!(got, Some(Ok(_))), "{before_relay:?}: {got:?}");
@@ -1710,12 +1767,12 @@ mod tests {
                     forwarded(&services, shown, Some(browser_session), user_id).await;
 
                 end_in_db(&test_db, other).await;
-                sleep(super::REAP_INTERVAL * 2).await;
+                sleep(REAP_INTERVAL * 2).await;
                 assert!(!forwarded.is_finished(), "ended with another session");
 
                 let ended = if ends_shown { shown } else { browser_session };
                 end_in_db(&test_db, ended).await;
-                timeout(super::REAP_INTERVAL * 2, forwarded)
+                timeout(REAP_INTERVAL * 2, forwarded)
                     .await
                     .unwrap_or_else(|_| panic!("goes on, ends_shown: {ends_shown}"))
                     .unwrap();
@@ -1751,14 +1808,14 @@ mod tests {
                     .unwrap();
             };
             rename("user_sessions", "away").await;
-            sleep(super::REAP_INTERVAL * 3).await;
+            sleep(REAP_INTERVAL * 3).await;
             rename("away", "user_sessions").await;
             browser.send(Message::text("still here")).await.unwrap();
             let got = peer.next().await.unwrap().unwrap();
             assert_eq!(got, Message::text("still here"));
 
             end_in_db(&test_db, browser_session).await;
-            timeout(super::REAP_INTERVAL * 2, forwarded)
+            timeout(REAP_INTERVAL * 2, forwarded)
                 .await
                 .expect("goes on after the error")
                 .unwrap();
@@ -1792,10 +1849,10 @@ mod tests {
                 peer.send(last.clone()).await.unwrap();
                 peer.send(Message::Close(None)).await.unwrap();
                 end_in_db(&test_db, shown).await;
-                sleep(super::REAP_INTERVAL * 3).await;
+                sleep(REAP_INTERVAL * 3).await;
                 if ends_browser_session {
                     end_in_db(&test_db, browser_session).await;
-                    timeout(super::REAP_INTERVAL * 2, forwarded)
+                    timeout(REAP_INTERVAL * 2, forwarded)
                         .await
                         .expect("goes on after the browser session")
                         .unwrap();
@@ -1806,17 +1863,6 @@ mod tests {
             }
         })
         .await;
-    }
-
-    /// Many watches that cannot read the rows log one line per interval.
-    #[tokio::test(start_paused = true)]
-    async fn unreadable_rows_are_logged_once_per_interval() {
-        let last = std::sync::Mutex::new(None);
-        assert!(super::is_log_due(&last));
-        assert!(!super::is_log_due(&last));
-        tokio::time::advance(super::REAP_INTERVAL).await;
-        assert!(super::is_log_due(&last));
-        assert!(!super::is_log_due(&last));
     }
 
     #[test]

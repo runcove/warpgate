@@ -598,6 +598,8 @@ mod endpoint {
             protocol: Set("HTTP".into()),
             node_id: Set(None),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
+            closed: Set(None),
         }
         .insert(&ctx.services().db)
         .await

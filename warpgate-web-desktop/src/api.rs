@@ -3,9 +3,9 @@ use std::sync::Arc;
 use poem::http::StatusCode;
 use poem::web::websocket::{Message, WebSocket};
 use poem::web::{Data, Path};
-use poem::{IntoResponse, handler};
+use poem::{IntoResponse, Request, handler};
 use warpgate_common::UserSessionId;
-use warpgate_common_http::SessionKeepalive;
+use warpgate_common_http::LoginWatch;
 use warpgate_common_http::auth::AuthenticatedRequestContext;
 use warpgate_core::DesktopInput;
 use warpgate_web_clients_common::{ClientManager, run_stream_loop};
@@ -18,7 +18,7 @@ pub async fn ws_handler(
     Path(session_id): Path<UserSessionId>,
     ctx: Data<&AuthenticatedRequestContext>,
     manager: Data<&Arc<WebDesktopClientManager>>,
-    session_keepalive: Option<Data<&SessionKeepalive>>,
+    req: &Request,
     ws: WebSocket,
 ) -> poem::Result<impl IntoResponse> {
     let session = match ctx.auth.as_full_user() {
@@ -32,11 +32,8 @@ pub async fn ws_handler(
         ));
     };
 
-    session.cancel_disconnect_timer().await;
-
     let registry = ClientManager::clone(&manager);
-    let session_keepalive = session_keepalive.map(|x| x.guard());
-    let session_ends_at = session_keepalive.as_ref().and_then(|x| x.ends_at());
+    let mut login = LoginWatch::start(req, &ctx).await?;
 
     Ok(ws.on_upgrade(move |socket| async move {
         // Hand the viewer a base image before anything else. Without it a fresh attach —
@@ -51,7 +48,7 @@ pub async fn ws_handler(
             &session,
             registry,
             socket,
-            session_ends_at,
+            login.ended(),
             |msg| match msg.ws_payload() {
                 WsPayload::Binary(bytes) => Message::Binary(bytes),
                 WsPayload::Text(json) => Message::Text(json),
@@ -74,7 +71,5 @@ pub async fn ws_handler(
             },
         )
         .await;
-
-        drop(session_keepalive);
     }))
 }

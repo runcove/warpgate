@@ -962,7 +962,7 @@ async fn a_busy_connection_does_not_make_an_ended_login_look_open() {
         async move {
             let session = Session::default();
             session.set(SESSION_ID_SESSION_KEY, login.id);
-            end_login_everywhere(&session, &store, &services).await
+            end_login_everywhere(&session, None, &store, &services).await
         }
     });
     // The first attempt is over once the call waits for the store. The lock is

@@ -10,7 +10,7 @@ use futures::{SinkExt, StreamExt};
 use poem::IntoResponse;
 use poem::web::websocket::{Message, WebSocket};
 use sea_orm::ActiveValue::Set;
-use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition, OnConflict};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, IntoCondition, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     QuerySelect,
@@ -540,28 +540,17 @@ impl Cluster {
 
 /// Websocket that serves refresh notifications for a page from a cluster notification stream
 ///
-/// The socket is closed at `session_ends_at`, when the browser session it was
-/// opened from ends (a fixed time after its sign-in).
-pub fn refresh_notification_stream(
+/// The socket is closed when what `login_ended` gives resolves: when the browser session it
+/// was opened from ends.
+pub fn refresh_notification_stream<E: Future<Output = ()> + Send>(
     ws: WebSocket,
     mut rx: broadcast::Receiver<ClusterNotification>,
-    session_ends_at: Option<std::time::SystemTime>,
+    login_ended: impl FnOnce() -> E + Send + Sync + 'static,
     mut filter_map: impl FnMut(ClusterNotification) -> Option<String> + Send + Sync + 'static,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| async move {
         let (mut sink, mut source) = socket.split();
-        let session_ended = async move {
-            match session_ends_at {
-                Some(ends_at) => {
-                    let remaining = ends_at
-                        .duration_since(std::time::SystemTime::now())
-                        .unwrap_or_default();
-                    tokio::time::sleep(remaining).await;
-                }
-                None => std::future::pending().await,
-            }
-        };
-        tokio::pin!(session_ended);
+        let mut login_ended = std::pin::pin!(login_ended());
         loop {
             tokio::select! {
                 received = rx.recv() => match received {
@@ -583,7 +572,7 @@ pub fn refresh_notification_stream(
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 },
-                () = session_ended.as_mut() => {
+                () = login_ended.as_mut() => {
                     let _ = sink.send(Message::Close(None)).await;
                     break;
                 }
@@ -640,6 +629,34 @@ fn sessions_without_cookie_condition() -> Condition {
                     .to_owned(),
             ),
         )
+}
+
+/// End any session that the end of its browser session did not reach. The two end
+/// together when every node knows `opened_from`.
+async fn end_sessions_opened_from_ended_ones(
+    db: &DatabaseConnection,
+) -> Result<Vec<UserSessionId>, WarpgateError> {
+    crate::user_sessions::revoke_open_matching(db, opened_from_ended_condition()).await
+}
+
+/// Which open sessions [`end_sessions_opened_from_ended_ones`] ends, shared with
+/// the query-plan test. `EXISTS` for the reason given at
+/// [`end_children_of_ended_parents`].
+fn opened_from_ended_condition() -> Condition {
+    let parent = Alias::new("parent");
+    Condition::all()
+        .add(UserSession::Column::OpenedFrom.is_not_null())
+        .add(Expr::exists(
+            sea_orm::sea_query::Query::select()
+                .expr(Expr::val(1))
+                .from_as(UserSession::Entity, parent.clone())
+                .and_where(
+                    Expr::col((parent.clone(), UserSession::Column::Id))
+                        .equals((UserSession::Entity, UserSession::Column::OpenedFrom)),
+                )
+                .and_where(Expr::col((parent, UserSession::Column::Ended)).is_not_null())
+                .to_owned(),
+        ))
 }
 
 /// Safety net: no target access may read as open past its parent. The normal
@@ -716,6 +733,7 @@ pub async fn reap(db: &DatabaseConnection) -> Result<Vec<UserSessionId>, Warpgat
     };
 
     ended.extend(end_sessions_without_cookie(db).await?);
+    ended.extend(end_sessions_opened_from_ended_ones(db).await?);
     end_children_of_ended_parents(db).await?;
     Ok(ended)
 }
@@ -830,6 +848,8 @@ mod tests {
             protocol: Set(protocol.to_string()),
             node_id: Set(node_id.map(NodeId)),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
+            closed: Set(None),
         })
         .exec_without_returning(db)
         .await
@@ -1270,10 +1290,28 @@ mod tests {
             "{children:?}"
         );
 
-        for (name, condition) in [
-            ("cookie sweep", sessions_without_cookie_condition()),
+        for (name, index, condition) in [
+            (
+                "cookie sweep",
+                "idx_user_sessions_open_by_node",
+                sessions_without_cookie_condition(),
+            ),
+            (
+                "opened-from sweep",
+                "idx_user_sessions_open_by_opened_from",
+                opened_from_ended_condition(),
+            ),
+            // Not a sweep: read at the end of every session.
+            (
+                "opened from one session",
+                "idx_user_sessions_open_by_opened_from",
+                UserSession::Column::OpenedFrom
+                    .eq(UserSessionId(Uuid::new_v4()))
+                    .into_condition(),
+            ),
             (
                 "connection-bound sweep",
+                "idx_user_sessions_open_by_node",
                 connection_bound_sessions_condition(
                     UserSession::Column::NodeId.is_not_in([NodeId(Uuid::new_v4())]),
                 ),
@@ -1289,9 +1327,13 @@ mod tests {
                 .to_string();
             let steps = plan(sql).await;
             assert!(
-                steps
+                steps.iter().any(|step| step.contains(index)),
+                "{name}: {steps:?}"
+            );
+            assert!(
+                !steps
                     .iter()
-                    .any(|step| step.contains("idx_user_sessions_open_by_node")),
+                    .any(|step| step.starts_with("SCAN") && !step.contains("INDEX")),
                 "{name}: {steps:?}"
             );
         }

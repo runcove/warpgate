@@ -103,6 +103,8 @@ def test_an_admin_session_works_on_the_control_plane_host_and_not_on_the_bound_s
             if admin_role.name == "warpgate:admin"
         ]
         api.add_user_admin_role(admin.id, admin_role.id)
+        # The handoff is only for a target the user may use.
+        api.add_user_role(admin.id, role.id)
         user = api.create_user(sdk.CreateUserRequest(username=f"user-{uuid4()}"))
         api.create_password_credential(
             user.id, sdk.NewPasswordCredential(password="123")

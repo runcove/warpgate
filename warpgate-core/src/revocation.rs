@@ -557,6 +557,8 @@ mod tests {
             protocol: Set(protocol.name().into()),
             node_id: Set(None),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
+            closed: Set(None),
         }
         .insert(db)
         .await

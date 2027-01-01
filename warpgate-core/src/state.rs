@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +39,9 @@ const BUSY_EXAMPLES: usize = 3;
 
 pub struct State {
     pub user_sessions: HashMap<UserSessionId, Arc<Mutex<UserSessionState>>>,
+    /// Of those, the ones opened from a browser session, each with that session.
+    /// It need not be known to this node.
+    opened_from: HashMap<UserSessionId, UserSessionId>,
     db: DatabaseConnection,
     node_id: NodeId,
     rate_limiter_registry: Arc<Mutex<RateLimiterRegistry>>,
@@ -58,6 +61,7 @@ impl State {
         let sender = broadcast::channel(2).0;
         Arc::new(Mutex::new(Self {
             user_sessions: HashMap::new(),
+            opened_from: HashMap::new(),
             db: db.clone(),
             node_id,
             rate_limiter_registry: rate_limiter_registry.clone(),
@@ -77,7 +81,7 @@ impl State {
         protocol: Protocol,
         state: UserSessionStateInit,
     ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
-        Self::register_user_session_in(this, protocol, false, state, None).await
+        Self::register_user_session_in(this, protocol, false, state, None, None).await
     }
 
     /// Registers a session bound to this node: it is kept alive by this
@@ -88,7 +92,45 @@ impl State {
         protocol: Protocol,
         state: UserSessionStateInit,
     ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
-        Self::register_user_session_in(this, protocol, true, state, None).await
+        Self::register_user_session_in(this, protocol, true, state, None, None).await
+    }
+
+    /// Registers a web terminal or desktop of `user_info`, bound to this node and
+    /// provisional ([`WarpgateServerHandle::mark_provisional`]). It ends with
+    /// `opened_from`, the browser session it is opened from. That is `None` if
+    /// there is none, as for a request with an API token.
+    ///
+    /// Refused with [`WarpgateError::UserSessionEnded`] if the browser session
+    /// ends before this returns, on whichever node:
+    ///
+    /// - before the row is inserted: the insert is refused;
+    /// - before the session is in this node's map, when the notice of the close
+    ///   does not find it here: its row is ended, which is read last;
+    /// - later: the notice finds it ([`Self::close_local_sessions`]).
+    pub async fn register_web_client_session(
+        this: &Arc<Mutex<Self>>,
+        opened_from: Option<UserSessionId>,
+        user_info: AuthStateUserInfo,
+        protocol: Protocol,
+        state: UserSessionStateInit,
+    ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
+        let registered =
+            Self::register_user_session_in(this, protocol, true, state, None, opened_from).await?;
+        {
+            let mut handle = registered.lock().await;
+            // From here on a refusal drops the handle, which removes the row.
+            handle.mark_provisional();
+            handle.set_user_info(user_info).await?;
+            let db = this.lock().await.db.clone();
+            let open = UserSession::Entity::find_by_id(handle.user_session_id())
+                .one(&db)
+                .await?
+                .is_some_and(|row| row.ended.is_none());
+            if !open {
+                return Err(WarpgateError::UserSessionEnded);
+            }
+        }
+        Ok(registered)
     }
 
     async fn register_user_session_in(
@@ -97,6 +139,7 @@ impl State {
         node_owned: bool,
         state: UserSessionStateInit,
         pre_auth: Option<PreAuth>,
+        opened_from: Option<UserSessionId>,
     ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
         // The global state lock is held only to read what the insert needs and
         // then to install the session, never across the database write; see
@@ -134,17 +177,22 @@ impl State {
                 ..Default::default()
             };
 
-            values
-                .insert(&db)
-                .await
-                .context("Error inserting session")
-                .map_err(WarpgateError::from)?;
+            if let Some(opened_from) = opened_from {
+                UserSession::insert_opened_from(&db, opened_from, values).await?;
+            } else {
+                values
+                    .insert(&db)
+                    .await
+                    .context("Error inserting session")
+                    .map_err(WarpgateError::from)?;
+            }
         }
 
-        Ok(this
-            .lock()
-            .await
-            .install_user_session(this, id, state, protocol, node_owned))
+        let mut self_ = this.lock().await;
+        if let Some(opened_from) = opened_from {
+            self_.opened_from.insert(id, opened_from);
+        }
+        Ok(self_.install_user_session(this, id, state, protocol, node_owned))
     }
 
     /// Registers a user session and wraps its raw connection stream with the
@@ -173,7 +221,8 @@ impl State {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let handle =
-            Self::register_user_session_in(this, protocol, true, state, Some(pre_auth)).await?;
+            Self::register_user_session_in(this, protocol, true, state, Some(pre_auth), None)
+                .await?;
         let wrapped = handle.lock().await.wrap_stream(stream).await?;
         Ok((handle, wrapped))
     }
@@ -220,11 +269,21 @@ impl State {
         )))
     }
 
-    /// Closes this node's live sessions in `scope`. Those that are free are
+    /// Takes a session out of this node's maps.
+    fn forget_user_session(&mut self, id: UserSessionId) {
+        self.user_sessions.remove(&id);
+        self.opened_from.remove(&id);
+    }
+
+    /// Closes this node's live sessions in `scope`, and those opened from a
+    /// browser session in it, which need not be on this node. A session that
+    /// closes because its sign-in or its user's sessions do is told so
+    /// ([`SessionHandle::login_ended`]). Those that are free are
     /// closed at once; the busy ones are waited for side by side, for at most
     /// [`SESSION_CLOSE_LIMIT`] together.
     ///
-    /// Returns the sessions still busy by then, which are not closed: the
+    /// Returns the sessions still busy by then, which are not closed (one that was
+    /// opened from a browser session in `scope` is named by its own id): the
     /// caller must not count them as done. For a [`SessionsFilter::User`] they
     /// include one whose user is not known yet, as it may be this user's.
     /// Closing a session again is harmless.
@@ -232,13 +291,10 @@ impl State {
         this: &Arc<Mutex<Self>>,
         scope: &SessionsFilter,
     ) -> Vec<UserSessionId> {
-        let close = |id, state: &UserSessionState| {
-            if scope.includes(id, state.user_info.as_ref().map(|user| user.id)) {
-                state.handle.close();
-            }
-        };
-        let (db, mut waiting) = {
+        let (db, opened, scope, mut waiting) = {
             let this = this.lock().await;
+            let opened = this.opened_from_one_in(scope);
+            let scope = scope.clone().with(&opened);
             // Fails when nobody watches, which is fine.
             let _ = this.closes.send(scope.clone());
             let sessions: Vec<_> = this
@@ -247,7 +303,17 @@ impl State {
                 .filter(|(id, _)| scope.may_include(**id))
                 .map(|(id, state)| (*id, state.clone()))
                 .collect();
-            (this.db.clone(), sessions)
+            (this.db.clone(), opened, scope, sessions)
+        };
+        let close = |id, state: &UserSessionState| {
+            if !scope.includes(id, state.user_info.as_ref().map(|user| user.id)) {
+                return;
+            }
+            if opened.contains(&id) || !matches!(scope, SessionsFilter::Sessions { .. }) {
+                state.handle.login_ended();
+            } else {
+                state.handle.close();
+            }
         };
         let deadline = Instant::now() + SESSION_CLOSE_LIMIT;
         waiting.retain(|(id, state)| {
@@ -262,7 +328,7 @@ impl State {
 
         // Another user's busy session is no reason to wait. If the database
         // does not say whose they are, all of them are waited for.
-        if let SessionsFilter::User { user_id } = scope {
+        if let SessionsFilter::User { user_id } = &scope {
             let ids = waiting.iter().map(|(id, _)| *id).collect();
             if let Ok(Ok(others)) = timeout_at(deadline, of_other_users(&db, ids, *user_id)).await {
                 waiting.retain(|(id, _)| !others.contains(id));
@@ -296,6 +362,20 @@ impl State {
             );
         }
         busy
+    }
+
+    /// This node's live sessions that were opened from one of the listed
+    /// sessions. None for a user or for all: those scopes include them already,
+    /// as they have the same user.
+    fn opened_from_one_in(&self, scope: &SessionsFilter) -> HashSet<UserSessionId> {
+        let SessionsFilter::Sessions { ids } = scope else {
+            return HashSet::new();
+        };
+        self.opened_from
+            .iter()
+            .filter(|(_, opened_from)| ids.contains(opened_from))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Closes every live session of this node whose database row is ended.
@@ -370,7 +450,7 @@ impl State {
     pub async fn discard_session(this: &Arc<Mutex<Self>>, id: UserSessionId) {
         let (db, change_sender) = {
             let mut this = this.lock().await;
-            this.user_sessions.remove(&id);
+            this.forget_user_session(id);
             (this.db.clone(), this.change_sender.clone())
         };
 
@@ -400,7 +480,7 @@ impl State {
             .get(&id)
             .is_some_and(|state| Arc::ptr_eq(state, session_state))
         {
-            self.user_sessions.remove(&id);
+            self.forget_user_session(id);
         }
     }
 
@@ -418,7 +498,7 @@ impl State {
         // ending anything, and ending the row is the whole point of the call.
         let (db, change_sender) = {
             let mut this = this.lock().await;
-            this.user_sessions.remove(&id);
+            this.forget_user_session(id);
             (this.db.clone(), this.change_sender.clone())
         };
 
@@ -473,6 +553,13 @@ impl SharedSessionHandle {
             Err(error) => error!(%error, "Could not lock session close handle"),
         }
     }
+
+    pub fn login_ended(&self) {
+        match self.inner.lock() {
+            Ok(mut handle) => handle.login_ended(),
+            Err(error) => error!(%error, "Could not lock session close handle"),
+        }
+    }
 }
 
 pub struct UserSessionState {
@@ -499,14 +586,29 @@ pub enum SessionsFilter {
     All,
 }
 
+/// What a watch learns from [`SessionCloses::closed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseNotice {
+    /// One of the sessions is closed.
+    Closed,
+    /// It fell behind, and closes were missed. One of them may have been of these
+    /// sessions, which their rows tell: a row is ended before anyone is told.
+    Missed,
+}
+
 /// The closes of sessions a node is told of, see [`State::watch_closes`].
 pub struct SessionCloses(broadcast::Receiver<SessionsFilter>);
 
 impl SessionCloses {
-    /// Resolves when one of the sessions `ids` is closed, or all of `user_id`.
-    /// Also when closes were missed, as one of those may have been it.
-    pub async fn closed(&mut self, ids: &[UserSessionId], user_id: Option<UserId>) {
-        while let Ok(scope) = self.0.recv().await {
+    /// Resolves when one of the sessions `ids` is closed, or all of `user_id`, and
+    /// when closes were missed. The watch can then go on.
+    pub async fn closed(&mut self, ids: &[UserSessionId], user_id: Option<UserId>) -> CloseNotice {
+        loop {
+            let scope = match self.0.recv().await {
+                Ok(scope) => scope,
+                Err(broadcast::error::RecvError::Lagged(_)) => return CloseNotice::Missed,
+                Err(broadcast::error::RecvError::Closed) => return CloseNotice::Closed,
+            };
             let included = match &scope {
                 SessionsFilter::Sessions { ids: closed } => {
                     closed.iter().any(|id| ids.contains(id))
@@ -515,13 +617,21 @@ impl SessionCloses {
                 SessionsFilter::All => true,
             };
             if included {
-                return;
+                return CloseNotice::Closed;
             }
         }
     }
 }
 
 impl SessionsFilter {
+    /// The same scope, with `more` among the listed sessions.
+    fn with(mut self, more: &HashSet<UserSessionId>) -> Self {
+        if let Self::Sessions { ids } = &mut self {
+            ids.extend(more);
+        }
+        self
+    }
+
     fn includes(&self, id: UserSessionId, user_id: Option<UserId>) -> bool {
         match self {
             Self::Sessions { ids } => ids.contains(&id),
@@ -588,6 +698,9 @@ impl UserSessionState {
 }
 
 #[cfg(all(test, feature = "sqlite"))]
+mod web_client_tests;
+
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use sea_orm::{ColumnTrait, Database, PaginatorTrait, QueryFilter};
     use warpgate_common::{
@@ -607,7 +720,7 @@ mod tests {
         fn close(&mut self) {}
     }
 
-    fn target() -> Target {
+    pub(super) fn target() -> Target {
         Target {
             id: TargetId(Uuid::new_v4()),
             name: "web".into(),
@@ -638,7 +751,7 @@ mod tests {
     }
 
     /// A user that exists, as a completing sign-in requires
-    async fn existing_user(db: &DatabaseConnection) -> AuthStateUserInfo {
+    pub(super) async fn existing_user(db: &DatabaseConnection) -> AuthStateUserInfo {
         use sea_orm::ActiveModelTrait;
         use sea_orm::ActiveValue::Set;
 
@@ -673,7 +786,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn test_db() -> DatabaseConnection {
+    pub(super) async fn test_db() -> DatabaseConnection {
         set_config_migration_values(ConfigMigrationValues::default());
         let db = Database::connect("sqlite::memory:").await.unwrap();
         migrate_database(&db).await.unwrap();
@@ -689,7 +802,7 @@ mod tests {
         ))
     }
 
-    fn test_state(db: &DatabaseConnection) -> Arc<Mutex<State>> {
+    pub(super) fn test_state(db: &DatabaseConnection) -> Arc<Mutex<State>> {
         let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
         State::new(
             db,
@@ -1614,7 +1727,7 @@ mod tests {
     /// A migrated on-disk database in WAL mode, as in production, with a busy
     /// timeout far longer than any wait in these tests. In-memory SQLite has
     /// no write lock to contend for.
-    async fn file_db(dir: &tempfile::TempDir) -> DatabaseConnection {
+    pub(super) async fn file_db(dir: &tempfile::TempDir) -> DatabaseConnection {
         use sea_orm::SqlxSqliteConnector;
         use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
@@ -1635,7 +1748,7 @@ mod tests {
     }
 
     /// Takes the database's write lock on one pooled connection.
-    async fn hold_write_lock(
+    pub(super) async fn hold_write_lock(
         db: &DatabaseConnection,
     ) -> sea_orm::sqlx::pool::PoolConnection<sea_orm::sqlx::Sqlite> {
         let mut holder = db.get_sqlite_connection_pool().acquire().await.unwrap();
@@ -1646,7 +1759,7 @@ mod tests {
         holder
     }
 
-    async fn release_write_lock(
+    pub(super) async fn release_write_lock(
         mut holder: sea_orm::sqlx::pool::PoolConnection<sea_orm::sqlx::Sqlite>,
     ) {
         sea_orm::sqlx::query("COMMIT")
@@ -1769,10 +1882,10 @@ mod tests {
         assert_eq!(second.2.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// A watch that has fallen behind no longer has the oldest closes, and takes
-    /// its session as closed, which is what one of them may have been about.
+    /// A watch that has fallen behind no longer has the oldest closes. It says so,
+    /// as one of them may have been about its session, and goes on.
     #[tokio::test]
-    async fn a_watch_that_missed_closes_takes_its_session_as_closed() {
+    async fn a_watch_that_missed_closes_says_so_and_goes_on() {
         let state = test_state(&test_db().await);
         let watched = UserSessionId(Uuid::new_v4());
         let close = async |id| {
@@ -1791,9 +1904,16 @@ mod tests {
         for _ in 0..1000 {
             close(UserSessionId(Uuid::new_v4())).await;
         }
-        tokio::time::timeout(limit, closes.closed(&[watched], None))
-            .await
-            .expect("the watch goes on after missed closes");
+        let mut told = async || {
+            tokio::time::timeout(limit, closes.closed(&[watched], None))
+                .await
+                .ok()
+        };
+        assert_eq!(told().await, Some(CloseNotice::Missed));
+        // Those still there are of other sessions.
+        assert_eq!(told().await, None);
+        close(watched).await;
+        assert_eq!(told().await, Some(CloseNotice::Closed));
     }
 
     /// A live session whose row another node's reaper ended is closed by the

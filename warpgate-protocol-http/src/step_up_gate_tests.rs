@@ -351,6 +351,7 @@ impl<E: Endpoint> Browser<E> {
 }
 
 const MINT: &str = "/@warpgate/api/profile/api-tokens";
+const API_TOKENS: &str = MINT;
 const ACTIVATE: &str =
     "/@warpgate/api/ticket-requests/00000000-0000-0000-0000-000000000001/activate";
 const HOUR: Option<Duration> = Some(Duration::from_secs(3600));
@@ -388,6 +389,50 @@ async fn a_stale_session_cannot_read_its_api_tokens() {
         b.get("/@warpgate/api/profile/api-tokens").await,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// `app` as another node reaches it: `peer` says whether the connection shows
+/// that, and the request has the headers of one passed on for alice either way.
+fn passed_on(app: impl Endpoint, peer: bool) -> impl Endpoint {
+    app.before(move |mut req: Request| async move {
+        for (name, value) in [
+            ("x-warpgate-cluster-node", Uuid::from_u128(7).to_string()),
+            ("x-warpgate-cluster-identity", ALICE.to_string()),
+        ] {
+            req.headers_mut().insert(name, value.parse().unwrap());
+        }
+        if peer {
+            req.extensions_mut()
+                .insert(warpgate_common_http::ClusterPeer {
+                    node_id: warpgate_common::NodeId(Uuid::from_u128(7)),
+                });
+        }
+        Ok(req)
+    })
+}
+
+/// A request that another node passes on names the user and brings no session, so
+/// it has no stamp. That node has run the gate already, and here it goes on.
+#[tokio::test]
+async fn a_request_another_node_passes_on_is_not_refused() {
+    for interval in [None, HOUR] {
+        let mut b = Browser::new(passed_on(app(interval).await, true));
+        assert_eq!(b.get(API_TOKENS).await, StatusCode::OK, "{interval:?}");
+    }
+}
+
+/// Only the connection shows that a request comes from another node. One from
+/// outside with the headers of a request passed on is checked like any other,
+/// and without a session it is nobody's.
+#[tokio::test]
+async fn a_request_from_outside_that_says_it_was_passed_on_is_still_refused() {
+    let mut b = Browser::new(passed_on(app(HOUR).await, false));
+    assert_eq!(b.get(API_TOKENS).await, StatusCode::UNAUTHORIZED);
+
+    assert_eq!(b.get("/as-user").await, StatusCode::OK);
+    assert_eq!(b.kind().await, "user");
+    assert_eq!(b.get(API_TOKENS).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(b.kind().await, "none", "the refusal ends the login");
 }
 
 /// Login, info and logout stay open to a stale session, and do not end it.

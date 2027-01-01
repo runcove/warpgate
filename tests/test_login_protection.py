@@ -828,9 +828,9 @@ class TestLoginProtection:
         rc, out, err = mysql_login("correct_password")
         assert rc != 0, "a run-time IP block must refuse a new MySQL login"
         assert b"marker" not in out
-        # Warpgate's own refusal ("Warpgate access denied"), not the target's
-        # 1045 "Access denied" from a failed upstream connection.
-        assert b"warpgate access denied" in err.lower(), err
+        # Refused by Warpgate as it connects, before any greeting; not the
+        # target's 1045 "Access denied" from a failed upstream connection.
+        assert b"reading initial communication packet" in err, err
 
         # The session admitted before the block still answers.
         out, err = held.communicate(b"select 'still-here';", timeout=timeout)

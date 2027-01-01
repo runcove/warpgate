@@ -241,13 +241,21 @@ class TestHttpCsrfMfaGate:
             )
         try:
             session = _login(CONTROL_PLANE, wg.http_port, user.username)
-            hand_off(session, cp, target, "/app")
 
-            # The target host serves no enrolment page: it is on the control
-            # plane.
+            # The target host serves no enrolment page: the handoff goes to
+            # the control plane, which asks for the enrolment first and gives
+            # no token for the target host.
             resp = session.get(f"{target}/app", headers=NAVIGATION, allow_redirects=False)
+            assert resp.status_code == 303
+            start = resp.headers["Location"]
+            assert start.startswith(f"{cp}/@warpgate/handoff/start?"), start
+            resp = session.get(start, headers=NAVIGATION, allow_redirects=False)
             assert resp.status_code == 307
-            assert resp.headers["Location"] == f"{cp}/@warpgate#/mfa-setup"
+            assert resp.headers["Location"].endswith("/@warpgate#/mfa-setup"), (
+                resp.headers["Location"]
+            )
+            resp = session.get(f"{target}/app", allow_redirects=False)
+            assert resp.status_code == 401
 
             info = session.get(f"{cp}/@warpgate/api/info").json()
             assert info["needs_mfa_setup"] is True
@@ -267,6 +275,8 @@ class TestHttpCsrfMfaGate:
             )
             assert resp.status_code // 100 == 2, resp.text
 
+            # Enrolled: the same navigation now ends on the target host.
+            hand_off(session, cp, target, "/app")
             resp = session.get(f"{target}/app", allow_redirects=False)
             assert resp.status_code // 100 == 2, resp.text
         finally:

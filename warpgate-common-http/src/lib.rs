@@ -5,6 +5,7 @@ pub mod ext;
 pub mod internal_page;
 mod keepalive;
 pub mod logging;
+mod login_watch;
 pub mod mtls_acceptor;
 mod request;
 pub use request::{trusted_host_header, trusted_proto};
@@ -23,6 +24,7 @@ pub use cluster_tls::{ClusterPeer, cluster_peer, cluster_peer_extension, is_clus
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 pub use keepalive::{SessionKeepalive, SessionKeepaliveGuard, session_ended_at};
+pub use login_watch::{LoginWatch, browser_session_of};
 use poem::error::ReadBodyError;
 use poem::http::{HeaderMap, HeaderName, HeaderValue, header};
 use poem::{Body, Request};

@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, oneshot};
-use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 use warpgate_common::{TargetSessionId, UserId, UserSessionId, WarpgateError};
@@ -17,7 +16,7 @@ use warpgate_protocol_ssh::{
     ChannelAudit, ChannelOperation, PtyRequest, RCCommand, RCCommandReply, ResolvedSshChainHost,
     SshClientError, SshRecordingMetadata,
 };
-use warpgate_web_clients_common::{ManagedSession, Sheddable, WebSession};
+use warpgate_web_clients_common::{ManagedSession, SessionEnd, Sheddable, WebSession};
 
 use crate::protocol::ServerMessage;
 
@@ -67,7 +66,7 @@ impl WebSshSession {
         target_name: String,
         target_kind: TargetKind,
         server_handle: Arc<Mutex<WarpgateServerHandle>>,
-        cancel: CancellationToken,
+        end: SessionEnd,
         command_tx: UnboundedSender<(RCCommand, Option<RCCommandReply>)>,
         recordings: Arc<SessionRecordings>,
     ) -> Self {
@@ -80,7 +79,7 @@ impl WebSshSession {
                 target_name,
                 target_kind,
                 server_handle,
-                cancel,
+                end,
                 OUTPUT_BUFFER_CAPACITY,
                 OUTPUT_BUFFER_CAPACITY,
             ),
@@ -561,7 +560,7 @@ mod tests {
                 "host".into(),
                 TargetKind::Ssh,
                 server_handle,
-                CancellationToken::new(),
+                SessionEnd::default(),
                 command_tx,
                 recordings.clone(),
             );

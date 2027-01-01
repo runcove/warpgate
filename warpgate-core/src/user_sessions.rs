@@ -2,7 +2,9 @@
 
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
+};
 use tracing::error;
 use uuid::Uuid;
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
@@ -13,9 +15,18 @@ use warpgate_db_entities::{
 
 use crate::logging::AuditEvent;
 
-/// Logs the ended target sessions and closes the session's approval requests.
-/// Call it only after the transaction that ended them has committed
-pub async fn settle(ended: EndedTargetSessions, db: &DatabaseConnection) {
+/// Logs the ended target sessions and closes the approval requests, of the
+/// session and of those that ended with it. Call it only after the transaction
+/// that ended them has committed
+pub async fn settle(mut ended: EndedTargetSessions, db: &DatabaseConnection) {
+    let opened = std::mem::take(&mut ended.opened);
+    settle_one(&ended, db).await;
+    for session in &opened {
+        settle_one(session, db).await;
+    }
+}
+
+async fn settle_one(ended: &EndedTargetSessions, db: &DatabaseConnection) {
     let id = ended.id;
     if let (Some(user_id), Some(username)) = (ended.user_id, &ended.username) {
         for child in &ended.children {
@@ -49,12 +60,40 @@ fn emit_ended_audit_event(session: &TargetSession::Model, user_id: UserId, usern
     .emit();
 }
 
+/// Whether none of the sessions `ids`, each named once, has ended, by their
+/// rows, which are ended before anyone is told of the close.
+pub async fn all_open(
+    db: &DatabaseConnection,
+    ids: &[UserSessionId],
+) -> Result<bool, WarpgateError> {
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let open = UserSession::Entity::find()
+        .filter(UserSession::Column::Id.is_in(ids.iter().copied()))
+        .filter(UserSession::Column::Ended.is_null())
+        .count(db)
+        .await?;
+    Ok(open == ids.len() as u64)
+}
+
+/// Whether the session `id` was closed, and did not end by itself
+/// ([`UserSession::Model::closed`]).
+pub async fn is_closed(db: &DatabaseConnection, id: UserSessionId) -> Result<bool, WarpgateError> {
+    let closed = UserSession::Entity::find_by_id(id)
+        .filter(UserSession::Column::Closed.eq(true))
+        .count(db)
+        .await?;
+    Ok(closed > 0)
+}
+
+/// Ends a session that is over by itself, or that its own page is done with.
 pub async fn mark_ended_including_target_sessions(
     db: &DatabaseConnection,
     id: UserSessionId,
 ) -> Result<(), WarpgateError> {
     let transaction = begin_write(db).await?;
-    let ended = mark_ended_in_transaction(&transaction, id).await?;
+    let ended = mark_ended_in_transaction(&transaction, id, false).await?;
     transaction.commit().await?;
     settle(ended, db).await;
     Ok(())
@@ -77,7 +116,7 @@ pub async fn revoke_keeping(
     keep: Option<&str>,
 ) -> Result<(), WarpgateError> {
     let transaction = begin_write(db).await?;
-    let ended = mark_ended_in_transaction(&transaction, id).await?;
+    let ended = mark_ended_in_transaction(&transaction, id, true).await?;
     let mut others =
         HttpSession::Entity::delete_many().filter(HttpSession::Column::UserSessionId.eq(id));
     if let Some(keep) = keep {

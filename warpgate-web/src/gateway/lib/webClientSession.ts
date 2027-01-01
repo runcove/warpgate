@@ -4,6 +4,7 @@ export type CloseReason =
     | 'approval_timed_out'
     | 'error'
     | 'disconnected'
+    | 'login_ended'
 
 export type SessionPhase =
     | { phase: 'awaiting_approval' }
@@ -23,6 +24,8 @@ export function closeReasonText(
             return phase.message ?? 'Connection failed.'
         case 'disconnected':
             return 'Disconnected.'
+        case 'login_ended':
+            return 'This session ended because you signed out or your sign-in ended.'
         default: {
             const reason: string = phase.reason
             return `Session closed (${reason}).`

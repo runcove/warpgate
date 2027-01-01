@@ -384,7 +384,7 @@ impl SharedSessionStorage {
                 .count(&transaction)
                 .await?;
             if remaining == 0 {
-                Some(UserSession::mark_ended_in_transaction(&transaction, id).await?)
+                Some(UserSession::mark_ended_in_transaction(&transaction, id, true).await?)
             } else {
                 None
             }
@@ -660,6 +660,8 @@ mod tests {
             protocol: Set("HTTP".into()),
             node_id: Set(None),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
+            closed: Set(None),
         })
         .exec(&storage.db)
         .await

@@ -93,7 +93,7 @@ fn plain_subject(target: &str) -> ApprovalSubject {
     }
 }
 
-async fn pending_row(db: &DatabaseConnection, session_id: UserSessionId, target: &str) {
+pub(crate) async fn pending_row(db: &DatabaseConnection, session_id: UserSessionId, target: &str) {
     advertise_row(db, session_id, &plain_subject(target)).await;
 }
 
@@ -137,7 +137,7 @@ async fn approve_with_scope(
     .unwrap()
 }
 
-async fn status_of(
+pub(crate) async fn status_of(
     db: &DatabaseConnection,
     session_id: UserSessionId,
     target: &str,
@@ -2423,6 +2423,8 @@ mod ticket_deletion {
             protocol: Set("HTTP".into()),
             node_id: Set(None),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
+            closed: Set(None),
         }
         .insert(db)
         .await

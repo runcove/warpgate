@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use anyhow::bail;
 use poem::session::Session;
 use poem::web::Data;
 use poem::web::cookie::CookieJar;
@@ -25,7 +24,7 @@ use warpgate_common::auth::{ApprovalKind, AuthCredential, AuthResult, AuthState,
 use warpgate_common::{LoginRefusal, Secret, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::{AuthenticatedRequestContext, UnauthenticatedRequestContext};
 use warpgate_common_http::logging::get_client_ip_addr;
-use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+use warpgate_common_http::{LoginWatch, RequestAuthorization, SessionAuthorization};
 use warpgate_core::approvals::{ApprovalDecision, ApprovalScope};
 use warpgate_core::auth::submit_credential;
 use warpgate_core::cluster::{ClusterNotification, refresh_notification_stream};
@@ -879,20 +878,23 @@ async fn serialize_auth_state_inner(
 }
 
 #[handler]
-pub fn api_get_web_auth_requests_stream(
+pub async fn api_get_web_auth_requests_stream(
     ws: WebSocket,
     Data(ctx): Data<&AuthenticatedRequestContext>,
-    keepalive: Option<Data<&warpgate_common_http::SessionKeepalive>>,
-) -> anyhow::Result<impl IntoResponse> {
-    let user_id = match &ctx.auth {
-        RequestAuthorization::Session(SessionAuthorization::User { user_id, .. }) => *user_id,
-        _ => bail!("Only session-based user auth is supported for this endpoint"),
+    req: &Request,
+) -> poem::Result<impl IntoResponse> {
+    let RequestAuthorization::Session(SessionAuthorization::User { user_id, .. }) = &ctx.auth
+    else {
+        let message = "Only session-based user auth is supported for this endpoint";
+        return Err(anyhow::anyhow!(message).into());
     };
+    let user_id = *user_id;
 
+    let mut login = LoginWatch::start(req, ctx).await?.passive();
     Ok(refresh_notification_stream(
         ws,
         ctx.services().cluster.subscribe(),
-        keepalive.and_then(|keepalive| keepalive.ends_at()),
+        move || async move { login.ended().await },
         move |msg| match msg {
             ClusterNotification::WebAuthRequested {
                 session_id,
@@ -940,6 +942,8 @@ mod tests {
             protocol: Set("HTTP".into()),
             node_id: Set(None),
             auth_state_node_id: Set(None),
+            opened_from: Set(None),
+            closed: Set(None),
         })
         .exec(db)
         .await

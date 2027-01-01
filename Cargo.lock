@@ -10615,6 +10615,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "sea-orm",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -11199,7 +11200,9 @@ version = "0.23.4"
 dependencies = [
  "futures",
  "poem",
+ "sea-orm",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
@@ -11208,6 +11211,7 @@ dependencies = [
  "warpgate-common-http",
  "warpgate-core",
  "warpgate-db-entities",
+ "warpgate-db-migrations",
 ]
 
 [[package]]
@@ -11227,7 +11231,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "tokio-util",
  "tracing",
  "uuid",
  "warpgate-common",
@@ -11258,7 +11261,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "tokio-util",
  "tracing",
  "uuid",
  "warpgate-common",

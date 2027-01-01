@@ -4,7 +4,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use russh::keys::PublicKeyBase64;
 use tokio::sync::mpsc::Receiver;
-use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info_span, warn};
 use warpgate_common::{TargetSSHOptions, UserFacingReason, UserSessionId, WarpgateError};
 use warpgate_core::{Services, TargetAuthorization};
@@ -15,7 +14,7 @@ use warpgate_protocol_ssh::{
     RCEvent, RCState, RemoteClient, RemoteClientHandles, SshClientError, resolve_approved_ssh_chain,
 };
 use warpgate_web_clients_common::{
-    ClientManager, LiveSessionPhase, register_provisional_web_client_session,
+    ClientManager, LiveSessionPhase, SessionEnd, register_web_client_session,
     run_web_client_lifecycle,
 };
 
@@ -42,6 +41,7 @@ impl WebSshClientManager {
     pub async fn create_session(
         &self,
         services: &Services,
+        opened_from: Option<UserSessionId>,
         authorization: TargetAuthorization,
         remote_address: Option<SocketAddr>,
     ) -> Result<UserSessionId, WarpgateError> {
@@ -51,12 +51,14 @@ impl WebSshClientManager {
         let target_name = authorization.target().name.clone();
         let target_kind = TargetKind::from(&authorization.target().options);
 
-        let cancel = CancellationToken::new();
-        let server_handle = register_provisional_web_client_session(
+        let end = SessionEnd::new(opened_from);
+        let server_handle = register_web_client_session(
             services,
+            opened_from,
+            authorization.user_info().clone(),
             warpgate_protocol_ssh::PROTOCOL_NAME,
             remote_address,
-            &cancel,
+            &end,
         )
         .await?;
         let session_id = server_handle.lock().await.user_session_id();
@@ -75,7 +77,7 @@ impl WebSshClientManager {
             target_name.clone(),
             target_kind,
             server_handle,
-            cancel,
+            end,
             command_tx,
             services.recordings.clone(),
         ));
